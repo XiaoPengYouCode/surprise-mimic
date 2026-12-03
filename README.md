@@ -29,7 +29,7 @@ target/release/surprise-mimic train --model "$model" --motions data --output run
   --actor-chunk 32 --world-chunk 256
 ```
 
-For NVIDIA CUDA, install the driver, development toolkit and `cargo install --locked cargo-cuda --version 0.1.3`, then build with `--features cuda`. [Rust-CUDA shader compiler](https://crates.io/crates/cargo-cuda)
+The verified GPU configuration is Apple Silicon with Metal. For a CUDA build, configure the driver, CUDA toolkit and Khal’s LLVM prerequisites, run `cargo install --locked cargo-cuda --version 0.1.3` followed by `cargo cuda install`, then build with `--features cuda`. [Khal CUDA setup](https://github.com/dimforge/khal/blob/b36d60c3fe9254f5637e9a36bc7fb070bb4b6d4f/README.md#cargo-cuda-required-for-cuda--ptx)
 
 The output directory must be new. The seed controls sampling. On Metal, repeated runs of the same executable can diverge after ground contact even with deterministic sorting enabled. `--warm-start` restores the networks, their optimizer states, the learning-rate schedule and reset sampler into a new run. The simulator and replay start fresh. `--actor-chunk` and `--world-chunk` control how many samples share an autodiff graph. The optimizer accumulates their gradients before applying one logical batch update.
 

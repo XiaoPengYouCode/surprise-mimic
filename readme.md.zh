@@ -27,7 +27,9 @@ target/release/surprise-mimic evaluate --model "$model" --motions data \
   --checkpoint runs/lafan1/step-320000 --output runs/lafan1/evaluation.json
 ```
 
-NVIDIA CUDA 用户还需要运行 `cargo install --locked cargo-cuda --version 0.1.3`，构建时使用 `--features cuda`。训练使用 4,096 个逻辑环境和 320,000 次采样迭代。每条动作从首帧开始评估，中途失去跟踪会降低整条动作的归一化回报。
+已在 Apple Silicon 上验证 Metal 训练。CUDA 构建需配置驱动、CUDA 工具包和 Khal 所需的 LLVM 环境，依次运行 `cargo install --locked cargo-cuda --version 0.1.3` 和 `cargo cuda install`，再使用 `--features cuda` 构建。[Khal CUDA 安装说明](https://github.com/dimforge/khal/blob/b36d60c3fe9254f5637e9a36bc7fb070bb4b6d4f/README.md#cargo-cuda-required-for-cuda--ptx)
+
+训练使用 4,096 个逻辑环境和 320,000 次采样迭代。每条动作从首帧开始评估，中途失去跟踪会降低整条动作的归一化回报。
 
 论文图 4(a) 在 80 GB H100 上用 1.2 小时达到 0.82，曲线末端约为 0.87。这里的数值来自论文，本项目目前尚无经完整评估达到该水平的模型。[论文图 4 与表 A.5](https://arxiv.org/pdf/2610.28480)
 
