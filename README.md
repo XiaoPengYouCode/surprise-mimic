@@ -44,7 +44,7 @@ target/release/surprise-mimic evaluate --model "$model" --motions data \
   --checkpoint runs/lafan1/step-320000 --output runs/lafan1/evaluation.json
 ```
 
-Figure 4(a) reports 0.82 normalized evaluation return within 1.2 hours on LAFAN1. The final checkpoint is about 0.87 when read from the plot. The paper gives no tabulated final scalar for that curve. These values are the upstream reference. This repository has no verified converged checkpoint yet. [Figure 4 and Table A.5](https://arxiv.org/pdf/2610.28480)
+On the 40 LAFAN1 clips, the authors report a mean normalized return of 0.8331 after 1.19272 H100 hours and 0.8661 at the final measurement after 2.98771 hours. Both values come from the plotting data for Figure 4(a) in `sections/results.tex`. This repository has no verified converged checkpoint yet. [Paper](https://arxiv.org/pdf/2610.28480v3) · [Figure source](https://arxiv.org/src/2610.28480v3)
 
 On a 16 GB Apple M5 with Metal, the first complete update was saved at collection iteration 10, 407 seconds after the collection loop began. Its mean normalized return was 0.0010 across all 40 clips, with zero completed clips. The actor processed 23–24 microbatches of 32 rollouts per minute during that update.
 
