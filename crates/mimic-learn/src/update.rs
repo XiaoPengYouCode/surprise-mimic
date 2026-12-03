@@ -13,18 +13,18 @@ pub struct Observation {
     pub goal: Tensor,
     pub critic: Tensor,
 }
-pub struct Step {
-    pub observation: Observation,
-    pub reward: Tensor,
-    pub done: Tensor,
+pub trait ImaginedEnvironment {
+    fn observation(&self) -> Result<Observation>;
+    fn advance(&mut self, action: &Tensor) -> Result<Observation>;
+    fn scores(self) -> Result<(Tensor, Tensor)>;
 }
 pub struct UpdateStats {
     pub mean_return: Tensor,
     pub critic_loss: Tensor,
     pub grad_norm: Tensor,
 }
-struct Rollout {
-    returns: Tensor,
+pub struct Rollout {
+    pub returns: Tensor,
     inputs: Tensor,
     targets: Tensor,
 }
@@ -50,13 +50,13 @@ fn gae(
     Ok(Tensor::stack(&targets, 0)?.detach())
 }
 
-fn imagine(
+pub fn imagine(
     actor: &Actor,
     frozen: &Critic,
-    mut obs: Observation,
-    mut step: impl FnMut(usize, &Tensor) -> Result<Step>,
+    mut env: impl ImaginedEnvironment,
     vmax: f64,
 ) -> Result<Rollout> {
+    let mut obs = env.observation()?;
     let b = obs.critic.dim(0)?;
     let mut survive = Tensor::ones((b, 1), DType::F32, obs.critic.device())?;
     let mut returns = survive.zeros_like()?;
@@ -64,20 +64,24 @@ fn imagine(
     let mut inputs = Vec::with_capacity(HORIZON);
     let mut rewards = Vec::with_capacity(HORIZON);
     let mut dones = Vec::with_capacity(HORIZON);
-    for t in 0..HORIZON {
+    for _ in 0..HORIZON {
         inputs.push(obs.critic.detach());
         let action = actor.forward(&obs.sensor, &obs.goal)?;
-        let transition = step(t, &action)?;
-        ensure!(
-            transition.reward.dims() == [b, 1] && transition.done.dims() == [b, 1],
-            "reward and termination probability must be batch columns"
-        );
-        returns = (returns + ((&survive * &transition.reward)? * discount)?)?;
-        survive = (survive * (1. - &transition.done)?)?;
+        obs = env.advance(&action)?;
+    }
+    let (scores, probabilities) = env.scores()?;
+    ensure!(
+        scores.dims() == [HORIZON, b, 1] && probabilities.dims() == [HORIZON, b, 1],
+        "rollout rewards and termination probabilities must be time-major batch columns"
+    );
+    for t in 0..HORIZON {
+        let reward = scores.get(t)?;
+        let done = probabilities.get(t)?;
+        returns = (returns + ((&survive * &reward)? * discount)?)?;
+        survive = (survive * (1. - &done)?)?;
         discount *= GAMMA;
-        rewards.push(transition.reward.detach());
-        dones.push(transition.done.detach());
-        obs = transition.observation;
+        rewards.push(reward.detach());
+        dones.push(done.detach());
     }
     let last = frozen.forward(&obs.critic)?;
     returns = (returns + ((survive * last.clamp(f32::MIN as f64, vmax)?)? * discount)?)?;
@@ -119,8 +123,8 @@ impl ActorCritic<'_> {
     ) -> Result<UpdateStats>
     where
         I: IntoIterator<Item = Range<usize>>,
-        F: FnMut(Range<usize>) -> Result<(Observation, S)>,
-        S: FnMut(usize, &Tensor) -> Result<Step>,
+        F: FnMut(Range<usize>) -> Result<S>,
+        S: ImaginedEnvironment,
     {
         let chunks: Vec<_> = chunks.into_iter().collect();
         let mut total = 0;
@@ -145,9 +149,8 @@ impl ActorCritic<'_> {
         report(UpdateStage::Actor, 0, count);
         for (chunk, range) in chunks.into_iter().enumerate() {
             let n = range.len();
-            let (obs, step) = start(range)?;
-            ensure!(obs.sensor.dim(0)? == n, "wrong initial batch length");
-            let rollout = imagine(self.actor, &frozen, obs, step, vmax)?;
+            let rollout = imagine(self.actor, &frozen, start(range)?, vmax)?;
+            ensure!(rollout.returns.dim(0)? == n, "wrong policy batch length");
             let batch_mean = rollout.returns.mean_all()?;
             let weight = n as f64 / total as f64;
             self.actor_opt.accumulate(&batch_mean.neg()?, weight)?;

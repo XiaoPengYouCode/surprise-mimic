@@ -99,6 +99,10 @@ impl Optimizer {
             weight.is_finite() && weight > 0.,
             "invalid microbatch weight"
         );
+        // Candle Metal retains cross-encoder fences until an explicit queue drain.
+        if loss.device().is_metal() {
+            loss.device().synchronize()?;
+        }
         let mut grads = loss.backward()?;
         for p in &mut self.parameters {
             let g = grads
@@ -109,6 +113,9 @@ impl Optimizer {
                 Some(old) => (old + g)?,
                 None => g,
             });
+        }
+        if loss.device().is_metal() {
+            loss.device().synchronize()?;
         }
         Ok(())
     }

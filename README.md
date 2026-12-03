@@ -32,7 +32,7 @@ For NVIDIA CUDA, install the driver, development toolkit and `cargo install --lo
 
 The output directory must be new. `--warm-start` restores the networks, their optimizer states, the learning-rate schedule and reset sampler into a new run. The simulator and replay start fresh. `--actor-chunk` and `--world-chunk` control how many samples share an autodiff graph. The optimizer accumulates their gradients before applying one logical batch update.
 
-The motion encoder reads ten reference frames, spaced five control steps apart. The decoder combines the 32-dimensional motion code with ten frames of proprioception. The generalized-coordinate model predicts changes in joint and base velocities. Forward kinematics reconstructs the tracked links for the reward. The paper profile uses Adam, an eight-step world-model loss, and a critic with generalized advantage estimation.
+The motion encoder reads ten reference frames, spaced five control steps apart. The decoder combines the 32-dimensional motion code with ten frames of proprioception. The generalized-coordinate model predicts changes in joint and base velocities. Forward kinematics reconstructs the tracked links for the reward. The critic uses generalized advantage estimation. For the optimizer and rollout length, this profile uses Adam from Table A.5 and scores eight predictions from nine consecutive states as in Equation 1. The upstream code at the pinned revision scores seven predictions from eight stored states. [Paper](https://arxiv.org/pdf/2610.28480) · [Upstream world-model learner](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/learners/wm_learner.py#L145-L173)
 
 ## Evaluate
 

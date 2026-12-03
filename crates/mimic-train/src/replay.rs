@@ -6,7 +6,6 @@ pub struct Row {
     pub full: Vec<f32>,
     pub previous: Vec<f32>,
     pub action: Vec<f32>,
-    pub sensor: Vec<f32>,
     pub frame: Vec<usize>,
     pub ending: Vec<End>,
 }
@@ -131,7 +130,6 @@ mod tests {
                 full: vec![],
                 previous: vec![],
                 action: vec![],
-                sensor: vec![],
                 frame: vec![0],
                 ending: vec![ending],
             });

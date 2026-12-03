@@ -6,7 +6,9 @@ use crate::{
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor};
 use mimic_gencoord::{GenCoord, Kinematics, State};
-use mimic_learn::{Actor, ActorCritic, Critic, Dynamics, Observation, Optimizer, Step};
+use mimic_learn::{
+    Actor, ActorCritic, Critic, Dynamics, ImaginedEnvironment, Observation, Optimizer,
+};
 use rand::Rng;
 
 pub const BODIES: [&str; 14] = [
@@ -124,25 +126,28 @@ impl Batch<'_> {
         rows(&r, self.device)
     }
     fn history(&self, task: &System) -> Result<Tensor> {
-        let mut buf = Vec::with_capacity(self.indices.len() * 10 * 93);
-        let mut shared = Vec::with_capacity(self.indices.len() * 10);
+        let count = self.indices.len() * 10;
+        let mut indices = Vec::with_capacity(count);
+        let mut shared = Vec::with_capacity(count);
         for (b, &idx) in self.indices.iter().enumerate() {
             let times = self.replay.history(idx);
             let first = times.iter().rposition(|t| *t == times[0]).unwrap_or(0);
             for (i, time) in times.into_iter().enumerate() {
-                buf.extend_from_slice(feature(
-                    &self.replay.row(Index { time, env: idx.env }).sensor,
-                    idx.env,
-                    93,
-                ));
+                indices.push(Index { time, env: idx.env });
                 shared.push(u32::try_from(b * 10 + i.max(first))?);
             }
         }
-        let b = self.indices.len();
-        let noisy = task.with_noise(&Tensor::from_vec(buf, (b * 10, 93), self.device)?)?;
+        let frames = Batch {
+            indices: &indices,
+            ..*self
+        };
+        let state = task.coord.represent(&frames.tensor(0, 71, |r| &r.full)?)?;
+        let previous = frames.tensor(0, 29, |r| &r.previous)?;
+        let clean = task.sensor(&state, &frames.ctx()?, &previous)?;
+        let noisy = task.with_noise(&clean)?;
         Ok(noisy
-            .index_select(&Tensor::from_vec(shared, b * 10, self.device)?, 0)?
-            .reshape((b, 10, 93))?)
+            .index_select(&Tensor::from_vec(shared, count, self.device)?, 0)?
+            .reshape((self.indices.len(), 10, 93))?)
     }
     fn world_loss(&self, g: &GenCoord, wm: &Dynamics) -> Result<Tensor> {
         let ctx = self.ctx()?;
@@ -256,9 +261,7 @@ impl Learners {
                     contexts: update.ctx,
                     device: update.d,
                 };
-                let mut env = Imagination::new(&b, update.system, update.corpus, &frozen)?;
-                let first = env.observation()?;
-                Ok((first, move |_: usize, action: &Tensor| env.step(action)))
+                Imagination::new(&b, update.system, update.corpus, &frozen)
             },
             0.1,
             rng,
@@ -289,6 +292,44 @@ pub struct Update<'a> {
     pub actor_chunk: usize,
 }
 
+struct Trajectory {
+    states: Vec<State>,
+    actions: Vec<Tensor>,
+    references: Vec<usize>,
+    first_previous: Tensor,
+}
+
+impl Trajectory {
+    fn scores(self, system: &System, corpus: &Corpus) -> Result<(Tensor, Tensor)> {
+        let steps = self.actions.len();
+        let batch = self.first_previous.dim(0)?;
+        let state = State {
+            aux: Tensor::cat(&self.states.iter().map(|s| &s.aux).collect::<Vec<_>>(), 0)?,
+            rep: Tensor::cat(&self.states.iter().map(|s| &s.rep).collect::<Vec<_>>(), 0)?,
+        };
+        let previous = std::iter::once(&self.first_previous)
+            .chain(self.actions.iter().take(steps - 1))
+            .collect::<Vec<_>>();
+        let target = system
+            .coord
+            .represent(&corpus.reference(&self.references)?)?;
+        let actual = system.fk.world_frame_bodies(&state)?;
+        let reference = system.fk.world_frame_bodies(&target)?;
+        let reward = system.objective.reward(
+            &state,
+            &actual,
+            &reference,
+            &Tensor::cat(&self.actions, 0)?,
+            &Tensor::cat(&previous, 0)?,
+        )?;
+        let done = candle_nn::ops::sigmoid(&termination(&state, &target.aux)?.affine(20., -20.)?)?;
+        Ok((
+            reward.reshape((steps, batch, 1))?,
+            done.reshape((steps, batch, 1))?,
+        ))
+    }
+}
+
 struct Imagination<'a> {
     system: &'a System,
     corpus: &'a Corpus,
@@ -296,7 +337,7 @@ struct Imagination<'a> {
     state: State,
     history: Tensor,
     context: Tensor,
-    previous: Tensor,
+    trajectory: Trajectory,
     frames: Vec<usize>,
 }
 impl<'a> Imagination<'a> {
@@ -319,10 +360,18 @@ impl<'a> Imagination<'a> {
             state,
             history: batch.history(system)?,
             context: batch.ctx()?,
-            previous: batch.tensor(0, 29, |r| &r.previous)?,
+            trajectory: Trajectory {
+                states: Vec::new(),
+                actions: Vec::new(),
+                references: Vec::new(),
+                first_previous: batch.tensor(0, 29, |r| &r.previous)?,
+            },
             frames,
         })
     }
+}
+
+impl ImaginedEnvironment for Imagination<'_> {
     fn observation(&self) -> Result<Observation> {
         self.system.observation(
             self.corpus,
@@ -332,7 +381,7 @@ impl<'a> Imagination<'a> {
             &self.history,
         )
     }
-    fn step(&mut self, action: &Tensor) -> Result<Step> {
+    fn advance(&mut self, action: &Tensor) -> Result<Observation> {
         let prediction = self
             .dynamics
             .predict(&self.state.rep, action, &self.context)?;
@@ -340,32 +389,19 @@ impl<'a> Imagination<'a> {
             .system
             .coord
             .apply_prediction(&self.state, &prediction)?;
-        let target = self
-            .system
-            .coord
-            .represent(&self.corpus.reference(&self.frames)?)?;
-        let actual = self.system.fk.world_frame_bodies(&self.state)?;
-        let reference = self.system.fk.world_frame_bodies(&target)?;
-        let reward = self.system.objective.reward(
-            &self.state,
-            &actual,
-            &reference,
-            action,
-            &self.previous,
-        )?;
-        let threshold = termination(&self.state, &target.aux)?;
-        let done = candle_nn::ops::sigmoid(&threshold.affine(20., -20.)?)?;
+        self.trajectory.states.push(self.state.clone());
+        self.trajectory.actions.push(action.clone());
+        self.trajectory.references.extend_from_slice(&self.frames);
         for i in &mut self.frames {
             *i = self.corpus.advance(*i);
         }
         let clean = self.system.sensor(&self.state, &self.context, action)?;
         self.history = append(&self.history, &self.system.with_noise(&clean)?)?;
-        self.previous = action.clone();
-        Ok(Step {
-            observation: self.observation()?,
-            reward,
-            done,
-        })
+        self.observation()
+    }
+
+    fn scores(self) -> Result<(Tensor, Tensor)> {
+        self.trajectory.scores(self.system, self.corpus)
     }
 }
 
@@ -384,6 +420,81 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
     use std::path::Path;
+
+    #[test]
+    fn replay_reconstructs_collected_sensors_and_shares_reset_noise() -> Result<()> {
+        let d = &Device::Cpu;
+        let zeros = Tensor::zeros((1, 29), DType::F32, d)?;
+        let xml = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/root.xml");
+        let mut task = System {
+            coord: GenCoord::new(29, 0.02, 4)?,
+            fk: Kinematics::from_mjcf(&xml, &[], &["root"], d)?,
+            objective: Tracking::new(zeros.clone(), zeros.clone()),
+            offset: zeros.affine(1., 0.5)?,
+            noise: Tensor::zeros((1, 93), DType::F32, d)?,
+        };
+        let contexts = vec![vec![0.25; 33], vec![-0.75; 33]];
+        let ctx = rows(&contexts, d)?;
+        let mut replay = Replay::new(2, 4);
+        let mut collected = Vec::new();
+        for t in 0..4 {
+            let mut full = vec![0.; 2 * 71];
+            let mut previous = vec![0.; 2 * 29];
+            for env in 0..2 {
+                let tag = (2 * t + env) as f32;
+                let f = &mut full[env * 71..(env + 1) * 71];
+                (f[4], f[3]) = (tag * 0.2).sin_cos();
+                for (j, v) in f[7..].iter_mut().enumerate() {
+                    *v = tag + j as f32 * 0.125;
+                }
+                previous[env * 29..(env + 1) * 29].fill(-tag);
+            }
+            let state = task
+                .coord
+                .represent(&Tensor::from_slice(&full, (2, 71), d)?)?;
+            collected.push(
+                task.sensor(&state, &ctx, &Tensor::from_slice(&previous, (2, 29), d)?)?
+                    .to_vec2::<f32>()?,
+            );
+            replay.push(Row {
+                full,
+                previous,
+                action: vec![],
+                frame: vec![t; 2],
+                ending: vec![
+                    End::Continue,
+                    if t == 1 { End::Clip } else { End::Continue },
+                ],
+            });
+        }
+        let indices = [Index { time: 3, env: 1 }, Index { time: 3, env: 0 }];
+        let batch = Batch {
+            replay: &replay,
+            indices: &indices,
+            contexts: &contexts,
+            device: d,
+        };
+        let histories = batch.history(&task)?.to_vec3::<f32>()?;
+        for (row, (idx, times)) in indices
+            .iter()
+            .zip([
+                [2, 2, 2, 2, 2, 2, 2, 2, 2, 3],
+                [0, 0, 0, 0, 0, 0, 0, 1, 2, 3],
+            ])
+            .enumerate()
+        {
+            for (t, time) in times.into_iter().enumerate() {
+                assert_eq!(histories[row][t], collected[time][idx.env]);
+            }
+        }
+        task.noise = task.noise.ones_like()?;
+        let noisy = batch.history(&task)?.to_vec3::<f32>()?;
+        assert!(noisy[0][..9].iter().all(|v| v == &noisy[0][8]));
+        assert!(noisy[1][..7].iter().all(|v| v == &noisy[1][6]));
+        assert_ne!(noisy[0][8], histories[0][8]);
+        assert_ne!(noisy[0][8][..3], noisy[0][9][..3]);
+        Ok(())
+    }
 
     fn check_gradient(loss: &Tensor) -> Result<f32> {
         let grad = loss.backward()?;
@@ -405,6 +516,88 @@ mod tests {
             "missing dense-network gradients"
         );
         Ok(norm.sqrt())
+    }
+
+    #[test]
+    #[ignore = "requires downloaded G1 MJCF and LAFAN1 assets"]
+    fn time_batched_scores_match_stepwise_values_and_gradients() -> Result<()> {
+        use candle_core::Var;
+        use mimic_nexus::motion::NAMES;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model =
+            root.join("upstream/mjlab_research/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml");
+        let d = &Device::Cpu;
+        let corpus = Corpus::from_files(vec![root.join("data/walk1_subject1.csv")], d)?;
+        let bounds = Tensor::ones((1, 29), DType::F32, d)?;
+        let system = System {
+            coord: GenCoord::new(29, 0.02, 4)?,
+            fk: Kinematics::from_mjcf(&model, &NAMES, &BODIES, d)?,
+            objective: Tracking::new(bounds.neg()?, bounds),
+            offset: Tensor::zeros((1, 29), DType::F32, d)?,
+            noise: Tensor::zeros((1, 93), DType::F32, d)?,
+        };
+        let batch = 2;
+        let steps = 32;
+        let frames: Vec<_> = (0..steps).flat_map(|t| [68 + 7 * t, 321 - 3 * t]).collect();
+        let predicted = Var::from_tensor(&corpus.reference(&frames)?)?;
+        let actions = Var::from_tensor(
+            &Tensor::arange(0f32, (steps * batch * 29) as f32, d)?
+                .cos()?
+                .reshape((steps, batch, 29))?,
+        )?;
+        let previous = Var::zeros((batch, 29), DType::F32, d)?;
+        let mut trajectory = Trajectory {
+            states: Vec::new(),
+            actions: Vec::new(),
+            references: Vec::new(),
+            first_previous: previous.as_tensor().clone(),
+        };
+        let mut prev = previous.as_tensor().clone();
+        let mut rewards = Vec::new();
+        let mut dones = Vec::new();
+        let mut ids = [180, corpus.last(0) - 2];
+        for t in 0..steps {
+            let predicted = system
+                .coord
+                .represent(&predicted.narrow(0, t * batch, batch)?)?;
+            let actual = system.fk.world_frame_bodies(&predicted)?;
+            let target = system.coord.represent(&corpus.reference(&ids)?)?;
+            let reference = system.fk.world_frame_bodies(&target)?;
+            let action = actions.get(t)?;
+            rewards.push(
+                system
+                    .objective
+                    .reward(&predicted, &actual, &reference, &action, &prev)?,
+            );
+            dones.push(candle_nn::ops::sigmoid(
+                &termination(&predicted, &target.aux)?.affine(20., -20.)?,
+            )?);
+            trajectory.states.push(predicted);
+            trajectory.actions.push(action.clone());
+            trajectory.references.extend(ids);
+            ids = ids.map(|i| corpus.advance(i));
+            prev = action;
+        }
+        let (reward, done) = trajectory.scores(&system, &corpus)?;
+        let close = |a: &Tensor, b: &Tensor| -> Result<()> {
+            let error = a.sub(b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            ensure!(error < 2e-5, "maximum absolute error {error}");
+            Ok(())
+        };
+        let expected_reward = Tensor::stack(&rewards, 0)?;
+        let expected_done = Tensor::stack(&dones, 0)?;
+        close(&reward, &expected_reward)?;
+        close(&done, &expected_done)?;
+        let loss = |r: &Tensor, d: &Tensor| r.add(d)?.sum_all();
+        let expected = loss(&expected_reward, &expected_done)?.backward()?;
+        let actual = loss(&reward, &done)?.backward()?;
+        for v in [&predicted, &actions, &previous] {
+            let gradient = actual.get(v).unwrap();
+            ensure!(gradient.abs()?.sum_all()?.to_scalar::<f32>()? > 0.);
+            close(gradient, expected.get(v).unwrap())?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -450,7 +643,6 @@ mod tests {
                         full: flatten(&sim.full)?,
                         previous: flatten(&sim.previous)?,
                         action: flatten(&zero)?,
-                        sensor: flatten(&sim.clean)?,
                         frame: sim.frame.clone(),
                         ending: outcome.ending.clone(),
                     });
@@ -467,19 +659,9 @@ mod tests {
                 let world = check_gradient(&batch.world_loss(&task.coord, &model.world)?)?;
                 let frozen = model.world.frozen();
                 let critic = model.critic.frozen();
-                let mut imagine = Imagination::new(&batch, &task, &corpus, &frozen)?;
-                let mut obs = imagine.observation()?;
-                let mut reach = Tensor::ones((1, 1), DType::F32, &d)?;
-                let mut ret = reach.zeros_like()?;
-                for _ in 0..32 {
-                    let action = model.actor.forward(&obs.sensor, &obs.goal)?;
-                    let next = imagine.step(&action)?;
-                    ret = (ret + (&reach * &next.reward)?)?;
-                    reach = (reach * ((1. - next.done)? * 0.99)?)?;
-                    obs = next.observation;
-                }
-                let boot = critic.forward(&obs.critic)?.clamp(f32::MIN as f64, 10.)?;
-                let actor = check_gradient(&(ret + (reach * boot)?)?.mean_all()?.neg()?)?;
+                let env = Imagination::new(&batch, &task, &corpus, &frozen)?;
+                let rollout = mimic_learn::imagine(&model.actor, &critic, env, 10.)?;
+                let actor = check_gradient(&rollout.returns.mean_all()?.neg()?)?;
                 eprintln!("G1 fixture parameter gradient norms: dynamics={world}, actor={actor}");
                 Ok(())
             })

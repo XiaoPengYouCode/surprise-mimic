@@ -6,4 +6,6 @@ mod update;
 pub use goals::{Goals, goal_indices};
 pub use network::{Actor, Critic, Dynamics};
 pub use optimize::{Optimizer, OptimizerKind, learning_rate};
-pub use update::{ActorCritic, Observation, Step, UpdateStage, UpdateStats};
+pub use update::{
+    ActorCritic, ImaginedEnvironment, Observation, Rollout, UpdateStage, UpdateStats, imagine,
+};

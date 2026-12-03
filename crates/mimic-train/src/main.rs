@@ -133,8 +133,9 @@ fn flatten(t: &Tensor) -> Result<Vec<f32>> {
     Ok(t.flatten_all()?.to_vec1()?)
 }
 fn preflight() -> serde_json::Value {
-    let replay_bytes =
-        ENVS * CAPACITY * ((71 + 29 + 29 + 93) * 4 + size_of::<usize>() + size_of::<End>());
+    let replay_bytes = ENVS
+        * CAPACITY
+        * ((71 + 29 + 29) * size_of::<f32>() + size_of::<usize>() + size_of::<End>());
     json!({"environments":ENVS,"control_hz":50,"sim_hz":200,"iterations":ITERATIONS,
         "transitions":ITERATIONS*ENVS as u64,"replay_capacity_per_env":CAPACITY,
         "replay_host_bytes_before_allocator_overhead":replay_bytes,
@@ -203,7 +204,6 @@ struct Simulation {
     previous: Tensor,
     ctx: Tensor,
     history: Tensor,
-    clean: Tensor,
 }
 impl Simulation {
     async fn reset(
@@ -233,7 +233,7 @@ impl Simulation {
         let sensed = if training {
             system.with_noise(&clean)?
         } else {
-            clean.clone()
+            clean
         };
         let history = sensed.unsqueeze(1)?.repeat((1, 10, 1))?;
         Ok(Self {
@@ -245,7 +245,6 @@ impl Simulation {
             previous,
             ctx,
             history,
-            clean,
         })
     }
     async fn advance(
@@ -335,7 +334,7 @@ impl Simulation {
         let mask = Tensor::from_vec(reset_mask, (n, 1), device)?;
         let reset = mask.broadcast_as((n, 29))?;
         self.previous = reset.where_cond(&actions.zeros_like()?, actions)?.detach();
-        self.clean = task
+        let clean = task
             .sensor(
                 &task.coord.represent(&self.full)?,
                 &self.ctx,
@@ -343,9 +342,9 @@ impl Simulation {
             )?
             .detach();
         let sensed = if training {
-            task.with_noise(&self.clean)?
+            task.with_noise(&clean)?
         } else {
-            self.clean.clone()
+            clean
         };
         let old = append(&self.history, &sensed)?;
         self.history = mask
@@ -465,7 +464,6 @@ async fn train(
             full: flatten(&sim.full)?,
             previous: flatten(&sim.previous)?,
             action: flatten(&actions)?,
-            sensor: flatten(&sim.clean)?,
             frame: sim.frame.clone(),
             ending: outcome.ending.clone(),
         });
