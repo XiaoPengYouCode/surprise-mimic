@@ -46,6 +46,8 @@ target/release/surprise-mimic evaluate --model "$model" --motions data \
 
 Figure 4(a) reports 0.82 normalized evaluation return within 1.2 hours on LAFAN1. The final checkpoint is about 0.87 when read from the plot. The paper gives no tabulated final scalar for that curve. These values are the upstream reference. This repository has no verified converged checkpoint yet. [Figure 4 and Table A.5](https://arxiv.org/pdf/2610.28480)
 
+On a 16 GB Apple M5 with Metal, the first complete update was saved at collection iteration 10, 407 seconds after the collection loop began. Its mean normalized return was 0.0010 across all 40 clips, with zero completed clips. The actor processed 23–24 microbatches of 32 rollouts per minute during that update.
+
 ## Verify
 
 Run the math and runner tests on a CPU with `KHAL_SKIP_SPIRV=1 cargo test --locked --workspace --no-default-features --features mimic-train/cpu`. The environment variable skips compilation of GPU shaders for the CPU build.

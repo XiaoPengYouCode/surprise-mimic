@@ -30,3 +30,5 @@ target/release/surprise-mimic evaluate --model "$model" --motions data \
 NVIDIA CUDA 用户还需要运行 `cargo install --locked cargo-cuda --version 0.1.3`，构建时使用 `--features cuda`。训练使用 4,096 个逻辑环境和 320,000 次采样迭代。每条动作从首帧开始评估，中途失去跟踪会降低整条动作的归一化回报。
 
 论文图 4(a) 在 80 GB H100 上用 1.2 小时达到 0.82，曲线末端约为 0.87。这里的数值来自论文，本项目目前尚无经完整评估达到该水平的模型。[论文图 4 与表 A.5](https://arxiv.org/pdf/2610.28480)
+
+16 GB Apple M5 的 Metal 实测中，第 10 次采样迭代保存了第一次完整更新，距采样循环开始约 407 秒。该检查点在全部 40 条动作上的平均归一化回报为 0.0010，完整跟踪 0 条。策略阶段每分钟完成 23–24 个微批次，每个微批次含 32 条想象轨迹。
