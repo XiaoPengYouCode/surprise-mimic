@@ -5,10 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-metal = ["candle-core/metal", "candle-nn/metal"]
+metal = ["candle-core/metal", "candle-nn/metal", "dep:objc2"]
 
 [dependencies]
 anyhow.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true
 rand.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }

@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["metal"]
-metal = ["candle-core/metal", "candle-nn/metal", "khal/metal", "mimic-nexus/metal"]
+metal = ["candle-core/metal", "candle-nn/metal", "mimic-learn/metal", "khal/metal", "mimic-nexus/metal"]
 cpu = ["khal/cpu", "mimic-nexus/cpu"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "khal/cuda", "mimic-nexus/cuda"]
 

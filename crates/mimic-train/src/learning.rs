@@ -8,6 +8,7 @@ use candle_core::{DType, Device, Tensor};
 use mimic_gencoord::{GenCoord, Kinematics, State};
 use mimic_learn::{
     Actor, ActorCritic, Critic, Dynamics, ImaginedEnvironment, Observation, Optimizer,
+    autoreleasepool,
 };
 use rand::Rng;
 
@@ -223,16 +224,19 @@ impl Learners {
         for _ in 0..10 {
             let ids = windows.draw(WB, rng);
             for chunk in ids.chunks(update.world_chunk) {
-                let b = Batch {
-                    replay: update.pool,
-                    indices: chunk,
-                    contexts: update.ctx,
-                    device: update.d,
-                };
-                let loss = b.world_loss(&update.system.coord, &self.world)?;
-                let weight = chunk.len() as f64 / WB as f64;
-                world_loss = (world_loss + loss.detach().affine(weight / 10., 0.)?)?;
-                self.world_opt.accumulate(&loss, weight)?;
+                world_loss = autoreleasepool(|| -> Result<Tensor> {
+                    let b = Batch {
+                        replay: update.pool,
+                        indices: chunk,
+                        contexts: update.ctx,
+                        device: update.d,
+                    };
+                    let loss = b.world_loss(&update.system.coord, &self.world)?;
+                    let weight = chunk.len() as f64 / WB as f64;
+                    let total = (&world_loss + loss.detach().affine(weight / 10., 0.)?)?;
+                    self.world_opt.accumulate(&loss, weight)?;
+                    Ok(total)
+                })?;
                 submitted += 1;
                 update
                     .progress

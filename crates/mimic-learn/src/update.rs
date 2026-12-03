@@ -148,18 +148,21 @@ impl ActorCritic<'_> {
         let count = chunks.len();
         report(UpdateStage::Actor, 0, count);
         for (chunk, range) in chunks.into_iter().enumerate() {
-            let n = range.len();
-            let rollout = imagine(self.actor, &frozen, start(range)?, vmax)?;
-            ensure!(rollout.returns.dim(0)? == n, "wrong policy batch length");
-            let batch_mean = rollout.returns.mean_all()?;
-            let weight = n as f64 / total as f64;
-            self.actor_opt.accumulate(&batch_mean.neg()?, weight)?;
-            means.push((batch_mean.detach() * weight)?);
-            inputs.push(rollout.inputs);
-            targets.push(rollout.targets);
+            crate::autoreleasepool(|| -> Result<()> {
+                let n = range.len();
+                let rollout = imagine(self.actor, &frozen, start(range)?, vmax)?;
+                ensure!(rollout.returns.dim(0)? == n, "wrong policy batch length");
+                let batch_mean = rollout.returns.mean_all()?;
+                let weight = n as f64 / total as f64;
+                self.actor_opt.accumulate(&batch_mean.neg()?, weight)?;
+                means.push((batch_mean.detach() * weight)?);
+                inputs.push(rollout.inputs);
+                targets.push(rollout.targets);
+                Ok(())
+            })?;
             report(UpdateStage::Actor, chunk + 1, count);
         }
-        let grad_norm = self.actor_opt.apply_accumulated()?;
+        let grad_norm = crate::autoreleasepool(|| self.actor_opt.apply_accumulated())?;
         let mean_return = Tensor::stack(&means, 0)?.sum_all()?;
         let inputs = Tensor::cat(&inputs, 1)?.flatten_to(1)?;
         let targets = Tensor::cat(&targets, 1)?.flatten_to(1)?;
@@ -204,16 +207,19 @@ fn fit_critic(
         for indices in permutation.chunks_exact(n / 4) {
             let mut partials = Vec::new();
             for slice in indices.chunks((HORIZON / 4) * micro) {
-                let ids = Tensor::from_slice(slice, slice.len(), inputs.device())?;
-                let pred = critic.forward(&inputs.index_select(&ids, 0)?)?;
-                let loss = (pred - targets.index_select(&ids, 0)?)?.sqr()?.mean_all()?;
-                let weight = slice.len() as f64 / indices.len() as f64;
-                opt.accumulate(&loss, weight)?;
-                partials.push((loss.detach() * weight)?);
+                let partial = crate::autoreleasepool(|| -> Result<Tensor> {
+                    let ids = Tensor::from_slice(slice, slice.len(), inputs.device())?;
+                    let pred = critic.forward(&inputs.index_select(&ids, 0)?)?;
+                    let loss = (pred - targets.index_select(&ids, 0)?)?.sqr()?.mean_all()?;
+                    let weight = slice.len() as f64 / indices.len() as f64;
+                    opt.accumulate(&loss, weight)?;
+                    Ok((loss.detach() * weight)?)
+                })?;
+                partials.push(partial);
                 submitted += 1;
                 report(UpdateStage::Critic, submitted, total);
             }
-            opt.apply_accumulated()?;
+            crate::autoreleasepool(|| opt.apply_accumulated())?;
             losses.push(Tensor::stack(&partials, 0)?.sum_all()?);
         }
     }

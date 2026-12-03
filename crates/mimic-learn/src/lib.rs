@@ -9,3 +9,14 @@ pub use optimize::{Optimizer, OptimizerKind, learning_rate};
 pub use update::{
     ActorCritic, ImaginedEnvironment, Observation, Rollout, UpdateStage, UpdateStats, imagine,
 };
+
+pub fn autoreleasepool<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
+        f()
+    }
+}

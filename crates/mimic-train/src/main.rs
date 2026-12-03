@@ -14,7 +14,7 @@ use corpus::{Corpus, reset_frame};
 use khal::backend::GpuBackend;
 use learning::{AB, BODIES, Learners, System, Update, WB, append, rows};
 use mimic_gencoord::{GenCoord, Kinematics};
-use mimic_learn::Actor;
+use mimic_learn::{Actor, autoreleasepool};
 use mimic_nexus::{
     env::{Env, Randomization},
     motion::{CONTROL_DECIMATION, DT, NAMES, PHYSICS_DT},
@@ -154,8 +154,13 @@ fn on_training_thread<T: Send + 'static>(
         .join()
         .map_err(|_| anyhow::anyhow!("training thread panicked"))?
 }
+async fn scoped_metal_work<T>(work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| autoreleasepool(|| work.as_mut().poll(cx))).await
+}
+
 fn main() -> Result<()> {
-    on_training_thread(run)
+    on_training_thread(|| autoreleasepool(run))
 }
 fn run() -> Result<()> {
     pollster::block_on(async {
@@ -452,48 +457,54 @@ async fn train(
     let mut last_checkpoint = Instant::now();
     for iteration in last_iteration + 1..=ITERATIONS {
         progress.set(iteration, "collection", 0, ENVS);
+        let mean_reward = scoped_metal_work(async {
+            let state = system.coord.represent(&sim.full)?;
+            let goals = corpus.goals(&sim.frame, &state.aux)?;
+            let policy = model.actor.forward(&sim.history, &goals.actor)?.detach();
+            let actions = (&policy + policy.randn_like(0., 0.1)?)?;
+            let outcome = sim.advance(&system, &corpus, &actions).await?;
+            let mean_reward = outcome.reward.iter().sum::<f32>() / ENVS as f32;
+            ensure!(mean_reward.is_finite(), "nonfinite real simulator rewards");
+            pool.push(Row {
+                full: flatten(&sim.full)?,
+                previous: flatten(&sim.previous)?,
+                action: flatten(&actions)?,
+                frame: sim.frame.clone(),
+                ending: outcome.ending.clone(),
+            });
+            let resets = outcome
+                .ending
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| **e != End::Continue)
+                .map(|(i, _)| (i, sample_reset(&sampler, &mut rng)))
+                .collect();
+            sampler.record(&sim.frame, outcome.reward.clone(), &outcome.ending);
+            model.world.update_normalizers(&state.rep, &actions)?;
+            model.actor.update_normalizers(&sim.history, &goals.actor)?;
+            sim.commit(&system, &corpus, &outcome, &actions, resets, &mut rng)
+                .await?;
+            Ok::<_, anyhow::Error>(mean_reward)
+        })
+        .await?;
         let mut first_update = false;
-        let state = system.coord.represent(&sim.full)?;
-        let goals = corpus.goals(&sim.frame, &state.aux)?;
-        let policy = model.actor.forward(&sim.history, &goals.actor)?.detach();
-        let actions = (&policy + policy.randn_like(0., 0.1)?)?;
-        let outcome = sim.advance(&system, &corpus, &actions).await?;
-        let mean_reward = outcome.reward.iter().sum::<f32>() / ENVS as f32;
-        ensure!(mean_reward.is_finite(), "nonfinite real simulator rewards");
-        pool.push(Row {
-            full: flatten(&sim.full)?,
-            previous: flatten(&sim.previous)?,
-            action: flatten(&actions)?,
-            frame: sim.frame.clone(),
-            ending: outcome.ending.clone(),
-        });
-        let resets = outcome
-            .ending
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| **e != End::Continue)
-            .map(|(i, _)| (i, sample_reset(&sampler, &mut rng)))
-            .collect();
-        sampler.record(&sim.frame, outcome.reward.clone(), &outcome.ending);
-        model.world.update_normalizers(&state.rep, &actions)?;
-        model.actor.update_normalizers(&sim.history, &goals.actor)?;
-        sim.commit(&system, &corpus, &outcome, &actions, resets, &mut rng)
-            .await?;
         if pool.len() >= 9 && (iteration * 2) / 5 != ((iteration - 1) * 2) / 5 {
-            let loss = model.update(
-                &Update {
-                    progress: &progress,
-                    system: &system,
-                    corpus: &corpus,
-                    pool: &pool,
-                    ctx: sim.env.contexts(),
-                    d: &d,
-                    iteration,
-                    world_chunk,
-                    actor_chunk,
-                },
-                &mut rng,
-            )?;
+            let loss = autoreleasepool(|| {
+                model.update(
+                    &Update {
+                        progress: &progress,
+                        system: &system,
+                        corpus: &corpus,
+                        pool: &pool,
+                        ctx: sim.env.contexts(),
+                        d: &d,
+                        iteration,
+                        world_chunk,
+                        actor_chunk,
+                    },
+                    &mut rng,
+                )
+            })?;
             ensure!(loss.is_finite(), "nonfinite dynamics loss");
             first_update = last_loss.is_none();
             last_loss = Some(loss);
@@ -513,7 +524,7 @@ async fn train(
             last_checkpoint.elapsed(),
         ) {
             progress.set(iteration, "checkpoint", 0, 1);
-            save(&model, &sampler, output, iteration)?;
+            autoreleasepool(|| save(&model, &sampler, output, iteration))?;
             last_checkpoint = Instant::now();
             progress.set(iteration, "checkpoint_retention_and_evaluation", 0, 1);
             evaluation_time += checkpoints.record(assets, iteration)?;
@@ -555,22 +566,25 @@ async fn evaluate(assets: &Assets, checkpoint: &Path, output: &Path) -> Result<(
     let mut completed = vec![false; n];
     let mut steps = vec![0usize; n];
     while active.contains(&true) {
-        let state = system.coord.represent(&sim.full)?;
-        let goals = corpus.goals(&sim.frame, &state.aux)?;
-        let actions = actor.forward(&sim.history, &goals.actor)?.detach();
-        let outcome = sim.advance(&system, &corpus, &actions).await?;
-        for i in 0..n {
-            if active[i] {
-                total[i] += f64::from(outcome.reward[i]);
-                steps[i] += 1;
-                if outcome.ending[i] != End::Continue {
-                    active[i] = false;
-                    completed[i] = outcome.ending[i] == End::Clip;
+        scoped_metal_work(async {
+            let state = system.coord.represent(&sim.full)?;
+            let goals = corpus.goals(&sim.frame, &state.aux)?;
+            let actions = actor.forward(&sim.history, &goals.actor)?.detach();
+            let outcome = sim.advance(&system, &corpus, &actions).await?;
+            for i in 0..n {
+                if active[i] {
+                    total[i] += f64::from(outcome.reward[i]);
+                    steps[i] += 1;
+                    if outcome.ending[i] != End::Continue {
+                        active[i] = false;
+                        completed[i] = outcome.ending[i] == End::Clip;
+                    }
                 }
             }
-        }
-        sim.commit(&system, &corpus, &outcome, &actions, vec![], &mut rng)
-            .await?;
+            sim.commit(&system, &corpus, &outcome, &actions, vec![], &mut rng)
+                .await
+        })
+        .await?;
     }
     let normalized: Vec<_> = corpus
         .clips

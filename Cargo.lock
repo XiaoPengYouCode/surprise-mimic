@@ -1647,6 +1647,7 @@ dependencies = [
  "anyhow",
  "candle-core",
  "candle-nn",
+ "objc2",
  "rand 0.9.5",
 ]
 
