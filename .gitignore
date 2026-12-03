@@ -1,6 +1,6 @@
-/target/
-/data/
-/upstream/
-/runs/
+/target
+/data
+/upstream
+/runs
 .DS_Store
 *.log

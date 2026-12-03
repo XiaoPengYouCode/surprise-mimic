@@ -1,6 +1,6 @@
 # surprise-mimic
 
-Train a Unitree G1 whole-body motion tracker with SuperMimic in Rust. Nexus simulates the robot. Candle fits a differentiable dynamics model and updates the policy through 32 imagined control steps. The experiment uses all 40 G1-retargeted LAFAN1 clips.
+Train a Unitree G1 whole-body motion tracker with SuperMimic in Rust. Nexus simulates the robot. A learned dynamics model predicts eight steps of recorded transitions during training. The policy updates through 32 imagined control steps. The experiment uses all 40 G1-retargeted LAFAN1 clips.
 
 [Project site](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [SuperMimic paper](https://arxiv.org/pdf/2610.28480)
 
@@ -18,18 +18,22 @@ Run commands from the workspace root. Preparation verifies the Git object ID of 
 
 ## Train
 
-The paper profile fixes 4,096 logical environments, 1,000 replay rows per environment and 320,000 collection iterations. The paper measured wall time on an 80 GB H100. Inspect the replay size and sample counts before starting a run.
+Table A.5 specifies 4,096 environments, 1,000 replay rows per environment and 320,000 collection iterations. The training command uses that schedule. The released Python runner defaults to 1,000,000 iterations. The authors measured wall time on an 80 GB H100. [Paper](https://arxiv.org/pdf/2610.28480v3) · [Upstream runner](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/runners/supermimic_runner.py#L65)
+
+Inspect the replay size and sample counts before starting a run.
 
 ```sh
-cargo build --release --locked -p mimic-train --no-default-features --features metal
+cargo build --release --locked -p mimic-train --no-default-features --features metal-graph
 target/release/surprise-mimic preflight
 mkdir -p runs
 model=upstream/mjlab_research/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml
 target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1 \
-  --actor-chunk 32 --world-chunk 256
+  --actor-chunk 128 --world-chunk 256
 ```
 
-The verified GPU configuration is Apple Silicon with Metal. For a CUDA build, configure the driver, CUDA toolkit and Khal’s LLVM prerequisites, run `cargo install --locked cargo-cuda --version 0.1.3` followed by `cargo cuda install`, then build with `--features cuda`. [Khal CUDA setup](https://github.com/dimforge/khal/blob/b36d60c3fe9254f5637e9a36bc7fb070bb4b6d4f/README.md#cargo-cuda-required-for-cuda--ptx)
+On Apple Silicon, the Rust trainer uses MPSGraph for eight-step world-model training and four-step policy segments. Gradients from all eight segments contribute to each 32-step policy update. Candle computes tracking rewards, critic targets and optimizer updates. The Metal networks and optimizer states use FP32. The compiled path was tested on macOS 26.6. Upstream enables bfloat16 autocast for the actor and learned dynamics on CUDA. [Upstream training code](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/learners/policy_learner.py#L100-L110)
+
+The verified GPU configuration is Apple Silicon with Metal. For a CUDA build, configure the driver, CUDA toolkit and Khal’s LLVM prerequisites, run `cargo install --locked cargo-cuda --version 0.1.3` followed by `cargo cuda install`, then build with `--no-default-features --features cuda`. [Khal CUDA setup](https://github.com/dimforge/khal/blob/b36d60c3fe9254f5637e9a36bc7fb070bb4b6d4f/README.md#cargo-cuda-required-for-cuda--ptx)
 
 The output directory must be new. The seed controls sampling. On Metal, repeated runs of the same executable can diverge after ground contact even with deterministic sorting enabled. `--warm-start` restores the networks, their optimizer states, the learning-rate schedule and reset sampler into a new run. The simulator and replay start fresh. `--actor-chunk` and `--world-chunk` control how many samples share an autodiff graph. The optimizer accumulates their gradients before applying one logical batch update.
 
@@ -46,7 +50,7 @@ target/release/surprise-mimic evaluate --model "$model" --motions data \
 
 On the 40 LAFAN1 clips, the authors report a mean normalized return of 0.8331 after 1.19272 H100 hours and 0.8661 at the final measurement after 2.98771 hours. Both values come from the plotting data for Figure 4(a) in `sections/results.tex`. This repository has no verified converged checkpoint yet. [Paper](https://arxiv.org/pdf/2610.28480v3) · [Figure source](https://arxiv.org/src/2610.28480v3)
 
-On a 16 GB Apple M5 with Metal, the first complete update was saved at collection iteration 10, 407 seconds after the collection loop began. Its mean normalized return was 0.0010 across all 40 clips, with zero completed clips. The actor processed 23–24 microbatches of 32 rollouts per minute during that update.
+An early Candle Metal run on a 16 GB Apple M5 scored 0.0010 at collection iteration 10. After a warm start at iteration 48, the iteration 58 checkpoint scored 0.0019 across all 40 clips. It completed none and tracked an average of 1.13 seconds per clip.
 
 ## Verify
 
@@ -58,7 +62,7 @@ After preparing the assets, run these additional checks on an Apple Silicon Mac.
 cargo test --locked --workspace --features mimic-gencoord/metal,mimic-learn/metal
 cargo test --locked -p mimic-gencoord --test g1 -- --ignored
 cargo test --locked -p mimic-nexus --test g1 -- --ignored
-cargo test --release --locked -p mimic-train -- --ignored
+cargo test --release --locked -p mimic-train --features metal-graph -- --ignored --test-threads=1
 ```
 
 The Rust port follows [Hybrid Robotics SuperMimic](https://github.com/HybridRobotics/supermimic/tree/5fb92297ab4fe3d86629d9f0c635334791bb0d5f) and its [mjlab research fork](https://github.com/HybridRobotics/mjlab_research/tree/379c55e88b1dec73f93943e524a879b2ebbf45c5). The source code uses the [Apache License 2.0](LICENSE). Robot assets and motion data retain their upstream terms.

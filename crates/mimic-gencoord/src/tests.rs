@@ -35,6 +35,54 @@ fn input(device: &Device) -> Result<Tensor> {
 }
 
 #[test]
+fn world_error_keeps_each_trajectory_and_time_index() -> Result<()> {
+    let d = &Device::Cpu;
+    let model = GenCoord::new(1, 0.02, 4)?;
+    let full = input(d)?.reshape((1, 1, 15))?.repeat((2, 2, 1))?;
+    let target = model.represent(&full)?;
+    let dx = Var::from_tensor(&Tensor::from_slice(&[0f32, 1., 2., 3.], (2, 2, 1), d)?)?;
+    let predicted = State {
+        aux: Tensor::cat(
+            &[
+                (part(&target.aux, 0, 1)? + (dx.as_tensor() * 0.01)?)?,
+                part(&target.aux, 1, 6)?,
+            ],
+            D::Minus1,
+        )?,
+        rep: target.rep.clone(),
+    };
+    let error = graph::world_error(
+        &graph::Candle,
+        &predicted.aux,
+        &predicted.rep,
+        &target.aux,
+        &target.rep,
+        1,
+    )?;
+    assert_eq!(error.dims(), [2, 2, 1]);
+    close(&error, &[0., 1. / 14., 4. / 14., 9. / 14.])?;
+    let loss = model.world_loss(&predicted, &target)?;
+    close(&loss, &[0.25])?;
+    close(
+        loss.backward()?.get(&dx).unwrap(),
+        &[0., 1. / 28., 2. / 28., 3. / 28.],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn state_updates_and_losses_reject_mismatched_batches() -> Result<()> {
+    let model = GenCoord::new(1, 0.02, 4)?;
+    let full = input(&Device::Cpu)?;
+    let predicted = model.represent(&full.repeat((2, 1))?)?;
+    let target = model.represent(&full)?;
+    assert!(model.world_loss(&predicted, &target).is_err());
+    let delta = Tensor::zeros((1, 7), candle_core::DType::F32, &Device::Cpu)?;
+    assert!(model.apply_prediction(&predicted, &delta).is_err());
+    Ok(())
+}
+
+#[test]
 fn integration_and_bryson_loss_match_analytic_reference() -> Result<()> {
     let d = Device::Cpu;
     let model = GenCoord::new(1, 0.02, 4)?;

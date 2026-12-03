@@ -408,13 +408,19 @@ async fn train(
     if !matches!(d, Device::Cpu) {
         d.set_seed(seed)?;
     }
+    let learner_backend = if cfg!(all(target_os = "macos", feature = "metal-graph")) && d.is_metal()
+    {
+        "MPSGraph and Candle"
+    } else {
+        "Candle"
+    };
     let corpus = Corpus::load(&assets.motions, &d)?;
     fs::create_dir(output).with_context(|| format!("new run directory {}", output.display()))?;
     let progress = progress::Progress::start(output)?;
     fs::write(
         output.join("configuration.json"),
         serde_json::to_vec_pretty(
-            &json!({"profile":preflight(),"seed":seed,"warm_start":warm_start,"actor_chunk":actor_chunk,"world_chunk":world_chunk,"checkpoint_options":checkpoint_options}),
+            &json!({"profile":preflight(),"seed":seed,"warm_start":warm_start,"actor_chunk":actor_chunk,"world_chunk":world_chunk,"learner_backend":learner_backend,"checkpoint_options":checkpoint_options}),
         )?,
     )?;
     let env = Env::new(&assets.model, backend, ENVS, Randomization::Training(seed)).await?;

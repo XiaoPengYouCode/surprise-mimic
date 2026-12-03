@@ -15,36 +15,51 @@ pub(crate) enum Role {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Weights(BTreeMap<String, (Role, Var)>);
+pub(crate) struct Weights {
+    variables: BTreeMap<String, (Role, Var)>,
+    views: BTreeMap<String, Tensor>,
+}
 impl Weights {
     fn add(&mut self, name: String, role: Role, var: Var) -> Var {
-        self.0.insert(name, (role, var.clone()));
+        self.views.insert(name.clone(), var.detach());
+        self.variables.insert(name, (role, var.clone()));
         var
     }
+    fn named_tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.views
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor))
+    }
+    fn frozen(&self) -> Self {
+        Self {
+            variables: BTreeMap::new(),
+            views: self.views.clone(),
+        }
+    }
     pub(crate) fn parameters(&self) -> impl Iterator<Item = (&str, Role, &Var)> {
-        self.0
+        self.variables
             .iter()
             .filter(|(_, (role, _))| *role != Role::Buffer)
             .map(|(name, (role, var))| (name.as_str(), *role, var))
     }
     fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let map: HashMap<_, _> = self.0.iter().map(|(k, (_, v))| (k, v.detach())).collect();
+        let map: HashMap<_, _> = self.named_tensors().map(|(k, v)| (k, v.clone())).collect();
         Ok(candle_core::safetensors::save(&map, path)?)
     }
     fn load(&self, path: impl AsRef<Path>) -> Result<()> {
         let tensors = candle_core::safetensors::load(path, &Device::Cpu)?;
         ensure!(
-            tensors.len() == self.0.len(),
+            tensors.len() == self.variables.len(),
             "checkpoint tensor count mismatch"
         );
-        for (key, (_, v)) in &self.0 {
+        for (key, (_, v)) in &self.variables {
             let t = tensors.get(key).with_context(|| format!("missing {key}"))?;
             ensure!(
                 t.dims() == v.dims() && t.dtype() == v.dtype(),
                 "incompatible {key}"
             );
         }
-        for (key, (_, v)) in &self.0 {
+        for (key, (_, v)) in &self.variables {
             v.set(&tensors[key].to_device(v.device())?)?;
         }
         Ok(())
@@ -229,6 +244,9 @@ pub struct Actor {
     decoder: Mlp,
 }
 impl Actor {
+    pub fn named_tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.vars.named_tensors()
+    }
     pub fn new(sensor_dim: usize, d: &Device) -> Result<Self> {
         let mut vars = Weights::default();
         let sensor = Normalizer::new(&mut vars, "obs_normalizer", sensor_dim, d)?;
@@ -287,6 +305,9 @@ pub struct Dynamics {
     mlp: Mlp,
 }
 impl Dynamics {
+    pub fn named_tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.vars.named_tensors()
+    }
     pub fn new(ctx_dim: usize, scale: &Tensor, offset: &Tensor) -> Result<Self> {
         let d = scale.device();
         let mut vars = Weights::default();
@@ -332,7 +353,7 @@ impl Dynamics {
     }
     pub fn frozen(&self) -> Self {
         Self {
-            vars: Weights::default(),
+            vars: self.vars.frozen(),
             state: self.state.clone(),
             action: self.action.clone(),
             scale: self.scale.detach(),
@@ -359,6 +380,9 @@ pub struct Critic {
     mlp: Mlp,
 }
 impl Critic {
+    pub fn named_tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.vars.named_tensors()
+    }
     pub fn new(ctx_dim: usize, d: &Device) -> Result<Self> {
         let mut vars = Weights::default();
         let mlp = Mlp::new(&mut vars, "critic", 68 + 670 + ctx_dim, &[256, 128], 1, d)?;
@@ -369,7 +393,7 @@ impl Critic {
     }
     pub fn frozen(&self) -> Self {
         Self {
-            vars: Weights::default(),
+            vars: self.vars.frozen(),
             mlp: self.mlp.frozen(),
         }
     }
@@ -421,7 +445,7 @@ mod tests {
             ("3.weight", &[0.7, -0.4, 0.3]),
             ("3.bias", &[0.2]),
         ] {
-            let v = &store.0[&format!("test.{name}")].1;
+            let v = &store.variables[&format!("test.{name}")].1;
             v.set(&Tensor::from_slice(values, v.shape(), &d)?)?;
         }
         let input = Var::new(&[[1.2f32, -0.4], [-0.9, 0.2]], &d)?;
@@ -433,7 +457,7 @@ mod tests {
             &[-0.03224474, -0.18888503, -0.00820454, -0.00941544],
             3e-6,
         )?;
-        let weight = &store.0["test.0.weight"].1;
+        let weight = &store.variables["test.0.weight"].1;
         close(
             g.get(weight).context("missing weight derivative")?,
             &[
@@ -510,6 +534,91 @@ mod tests {
         )?;
         Ok(())
     }
+    #[test]
+    fn named_gradients_share_weighting_clipping_and_adam_state() -> Result<()> {
+        let make = || -> Result<_> {
+            let mut vars = Weights::default();
+            let w = vars.add(
+                "w".into(),
+                Role::Parameter,
+                Var::new(&[0.5f32, -1.], &Device::Cpu)?,
+            );
+            let bias = vars.add(
+                "bias".into(),
+                Role::Parameter,
+                Var::new(0.1f32, &Device::Cpu)?,
+            );
+            let optimizer = Optimizer::new(&vars, OptimizerKind::PaperAdam, 0.95, Some(0.1))?;
+            Ok((w, bias, optimizer))
+        };
+        let (w, b, mut eager) = make()?;
+        let (other_w, other_b, mut named) = make()?;
+        for direction in [1., -0.5] {
+            for (scale, weight) in [(2.5, 0.25), (-1.5, 0.75)] {
+                let loss = ((w.sqr()?.sum_all()? + b.as_tensor())? * (scale * direction))?;
+                eager.accumulate(&loss, weight)?;
+                let gradients = BTreeMap::from([
+                    (
+                        "w".into(),
+                        (other_w.as_tensor() * (2. * scale * direction))?,
+                    ),
+                    (
+                        "bias".into(),
+                        Tensor::new((scale * direction) as f32, &Device::Cpu)?,
+                    ),
+                ]);
+                let mut invalid = gradients.clone();
+                invalid.remove("w");
+                assert!(named.accumulate_named(&invalid, weight).is_err());
+                invalid.insert("other".into(), gradients["w"].clone());
+                assert!(named.accumulate_named(&invalid, weight).is_err());
+                invalid.insert("w".into(), gradients["w"].clone());
+                assert!(named.accumulate_named(&invalid, weight).is_err());
+                for bad in [
+                    gradients["w"].unsqueeze(0)?,
+                    gradients["w"].to_dtype(DType::F64)?,
+                ] {
+                    let mut invalid = gradients.clone();
+                    invalid.insert("w".into(), bad);
+                    assert!(named.accumulate_named(&invalid, weight).is_err());
+                }
+                named.accumulate_named(&gradients, weight)?;
+            }
+            close(
+                &named.apply_accumulated()?,
+                &[eager.apply_accumulated()?.to_scalar::<f32>()?],
+                1e-6,
+            )?;
+            close(&other_w, &w.to_vec1::<f32>()?, 1e-7)?;
+            close(&other_b, &[b.to_scalar::<f32>()?], 1e-7)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_bindings_include_live_read_only_parameter_and_buffer_views() -> Result<()> {
+        let mut vars = Weights::default();
+        let w = vars.add(
+            "weight".into(),
+            Role::Parameter,
+            Var::new(2f32, &Device::Cpu)?,
+        );
+        vars.add("scale".into(), Role::Buffer, Var::new(3f32, &Device::Cpu)?);
+        let frozen = vars.frozen();
+        assert_eq!(frozen.parameters().count(), 0);
+        for weights in [&vars, &frozen] {
+            let named = weights.named_tensors().collect::<BTreeMap<_, _>>();
+            assert_eq!(named.len(), 2);
+            assert!(named.values().all(|tensor| !tensor.is_variable()));
+            assert_eq!(named["scale"].to_scalar::<f32>()?, 3.);
+            Var::from_tensor(named["weight"])?.set(&Tensor::new(99f32, &Device::Cpu)?)?;
+            assert_eq!(named["weight"].to_scalar::<f32>()?, w.to_scalar::<f32>()?);
+        }
+        w.set(&Tensor::new(4f32, &Device::Cpu)?)?;
+        assert_eq!(frozen.views["weight"].to_scalar::<f32>()?, 4.);
+        Ok(())
+    }
+
     #[test]
     fn accumulated_adam_matches_single_batch_and_restores() -> Result<()> {
         let d = Device::Cpu;

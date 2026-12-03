@@ -7,7 +7,8 @@ pub use goals::{Goals, goal_indices};
 pub use network::{Actor, Critic, Dynamics};
 pub use optimize::{Optimizer, OptimizerKind, learning_rate};
 pub use update::{
-    ActorCritic, ImaginedEnvironment, Observation, Rollout, UpdateStage, UpdateStats, imagine,
+    ActorCritic, HORIZON, ImaginedEnvironment, Observation, Rollout, UpdateStage, UpdateStats,
+    imagine,
 };
 
 pub fn autoreleasepool<T>(f: impl FnOnce() -> T) -> T {

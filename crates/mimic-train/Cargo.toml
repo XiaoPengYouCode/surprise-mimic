@@ -10,7 +10,8 @@ name = "surprise-mimic"
 path = "src/main.rs"
 
 [features]
-default = ["metal"]
+default = ["metal-graph"]
+metal-graph = ["metal", "dep:mimic-metal"]
 metal = ["candle-core/metal", "candle-nn/metal", "mimic-learn/metal", "khal/metal", "mimic-nexus/metal"]
 cpu = ["khal/cpu", "mimic-nexus/cpu"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "khal/cuda", "mimic-nexus/cuda"]
@@ -30,3 +31,6 @@ rand_chacha.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mimic-metal = { path = "../mimic-metal", optional = true }

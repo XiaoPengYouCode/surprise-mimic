@@ -1,7 +1,10 @@
 use crate::network::{Role, Weights};
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Tensor, Var};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizerKind {
@@ -104,20 +107,85 @@ impl Optimizer {
             loss.device().synchronize()?;
         }
         let mut grads = loss.backward()?;
-        for p in &mut self.parameters {
-            let g = grads
-                .remove(&p.var)
-                .with_context(|| format!("missing gradient for {}", p.name))?;
-            let g = (g.detach() * weight)?;
-            p.grad = Some(match p.grad.take() {
-                Some(old) => (old + g)?,
-                None => g,
-            });
+        let gradients = self
+            .parameters
+            .iter()
+            .map(|p| {
+                grads
+                    .remove(&p.var)
+                    .with_context(|| format!("missing gradient for {}", p.name))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.add_gradients(gradients, weight)
+    }
+    pub fn accumulate_named(
+        &mut self,
+        gradients: &BTreeMap<String, Tensor>,
+        weight: f64,
+    ) -> Result<()> {
+        ensure!(
+            weight.is_finite() && weight > 0.,
+            "invalid microbatch weight"
+        );
+        ensure!(
+            gradients.len() == self.parameters.len(),
+            "expected {} named gradients, got {}",
+            self.parameters.len(),
+            gradients.len()
+        );
+        let gradients = self
+            .parameters
+            .iter()
+            .map(|p| {
+                let g = gradients
+                    .get(&p.name)
+                    .with_context(|| format!("missing gradient for {}", p.name))?;
+                ensure!(
+                    g.dims() == p.var.dims(),
+                    "gradient shape mismatch for {}",
+                    p.name
+                );
+                ensure!(
+                    g.dtype() == p.var.dtype(),
+                    "gradient dtype mismatch for {}",
+                    p.name
+                );
+                ensure!(
+                    g.device().same_device(p.var.device()),
+                    "gradient device mismatch for {}",
+                    p.name
+                );
+                Ok(g.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.add_gradients(gradients, weight)
+    }
+    fn add_gradients(&mut self, gradients: Vec<Tensor>, weight: f64) -> Result<()> {
+        let next = self
+            .parameters
+            .iter()
+            .zip(gradients)
+            .map(|(p, g)| {
+                let g = (g.detach() * weight)?;
+                match &p.grad {
+                    Some(old) => old + g,
+                    None => Ok(g),
+                }
+            })
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let device = self.parameters[0].var.device();
+        if device.is_metal() {
+            device.synchronize()?;
         }
-        if loss.device().is_metal() {
-            loss.device().synchronize()?;
+        for (p, g) in self.parameters.iter_mut().zip(next) {
+            p.grad = Some(g);
         }
         Ok(())
+    }
+    pub(crate) fn discard_accumulated(&mut self) {
+        for p in &mut self.parameters {
+            p.grad = None;
+        }
     }
     pub fn apply_accumulated(&mut self) -> Result<Tensor> {
         let sums = self

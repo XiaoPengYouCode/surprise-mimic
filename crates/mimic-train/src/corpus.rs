@@ -87,12 +87,17 @@ impl Corpus {
     pub fn reference(&self, ids: &[usize]) -> Result<Tensor> {
         self.gather(ids)
     }
-    pub fn goals(&self, ids: &[usize], pose: &Tensor) -> Result<Goals> {
+    pub fn windows(&self, ids: &[usize]) -> Result<Tensor> {
         let mut windows = Vec::with_capacity(ids.len() * 10);
         for &id in ids {
             windows.extend(goal_indices(id, self.last[id]));
         }
-        let f = self.gather(&windows)?.reshape((ids.len(), 10, 71))?;
+        Ok(self.gather(&windows)?.reshape((ids.len(), 10, 71))?)
+    }
+    pub fn goals(&self, ids: &[usize], pose: &Tensor) -> Result<Goals> {
+        Self::window_goals(pose, &self.windows(ids)?)
+    }
+    pub fn window_goals(pose: &Tensor, f: &Tensor) -> Result<Goals> {
         let joints = Tensor::cat(&[f.narrow(2, 7, 29)?, f.narrow(2, 42, 29)?], 2)?;
         Goals::assemble(pose, &joints, &f.narrow(2, 0, 7)?)
     }

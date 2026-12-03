@@ -101,22 +101,29 @@ impl Batch<'_> {
         width: usize,
         field: impl Fn(&crate::replay::Row) -> &[f32],
     ) -> Result<Tensor> {
-        let mut buf = Vec::with_capacity(self.indices.len() * width);
-        for &idx in self.indices {
-            buf.extend_from_slice(feature(
-                field(self.replay.row(Index {
-                    time: idx.time + time,
-                    env: idx.env,
-                })),
-                idx.env,
-                width,
-            ));
+        self.sequence(time..time + 1, width, field)
+    }
+    fn sequence(
+        &self,
+        times: std::ops::Range<usize>,
+        width: usize,
+        field: impl Fn(&crate::replay::Row) -> &[f32],
+    ) -> Result<Tensor> {
+        let frames = self.indices.len() * times.len();
+        let mut buf = Vec::with_capacity(frames * width);
+        for time in times {
+            for &idx in self.indices {
+                buf.extend_from_slice(feature(
+                    field(self.replay.row(Index {
+                        time: idx.time + time,
+                        env: idx.env,
+                    })),
+                    idx.env,
+                    width,
+                ));
+            }
         }
-        Ok(Tensor::from_vec(
-            buf,
-            (self.indices.len(), width),
-            self.device,
-        )?)
+        Ok(Tensor::from_vec(buf, (frames, width), self.device)?)
     }
     fn ctx(&self) -> Result<Tensor> {
         let r: Vec<_> = self
@@ -171,6 +178,10 @@ pub struct Learners {
     actor_opt: Optimizer,
     world_opt: Optimizer,
     critic_opt: Optimizer,
+    #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+    segments: std::collections::BTreeMap<usize, mimic_metal::Segment>,
+    #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+    worlds: std::collections::BTreeMap<usize, mimic_metal::World>,
 }
 impl Learners {
     pub fn new(scale: &Tensor, offset: &Tensor, d: &Device) -> Result<Self> {
@@ -181,6 +192,10 @@ impl Learners {
             actor_opt: actor.optimizer()?,
             world_opt: world.optimizer()?,
             critic_opt: critic.optimizer()?,
+            #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+            segments: Default::default(),
+            #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+            worlds: Default::default(),
             actor,
             world,
             critic,
@@ -210,6 +225,31 @@ impl Learners {
             .load(dir.join("critic-optimizer.safetensors"))?;
         Ok(())
     }
+    fn accumulate_world(
+        &mut self,
+        batch: &Batch<'_>,
+        coord: &GenCoord,
+        weight: f64,
+    ) -> Result<Tensor> {
+        #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+        if batch.device.is_metal() {
+            let weights = metal_world::weights(&self.world);
+            let size = batch.indices.len();
+            let graph = match self.worlds.entry(size) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    mimic_metal::World::new(batch.device, coord, &weights, size, PREDICTIONS)?,
+                ),
+            };
+            let (loss, gradients) = metal_world::loss_gradient(graph, &weights, batch, coord)?;
+            self.world_opt.accumulate_named(&gradients, weight)?;
+            return Ok(loss);
+        }
+        let loss = batch.world_loss(coord, &self.world)?;
+        self.world_opt.accumulate(&loss, weight)?;
+        Ok(loss.detach())
+    }
+
     pub fn update(&mut self, update: &Update<'_>, rng: &mut impl Rng) -> Result<f32> {
         self.actor_opt.set_iteration(update.iteration);
         self.critic_opt.set_iteration(update.iteration);
@@ -231,11 +271,9 @@ impl Learners {
                         contexts: update.ctx,
                         device: update.d,
                     };
-                    let loss = b.world_loss(&update.system.coord, &self.world)?;
                     let weight = chunk.len() as f64 / WB as f64;
-                    let total = (&world_loss + loss.detach().affine(weight / 10., 0.)?)?;
-                    self.world_opt.accumulate(&loss, weight)?;
-                    Ok(total)
+                    let loss = self.accumulate_world(&b, &update.system.coord, weight)?;
+                    Ok((&world_loss + loss.affine(weight / 10., 0.)?)?)
                 })?;
                 submitted += 1;
                 update
@@ -249,37 +287,62 @@ impl Learners {
         let ranges = (0..AB)
             .step_by(update.actor_chunk)
             .map(|lo| lo..(lo + update.actor_chunk).min(AB));
-        ActorCritic {
+        let batch = |range: std::ops::Range<usize>| Batch {
+            replay: update.pool,
+            indices: &seeds[range],
+            contexts: update.ctx,
+            device: update.d,
+        };
+        let mut learner = ActorCritic {
             actor: &self.actor,
             critic: &self.critic,
             actor_opt: &mut self.actor_opt,
             critic_opt: &mut self.critic_opt,
+        };
+        let report = |stage, submitted, total| {
+            update.progress.set(
+                update.iteration,
+                match stage {
+                    mimic_learn::UpdateStage::Actor => "actor",
+                    mimic_learn::UpdateStage::Critic => "critic",
+                },
+                submitted,
+                total,
+            )
+        };
+        #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+        if update.d.is_metal() {
+            let weights = metal_rollout::weights(&self.actor, &self.world);
+            learner.update_external_chunks(
+                ranges,
+                |range, critic, vmax| {
+                    let batch = batch(range);
+                    let init = Imagination::new(&batch, update.system, update.corpus, &frozen)?;
+                    let segment = match self.segments.entry(batch.indices.len()) {
+                        std::collections::btree_map::Entry::Occupied(s) => s.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(s) => {
+                            s.insert(mimic_metal::Segment::new(
+                                update.d,
+                                &update.system.coord,
+                                batch.indices.len(),
+                                &weights,
+                            )?)
+                        }
+                    };
+                    metal_rollout::rollout(segment, &weights, init, critic, vmax)
+                },
+                0.1,
+                rng,
+                report,
+            )?;
+            return Ok(world_loss.to_scalar()?);
         }
-        .update_chunks(
+        learner.update_chunks(
             ranges,
-            |range| {
-                let samples = &seeds[range];
-                let b = Batch {
-                    replay: update.pool,
-                    indices: samples,
-                    contexts: update.ctx,
-                    device: update.d,
-                };
-                Imagination::new(&b, update.system, update.corpus, &frozen)
-            },
+            |range| Imagination::new(&batch(range), update.system, update.corpus, &frozen),
             0.1,
             rng,
-            |stage, submitted, total| {
-                update.progress.set(
-                    update.iteration,
-                    match stage {
-                        mimic_learn::UpdateStage::Actor => "actor",
-                        mimic_learn::UpdateStage::Critic => "critic",
-                    },
-                    submitted,
-                    total,
-                )
-            },
+            report,
         )?;
         Ok(world_loss.to_scalar()?)
     }
@@ -305,33 +368,57 @@ struct Trajectory {
 
 impl Trajectory {
     fn scores(self, system: &System, corpus: &Corpus) -> Result<(Tensor, Tensor)> {
-        let steps = self.actions.len();
-        let batch = self.first_previous.dim(0)?;
-        let state = State {
-            aux: Tensor::cat(&self.states.iter().map(|s| &s.aux).collect::<Vec<_>>(), 0)?,
-            rep: Tensor::cat(&self.states.iter().map(|s| &s.rep).collect::<Vec<_>>(), 0)?,
-        };
-        let previous = std::iter::once(&self.first_previous)
-            .chain(self.actions.iter().take(steps - 1))
-            .collect::<Vec<_>>();
-        let target = system
-            .coord
-            .represent(&corpus.reference(&self.references)?)?;
-        let actual = system.fk.world_frame_bodies(&state)?;
-        let reference = system.fk.world_frame_bodies(&target)?;
-        let reward = system.objective.reward(
-            &state,
-            &actual,
-            &reference,
-            &Tensor::cat(&self.actions, 0)?,
-            &Tensor::cat(&previous, 0)?,
-        )?;
-        let done = candle_nn::ops::sigmoid(&termination(&state, &target.aux)?.affine(20., -20.)?)?;
-        Ok((
-            reward.reshape((steps, batch, 1))?,
-            done.reshape((steps, batch, 1))?,
-        ))
+        let aux = Tensor::stack(&self.states.iter().map(|s| &s.aux).collect::<Vec<_>>(), 0)?;
+        let rep = Tensor::stack(&self.states.iter().map(|s| &s.rep).collect::<Vec<_>>(), 0)?;
+        let actions = Tensor::stack(&self.actions, 0)?;
+        trajectory_scores(
+            system,
+            corpus,
+            &aux,
+            &rep,
+            &actions,
+            &self.first_previous,
+            &self.references,
+        )
     }
+}
+
+fn trajectory_scores(
+    system: &System,
+    corpus: &Corpus,
+    aux: &Tensor,
+    rep: &Tensor,
+    actions: &Tensor,
+    first_previous: &Tensor,
+    references: &[usize],
+) -> Result<(Tensor, Tensor)> {
+    let (steps, batch, _) = actions.dims3()?;
+    let state = State {
+        aux: aux.flatten_to(1)?,
+        rep: rep.flatten_to(1)?,
+    };
+    let previous = Tensor::cat(
+        &[
+            first_previous.unsqueeze(0)?,
+            actions.narrow(0, 0, steps - 1)?,
+        ],
+        0,
+    )?;
+    let target = system.coord.represent(&corpus.reference(references)?)?;
+    let actual = system.fk.world_frame_bodies(&state)?;
+    let reference = system.fk.world_frame_bodies(&target)?;
+    let reward = system.objective.reward(
+        &state,
+        &actual,
+        &reference,
+        &actions.flatten_to(1)?,
+        &previous.flatten_to(1)?,
+    )?;
+    let done = candle_nn::ops::sigmoid(&termination(&state, &target.aux)?.affine(20., -20.)?)?;
+    Ok((
+        reward.reshape((steps, batch, 1))?,
+        done.reshape((steps, batch, 1))?,
+    ))
 }
 
 struct Imagination<'a> {
@@ -500,6 +587,50 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "macos", feature = "metal-graph"))]
+    pub(super) fn compare_adam(
+        network: &str,
+        eager_loss: &Tensor,
+        actual: &mimic_metal::Weights,
+        mut eager_opt: Optimizer,
+        mut native_opt: Optimizer,
+    ) -> Result<f64> {
+        eager_opt.set_lr(0.)?;
+        native_opt.set_lr(0.)?;
+        eager_opt.accumulate(eager_loss, 1.)?;
+        native_opt.accumulate_named(actual, 1.)?;
+        let eager_norm = eager_opt.apply_accumulated()?.to_scalar::<f32>()?;
+        let native_norm = native_opt.apply_accumulated()?.to_scalar::<f32>()?;
+        ensure!(eager_norm.is_finite() && eager_norm > 0.);
+        ensure!(
+            (native_norm / eager_norm - 1.).abs() < 2e-4,
+            "gradient norm mismatch"
+        );
+        let moments = |opt: &mimic_learn::Optimizer, name: &str| -> Result<_> {
+            let path = std::env::temp_dir().join(format!(
+                "surprise-mimic-{network}-{name}-{}.safetensors",
+                std::process::id()
+            ));
+            opt.save(&path)?;
+            let tensors = candle_core::safetensors::load(&path, &candle_core::Device::Cpu)?;
+            std::fs::remove_file(path)?;
+            Ok(tensors)
+        };
+        let expected = moments(&eager_opt, "eager")?;
+        let observed = moments(&native_opt, "compiled")?;
+        let mut error = 0.;
+        let mut norm = 0.;
+        for name in actual.keys() {
+            let key = format!("{name}.m");
+            let a = &expected[&key];
+            let b = &observed[&key];
+            error += f64::from((a - b)?.sqr()?.sum_all()?.to_scalar::<f32>()?);
+            norm += f64::from(a.sqr()?.sum_all()?.to_scalar::<f32>()?);
+        }
+        let relative = (error / norm).sqrt();
+        ensure!(relative < 2e-4, "relative first-moment error {relative}");
+        Ok(relative)
+    }
     fn check_gradient(loss: &Tensor) -> Result<f32> {
         let grad = loss.backward()?;
         let mut norm = 0.;
@@ -672,3 +803,11 @@ mod tests {
         })
     }
 }
+
+#[cfg(all(target_os = "macos", feature = "metal-graph"))]
+#[path = "metal_rollout.rs"]
+mod metal_rollout;
+
+#[cfg(all(target_os = "macos", feature = "metal-graph"))]
+#[path = "metal_world.rs"]
+mod metal_world;

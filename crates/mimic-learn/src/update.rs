@@ -2,9 +2,9 @@ use crate::{Actor, Critic, Optimizer};
 use anyhow::{Result, ensure};
 use candle_core::{DType, Tensor};
 use rand::{Rng, seq::SliceRandom};
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
-const HORIZON: usize = 32;
+pub const HORIZON: usize = 32;
 const GAMMA: f64 = 0.99;
 const LAMBDA: f64 = 0.95;
 
@@ -57,46 +57,72 @@ pub fn imagine(
     vmax: f64,
 ) -> Result<Rollout> {
     let mut obs = env.observation()?;
-    let b = obs.critic.dim(0)?;
-    let mut survive = Tensor::ones((b, 1), DType::F32, obs.critic.device())?;
-    let mut returns = survive.zeros_like()?;
-    let mut discount = 1.;
     let mut inputs = Vec::with_capacity(HORIZON);
-    let mut rewards = Vec::with_capacity(HORIZON);
-    let mut dones = Vec::with_capacity(HORIZON);
     for _ in 0..HORIZON {
         inputs.push(obs.critic.detach());
         let action = actor.forward(&obs.sensor, &obs.goal)?;
         obs = env.advance(&action)?;
     }
     let (scores, probabilities) = env.scores()?;
-    ensure!(
-        scores.dims() == [HORIZON, b, 1] && probabilities.dims() == [HORIZON, b, 1],
-        "rollout rewards and termination probabilities must be time-major batch columns"
-    );
-    for t in 0..HORIZON {
-        let reward = scores.get(t)?;
-        let done = probabilities.get(t)?;
-        returns = (returns + ((&survive * &reward)? * discount)?)?;
-        survive = (survive * (1. - &done)?)?;
-        discount *= GAMMA;
-        rewards.push(reward.detach());
-        dones.push(done.detach());
+    Rollout::from_scores(
+        frozen,
+        Tensor::stack(&inputs, 0)?,
+        &obs.critic,
+        &scores,
+        &probabilities,
+        vmax,
+    )
+}
+
+impl Rollout {
+    /// Inputs are pre-action critic observations. Rewards, termination probabilities and
+    /// the final observation retain their gradient paths through the predicted return.
+    pub fn from_scores(
+        frozen: &Critic,
+        inputs: Tensor,
+        final_input: &Tensor,
+        scores: &Tensor,
+        probabilities: &Tensor,
+        vmax: f64,
+    ) -> Result<Self> {
+        let (horizon, b, features) = inputs.dims3()?;
+        ensure!(
+            horizon == HORIZON && b > 0 && final_input.dims() == [b, features] && vmax.is_finite(),
+            "invalid rollout inputs"
+        );
+        let inputs = inputs.detach();
+        let mut survive = Tensor::ones((b, 1), DType::F32, inputs.device())?;
+        let mut returns = survive.zeros_like()?;
+        let mut discount = 1.;
+        let mut rewards = Vec::with_capacity(HORIZON);
+        let mut dones = Vec::with_capacity(HORIZON);
+        ensure!(
+            scores.dims() == [HORIZON, b, 1] && probabilities.dims() == [HORIZON, b, 1],
+            "rollout rewards and termination probabilities must be time-major batch columns"
+        );
+        for t in 0..HORIZON {
+            let reward = scores.get(t)?;
+            let done = probabilities.get(t)?;
+            returns = (returns + ((&survive * &reward)? * discount)?)?;
+            survive = (survive * (1. - &done)?)?;
+            discount *= GAMMA;
+            rewards.push(reward.detach());
+            dones.push(done.detach());
+        }
+        let last = frozen.forward(final_input)?;
+        returns = (returns + ((survive * last.clamp(f32::MIN as f64, vmax)?)? * discount)?)?;
+        let values = frozen
+            .forward(&inputs.flatten_to(1)?)?
+            .reshape((HORIZON, b, 1))?;
+        let values = (0..HORIZON)
+            .map(|i| values.get(i))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        Ok(Rollout {
+            returns,
+            inputs,
+            targets: gae(&values, &last.detach(), &rewards, &dones, vmax)?,
+        })
     }
-    let last = frozen.forward(&obs.critic)?;
-    returns = (returns + ((survive * last.clamp(f32::MIN as f64, vmax)?)? * discount)?)?;
-    let inputs = Tensor::stack(&inputs, 0)?;
-    let values = frozen
-        .forward(&inputs.flatten_to(1)?)?
-        .reshape((HORIZON, b, 1))?;
-    let values = (0..HORIZON)
-        .map(|i| values.get(i))
-        .collect::<candle_core::Result<Vec<_>>>()?;
-    Ok(Rollout {
-        returns,
-        inputs,
-        targets: gae(&values, &last.detach(), &rewards, &dones, vmax)?,
-    })
 }
 
 #[derive(Copy, Clone)]
@@ -119,12 +145,59 @@ impl ActorCritic<'_> {
         mut start: F,
         max_step_reward: f64,
         rng: &mut impl Rng,
-        mut report: impl FnMut(UpdateStage, usize, usize),
+        report: impl FnMut(UpdateStage, usize, usize),
     ) -> Result<UpdateStats>
     where
         I: IntoIterator<Item = Range<usize>>,
         F: FnMut(Range<usize>) -> Result<S>,
         S: ImaginedEnvironment,
+    {
+        let actor = self.actor;
+        self.update(
+            chunks,
+            |range, frozen, vmax| Ok((imagine(actor, frozen, start(range)?, vmax)?, None)),
+            max_step_reward,
+            rng,
+            report,
+        )
+    }
+
+    /// Each chunk supplies gradients of its negative mean return, before batch weighting.
+    pub fn update_external_chunks<I, F>(
+        &mut self,
+        chunks: I,
+        mut produce: F,
+        max_step_reward: f64,
+        rng: &mut impl Rng,
+        report: impl FnMut(UpdateStage, usize, usize),
+    ) -> Result<UpdateStats>
+    where
+        I: IntoIterator<Item = Range<usize>>,
+        F: FnMut(Range<usize>, &Critic, f64) -> Result<(Rollout, BTreeMap<String, Tensor>)>,
+    {
+        self.update(
+            chunks,
+            |range, frozen, vmax| {
+                let (rollout, gradients) = produce(range, frozen, vmax)?;
+                Ok((rollout, Some(gradients)))
+            },
+            max_step_reward,
+            rng,
+            report,
+        )
+    }
+
+    fn update<I, F>(
+        &mut self,
+        chunks: I,
+        mut produce: F,
+        max_step_reward: f64,
+        rng: &mut impl Rng,
+        mut report: impl FnMut(UpdateStage, usize, usize),
+    ) -> Result<UpdateStats>
+    where
+        I: IntoIterator<Item = Range<usize>>,
+        F: FnMut(Range<usize>, &Critic, f64) -> Result<(Rollout, Option<BTreeMap<String, Tensor>>)>,
     {
         let chunks: Vec<_> = chunks.into_iter().collect();
         let mut total = 0;
@@ -148,18 +221,25 @@ impl ActorCritic<'_> {
         let count = chunks.len();
         report(UpdateStage::Actor, 0, count);
         for (chunk, range) in chunks.into_iter().enumerate() {
-            crate::autoreleasepool(|| -> Result<()> {
+            let result = crate::autoreleasepool(|| -> Result<()> {
                 let n = range.len();
-                let rollout = imagine(self.actor, &frozen, start(range)?, vmax)?;
+                let (rollout, gradients) = produce(range, &frozen, vmax)?;
                 ensure!(rollout.returns.dim(0)? == n, "wrong policy batch length");
                 let batch_mean = rollout.returns.mean_all()?;
                 let weight = n as f64 / total as f64;
-                self.actor_opt.accumulate(&batch_mean.neg()?, weight)?;
+                match gradients {
+                    Some(gradients) => self.actor_opt.accumulate_named(&gradients, weight)?,
+                    None => self.actor_opt.accumulate(&batch_mean.neg()?, weight)?,
+                }
                 means.push((batch_mean.detach() * weight)?);
                 inputs.push(rollout.inputs);
                 targets.push(rollout.targets);
                 Ok(())
-            })?;
+            });
+            if let Err(error) = result {
+                self.actor_opt.discard_accumulated();
+                return Err(error);
+            }
             report(UpdateStage::Actor, chunk + 1, count);
         }
         let grad_norm = crate::autoreleasepool(|| self.actor_opt.apply_accumulated())?;
@@ -230,6 +310,54 @@ fn fit_critic(
 mod tests {
     use super::*;
     use candle_core::Device;
+    #[test]
+    fn trajectory_gradients_include_soft_survival_and_terminal_bootstrap() -> Result<()> {
+        use candle_core::Var;
+        let d = Device::Cpu;
+        let critic = Critic::new(0, &d)?.frozen();
+        let inputs = Var::zeros((HORIZON, 1, 738), DType::F32, &d)?;
+        let terminal = Var::ones((1, 738), DType::F32, &d)?;
+        let rewards = Var::ones((HORIZON, 1, 1), DType::F32, &d)?;
+        let done = Var::from_tensor(&(&rewards.detach() * 0.02)?)?;
+        let rollout = Rollout::from_scores(
+            &critic,
+            inputs.as_tensor().clone(),
+            &terminal,
+            &rewards,
+            &done,
+            100.,
+        )?;
+        let grad = rollout.returns.sum_all()?.backward()?;
+        assert!(grad.get(&inputs).is_none());
+        let r = grad
+            .get(&rewards)
+            .unwrap()
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let p = GAMMA * 0.98;
+        for (t, actual) in r.iter().enumerate() {
+            assert!((*actual as f64 - p.powi(t as i32)).abs() < 2e-6);
+        }
+        let last = critic.forward(&terminal)?.sum_all()?;
+        let value = last.to_scalar::<f32>()? as f64;
+        let last_d = grad.get(&done).unwrap().flatten_all()?.to_vec1::<f32>()?[HORIZON - 1];
+        assert!((last_d as f64 + p.powi((HORIZON - 1) as i32) * GAMMA * value).abs() < 2e-6);
+        let direct = last.backward()?;
+        let expected = (direct.get(&terminal).unwrap() * p.powi(HORIZON as i32))?;
+        let error = (grad.get(&terminal).unwrap() - expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(error < 1e-5, "terminal adjoint error {error}");
+        let targets = rollout.targets.sum_all()?.backward()?;
+        assert!(
+            targets.get(&terminal).is_none()
+                && targets.get(&rewards).is_none()
+                && targets.get(&done).is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn gae_cuts_terminal_bootstrap_and_discounts_soft_done() -> Result<()> {
         let t = |v: f32| Tensor::new(&[[v]], &Device::Cpu);

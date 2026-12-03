@@ -1,6 +1,6 @@
 # surprise-mimic
 
-用 Rust 在 Nexus 中训练 Unitree G1 全身动作跟踪策略。Candle 负责十帧动作编码、GenCoord 动力学预测和策略更新。数据集使用 G1 版 LAFAN1 全部 40 条动作。[英文使用说明](README.md) · [项目主页](https://xiaopengyoucode.github.io/surprise-mimic/)
+用 Rust 在 Nexus 中训练 Unitree G1 全身动作跟踪策略。世界模型每次预测连续八步真实仿真转移。策略通过 32 步想象轨迹反向传播。数据集使用 G1 版 LAFAN1 全部 40 条动作。[英文使用说明](README.md) · [项目主页](https://xiaopengyoucode.github.io/surprise-mimic/)
 
 ## 准备数据
 
@@ -16,21 +16,23 @@ cargo run --locked -p xtask -- prepare
 
 ## 训练与评估
 
+Apple Silicon 上用 MPSGraph 编译八步世界模型训练，以及每四步的策略计算。Candle 计算跟踪奖励、critic 目标并更新参数。Metal 网络与优化器使用 FP32，上游 CUDA 训练在策略与动力学网络上使用 bfloat16。这里沿用论文表 A.5 的 320,000 次采集迭代。上游 Python 运行器的默认值是 1,000,000。
+
 ```sh
-cargo build --release --locked -p mimic-train --no-default-features --features metal
+cargo build --release --locked -p mimic-train --no-default-features --features metal-graph
 target/release/surprise-mimic preflight
 mkdir -p runs
 model=upstream/mjlab_research/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml
 target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1 \
-  --actor-chunk 32 --world-chunk 256
+  --actor-chunk 128 --world-chunk 256
 target/release/surprise-mimic evaluate --model "$model" --motions data \
   --checkpoint runs/lafan1/step-320000 --output runs/lafan1/evaluation.json
 ```
 
-已在 Apple Silicon 上验证 Metal 训练。CUDA 构建需配置驱动、CUDA 工具包和 Khal 所需的 LLVM 环境，依次运行 `cargo install --locked cargo-cuda --version 0.1.3` 和 `cargo cuda install`，再使用 `--features cuda` 构建。[Khal CUDA 安装说明](https://github.com/dimforge/khal/blob/b36d60c3fe9254f5637e9a36bc7fb070bb4b6d4f/README.md#cargo-cuda-required-for-cuda--ptx)
+已在 Apple Silicon 上验证 Metal 训练。CUDA 构建需配置驱动、CUDA 工具包和 Khal 所需的 LLVM 环境，依次运行 `cargo install --locked cargo-cuda --version 0.1.3` 和 `cargo cuda install`，再使用 `--no-default-features --features cuda` 构建。[Khal CUDA 安装说明](https://github.com/dimforge/khal/blob/b36d60c3fe9254f5637e9a36bc7fb070bb4b6d4f/README.md#cargo-cuda-required-for-cuda--ptx)
 
 训练使用 4,096 个逻辑环境和 320,000 次采样迭代。每条动作从首帧开始评估，中途失去跟踪会降低整条动作的归一化回报。
 
 作者用 80 GB H100 训练，在 LAFAN1 全部 40 条动作上，1.19272 小时的平均归一化回报为 0.8331，最后一个评测点是 2.98771 小时的 0.8661。精确数值来自图 4(a) 的绘图源码 `sections/results.tex`。本项目目前尚无经完整评估达到该水平的模型。[论文](https://arxiv.org/pdf/2610.28480v3) · [图 4 源码](https://arxiv.org/src/2610.28480v3)
 
-16 GB Apple M5 的 Metal 实测中，第 10 次采样迭代保存了第一次完整更新，距采样循环开始约 407 秒。该检查点在全部 40 条动作上的平均归一化回报为 0.0010，完整跟踪 0 条。策略阶段每分钟完成 23–24 个微批次，每个微批次含 32 条想象轨迹。
+16 GB Apple M5 的早期 Candle Metal 实验在第 10 次采集迭代取得 0.0010。训练从第 48 次迭代的检查点恢复，第 58 次迭代在全部 40 条动作上的平均归一化回报为 0.0019，平均跟踪 1.13 秒，完整跟踪 0 条。
