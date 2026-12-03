@@ -3,7 +3,9 @@ use std::{fs, path::Path};
 
 use nexus3d::rapier::prelude::{Rotation, Vec3};
 pub const JOINTS: usize = 29;
-pub const DT: f32 = 1.0 / 50.0;
+pub const PHYSICS_DT: f32 = 0.005;
+pub const CONTROL_DECIMATION: usize = 4;
+pub const DT: f32 = PHYSICS_DT * CONTROL_DECIMATION as f32;
 pub const NAMES: [&str; JOINTS] = [
     "left_hip_pitch",
     "left_hip_roll",

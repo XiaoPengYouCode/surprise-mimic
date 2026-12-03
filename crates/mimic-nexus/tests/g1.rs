@@ -61,7 +61,11 @@ fn batched_generalized_states_match_reference_resets() -> Result<()> {
                 assert!((s[1] - frame.xyz[1]).abs() < 0.005);
                 assert!((s[2] - frame.xyz[2]).abs() < 0.015);
                 assert!((s[36] - 0.4).abs() < 0.15, "root velocity {}", s[36]);
-                assert!(s[38] < -0.02 && s[38] > -0.4, "vertical velocity {}", s[38]);
+                assert!(
+                    (s[38] + 9.81 * DT).abs() < 0.02,
+                    "vertical velocity {}",
+                    s[38]
+                );
             }
             let mut moving = frames[200].clone();
             moving.xyz[2] += 0.7;

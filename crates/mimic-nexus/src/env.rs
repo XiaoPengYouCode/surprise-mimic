@@ -1,4 +1,4 @@
-use crate::motion::{DT, Frame, JOINTS, NAMES};
+use crate::motion::{CONTROL_DECIMATION, Frame, JOINTS, NAMES, PHYSICS_DT};
 use anyhow::{Context, Result, ensure};
 use khal::{
     BufferUsages,
@@ -30,6 +30,7 @@ pub struct Env {
     motor_slots: Vec<u32>,
     pose_staging: GpuBuffer<Vec4>,
     velocity_staging: GpuBuffer<f32>,
+    contact_staging: GpuBuffer<u32>,
     root: RigidBodyHandle,
     root_slot: usize,
     contexts: Vec<Vec<f32>>,
@@ -289,7 +290,7 @@ impl Env {
         }
         let template_bodies = template_bodies.context("missing G1 template")?;
         let root = roots[0];
-        state.set_rbd_timestep(DT, 4);
+        state.set_rbd_timestep(PHYSICS_DT, 1);
         state.set_deterministic(&backend, true);
         state.finalize(&backend).await?;
         state.set_rbd_gravity(&backend, [0., 0., -9.81]);
@@ -342,6 +343,7 @@ impl Env {
         let staging = BufferUsages::MAP_READ | BufferUsages::COPY_DST;
         let pose_staging = backend.uninit_buffer((JOINTS + 2) * count, staging)?;
         let velocity_staging = backend.uninit_buffer((JOINTS + 6) * count, staging)?;
+        let contact_staging = backend.uninit_buffer(2 * CONTROL_DECIMATION, staging)?;
         Ok(Self {
             backend,
             state,
@@ -350,6 +352,7 @@ impl Env {
             motor_targets,
             pose_staging,
             velocity_staging,
+            contact_staging,
             root,
             root_slot,
             contexts,
@@ -489,52 +492,53 @@ impl Env {
         }
         self.backend
             .write_buffer(self.motor_targets.buffer_mut(), 0, &controls)?;
-        self.state
-            .rbd
-            .as_mut()
-            .context("missing G1 rigid-body state")?
-            .multibodies_mut()
-            .scatter_motor_targets(
-                &self.backend,
-                &self.motor_targets,
-                &self.motor_slots,
-                JointAxis::AngX as u32,
-            )?;
-        self.pipeline
-            .simulate(&self.backend, &mut self.state, None)
-            .await?;
-        self.check_contact_capacity().await?;
-        self.read_states().await
-    }
-
-    async fn check_contact_capacity(&self) -> Result<()> {
         let rbd = self
             .state
             .rbd
-            .as_ref()
-            .context("missing G1 rigid body state")?;
-        let mut pairs = [0u32];
-        let mut rows = [0u32];
+            .as_mut()
+            .context("missing G1 rigid-body state")?;
+        rbd.multibodies_mut().scatter_motor_targets(
+            &self.backend,
+            &self.motor_targets,
+            &self.motor_slots,
+            JointAxis::AngX as u32,
+        )?;
+        let limits = [
+            rbd.collision_pairs_capacity(),
+            rbd.mb_contact_constraints_capacity(),
+        ];
+        for step in 0..CONTROL_DECIMATION {
+            self.pipeline
+                .simulate(&self.backend, &mut self.state, None)
+                .await?;
+            let rbd = self
+                .state
+                .rbd
+                .as_ref()
+                .context("missing G1 rigid-body state")?;
+            let mut copy = self.backend.begin_encoding();
+            copy.copy_buffer_to_buffer(
+                rbd.collision_pairs_len_gpu().buffer(),
+                0,
+                &mut self.contact_staging,
+                2 * step,
+                1,
+            )?;
+            copy.copy_buffer_to_buffer(
+                rbd.multibodies().mb_cons_demand().buffer(),
+                0,
+                &mut self.contact_staging,
+                2 * step + 1,
+                1,
+            )?;
+            self.backend.submit(copy)?;
+        }
+        let mut counts = [0; 2 * CONTROL_DECIMATION];
         self.backend
-            .slow_read_buffer(rbd.collision_pairs_len_gpu().buffer(), &mut pairs)
+            .read_buffer(&self.contact_staging, &mut counts)
             .await?;
-        self.backend
-            .slow_read_buffer(rbd.multibodies().mb_cons_demand().buffer(), &mut rows)
-            .await?;
-        // Nexus builds one contact list for all four TGS substeps. The CPU mirror lags behind it.
-        ensure!(
-            pairs[0] <= rbd.collision_pairs_capacity(),
-            "discard this G1 step: {} broad-phase pairs exceeded capacity {}",
-            pairs[0],
-            rbd.collision_pairs_capacity()
-        );
-        ensure!(
-            rows[0] <= rbd.mb_contact_constraints_capacity(),
-            "discard this G1 step: {} multibody contact rows exceeded capacity {}",
-            rows[0],
-            rbd.mb_contact_constraints_capacity()
-        );
-        Ok(())
+        validate_contacts(&counts, limits)?;
+        self.read_states().await
     }
 
     async fn read_states(&mut self) -> Result<Vec<Vec<f32>>> {
@@ -609,9 +613,42 @@ impl Env {
     }
 }
 
+fn validate_contacts(counts: &[u32; 2 * CONTROL_DECIMATION], limits: [u32; 2]) -> Result<()> {
+    for (step, contact) in counts.as_chunks::<2>().0.iter().enumerate() {
+        let [pairs, rows] = limits;
+        ensure!(
+            contact[0] <= pairs,
+            "G1 physics step {}: {} broad-phase pairs exceed capacity {pairs}",
+            step + 1,
+            contact[0]
+        );
+        ensure!(
+            contact[1] <= rows,
+            "G1 physics step {}: {} multibody contact rows exceed capacity {rows}",
+            step + 1,
+            contact[1]
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contact_capacity_covers_each_physics_step() {
+        assert_eq!(PHYSICS_DT, 1.0 / 200.0);
+        assert_eq!(PHYSICS_DT * CONTROL_DECIMATION as f32, 1.0 / 50.0);
+        let limits = [64, 256];
+        assert!(validate_contacts(&[64, 256, 0, 0, 4, 7, 64, 256], limits).is_ok());
+        for step in 0..CONTROL_DECIMATION {
+            for (field, &limit) in limits.iter().enumerate() {
+                let mut counts = [0; 2 * CONTROL_DECIMATION];
+                counts[2 * step + field] = limit + 1;
+                assert!(validate_contacts(&counts, limits).is_err());
+            }
+        }
+    }
     #[test]
     fn gpu_masks_keep_nonadjacent_self_contacts_and_ground_contacts() -> Result<()> {
         let xml = r#"<mujoco>

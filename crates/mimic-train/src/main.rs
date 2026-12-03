@@ -17,7 +17,7 @@ use mimic_gencoord::{GenCoord, Kinematics};
 use mimic_learn::Actor;
 use mimic_nexus::{
     env::{Env, Randomization},
-    motion::NAMES,
+    motion::{CONTROL_DECIMATION, DT, NAMES, PHYSICS_DT},
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -103,7 +103,7 @@ fn devices() -> Result<(GpuBackend, Device)> {
 }
 
 fn system(assets: &Assets, e: &Env, d: &Device) -> Result<System> {
-    let coord = GenCoord::new(29, 0.02, 4)?;
+    let coord = GenCoord::new(29, f64::from(DT), CONTROL_DECIMATION)?;
     let fk = Kinematics::from_mjcf(&assets.model, &NAMES, &BODIES, d)?;
     let bounds = |i: bool| {
         Tensor::from_vec(
@@ -136,7 +136,7 @@ fn preflight() -> serde_json::Value {
     let replay_bytes = ENVS
         * CAPACITY
         * ((71 + 29 + 29) * size_of::<f32>() + size_of::<usize>() + size_of::<End>());
-    json!({"environments":ENVS,"control_hz":50,"sim_hz":200,"iterations":ITERATIONS,
+    json!({"environments":ENVS,"control_hz":DT.recip().round() as u32,"sim_hz":PHYSICS_DT.recip().round() as u32,"physics_steps_per_action":CONTROL_DECIMATION,"iterations":ITERATIONS,
         "transitions":ITERATIONS*ENVS as u64,"replay_capacity_per_env":CAPACITY,
         "replay_host_bytes_before_allocator_overhead":replay_bytes,
         "world_batch":WB,"world_batches_per_update":10,"world_horizon":8,
