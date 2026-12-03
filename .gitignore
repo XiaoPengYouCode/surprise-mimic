@@ -1,0 +1,6 @@
+/target/
+/data/
+/upstream/
+/runs/
+.DS_Store
+*.log

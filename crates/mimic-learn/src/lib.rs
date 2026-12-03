@@ -1,0 +1,9 @@
+mod goals;
+mod network;
+mod optimize;
+mod update;
+
+pub use goals::{Goals, goal_indices};
+pub use network::{Actor, Critic, Dynamics};
+pub use optimize::{Optimizer, OptimizerKind, learning_rate};
+pub use update::{ActorCritic, Observation, Step, UpdateStage, UpdateStats};

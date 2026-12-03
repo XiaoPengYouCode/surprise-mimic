@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/XiaoPengYouCode/surprise-mimic"
+
+[workspace.dependencies]
+anyhow = "1"
+candle-core = "=0.11.1"
+candle-nn = "=0.11.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+pollster = "0.4"
+khal = "0.4"
+rapier3d-mjcf = "0.36"
+mimic-nexus = { path = "crates/mimic-nexus", default-features = false }
+mimic-learn = { path = "crates/mimic-learn" }
+mimic-gencoord = { path = "crates/mimic-gencoord" }
+
+[profile.dev]
+debug = 0
+incremental = false

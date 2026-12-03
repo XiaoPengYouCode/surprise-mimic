@@ -1,0 +1,13 @@
+[package]
+name = "mimic-gencoord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+metal = ["candle-core/metal"]
+
+[dependencies]
+anyhow.workspace = true
+candle-core.workspace = true
+mjcf-rs = "=0.36.1"

@@ -1,0 +1,61 @@
+# surprise-mimic
+
+Train a Unitree G1 whole-body motion tracker with SuperMimic in Rust. Nexus simulates the robot. Candle fits a differentiable dynamics model and updates the policy through 32 imagined control steps. The experiment uses all 40 G1-retargeted LAFAN1 clips.
+
+[Project site](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [SuperMimic paper](https://arxiv.org/pdf/2610.28480)
+
+## Prepare
+
+Install Rust, Git and curl. On Apple Silicon, install the Xcode Command Line Tools. The GPU build uses the Nexus shader toolchain. [Nexus](https://github.com/dimforge/nexus)
+
+```sh
+cargo install --locked cargo-gpu --version 0.10.0
+rustup toolchain install nightly-2026-07-03 --profile minimal --component rust-src,rustc-dev,llvm-tools-preview
+cargo run --locked -p xtask -- prepare
+```
+
+Run commands from the workspace root. Preparation verifies the Git object ID of every motion and fetches the G1 model at a pinned revision. It stores the 90.5 MB of CSVs in `data/` and the model under `upstream/`. The loader resamples the reference from 30 Hz to 50 Hz before computing velocities. [LAFAN1 G1 data](https://huggingface.co/datasets/wty-yy/LAFAN1_g1/tree/840e95946493900770f1259d23995fee6b8032c2/g1)
+
+## Train
+
+The paper profile fixes 4,096 logical environments, 1,000 replay rows per environment and 320,000 collection iterations. The paper measured wall time on an 80 GB H100. Inspect the replay size and sample counts before starting a run.
+
+```sh
+cargo build --release --locked -p mimic-train --no-default-features --features metal
+target/release/surprise-mimic preflight
+mkdir -p runs
+model=upstream/mjlab_research/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml
+target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1
+```
+
+For NVIDIA CUDA, install the driver, development toolkit and `cargo install --locked cargo-cuda --version 0.1.3`, then build with `--features cuda`. [Rust-CUDA shader compiler](https://crates.io/crates/cargo-cuda)
+
+The output directory must be new. `--warm-start` restores the networks, their optimizer states, the learning-rate schedule and reset sampler into a new run. The simulator and replay start fresh. `--actor-chunk` and `--world-chunk` control how many samples share an autodiff graph. The optimizer accumulates their gradients before applying one logical batch update.
+
+The motion encoder reads ten reference frames, spaced five control steps apart. The decoder combines the 32-dimensional motion code with ten frames of proprioception. The generalized-coordinate model predicts changes in joint and base velocities. Forward kinematics reconstructs the tracked links for the reward. The paper profile uses Adam, an eight-step world-model loss, and a critic with generalized advantage estimation.
+
+## Evaluate
+
+The trainer saves the first full optimizer update, then saves at completed iteration boundaries every 1,000 iterations or 15 minutes. By default it evaluates every 4,000 iterations and retains the best checkpoint plus the two most recent. Use a saved actor to track each clip from its first frame with fixed friction and without sensor noise. Divide the sum of earned rewards by 0.1 times the number of reference transitions. An early termination leaves the denominator unchanged. This implementation fixes foot friction at 1.0, following Appendix F.1. Figure 4 does not specify a separate coefficient. The JSON report includes the score and step count for every clip.
+
+```sh
+target/release/surprise-mimic evaluate --model "$model" --motions data \
+  --checkpoint runs/lafan1/step-320000 --output runs/lafan1/evaluation.json
+```
+
+Figure 4(a) reports 0.82 normalized evaluation return within 1.2 hours on LAFAN1. The final checkpoint is about 0.87 when read from the plot. The paper gives no tabulated final scalar for that curve. These values are the upstream reference. This repository has no verified converged checkpoint yet. [Figure 4 and Table A.5](https://arxiv.org/pdf/2610.28480)
+
+## Verify
+
+Run the math and runner tests on a CPU with `KHAL_SKIP_SPIRV=1 cargo test --locked --workspace --no-default-features --features mimic-train/cpu`. The environment variable skips compilation of GPU shaders for the CPU build.
+
+After preparing the assets, run these additional checks on an Apple Silicon Mac.
+
+```sh
+cargo test --locked --workspace --features mimic-gencoord/metal,mimic-learn/metal
+cargo test --locked -p mimic-gencoord --test g1 -- --ignored
+cargo test --locked -p mimic-nexus --test g1 -- --ignored
+cargo test --locked -p mimic-train real_g1_world_and_policy_gradients -- --ignored
+```
+
+The Rust port follows [Hybrid Robotics SuperMimic](https://github.com/HybridRobotics/supermimic/tree/5fb92297ab4fe3d86629d9f0c635334791bb0d5f) and its [mjlab research fork](https://github.com/HybridRobotics/mjlab_research/tree/379c55e88b1dec73f93943e524a879b2ebbf45c5). The source code uses the [Apache License 2.0](LICENSE). Robot assets and motion data retain their upstream terms.

@@ -1,0 +1,129 @@
+:root {
+  color-scheme: light;
+  --paper: #f9f8f5;
+  --ink: #191a18;
+  --dim: #595a55;
+  --accent: #bf4928;
+  --rule: #d9d8d1;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box }
+html { scroll-behavior: smooth; scroll-padding-top: 24px }
+body, h1, h2, h3, p, figure, dl, dd, fieldset { margin: 0 }
+body { background: var(--paper); color: var(--ink) }
+a { color: inherit; text-decoration: none }
+a:focus-visible, input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 4px }
+a:hover { text-decoration: underline; text-underline-offset: 4px }
+.wrap { width: min(100% - clamp(32px, 8vw, 144px), 1440px); margin-inline: auto }
+.sr, .pose-selector input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap }
+.skip { position: absolute; z-index: 5; padding: 10px 16px; background: var(--ink); color: white; transform: translateY(-120%) }
+.skip:focus { transform: none }
+.bar, .footer, .section-head, .navlinks, .brand, .footer nav { display: flex; align-items: center }
+.bar, .section-head, .footer { justify-content: space-between }
+.bar { min-height: 78px }
+.brand { gap: 10px; width: fit-content; font-weight: 660; font-size: 19px; letter-spacing: -.065em }
+.brand:hover { text-decoration: none }
+.mark { width: 25px; height: 26px; display: flex; align-items: center; justify-content: center; gap: 2px; transform: skew(-16deg) }
+.mark i { flex: 0 0 4px; height: 18px; background: currentColor; border-radius: 2px }
+.mark i:first-child { height: 10px; margin-block-start: 7px }
+.mark i:nth-child(2) { height: 22px }
+.mark i:nth-child(3) { height: 16px; margin-block-start: -4px }
+.mark i:last-child { height: 10px; margin-block-start: -8px }
+.navlinks, .footer nav { gap: clamp(18px, 2.8vw, 42px); font-size: 14px; font-weight: 500 }
+.nav-source { border: 1px solid #c8c7c0; padding: 8px 15px; border-radius: 30px }
+.nav-source:hover { background: #efeee8; text-decoration: none }
+.hero { isolation: isolate; position: relative; overflow: hidden; border-radius: 26px; height: clamp(490px, 48vw, 690px); background: #e7e5df }
+.study, .images, .images img { position: absolute; inset: 0; width: 100%; height: 100% }
+.images img { object-fit: cover; object-position: 65% 52%; display: none }
+.study:has(#stride:checked) .stride, .study:has(#balance:checked) .balance, .study:has(#reach:checked) .reach { display: block }
+.images::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #e8e7e1 2%, #e8e7e1ef 23%, #e8e7e199 43%, transparent 65%) }
+.pitch { position: absolute; z-index: 1; left: clamp(32px, 5vw, 84px); top: 50%; transform: translateY(-54%); width: 52%; pointer-events: none }
+.pitch a { pointer-events: auto }
+h1, h2, h3 { font-weight: 570; letter-spacing: -.065em }
+h1 { font-size: clamp(64px, 6.25vw, 112px); line-height: .94 }
+h1 span, h2 span { color: var(--accent) }
+.pitch p { margin: 23px 0 28px; max-width: 390px; color: #373935; font-size: clamp(16px, 1.35vw, 21px); font-weight: 410; letter-spacing: -.019em; line-height: 1.5 }
+.button { display: inline-flex; align-items: center; gap: 17px; min-height: 44px; padding: 12px 20px; font-size: 14px; font-weight: 580; color: white; background: var(--ink); border-radius: 30px; transition: background .2s }
+.button:hover { background: #393a35; text-decoration: none }
+.button span, .text-link span { margin-left: 2px }
+.pose-selector { position: absolute; z-index: 2; right: 28px; bottom: 24px; padding: 4px; background: #f9f8f5ef; color: #282923; border: 1px solid #0002; border-radius: 30px; display: flex; gap: 2px }
+.pose-selector span { display: block; padding: 7px 13px; border-radius: 20px; cursor: pointer; font-size: 12px; font-weight: 550 }
+.pose-selector input:checked + span { background: var(--ink); color: white }
+.pose-selector label:hover span { text-decoration: underline; text-underline-offset: 2px }
+figcaption { position: absolute; z-index: 1; bottom: 30px; left: clamp(32px, 5vw, 84px); color: #454741; font-size: 12px; letter-spacing: -.01em }
+figcaption span { margin-inline: 5px; opacity: .6 }
+.method { padding-block: clamp(68px, 7vw, 116px) }
+h2 { font-size: clamp(42px, 4.6vw, 78px); line-height: 1.03 }
+.text-link { display: inline-block; font-size: 14px; font-weight: 580; letter-spacing: -.015em; border-bottom: 1px solid currentColor; padding-bottom: 3px }
+.text-link:hover { color: var(--accent); text-decoration: none }
+.method-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: clamp(26px,4vw,70px); margin-top: 38px }
+.process { border-top: 1px solid var(--rule) }
+.diagram { height: 85px; display: flex; align-items: center; color: var(--accent) }
+.window { gap: 5px }
+.window i { height: 22px; width: 5px; border-radius: 4px; background: var(--accent) }
+.window i:nth-child(3n) { height: 37px }
+.window i:nth-child(3n+2) { height: 30px }
+.window i:nth-child(2n) { transform: translateY(-2px) }
+.dynamics { gap: 10px; font: 16px/1.2 "IBM Plex Mono", ui-monospace, Menlo, monospace }
+.dynamics b { color: #858780; font-size: 13px; font-weight: 400 }
+.returns { gap: 3px }
+.returns i { width: 11px; height: 11px; border: 1.5px solid var(--accent); border-radius: 50% }
+.returns i:first-child, .returns i:last-child { background: var(--accent) }
+h3 { font-size: clamp(20px, 1.6vw, 26px); line-height: 1.18; letter-spacing: -.045em; margin-bottom: 10px }
+.process p, .data-copy { max-width: 38ch; font-size: 16px; color: var(--dim); line-height: 1.5; letter-spacing: -.012em }
+.dataset { background: #22231f; color: #f4f2ec; padding-block: clamp(55px,7vw,112px) }
+.data-inner { display: grid; grid-template-columns: 1.05fr 1fr; gap: clamp(28px,10vw,200px); align-items: center }
+.dataset h2 span { color: #ee936d }
+.label { color: #c3c3b7; font-size: 13px; font-weight: 550; margin-bottom: 16px }
+.data-copy { margin-top: 18px; margin-bottom: 22px; color: #c9c9be }
+.dataset .text-link:hover { color: #ffc3a0 }
+.specs div { display: flex; align-items: center; justify-content: space-between; padding-block: 13px; border-top: 1px solid #ffffff32 }
+.specs div:last-child { border-bottom: 1px solid #ffffff32 }
+.specs dt { font-size: 15px; color: #d2d2c8 }
+.specs dd { font-variant-numeric: tabular-nums; font-weight: 480; font-size: clamp(29px,3vw,48px); letter-spacing: -.065em }
+.specs small { font-size: .55em; letter-spacing: -.04em }
+.footer { padding-block: 32px; gap: 16px }
+.footer .brand { font-size: 16px }
+.footer .brand .mark { transform: scale(.8) skew(-16deg); margin-right: -4px }
+.footer nav { color: #52534d; font-size: 13px }
+@media (max-width: 850px) {
+  .wrap { width: calc(100% - 40px) }
+  .hero { height: 470px }
+  h1 { font-size: clamp(52px,7.1vw,68px) }
+  .pitch { left: 27px; width: 56% }
+  .pitch p { max-width: 320px }
+  .method-grid { gap: 23px }
+  .process p { font-size: 15px }
+}
+@media (max-width: 620px) {
+  .wrap { width: calc(100% - 32px) }
+  .bar { min-height: 64px }
+  .brand { gap: 6px; font-size: 17px }
+  .navlinks { gap: 14px; font-size: 12px }
+  .nav-source { padding: 6px 10px }
+  .hero { display: flex; flex-direction: column; height: auto; border-radius: 20px }
+  .pitch { order: -1; position: relative; left: auto; top: auto; width: auto; transform: none; padding: 29px 23px 12px; background: #e8e7e1 }
+  h1 { font-size: clamp(49px,12vw,66px) }
+  .pitch p { margin: 16px 0 18px; max-width: 39ch; font-size: 15px }
+  .button { min-height: 39px; padding: 10px 15px; font-size: 13px }
+  .study { position: relative; height: clamp(270px,76vw,385px) }
+  .images img { object-position: 95% 50% }
+  .images::after { background: linear-gradient(180deg,#e8e7e1 0%,#e8e7e1bb 9%,transparent 28%) }
+  .pose-selector { bottom: 13px; right: 11px; padding: 3px; gap: 0 }
+  .pose-selector span { font-size: 11px; padding: 6px 8px }
+  figcaption { left: 12px; bottom: 21px; font-size: 10px }
+  figcaption span { margin-inline: 1px }
+  .method { padding-block: 58px }
+  .section-head { align-items: flex-start; gap: 12px; flex-direction: column }
+  .text-link { font-size: 13px }
+  .method-grid { grid-template-columns: 1fr; gap: 24px; margin-top: 26px }
+  .diagram { height: 61px }
+  .process p { max-width: 54ch }
+  .data-inner { grid-template-columns: 1fr; gap: 28px }
+  .footer { flex-direction: column; align-items: flex-start; gap: 18px }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto }
+  *, *::after { transition: none !important }
+}
