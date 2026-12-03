@@ -25,7 +25,8 @@ cargo build --release --locked -p mimic-train --no-default-features --features m
 target/release/surprise-mimic preflight
 mkdir -p runs
 model=upstream/mjlab_research/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml
-target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1
+target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1 \
+  --actor-chunk 32 --world-chunk 256
 ```
 
 For NVIDIA CUDA, install the driver, development toolkit and `cargo install --locked cargo-cuda --version 0.1.3`, then build with `--features cuda`. [Rust-CUDA shader compiler](https://crates.io/crates/cargo-cuda)
@@ -55,7 +56,7 @@ After preparing the assets, run these additional checks on an Apple Silicon Mac.
 cargo test --locked --workspace --features mimic-gencoord/metal,mimic-learn/metal
 cargo test --locked -p mimic-gencoord --test g1 -- --ignored
 cargo test --locked -p mimic-nexus --test g1 -- --ignored
-cargo test --locked -p mimic-train real_g1_world_and_policy_gradients -- --ignored
+cargo test --release --locked -p mimic-train -- --ignored
 ```
 
 The Rust port follows [Hybrid Robotics SuperMimic](https://github.com/HybridRobotics/supermimic/tree/5fb92297ab4fe3d86629d9f0c635334791bb0d5f) and its [mjlab research fork](https://github.com/HybridRobotics/mjlab_research/tree/379c55e88b1dec73f93943e524a879b2ebbf45c5). The source code uses the [Apache License 2.0](LICENSE). Robot assets and motion data retain their upstream terms.

@@ -21,7 +21,8 @@ cargo build --release --locked -p mimic-train --no-default-features --features m
 target/release/surprise-mimic preflight
 mkdir -p runs
 model=upstream/mjlab_research/src/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml
-target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1
+target/release/surprise-mimic train --model "$model" --motions data --output runs/lafan1 \
+  --actor-chunk 32 --world-chunk 256
 target/release/surprise-mimic evaluate --model "$model" --motions data \
   --checkpoint runs/lafan1/step-320000 --output runs/lafan1/evaluation.json
 ```
