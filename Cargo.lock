@@ -1661,6 +1661,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rapier3d-mjcf",
+ "vortx",
 ]
 
 [[package]]

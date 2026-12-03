@@ -1,9 +1,17 @@
 use crate::motion::{DT, Frame, JOINTS, NAMES};
 use anyhow::{Context, Result, ensure};
-use khal::backend::{Backend, GpuBackend};
+use khal::{
+    BufferUsages,
+    backend::{Backend, Encoder, GpuBackend, GpuBuffer},
+};
+use nexus3d::rbd::{
+    glamx::Vec4,
+    shaders::dynamics::{WS_COORDS, WS_LTW, WsAddr},
+};
 use nexus3d::{prelude::*, rapier::prelude::*};
-use rapier3d_mjcf::{MjcfLoaderOptions, MjcfMultibodyOptions, MjcfRobot, MjcfRobotHandles};
+use rapier3d_mjcf::{MjcfLoaderOptions, MjcfMultibodyOptions, MjcfRobot};
 use std::{fmt::Write, fs, path::Path};
+use vortx::tensor::Tensor;
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -13,13 +21,15 @@ pub enum Randomization {
     Evaluation,
 }
 pub const FULL_STATE: usize = 13 + 2 * JOINTS;
-type Handles = MjcfRobotHandles<Option<MultibodyJointHandle>>;
 
 pub struct Env {
     backend: GpuBackend,
     state: NexusState,
     pipeline: NexusPipeline,
-    handles: Vec<Handles>,
+    motor_targets: Tensor<f32>,
+    motor_slots: Vec<u32>,
+    pose_staging: GpuBuffer<Vec4>,
+    velocity_staging: GpuBuffer<f32>,
     root: RigidBodyHandle,
     root_slot: usize,
     contexts: Vec<Vec<f32>>,
@@ -201,7 +211,8 @@ impl Env {
             Randomization::Training(seed) => Some(ChaCha8Rng::seed_from_u64(seed)),
             Randomization::Evaluation => None,
         };
-        let mut all_handles = Vec::with_capacity(count);
+        let mut roots = Vec::with_capacity(count);
+        let mut template_bodies = None;
         for env in 0..count {
             let mut instance = robot.clone();
             let (friction, delta, bias) = if let Some(rng) = &mut rng {
@@ -266,13 +277,18 @@ impl Env {
                 ColliderBuilder::cuboid(50., 50., 0.1).friction(1.).build(),
                 RbdCoupling::None,
             );
-            all_handles.push(handles);
+            roots.push(
+                handles.bodies[root_id]
+                    .as_ref()
+                    .context("pelvis handle")?
+                    .body,
+            );
+            if env == 0 {
+                template_bodies = Some(handles.bodies);
+            }
         }
-        let handles = &all_handles[0];
-        let root = handles.bodies[root_id]
-            .as_ref()
-            .context("pelvis handle")?
-            .body;
+        let template_bodies = template_bodies.context("missing G1 template")?;
+        let root = roots[0];
         state.set_rbd_timestep(DT, 4);
         state.set_deterministic(&backend, true);
         state.finalize(&backend).await?;
@@ -280,11 +296,7 @@ impl Env {
         let (_, info, links) = state
             .multibody_link_slots(0, root)
             .context("G1 not articulated")?;
-        for (i, h) in all_handles.iter().enumerate().skip(1) {
-            let other_root = h.bodies[root_id]
-                .as_ref()
-                .context("missing batch root")?
-                .body;
+        for (i, &other_root) in roots.iter().enumerate().skip(1) {
             let (_, _, other) = state
                 .multibody_link_slots(i, other_root)
                 .context("missing batch slots")?;
@@ -305,18 +317,39 @@ impl Env {
             .into_iter()
             .map(|(b, axis)| {
                 Ok((
-                    slot(handles.bodies[b].as_ref().context("missing hinge")?.body)?,
+                    slot(template_bodies[b].as_ref().context("missing hinge")?.body)?,
                     axis,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut assembly: Vec<_> = (0..JOINTS).collect();
         assembly.sort_by_key(|i| slots[*i].0);
+        ensure!(
+            slots
+                .iter()
+                .all(|&(_, axis)| axis == JointAxis::AngX as usize),
+            "expected G1 hinge in local X basis"
+        );
+        let motor_slots = slots
+            .iter()
+            .map(|&(slot, _)| u32::try_from(slot))
+            .collect::<Result<_, _>>()?;
+        let motor_targets = Tensor::vector_uninit(
+            &backend,
+            (JOINTS * count).try_into()?,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        )?;
+        let staging = BufferUsages::MAP_READ | BufferUsages::COPY_DST;
+        let pose_staging = backend.uninit_buffer((JOINTS + 2) * count, staging)?;
+        let velocity_staging = backend.uninit_buffer((JOINTS + 6) * count, staging)?;
         Ok(Self {
             backend,
             state,
             pipeline: NexusPipeline::default(),
-            handles: all_handles,
+            motor_slots,
+            motor_targets,
+            pose_staging,
+            velocity_staging,
             root,
             root_slot,
             contexts,
@@ -348,7 +381,7 @@ impl Env {
     }
 
     pub fn count(&self) -> usize {
-        self.handles.len()
+        self.contexts.len()
     }
     pub fn contexts(&self) -> &[Vec<f32>] {
         &self.contexts
@@ -363,8 +396,14 @@ impl Env {
             ensure!(!*slot, "duplicate G1 reset");
             *slot = true;
         }
-        for (env, frame) in resets {
-            self.set_state(*env, frame)?;
+        // Nexus writes each reset link field separately. Limit Metal's outstanding staging buffers.
+        for group in resets.chunks(8) {
+            for (env, frame) in group {
+                self.set_state(*env, frame)?;
+            }
+            if group.len() == 8 {
+                self.backend.synchronize()?;
+            }
         }
         let mut states = self.read_states().await?;
         Ok(resets
@@ -385,9 +424,22 @@ impl Env {
             orientation.z,
         ];
         pose.extend(self.assembly.iter().map(|&i| frame.q[i]));
-        self.state
-            .set_multibody_joint_positions(&self.backend, env, self.root, &[0.; JOINTS + 6])
-            .map_err(|e| anyhow::anyhow!("neutral reset failed {e:?}"))?;
+        // Rapier composes free-joint rotations. Undo the previous reset in its CPU
+        // assembly before uploading the absolute G1 pose.
+        let mut neutral = self
+            .state
+            .multibody_joint_positions(env, self.root)
+            .context("missing G1 assembly")?;
+        neutral.iter_mut().for_each(|v| *v = -*v);
+        let joints = &mut self.state.rbd_world_mut_untracked(env).multibody_joints;
+        let id = joints
+            .rigid_body_link(self.root)
+            .context("missing G1 multibody")?
+            .multibody;
+        joints
+            .get_multibody_mut(id)
+            .context("missing G1 assembly")?
+            .apply_displacements(&neutral);
         self.state
             .set_multibody_joint_positions(&self.backend, env, self.root, &pose)
             .map_err(|e| anyhow::anyhow!("reset failed {e:?}"))?;
@@ -426,15 +478,28 @@ impl Env {
                     .all(|x| x.len() == JOINTS && x.iter().all(|v| v.is_finite())),
             "invalid G1 control batch"
         );
-        self.state.control_multibody_motors(&self.backend, |i, w| {
-            let controls: [f32; JOINTS] =
-                std::array::from_fn(|j| targets[i][j] - self.biases[i][j]);
-            self.handles[i].apply_controls_multibody(
-                &mut w.bodies,
-                &mut w.multibody_joints,
-                &controls,
-            )
-        })?;
+        let mut controls = Vec::with_capacity(JOINTS * self.count());
+        for j in 0..JOINTS {
+            controls.extend(
+                targets
+                    .iter()
+                    .zip(&self.biases)
+                    .map(|(q, bias)| q[j] - bias[j]),
+            );
+        }
+        self.backend
+            .write_buffer(self.motor_targets.buffer_mut(), 0, &controls)?;
+        self.state
+            .rbd
+            .as_mut()
+            .context("missing G1 rigid-body state")?
+            .multibodies_mut()
+            .scatter_motor_targets(
+                &self.backend,
+                &self.motor_targets,
+                &self.motor_slots,
+                JointAxis::AngX as u32,
+            )?;
         self.pipeline
             .simulate(&self.backend, &mut self.state, None)
             .await?;
@@ -472,37 +537,62 @@ impl Env {
         Ok(())
     }
 
-    async fn read_states(&self) -> Result<Vec<Vec<f32>>> {
-        let links = self.state.read_multibody_links(&self.backend).await;
-        let stride = self.state.multibody_links_per_env() as usize;
-        ensure!(
-            stride > 0 && links.len() == stride * self.count(),
-            "missing Nexus link state"
-        );
+    async fn read_states(&mut self) -> Result<Vec<Vec<f32>>> {
+        let n = self.count();
         let mb = self
             .state
             .rbd
             .as_ref()
-            .context("missing G1 rigid body state")?
+            .context("missing G1 rigid-body state")?
             .multibodies();
-        let mut dofs = vec![0f32; mb.dof_state().len() as usize];
+        let layout = WsAddr::new(0, mb.num_batches(), 0);
+        let mut copy = self.backend.begin_encoding();
+        let ws = mb.links_workspace().buffer();
+        copy.copy_buffer_to_buffer(
+            ws,
+            layout.at(self.root_slot as u32, WS_LTW),
+            &mut self.pose_staging,
+            0,
+            2 * n,
+        )?;
+        for (j, &(slot, axis)) in self.slots.iter().enumerate() {
+            copy.copy_buffer_to_buffer(
+                ws,
+                layout.at(slot as u32, WS_COORDS + axis as u32 / 4),
+                &mut self.pose_staging,
+                (j + 2) * n,
+                n,
+            )?;
+        }
+        copy.copy_buffer_to_buffer(
+            mb.dof_state().buffer(),
+            self.first_dof * n,
+            &mut self.velocity_staging,
+            0,
+            (6 + JOINTS) * n,
+        )?;
+        self.backend.submit(copy)?;
+        let mut poses = vec![Vec4::ZERO; (2 + JOINTS) * n];
+        let mut dofs = vec![0.; (6 + JOINTS) * n];
         self.backend
-            .slow_read_buffer(mb.dof_state().buffer(), &mut dofs)
+            .read_buffer(&self.pose_staging, &mut poses)
             .await?;
-        let n = self.count();
+        self.backend
+            .read_buffer(&self.velocity_staging, &mut dofs)
+            .await?;
         let mut states = Vec::with_capacity(n);
-        for (i, links) in links.chunks_exact(stride).enumerate() {
-            let root = links[self.root_slot].local_to_world;
-            let [x, y, z, w] = root.rotation.to_array();
+        for i in 0..n {
+            let [x, y, z, w] = poses[i].to_array();
             let mut state = Vec::with_capacity(FULL_STATE);
-            state.extend(root.translation.to_array());
+            state.extend(poses[n + i].truncate().to_array());
             state.extend([w, x, y, z]);
             state.extend(
                 self.slots
                     .iter()
-                    .map(|&(slot, axis)| links[slot].coords[axis]),
+                    .enumerate()
+                    .map(|(j, &(_, axis))| poses[(2 + j) * n + i][axis % 4]),
             );
-            let vel = |j| dofs[(self.first_dof + j) * n + i];
+            let vel = |j| dofs[j * n + i];
             state.extend((0..6).map(vel));
             let mut dq = [0.; JOINTS];
             for (k, &j) in self.assembly.iter().enumerate() {

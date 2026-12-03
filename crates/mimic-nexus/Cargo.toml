@@ -13,6 +13,7 @@ cuda = ["nexus3d/cuda","khal/cuda"]
 [dependencies]
 nexus3d = {version = "=0.7.0", default-features = false, features = ["dim3","rbd","mpm","f32"]}
 khal.workspace = true
+vortx = { version = "0.5", default-features = false }
 rapier3d-mjcf.workspace = true
 anyhow.workspace = true
 rand.workspace = true
