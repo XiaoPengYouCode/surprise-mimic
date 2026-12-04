@@ -40,6 +40,8 @@ a:hover { text-decoration: underline; text-underline-offset: 4px }
 .images::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #e8e7e1 2%, #e8e7e1ef 23%, #e8e7e199 43%, transparent 65%) }
 .pitch { position: absolute; z-index: 1; left: clamp(32px, 5vw, 84px); top: 50%; transform: translateY(-54%); width: 52%; pointer-events: none }
 .pitch a { pointer-events: auto }
+.hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px }
+.hero-code { padding-block: 8px; font-size: 14px; font-weight: 550; text-decoration: underline; text-underline-offset: 3px }
 h1, h2, h3 { font-weight: 570; letter-spacing: -.065em }
 h1 { font-size: clamp(64px, 6.25vw, 112px); line-height: .94 }
 h1 span, h2 span { color: var(--accent) }
@@ -104,7 +106,7 @@ h3 { font-size: clamp(20px, 1.6vw, 26px); line-height: 1.18; letter-spacing: -.0
 }
 @media (max-width: 620px) {
   .wrap { width: calc(100% - 32px) }
-  .bar { min-height: 64px }
+  .bar { min-height: 64px; flex-wrap: wrap; gap: 6px 12px; padding-block: 8px }
   .brand { gap: 6px; font-size: 17px }
   .navlinks { gap: 14px; font-size: 12px }
   .nav-source { padding: 6px 10px }
