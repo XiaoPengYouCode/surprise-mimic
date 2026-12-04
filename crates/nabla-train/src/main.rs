@@ -1,5 +1,6 @@
 mod assets;
 mod evaluate;
+mod prefetch;
 mod rollout;
 mod sampler;
 mod training;

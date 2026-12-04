@@ -13,6 +13,49 @@ pub enum Mode {
     Train,
     Eval,
 }
+pub fn sample_orientation_noise(worlds: usize, rng: &mut impl Rng) -> Vec<f32> {
+    (0..6 * worlds)
+        .map(|_| rng.random_range(-0.05f32..0.05))
+        .collect()
+}
+
+pub struct SensorNoise {
+    keys: Vec<u64>,
+    samples: Option<Vec<f32>>,
+}
+
+impl SensorNoise {
+    pub fn sample(mut keys: Vec<u64>, mode: Mode) -> Self {
+        let mut samples = (mode == Mode::Train).then(|| Vec::with_capacity(keys.len() * 93));
+        for key in &mut keys {
+            let mut rng = SmallRng::seed_from_u64(*key);
+            *key = rng.random();
+            if let Some(samples) = &mut samples {
+                for (count, lim) in [(29, 0.01f32), (29, 0.1), (3, 0.1), (3, 0.05)] {
+                    samples.extend((0..count).map(|_| rng.random_range(-lim..lim)));
+                }
+                samples.resize(samples.len() + 29, 0.);
+            }
+        }
+        Self { keys, samples }
+    }
+    fn apply(self, proprio: Tensor) -> Result<(Tensor, Vec<u64>)> {
+        let worlds = proprio.dim(0)?;
+        ensure!(
+            self.keys.len() == worlds,
+            "expected one sensor noise key per world"
+        );
+        let result = match self.samples {
+            Some(noise) => {
+                let delta = Tensor::from_vec(noise, (worlds, 93), proprio.device())?;
+                (proprio + delta)?
+            }
+            None => proprio,
+        };
+        Ok((result, self.keys))
+    }
+}
+
 #[derive(Clone)]
 pub struct State {
     pub qpos: Tensor,
@@ -138,28 +181,6 @@ impl TrackingTask {
             1,
         )?)
     }
-    fn sensor_reading(&self, proprio: Tensor, keys: &mut [u64], mode: Mode) -> Result<Tensor> {
-        let n = proprio.dim(0)?;
-        ensure!(keys.len() == n, "expected one sensor noise key per world");
-        let mut samples = Vec::new();
-        if mode == Mode::Train {
-            samples.reserve_exact(n * 93);
-        }
-        for key in keys {
-            let mut rng = SmallRng::seed_from_u64(*key);
-            *key = rng.random();
-            if mode == Mode::Train {
-                for (count, lim) in [(29, 0.01f32), (29, 0.1), (3, 0.1), (3, 0.05)] {
-                    samples.extend((0..count).map(|_| rng.random_range(-lim..lim)));
-                }
-                samples.resize(samples.len() + 29, 0.);
-            }
-        }
-        if mode == Mode::Eval {
-            return Ok(proprio);
-        }
-        Ok((proprio + Tensor::from_vec(samples, (n, 93), &self.device)?)?)
-    }
     pub fn reset(&self, frames: &[u32], mode: Mode, rng: &mut impl Rng) -> Result<State> {
         ensure!(
             !frames.is_empty(),
@@ -219,12 +240,9 @@ impl TrackingTask {
             )
         };
         let previous = Tensor::zeros((n, 29), DType::F32, d)?;
-        let mut noise_keys = (0..n).map(|_| rng.random()).collect::<Vec<_>>();
-        let proprio = self.sensor_reading(
-            self.proprio(&qp, &qv, &bias, &previous)?,
-            &mut noise_keys,
-            mode,
-        )?;
+        let keys = (0..n).map(|_| rng.random()).collect();
+        let (proprio, noise_keys) =
+            SensorNoise::sample(keys, mode).apply(self.proprio(&qp, &qv, &bias, &previous)?)?;
         Ok(State {
             qpos: qp,
             qvel: qv,
@@ -280,14 +298,24 @@ impl TrackingTask {
         physics: (Tensor, Tensor, Tensor),
         mode: Mode,
     ) -> Result<State> {
+        self.advance_with_noise(
+            s,
+            a,
+            physics,
+            SensorNoise::sample(s.noise_keys.clone(), mode),
+        )
+    }
+
+    pub fn advance_with_noise(
+        &self,
+        s: &State,
+        a: &Tensor,
+        physics: (Tensor, Tensor, Tensor),
+        noise: SensorNoise,
+    ) -> Result<State> {
         let (qpos, qvel, warm) = physics;
         let pa = self.applied(a, &self.base(&s.frames)?)?;
-        let mut noise_keys = s.noise_keys.clone();
-        let p = self.sensor_reading(
-            self.proprio(&qpos, &qvel, &s.bias, &pa)?,
-            &mut noise_keys,
-            mode,
-        )?;
+        let (p, noise_keys) = noise.apply(self.proprio(&qpos, &qvel, &s.bias, &pa)?)?;
         let history = Tensor::cat(&[&s.history.narrow(1, 1, 9)?, &p.unsqueeze(1)?], 1)?;
         Ok(State {
             qpos,
@@ -368,31 +396,39 @@ impl TrackingTask {
         let goal = Tensor::cat(&[&self.static_goal(&s.frames)?, &part(&anchor, 3, 6)?], 1)?;
         self.critic(s, &anchor, &goal)
     }
-    fn orientation_noise(
-        &self,
-        orientation: Tensor,
-        mode: Mode,
-        rng: &mut impl Rng,
-    ) -> Result<Tensor> {
-        if mode == Mode::Eval {
-            return Ok(orientation);
-        }
+    fn orientation_noise(&self, orientation: Tensor, noise: Option<Vec<f32>>) -> Result<Tensor> {
         let n = orientation.dim(0)?;
-        let noise = (0..6 * n)
-            .map(|_| rng.random_range(-0.05f32..0.05))
-            .collect::<Vec<_>>();
-        Ok((orientation + Tensor::from_vec(noise, (n, 6), &self.device)?)?)
+        match noise {
+            Some(values) => Ok((orientation + Tensor::from_vec(values, (n, 6), &self.device)?)?),
+            None => Ok(orientation),
+        }
     }
     pub fn actor_orientation(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Tensor> {
-        self.orientation_noise(part(&self.anchor(s)?, 3, 6)?, mode, rng)
+        self.actor_orientation_with_noise(
+            s,
+            (mode == Mode::Train).then(|| sample_orientation_noise(s.frames.len(), rng)),
+        )
+    }
+    pub fn actor_orientation_with_noise(
+        &self,
+        s: &State,
+        noise: Option<Vec<f32>>,
+    ) -> Result<Tensor> {
+        self.orientation_noise(part(&self.anchor(s)?, 3, 6)?, noise)
     }
     pub fn observe(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Observation> {
+        self.observe_with_noise(
+            s,
+            (mode == Mode::Train).then(|| sample_orientation_noise(s.frames.len(), rng)),
+        )
+    }
+    pub fn observe_with_noise(&self, s: &State, noise: Option<Vec<f32>>) -> Result<Observation> {
         let n = s.frames.len();
         let anchor = self.anchor(s)?;
         let ref_goal = self.static_goal(&s.frames)?;
         let orient = part(&anchor, 3, 6)?;
         let critic = self.critic(s, &anchor, &Tensor::cat(&[&ref_goal, &orient], 1)?)?;
-        let orient = self.orientation_noise(orient, mode, rng)?;
+        let orient = self.orientation_noise(orient, noise)?;
         Ok(Observation {
             history: s.history.reshape((n, 930))?,
             goal: Tensor::cat(&[&ref_goal, &orient], 1)?,
@@ -535,5 +571,42 @@ impl TrackingTask {
         Ok(Terms {
             values: Tensor::stack(&vals, 1)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod sensor_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_proprioception_matches_serial_sampling_bit_for_bit() -> Result<()> {
+        for mode in [Mode::Train, Mode::Eval] {
+            let initial = [983, 69, 1, 983, 160];
+            let worlds = initial.len();
+            let mut keys = initial;
+            let mut expected = vec![0f32; worlds * 93];
+            for (row, key) in keys.iter_mut().enumerate() {
+                let mut rng = SmallRng::seed_from_u64(*key);
+                *key = rng.random();
+                if mode == Mode::Train {
+                    for (i, x) in expected[row * 93..row * 93 + 64].iter_mut().enumerate() {
+                        let lim = match i {
+                            0..29 => 0.01f32,
+                            29..61 => 0.1,
+                            _ => 0.05,
+                        };
+                        *x = rng.random_range(-lim..lim);
+                    }
+                }
+            }
+            let (got, next) = SensorNoise::sample(initial.to_vec(), mode).apply(Tensor::zeros(
+                (worlds, 93),
+                DType::F32,
+                &Device::Cpu,
+            )?)?;
+            assert_eq!(next, keys);
+            assert_eq!(got.flatten_all()?.to_vec1::<f32>()?, expected);
+        }
+        Ok(())
     }
 }

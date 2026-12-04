@@ -1,10 +1,18 @@
 use anyhow::{Result, ensure};
-use candle_core::{DType, Device, Tensor, Var, backprop::GradStore};
+#[cfg(test)]
+use candle_core::Device;
+use candle_core::{DType, Tensor, Var, backprop::GradStore};
 use nabla_engine::{Domain, Engine, State as Physics, Tape};
-use nabla_mimic::{Mode, State, TrackingTask};
+#[cfg(test)]
+use nabla_mimic::Mode;
+use nabla_mimic::{State, TrackingTask};
 use nabla_po::{Learner, WindowBatch, clip_cotangents};
-use rand::{Rng, SeedableRng};
+use rand::Rng;
+#[cfg(test)]
+use rand::SeedableRng;
+#[cfg(test)]
 use rand_chacha::ChaCha8Rng;
+#[cfg(test)]
 use rand_distr::{Distribution, StandardNormal};
 
 pub(crate) fn physics(s: &State) -> Physics {
@@ -35,8 +43,7 @@ fn masked(mask: &Tensor, tensor: &Tensor) -> Result<Tensor> {
     choose(mask, tensor, &tensor.zeros_like()?)
 }
 
-fn splice(done: &Tensor, reset: &State, next: &State) -> Result<State> {
-    let values = done.to_vec1::<u8>()?;
+fn splice(done: &Tensor, values: &[u8], reset: &State, next: &State) -> Result<State> {
     if values.iter().all(|v| *v == 0) {
         return Ok(next.clone());
     }
@@ -112,7 +119,6 @@ struct Step {
     discount: Tensor,
     term: Tensor,
     done: Tensor,
-    seed: u64,
 }
 
 struct Record {
@@ -129,6 +135,9 @@ struct Record {
 
 pub struct Rollout {
     pub loss: f32,
+    pub random_cpu_s: f64,
+    pub random_wait_s: f64,
+    pub done_readback_s: f64,
     pub forward_s: f64,
     pub backward_s: f64,
     pub state: State,
@@ -142,6 +151,7 @@ pub struct Window<'a> {
     pub learner: &'a Learner,
 }
 
+#[cfg(test)]
 fn noise(shape: (usize, usize), d: &Device, rng: &mut impl Rng) -> Result<Tensor> {
     let values = (0..shape.0 * shape.1)
         .map(|_| {
@@ -159,36 +169,49 @@ fn sanitize(t: &Tensor) -> Result<Tensor> {
 impl Window<'_> {
     pub fn run(
         &self,
-        mut state: State,
+        state: State,
         reset: &State,
         horizon: usize,
         rng: &mut impl Rng,
     ) -> Result<Rollout> {
         ensure!(horizon > 0, "empty rollout window");
+        crate::prefetch::window(horizon, state.frames.len(), rng, |inputs| {
+            self.run_prepared(state, reset, horizon, inputs)
+        })
+    }
+    fn run_prepared(
+        &self,
+        mut state: State,
+        reset: &State,
+        horizon: usize,
+        inputs: &mut crate::prefetch::Prefetch,
+    ) -> Result<Rollout> {
         let n = state.frames.len();
         let d = state.qpos.device().clone();
         let mut discount = Tensor::ones(n, DType::F32, &d)?;
         let mut returns = discount.zeros_like()?;
+        let mut done_readback = std::time::Duration::ZERO;
         let mut tape = Vec::with_capacity(horizon);
         let mut records = Vec::with_capacity(horizon);
         let mut frames = Vec::with_capacity(horizon * n);
         let timer = std::time::Instant::now();
         for _ in 0..horizon {
-            let seed = rng.random();
             let (next, next_discount, row, record, reached_frames) =
                 crate::scope(|| -> Result<_> {
-                    let mut step_rng = ChaCha8Rng::seed_from_u64(seed);
-                    let obs = self.task.observe(&state, Mode::Train, &mut step_rng)?;
+                    let noise = inputs.policy(&state.noise_keys)?;
+                    let obs = self
+                        .task
+                        .observe_with_noise(&state, Some(noise.orientation))?;
                     let latent = self.learner.encode(&obs.goal.narrow(1, 0, 680)?)?.detach();
                     let action = self
                         .learner
                         .decode(&latent, &obs.history, &obs.goal.narrow(1, 680, 6)?)?
                         .detach();
-                    let actual = (&action + noise(action.dims2()?, &d, &mut step_rng)?)?;
+                    let actual = (&action + Tensor::from_vec(noise.action, action.dims2()?, &d)?)?;
                     let ctrl = self.task.control(&state, &actual)?;
                     let (reached, tape) =
                         self.engine.step(&physics(&state), &ctrl, &domain(&state))?;
-                    let next = self.task.advance(
+                    let next = self.task.advance_with_noise(
                         &state,
                         &actual,
                         (
@@ -196,7 +219,7 @@ impl Window<'_> {
                             reached.qvel.clone(),
                             reached.warm.clone(),
                         ),
-                        Mode::Train,
+                        inputs.sensors()?,
                     )?;
                     let reward = sanitize(
                         &(self.task.reward(&state, &next, &actual)?.total()?
@@ -214,7 +237,10 @@ impl Window<'_> {
                     let new_discount =
                         done.where_cond(&discount.ones_like()?, &discount.affine(0.99, 0.)?)?;
                     let reached_frames = next.frames.clone();
-                    let next = splice(&done, reset, &next)?;
+                    let start = std::time::Instant::now();
+                    let masks = done.to_vec1::<u8>()?;
+                    done_readback += start.elapsed();
+                    let next = splice(&done, &masks, reset, &next)?;
                     let record = Record {
                         history: obs.history.to_dtype(DType::BF16)?,
                         goal: obs.goal.to_dtype(DType::BF16)?,
@@ -235,7 +261,6 @@ impl Window<'_> {
                         discount,
                         term: terminal,
                         done,
-                        seed,
                     };
                     Ok((next, new_discount, step, record, reached_frames))
                 })?;
@@ -259,7 +284,8 @@ impl Window<'_> {
         let mut carry = None;
         let mut raw = Vec::with_capacity(horizon);
         for (t, row) in tape.into_iter().enumerate().rev() {
-            let (prev, ga) = crate::scope(|| self.backward(row, carry.as_ref(), t + 1 == horizon))?;
+            let (prev, ga) =
+                crate::scope(|| self.backward(row, carry.as_ref(), t + 1 == horizon, inputs))?;
             carry = Some(prev);
             raw.push(ga);
         }
@@ -285,6 +311,9 @@ impl Window<'_> {
         d.synchronize()?;
         Ok(Rollout {
             loss,
+            random_cpu_s: inputs.cpu.as_secs_f64(),
+            random_wait_s: inputs.wait.as_secs_f64(),
+            done_readback_s: done_readback.as_secs_f64(),
             forward_s,
             backward_s: back_timer.elapsed().as_secs_f64(),
             state,
@@ -298,20 +327,23 @@ impl Window<'_> {
         row: Step,
         carry: Option<&Cotangent>,
         last: bool,
+        inputs: &mut crate::prefetch::Prefetch,
     ) -> Result<(Cotangent, Tensor)> {
+        let noise = inputs.policy(&row.state.noise_keys)?;
         let s = Cotangent::leaves(&row.state)?;
         let a = leaf(&row.actual)?;
         let q = leaf(&row.reached.qpos)?;
         let v = leaf(&row.reached.qvel)?;
-        let mut rng = ChaCha8Rng::seed_from_u64(row.seed);
-        let orientation = self.task.actor_orientation(&s, Mode::Train, &mut rng)?;
+        let orientation = self
+            .task
+            .actor_orientation_with_noise(&s, Some(noise.orientation))?;
         let history = s.history.reshape((s.frames.len(), nabla_po::HISTORY_DIM))?;
         let policy = self.learner.decode(&row.latent, &history, &orientation)?;
-        let next = self.task.advance(
+        let next = self.task.advance_with_noise(
             &s,
             &a,
             (q.clone(), v.clone(), row.reached.warm),
-            Mode::Train,
+            inputs.sensors()?,
         )?;
         let r =
             sanitize(&(self.task.reward(&s, &next, &a)?.total()? + self.task.penalty(&next)?)?)?;

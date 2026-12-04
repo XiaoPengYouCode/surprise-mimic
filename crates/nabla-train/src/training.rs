@@ -198,6 +198,7 @@ pub fn run(
         let start = Instant::now();
         let frames = cursor.sampler.draw(&valid, WORLDS, &mut cursor.rng)?;
         let reset = task.reset(&frames, Mode::Train, &mut cursor.rng)?;
+        let reset_s = start.elapsed().as_secs_f64();
         let window = Window {
             engine,
             task,
@@ -220,7 +221,9 @@ pub fn run(
             .flatten_all()?
             .to_vec1::<f32>()?;
         state = rollout.state;
+        let sampler_started = Instant::now();
         cursor.sampler.update(&rollout.frames, &targets, &valid)?;
+        let sampler_update_s = sampler_started.elapsed().as_secs_f64();
         drop((rollout.batch, targets, update.targets));
         if it >= 300 && (it - 300) % 150 == 0 {
             let probes = probe_starts(&task.library().clips, WORLDS, &mut cursor.probe_rng)?;
@@ -246,6 +249,7 @@ pub fn run(
             "{}",
             json!({"update":cursor.update,"update_s":seconds,"training_s":cursor.seconds,
             "forward_s":rollout.forward_s,"backward_s":rollout.backward_s,"optimizer_s":optimizer_s,
+            "done_readback_s":rollout.done_readback_s,"random_cpu_s":rollout.random_cpu_s,"random_wait_s":rollout.random_wait_s,"reset_s":reset_s,"sampler_update_s":sampler_update_s,
             "env_steps":cursor.update*WORLDS*HORIZON,"actor_loss":rollout.loss,"actor_regression_loss":update.actor_loss,"critic_loss":update.critic_loss,"reward":reward})
         )?;
         log.flush()?;
