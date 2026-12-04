@@ -107,5 +107,116 @@
         }
       ]
     }
+  },
+  "cpu_gpu_overlap": {
+    "procedure": "Same full update-51 checkpoint, steps 52\u201354 in each leg, one trainer at a time. A1 and A2 run the synchronous host-random-input path. B1 and B2 use a bounded CPU producer. All use compact tapes, M5 matrix kernels and 4096 optimizer rows per chunk.",
+    "order": [
+      "A1",
+      "B1",
+      "B2",
+      "A2"
+    ],
+    "legs": {
+      "A1": [
+        {
+          "update": 52,
+          "update_s": 32.242763834
+        },
+        {
+          "update": 53,
+          "update_s": 31.925930084
+        },
+        {
+          "update": 54,
+          "update_s": 31.581833542
+        }
+      ],
+      "B1": [
+        {
+          "update": 52,
+          "update_s": 32.283045458,
+          "random_cpu_s": 0.140232501,
+          "random_wait_s": 0.019721089,
+          "done_readback_s": 8.204340711
+        },
+        {
+          "update": 53,
+          "update_s": 32.34200375,
+          "random_cpu_s": 0.115809783,
+          "random_wait_s": 0.002209926,
+          "done_readback_s": 6.775970122
+        },
+        {
+          "update": 54,
+          "update_s": 32.269771708,
+          "random_cpu_s": 0.147711468,
+          "random_wait_s": 0.001672783,
+          "done_readback_s": 6.481279083
+        }
+      ],
+      "B2": [
+        {
+          "update": 52,
+          "update_s": 33.792748708,
+          "random_cpu_s": 0.075187678,
+          "random_wait_s": 0.001866755,
+          "done_readback_s": 7.749494587
+        },
+        {
+          "update": 53,
+          "update_s": 35.132276375000004,
+          "random_cpu_s": 0.091403831,
+          "random_wait_s": 0.001618709,
+          "done_readback_s": 7.80455229
+        },
+        {
+          "update": 54,
+          "update_s": 29.88359375,
+          "random_cpu_s": 0.140712459,
+          "random_wait_s": 0.00169716,
+          "done_readback_s": 5.962879462
+        }
+      ],
+      "A2": [
+        {
+          "update": 52,
+          "update_s": 32.871666917
+        },
+        {
+          "update": 53,
+          "update_s": 32.348832667
+        },
+        {
+          "update": 54,
+          "update_s": 31.268314
+        }
+      ]
+    },
+    "synchronous_median_s": 32.084346959,
+    "prefetch_median_s": 32.312524604000004,
+    "random_host_median_s": 0.128021142,
+    "random_consumer_wait_median_s": 0.0017819575,
+    "termination_readback_wait_median_s": 7.262732354500001,
+    "checkpoint_verification": "All 173 learner tensors, 10 simulation tensors, sampler state, and RNG state agree bit for bit between A1 and B1 after update 54. Wall-clock counters excluded.",
+    "sustained_m5": "Across 39 updates (13\u201351) before the crossover, the compact 4096-row build took a median of 20.90 s. The final ten took a median of 30.91 s. Build and evaluation activity also used the Mac during this run.",
+    "utilization": {
+      "samples": 180,
+      "interval_s": 1,
+      "system_gpu_pct_mean": 90.5,
+      "system_gpu_pct_median": 97,
+      "train_process_cpu_pct_mean": 58.9,
+      "cpu_reference": "100 percent is one logical core. GPU utilization covers the whole Mac."
+    },
+    "background_eval": {
+      "checkpoint": 14,
+      "cpu_only_wall_s": 34.081,
+      "resident_peak_gib": 0.764,
+      "clips": 40,
+      "same_fall_step_and_reason": 40,
+      "mean_return_cpu": 0.003524110748915464,
+      "mean_return_metal_policy": 0.0035241105597528127,
+      "physics": "MuJoCo Warp CPU in both cases",
+      "max_clip_return_difference": 1.67e-08
+    }
   }
 }
