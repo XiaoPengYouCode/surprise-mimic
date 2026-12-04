@@ -35,6 +35,10 @@ kernel void live_median_scales(device const float *norms [[buffer(0)]],
     if (n > 0 && (n & 1) == 0) mid = (mid + sorted[n / 2 - 1]) * 0.5f;
     float cap = 3.0f * mid;
     for (uint i = lane; i < count; i += threads) {
-        scale[i] = n > 0 && isfinite(cap) ? min((1.0f / (norms[i] + 1e-30f)) * cap, 1.0f) : 1.0f;
+        float factor = 1.0f;
+        if (n > 0 && isfinite(cap)) {
+            factor = isnan(norms[i]) ? norms[i] : min((1.0f / (norms[i] + 1e-30f)) * cap, 1.0f);
+        }
+        scale[i] = factor;
     }
 }
