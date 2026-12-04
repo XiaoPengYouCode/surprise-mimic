@@ -329,7 +329,7 @@ th:nth-child(4), td:nth-child(4) { text-align: left }
 .footer nav { flex-wrap: wrap }
 
 @media (min-width: 761px) and (max-height: 820px) {
-  .intro { padding-block: clamp(30px, 5.5vh, 44px) 26px }
+  .intro { padding-block: clamp(26px, 4.5vh, 38px) 22px }
   .screening { max-width: calc(330px + 85vh); margin-inline: auto }
 }
 
