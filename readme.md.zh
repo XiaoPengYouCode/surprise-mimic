@@ -7,7 +7,7 @@
 `crates/nabla-po` 在 Rust 中实现策略回归、Muon、Nesterov Adam、TD(λ) 和 EMA。`nabla-engine` 在 Metal 上运行 G1 刚体动力学和解析反向核，`nabla-mimic` 读取同一套 40 条 G1 LAFAN1 动作。每轮使用 2,048 个环境和 64 个控制步，完整配置为 24,000 轮。训练只需 Rust 和 Metal，可选的独立 MuJoCo Warp CPU 评测另需 Python。[上游配置](https://github.com/sailab-ai/NablaMimic/tree/9d6bf3a86fb99940f46ef9f3b696b306b6fd7262)
 
 ```sh
-cargo build --release --locked -p nabla-train
+cargo build --release --locked -p nabla-train --features fast-metal
 target/release/nabla prepare --data data
 target/release/nabla train --data data --output runs/nabla-seed0
 ```

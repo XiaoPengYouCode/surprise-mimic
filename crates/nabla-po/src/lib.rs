@@ -3,6 +3,8 @@ mod activation;
 mod export;
 mod learner;
 mod matmul;
+#[cfg(all(target_os = "macos", feature = "m5-gemm"))]
+mod metal;
 mod network;
 mod optim;
 mod random;

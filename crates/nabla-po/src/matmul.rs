@@ -1,6 +1,10 @@
 use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Tensor, backend::BackendStorage};
 
 pub(crate) fn matmul(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    #[cfg(all(target_os = "macos", feature = "m5-gemm"))]
+    if crate::metal::supported(x, weight) {
+        return x.apply_op2(weight, MatrixKernel::TensorOps);
+    }
     if x.track_op() == weight.track_op()
         || x.elem_count() == 0
         || weight.elem_count() == 0
@@ -8,13 +12,17 @@ pub(crate) fn matmul(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     {
         x.matmul(weight)
     } else {
-        x.apply_op2(weight, OneSidedMatmul)
+        x.apply_op2(weight, MatrixKernel::Candle)
     }
 }
 
-struct OneSidedMatmul;
+enum MatrixKernel {
+    Candle,
+    #[cfg(all(target_os = "macos", feature = "m5-gemm"))]
+    TensorOps,
+}
 
-impl OneSidedMatmul {
+impl MatrixKernel {
     fn forward<S: BackendStorage>(x: &S, a: &Layout, w: &S, b: &Layout) -> Result<(S, Shape)> {
         let (rows, inner) = a.shape().dims2()?;
         let (inputs, cols) = b.shape().dims2()?;
@@ -26,9 +34,9 @@ impl OneSidedMatmul {
     }
 }
 
-impl CustomOp2 for OneSidedMatmul {
+impl CustomOp2 for MatrixKernel {
     fn name(&self) -> &'static str {
-        "one-sided-matmul"
+        "policy-matmul"
     }
 
     fn cpu_fwd(
@@ -49,7 +57,11 @@ impl CustomOp2 for OneSidedMatmul {
         w: &candle_core::MetalStorage,
         b: &Layout,
     ) -> Result<(candle_core::MetalStorage, Shape)> {
-        Self::forward(x, a, w, b)
+        match self {
+            Self::Candle => Self::forward(x, a, w, b),
+            #[cfg(all(target_os = "macos", feature = "m5-gemm"))]
+            Self::TensorOps => crate::metal::gemm(x, a, w, b),
+        }
     }
 
     fn bwd(
@@ -59,11 +71,17 @@ impl CustomOp2 for OneSidedMatmul {
         _: &Tensor,
         grad: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-        if x.track_op() {
-            Ok((Some(grad.matmul(&w.t()?)?), None))
+        let dx = if x.track_op() {
+            Some(matmul(grad, &w.t()?)?)
         } else {
-            Ok((None, Some(x.t()?.matmul(grad)?)))
-        }
+            None
+        };
+        let dw = if w.track_op() {
+            Some(matmul(&x.t()?, grad)?)
+        } else {
+            None
+        };
+        Ok((dx, dw))
     }
 }
 

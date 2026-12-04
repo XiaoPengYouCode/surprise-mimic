@@ -11,15 +11,15 @@ struct Program {
     fwd: ComputePipeline,
     bwd: ComputePipeline,
     params: ComputePipeline,
+    live_median: ComputePipeline,
 }
 
 thread_local! {
     static PROGRAM: RefCell<Option<(MetalDevice, Arc<Program>)>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn apply(h: &Tensor, gain: &Tensor, bias: &Tensor) -> Result<Tensor> {
-    let d = h.device().as_metal_device()?;
-    let program = PROGRAM.with_borrow_mut(|cached| -> Result<_> {
+fn program(d: &MetalDevice) -> Result<Arc<Program>> {
+    PROGRAM.with_borrow_mut(|cached| -> Result<_> {
         if let Some((dev, p)) = cached
             && dev.id() == d.id()
         {
@@ -30,7 +30,14 @@ pub(crate) fn apply(h: &Tensor, gain: &Tensor, bias: &Tensor) -> Result<Tensor> 
         options.setFastMathEnabled(false);
         let lib = d
             .device()
-            .new_library_with_source(include_str!("../kernels/activation.metal"), Some(&options))
+            .new_library_with_source(
+                concat!(
+                    include_str!("../kernels/activation.metal"),
+                    "\n",
+                    include_str!("../kernels/median.metal")
+                ),
+                Some(&options),
+            )
             .map_err(Error::wrap)?;
         let make = |name| -> Result<_> {
             let f = lib.get_function(name, None).map_err(Error::wrap)?;
@@ -42,10 +49,32 @@ pub(crate) fn apply(h: &Tensor, gain: &Tensor, bias: &Tensor) -> Result<Tensor> 
             fwd: make("ln_silu")?,
             bwd: make("ln_silu_vjp")?,
             params: make("ln_silu_params")?,
+            live_median: make("live_median_scales")?,
         });
         *cached = Some((d.clone(), program.clone()));
         Ok(program)
-    })?;
+    })
+}
+
+pub(crate) fn live_median_scales(norms: &Tensor) -> Result<Tensor> {
+    let dev = norms.device().as_metal_device()?;
+    let program = program(dev)?;
+    let output = empty(dev, 2048)?;
+    let (input, layout) = norms.storage_and_layout();
+    let Storage::Metal(input) = &*input else {
+        candle_core::bail!("expected Metal norms")
+    };
+    let guard = dev.command_encoder()?;
+    let encoder = guard.as_ref();
+    encoder.set_compute_pipeline_state(&program.live_median);
+    encoder.set_input_buffer(0, Some(input.buffer()), layout.start_offset() * 4);
+    encoder.set_output_buffer(1, Some(output.buffer()), 0);
+    encoder.dispatch_thread_groups(size(1), size(256));
+    Ok(tensor(output, 2048))
+}
+
+pub(crate) fn apply(h: &Tensor, gain: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    let program = program(h.device().as_metal_device()?)?;
     h.contiguous()?.apply_op3(
         &gain.contiguous()?,
         &bias.contiguous()?,

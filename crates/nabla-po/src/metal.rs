@@ -1,0 +1,266 @@
+use candle_core::{DType, Layout, MetalStorage, Result, Shape, Tensor, backend::BackendStorage};
+use candle_metal_kernels::metal::ComputePipeline;
+use objc2_metal::{MTLCompileOptions, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLSize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+pub(super) fn supported(x: &Tensor, w: &Tensor) -> bool {
+    let ([m, k], [k2, n]) = (x.dims(), w.dims()) else {
+        return false;
+    };
+    objc2::available!(macos = 26.1)
+        && x.dtype() == DType::BF16
+        && w.dtype() == DType::BF16
+        && k == k2
+        && *k >= 32
+        && *m >= 64
+        && *n >= 64
+        && m.is_multiple_of(64)
+        && n.is_multiple_of(64)
+        && m.checked_mul(*n).is_some_and(|v| i32::try_from(v).is_ok())
+        && matrix_layout(x)
+        && matrix_layout(w)
+        && x.device()
+            .as_metal_device()
+            .is_ok_and(|dev| dev.device().as_ref().supportsFamily(MTLGPUFamily::Apple10))
+}
+
+fn matrix_layout(t: &Tensor) -> bool {
+    let ([rows, cols], [sr, sc]) = (t.dims(), t.stride()) else {
+        return false;
+    };
+    let fits = (rows - 1)
+        .checked_mul(*sr)
+        .zip((cols - 1).checked_mul(*sc))
+        .and_then(|(a, b)| a.checked_add(b))
+        .is_some_and(|v| i32::try_from(v).is_ok());
+    fits && ((*sc == 1 && sr >= cols) || (*sr == 1 && sc >= rows))
+}
+
+fn pipeline(x: &MetalStorage) -> Result<ComputePipeline> {
+    static PIPELINES: OnceLock<Mutex<HashMap<u64, ComputePipeline>>> = OnceLock::new();
+    let device = x.device().device();
+    let mut pipelines = PIPELINES
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("M5 pipeline cache poisoned".into()))?;
+    if let Some(p) = pipelines.get(&device.registry_id()) {
+        return Ok(p.clone());
+    }
+    let opt = MTLCompileOptions::new();
+    opt.setLanguageVersion(MTLLanguageVersion::Version4_0);
+    let lib = device
+        .new_library_with_source(include_str!("metal/gemm.metal"), Some(&opt))
+        .map_err(candle_core::Error::wrap)?;
+    let p = device
+        .new_compute_pipeline_state_with_function(
+            &lib.get_function("nabla_bf16_gemm", None)
+                .map_err(candle_core::Error::wrap)?,
+        )
+        .map_err(candle_core::Error::wrap)?;
+    pipelines.insert(device.registry_id(), p.clone());
+    Ok(p)
+}
+
+pub(super) fn gemm(
+    x: &MetalStorage,
+    a: &Layout,
+    w: &MetalStorage,
+    b: &Layout,
+) -> Result<(MetalStorage, Shape)> {
+    let (m, k) = a.shape().dims2()?;
+    let (_, n) = b.shape().dims2()?;
+    let raw = [
+        m,
+        n,
+        k,
+        a.stride()[0],
+        a.stride()[1],
+        b.stride()[0],
+        b.stride()[1],
+    ];
+    let mut params = [0i32; 7];
+    for (p, v) in params.iter_mut().zip(raw) {
+        *p = i32::try_from(v).map_err(candle_core::Error::wrap)?;
+    }
+    let d = x.device();
+    let output = d.new_buffer(m * n, DType::BF16, "nabla-m5-gemm")?;
+    let p = pipeline(x)?;
+    let guard = d.command_encoder()?;
+    let enc = guard.as_ref();
+    enc.set_compute_pipeline_state(&p);
+    enc.set_input_buffer(0, Some(x.buffer()), a.start_offset() * 2);
+    enc.set_input_buffer(1, Some(w.buffer()), b.start_offset() * 2);
+    enc.set_output_buffer(2, Some(&output), 0);
+    enc.set_bytes(3, &params);
+    enc.dispatch_thread_groups(
+        MTLSize {
+            width: n / 64,
+            height: m / 64,
+            depth: 1,
+        },
+        MTLSize {
+            width: 32,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok((
+        MetalStorage::new(output, d.clone(), m * n, DType::BF16),
+        (m, n).into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::matmul;
+    use candle_core::{Device, Var};
+    use std::time::Instant;
+
+    fn values(r: usize, c: usize, d: &Device) -> Result<Tensor> {
+        let data = (0..r * c)
+            .map(|i| (((i * 13 + i / 17) % 23) as f32 - 11.) / 16.)
+            .collect();
+        Tensor::from_vec(data, (r, c), d)?.to_dtype(DType::BF16)
+    }
+
+    #[test]
+    fn m5_shapes_strides_and_both_gradients() -> Result<()> {
+        let d = Device::new_metal(0)?;
+        let aa = values(128, 528, &d)?.narrow(1, 8, 512)?;
+        let bb = values(64, 512, &d)?.t()?;
+        if !supported(&aa, &bb) {
+            return Ok(());
+        }
+        let a = Var::from_tensor(&aa)?;
+        let b = Var::from_tensor(&bb)?;
+        let y = matmul(&a, &b)?;
+        let reference = a.contiguous()?.matmul(&b.contiguous()?)?;
+        let target = values(128, 64, &d)?;
+        let grads = y
+            .mul(&target)?
+            .to_dtype(DType::F32)?
+            .sum_all()?
+            .backward()?;
+        let expected = reference
+            .mul(&target)?
+            .to_dtype(DType::F32)?
+            .sum_all()?
+            .backward()?;
+        for (label, native, baseline) in [
+            ("value", &y, &reference),
+            ("dx", grads.get(&a).unwrap(), expected.get(&a).unwrap()),
+            ("dw", grads.get(&b).unwrap(), expected.get(&b).unwrap()),
+        ] {
+            let error = native
+                .to_dtype(DType::F32)?
+                .sub(&baseline.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert_eq!(error, 0., "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn critic_odd_inner_dimension_matches_cpu_fp32_accumulation() -> Result<()> {
+        let d = Device::new_metal(0)?;
+        let a = values(64, 825, &Device::Cpu)?;
+        let b = values(825, 64, &Device::Cpu)?;
+        let (ag, bg) = (a.to_device(&d)?, b.to_device(&d)?);
+        if !supported(&ag, &bg) {
+            return Ok(());
+        }
+        let gpu = matmul(&ag, &bg)?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?;
+        let cpu = a
+            .to_dtype(DType::F32)?
+            .matmul(&b.to_dtype(DType::F32)?)?
+            .to_dtype(DType::BF16)?
+            .to_dtype(DType::F32)?;
+        assert_eq!(gpu.sub(&cpu)?.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_mantissas_match_a_float_accumulator_with_bf16_rounding() -> Result<()> {
+        let d = Device::new_metal(0)?;
+        let a = Tensor::randn(0f32, 0.1, (128, 968), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let b = Tensor::randn(0f32, 0.1, (968, 256), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let (ag, bg) = (a.to_device(&d)?, b.to_device(&d)?);
+        if !supported(&ag, &bg) {
+            return Ok(());
+        }
+        let cpu = a
+            .to_dtype(DType::F32)?
+            .matmul(&b.to_dtype(DType::F32)?)?
+            .to_dtype(DType::BF16)?
+            .to_dtype(DType::F32)?;
+        let y = matmul(&ag, &bg)?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?;
+        let err = y.sub(&cpu)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        let norm = cpu.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        let changed = y
+            .ne(&cpu)?
+            .to_dtype(DType::F32)?
+            .mean_all()?
+            .to_scalar::<f32>()?;
+        eprintln!(
+            "relative L2 {:.6}, differing BF16 values {:.4}%",
+            (err / norm).sqrt(),
+            100. * changed
+        );
+        assert!((err / norm).sqrt() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "short M5 Metal timing check"]
+    fn timings() -> Result<()> {
+        let d = Device::new_metal(0)?;
+        for (m, k, n, orientation) in [
+            (1024, 2048, 1024, "nn"),
+            (2048, 680, 2048, "nn"),
+            (1024, 1024, 2048, "nt"),
+            (2048, 1024, 1024, "tn"),
+            (2048, 968, 2048, "nn"),
+            (1024, 825, 256, "nn"),
+        ] {
+            let a = if orientation == "tn" {
+                values(k, m, &d)?.t()?
+            } else {
+                values(m, k, &d)?
+            };
+            let b = if orientation == "nt" {
+                values(n, k, &d)?.t()?
+            } else {
+                values(k, n, &d)?
+            };
+            assert!(supported(&a, &b));
+            for fast in [false, true] {
+                let exec = || if fast { matmul(&a, &b) } else { a.matmul(&b) };
+                let _ = exec()?;
+                d.synchronize()?;
+                let mut ms = Vec::new();
+                for _ in 0..3 {
+                    let now = Instant::now();
+                    let y = exec()?;
+                    d.synchronize()?;
+                    ms.push(now.elapsed().as_secs_f64() * 1000.);
+                    std::hint::black_box(y);
+                }
+                ms.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{m}x{k}x{n} {orientation} {} {:.3}ms",
+                    if fast { "MPP" } else { "Candle" },
+                    ms[1]
+                );
+            }
+        }
+        Ok(())
+    }
+}

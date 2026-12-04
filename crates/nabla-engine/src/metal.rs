@@ -1,10 +1,15 @@
 use crate::{Domain, Error, Kinematics, Result, State, Tape, checked};
 use candle_core::{DType, Device, MetalStorage, Shape, Storage, Tensor, op::BackpropOp};
 use candle_metal_kernels::metal::ComputePipeline;
-use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLSize};
+use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLResourceOptions, MTLSize};
 
 const SUBSTEPS: usize = 4;
 const RECORD: usize = 1472;
+
+enum Allocation {
+    Scratch,
+    Tape,
+}
 
 enum Arg<'a> {
     Read(&'a Tensor),
@@ -19,9 +24,17 @@ pub struct Engine {
     post: ComputePipeline,
     adjoint: ComputePipeline,
     kin: ComputePipeline,
+    tracking: TrackingPipelines,
     kin_vjp: ComputePipeline,
     hand_words: usize,
     adj_words: usize,
+}
+
+struct TrackingPipelines {
+    anchor: ComputePipeline,
+    anchor_vjp: ComputePipeline,
+    angle: ComputePipeline,
+    angle_vjp: ComputePipeline,
 }
 
 impl Engine {
@@ -36,6 +49,19 @@ impl Engine {
         #[allow(deprecated)]
         options.setFastMathEnabled(false);
         options.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        let tracking_lib =
+            raw.new_library_with_source(include_str!("../kernels/tracking.metal"), Some(&options))?;
+        let tracking_pipeline = |name| -> Result<_> {
+            Ok(raw.new_compute_pipeline_state_with_function(
+                &tracking_lib.get_function(name, None)?,
+            )?)
+        };
+        let tracking = TrackingPipelines {
+            anchor: tracking_pipeline("tracking_anchor")?,
+            anchor_vjp: tracking_pipeline("tracking_anchor_vjp")?,
+            angle: tracking_pipeline("tracking_angle")?,
+            angle_vjp: tracking_pipeline("tracking_angle_vjp")?,
+        };
         let lib = raw.new_library_with_source(&source, Some(&options))?;
         let pipeline = |name| -> Result<_> {
             Ok(raw.new_compute_pipeline_state_with_function(&lib.get_function(name, None)?)?)
@@ -55,6 +81,7 @@ impl Engine {
             pre: pipeline("k_pre")?,
             post: pipeline("k_post")?,
             adjoint: pipeline("k_adjoint")?,
+            tracking,
             kin: pipeline("k_kin")?,
             kin_vjp: pipeline("k_kin_vjp")?,
             hand_words: usize::try_from(sizes[0] / 4)
@@ -65,7 +92,10 @@ impl Engine {
     }
 
     fn empty(&self, shape: impl Into<Shape>) -> Result<Tensor> {
-        let shape = shape.into();
+        self.allocate(shape.into(), Allocation::Scratch)
+    }
+
+    fn allocate(&self, shape: Shape, allocation: Allocation) -> Result<Tensor> {
         let count = shape
             .dims()
             .iter()
@@ -73,7 +103,15 @@ impl Engine {
             .filter(|n| n.checked_mul(4).is_some())
             .ok_or_else(|| Error::Invalid("G1 tensor size overflow".into()))?;
         let metal = self.device.as_metal_device()?;
-        let buffer = metal.new_buffer(count, DType::F32, "Nabla G1")?;
+        let buffer = match allocation {
+            Allocation::Tape if cfg!(feature = "compact-tape") => {
+                // The encoder binds this directly. Its command buffer retains it through completion.
+                let options = MTLResourceOptions::StorageModePrivate
+                    | MTLResourceOptions::HazardTrackingModeUntracked;
+                metal.device().new_buffer(count * 4, options)?.into()
+            }
+            _ => metal.new_buffer(count, DType::F32, "Nabla G1")?,
+        };
         let s = MetalStorage::new(buffer, metal.clone(), count, DType::F32);
         Ok(Tensor::from_storage(
             Storage::Metal(s),
@@ -101,7 +139,7 @@ impl Engine {
     pub fn step(&self, state: &State, ctrl: &Tensor, domain: &Domain) -> Result<(State, Tape)> {
         let n = batch(&state.qpos)?;
         let tape = Tape {
-            data: self.empty((n, SUBSTEPS, RECORD))?,
+            data: self.allocate((n, SUBSTEPS, RECORD).into(), Allocation::Tape)?,
         };
         Ok((self.advance(state, ctrl, domain, n, Some(&tape))?, tape))
     }
@@ -220,6 +258,104 @@ impl Engine {
             32,
         )?;
         Ok((q, v, u))
+    }
+
+    pub fn torso_anchor(&self, q: &Tensor, reference: &Tensor, offset: [f32; 3]) -> Result<Tensor> {
+        let n = batch(q)?;
+        let q = checked(q, "qpos", &[n, 36], &self.device)?;
+        let r = checked(reference, "reference torso", &[n, 13], &self.device)?;
+        let [x, y, z] = offset.map(|f| i32::from_ne_bytes(f.to_ne_bytes()));
+        let output = self.empty((n, 9))?;
+        dispatch(
+            &self.device,
+            &self.tracking.anchor,
+            &[
+                Read(&q),
+                Read(&r),
+                Write(&output),
+                Params([int(n)?, x, y, z, 0, 0]),
+            ],
+            n.div_ceil(32),
+            32,
+        )?;
+        Ok(output)
+    }
+
+    pub fn torso_anchor_vjp(
+        &self,
+        q: &Tensor,
+        reference: &Tensor,
+        offset: [f32; 3],
+        grad: &Tensor,
+    ) -> Result<Tensor> {
+        let n = batch(q)?;
+        let q = checked(q, "qpos", &[n, 36], &self.device)?;
+        let r = checked(reference, "reference torso", &[n, 13], &self.device)?;
+        let g = checked(grad, "anchor cotangent", &[n, 9], &self.device)?;
+        let [x, y, z] = offset.map(|f| i32::from_ne_bytes(f.to_ne_bytes()));
+        let dq = self.empty((n, 36))?;
+        dispatch(
+            &self.device,
+            &self.tracking.anchor_vjp,
+            &[
+                Read(&q),
+                Read(&r),
+                Read(&g),
+                Write(&dq),
+                Params([int(n)?, x, y, z, 0, 0]),
+            ],
+            n,
+            32,
+        )?;
+        Ok(dq)
+    }
+
+    pub fn rotation_error(&self, lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+        let n = batch(lhs)?;
+        let a = checked(lhs, "orientation", &[n, 4], &self.device)?;
+        let b = checked(rhs, "target orientation", &[n, 4], &self.device)?;
+        let out = self.empty(n)?;
+        dispatch(
+            &self.device,
+            &self.tracking.angle,
+            &[
+                Read(&a),
+                Read(&b),
+                Write(&out),
+                Params([int(n)?, 0, 0, 0, 0, 0]),
+            ],
+            n.div_ceil(32),
+            32,
+        )?;
+        Ok(out)
+    }
+
+    pub fn rotation_error_vjp(
+        &self,
+        lhs: &Tensor,
+        rhs: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let n = batch(lhs)?;
+        let a = checked(lhs, "orientation", &[n, 4], &self.device)?;
+        let b = checked(rhs, "target orientation", &[n, 4], &self.device)?;
+        let g = checked(grad, "angle cotangent", &[n], &self.device)?;
+        let (ga, gb) = (self.empty((n, 4))?, self.empty((n, 4))?);
+        dispatch(
+            &self.device,
+            &self.tracking.angle_vjp,
+            &[
+                Read(&a),
+                Read(&b),
+                Read(&g),
+                Write(&ga),
+                Write(&gb),
+                Params([int(n)?, 0, 0, 0, 0, 0]),
+            ],
+            n.div_ceil(32),
+            32,
+        )?;
+        Ok((ga, gb))
     }
 
     pub fn kinematics(&self, state: &State, domain: &Domain) -> Result<Kinematics> {
@@ -347,4 +483,54 @@ fn dispatch(
     };
     enc.dispatch_thread_groups(size(groups), size(lanes));
     Ok(())
+}
+
+#[cfg(all(test, feature = "compact-tape"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_tape_matches_pooled_adjoint_and_can_drop_after_encoding() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let engine = Engine::new(&dev)?;
+        let n = 8;
+        let mut pose = [0f32; 36];
+        pose[2] = 1.;
+        pose[3] = 1.;
+        let state = State {
+            qpos: Tensor::from_slice(&pose, (1, 36), &dev)?.repeat((n, 1))?,
+            qvel: Tensor::zeros((n, 35), DType::F32, &dev)?,
+            warm: Tensor::zeros((n, 35), DType::F32, &dev)?,
+        };
+        let domain = Domain {
+            friction: Tensor::ones(n, DType::F32, &dev)?,
+            com: Tensor::zeros((n, 3), DType::F32, &dev)?,
+        };
+        let control = Tensor::zeros((n, 29), DType::F32, &dev)?;
+        let dq = Tensor::ones((n, 36), DType::F32, &dev)?;
+        let dv = Tensor::ones((n, 35), DType::F32, &dev)?;
+        let (_, compact) = engine.step(&state, &control, &domain)?;
+        {
+            let (storage, _) = compact.data.storage_and_layout();
+            let Storage::Metal(ms) = &*storage else {
+                return Err(Error::Unsupported);
+            };
+            assert_eq!(ms.buffer().length(), n * SUBSTEPS * RECORD * 4);
+        }
+        let (q, v, u) = engine.vjp(&compact, &domain, &dq, &dv)?;
+        drop(compact);
+
+        let pooled = Tape {
+            data: engine.empty((n, SUBSTEPS, RECORD))?,
+        };
+        engine.advance(&state, &control, &domain, n, Some(&pooled))?;
+        let (pq, pv, pu) = engine.vjp(&pooled, &domain, &dq, &dv)?;
+        for (actual, reference) in [(q, pq), (v, pv), (u, pu)] {
+            let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+            let reference = reference.flatten_all()?.to_vec1::<f32>()?;
+            assert!(actual.iter().all(|v| v.is_finite()));
+            assert_eq!(actual, reference);
+        }
+        Ok(())
+    }
 }

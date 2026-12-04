@@ -3,6 +3,11 @@ use candle_core::{DType, Device, Result, Tensor};
 
 pub fn clip_cotangents(rows: &Tensor) -> Result<Tensor> {
     let norms = rows.sqr()?.sum(1)?.sqrt()?;
+    #[cfg(all(target_os = "macos", feature = "fused-activation"))]
+    if norms.device().is_metal() && norms.elem_count() == 2048 {
+        let scale = crate::activation::live_median_scales(&norms)?;
+        return rows.broadcast_mul(&scale.unsqueeze(1)?);
+    }
     let mut live: Vec<_> = norms
         .to_vec1::<f32>()?
         .into_iter()
@@ -83,6 +88,32 @@ pub(crate) fn indices(v: &[u32], d: &Device) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", feature = "fused-activation"))]
+    #[test]
+    #[ignore = "requires Metal"]
+    fn device_median_matches_nonzero_row_clipping() -> Result<()> {
+        let metal = Device::new_metal(0)?;
+        for positives in [0, 1, 1023, 1024, 2048] {
+            let mut values = vec![0f32; 2048];
+            for i in 0..positives {
+                values[(i * 401) % 2048] = if i % 13 == 0 {
+                    10000.
+                } else {
+                    (i % 97 + 1) as f32
+                };
+            }
+            let host = Tensor::from_vec(values, (2048, 1), &Device::Cpu)?;
+            let target = clip_cotangents(&host)?.flatten_all()?.to_vec1::<f32>()?;
+            let got = clip_cotangents(&host.to_device(&metal)?)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for (a, b) in target.iter().zip(got) {
+                assert!((a - b).abs() < 2e-5 * a.abs().max(1.));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn clips_against_median_of_nonzero_rows() -> Result<()> {

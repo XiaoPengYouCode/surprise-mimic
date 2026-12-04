@@ -328,6 +328,11 @@ impl TrackingTask {
             .index_select(&self.ids(&s.frames)?, 0)?
             .narrow(1, 7, 1)?
             .squeeze(1)?;
+        #[cfg(target_os = "macos")]
+        if let Some(engine) = &self.engine {
+            let offset = self.model.links[14].offset.map(|v| v as f32);
+            return Ok(crate::native::anchor(engine, &s.qpos, &ref_b, offset)?);
+        }
         let body = self.kin.torso_pose(&s.qpos)?;
         let inv = con(&part(&body, 3, 4)?)?;
         Ok(Tensor::cat(
@@ -482,6 +487,13 @@ impl TrackingTask {
             &((a - &s.previous)? + (&base - now)?.broadcast_div(&self.params.scale)?)?,
         )?)
     }
+    fn rotation_error(&self, q: &Tensor, r: &Tensor) -> candle_core::Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if let Some(engine) = &self.engine {
+            return crate::native::rotation_error(engine, q, r);
+        }
+        angle_squared(q, r)
+    }
     pub fn reward(&self, prev: &State, s: &State, a: &Tensor) -> Result<Terms> {
         let actual = self.bodies(s)?;
         let r = self.library.bodies.index_select(&self.ids(&s.frames)?, 0)?;
@@ -508,7 +520,7 @@ impl TrackingTask {
         .affine(-0.04, 0.)?;
         let vals = [
             term(err(&ap, &pos)?, 0.3, 1.)?,
-            term(angle_squared(&rot, &aq)?.mean(1)?, 0.4, 1.)?,
+            term(self.rotation_error(&rot, &aq)?.mean(1)?, 0.4, 1.)?,
             term(err(&part(&actual, 7, 3)?, &part(&r, 7, 3)?)?, 1., 1.)?,
             term(
                 err(&part(&actual, 10, 3)?, &part(&r, 10, 3)?)?,
@@ -516,7 +528,7 @@ impl TrackingTask {
                 1.,
             )?,
             term(err(&pa, &pr)?, 0.3, 0.5)?,
-            term(angle_squared(&qa, &qr)?.squeeze(1)?, 0.4, 0.5)?,
+            term(self.rotation_error(&qa, &qr)?.squeeze(1)?, 0.4, 0.5)?,
             self.change(prev, a)?.sqr()?.sum(1)?.affine(-0.002, 0.)?,
             lim,
         ];

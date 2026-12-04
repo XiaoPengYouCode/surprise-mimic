@@ -336,3 +336,50 @@ fn official_mjx_tracking_vjp_native_metal() -> Result<()> {
         &d,
     )
 }
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
+    let d = Device::new_metal(0)?;
+    let task = small_task(&d)?;
+    let mut rng = StdRng::seed_from_u64(124);
+    let mut state = task.reset(&[4, 6, 11], Mode::Train, &mut rng)?;
+    let q = Var::from_tensor(&state.qpos)?;
+    state.qpos = q.as_tensor().clone();
+    let expected = task.critic_obs(&state)?;
+    let weights: Vec<_> = (0..expected.elem_count())
+        .map(|i| (i as f32 * 0.577).sin())
+        .collect();
+    let weights = Tensor::from_vec(weights, expected.shape(), &d)?;
+    let baseline = (&expected * &weights)?.sum_all()?.backward()?;
+    let engine = std::sync::Arc::new(nabla_engine::Engine::new(&d)?);
+    let got = task.with_engine(engine.clone()).critic_obs(&state)?;
+    let actual = (&got * &weights)?.sum_all()?.backward()?;
+    let maxerr = |a: &Tensor, b: &Tensor| (a - b)?.abs()?.max_all()?.to_scalar::<f32>();
+    assert!(maxerr(&expected, &got)? < 3e-6);
+    assert!(maxerr(baseline.get(&q).unwrap(), actual.get(&q).unwrap())? < 3e-5);
+    let lhs = Var::from_tensor(&Tensor::from_vec(
+        (0..84).map(|i| ((i + 1) as f32 * 0.51).sin()).collect(),
+        (3, 7, 4),
+        &d,
+    )?)?;
+    let rhs = Var::from_tensor(&Tensor::from_vec(
+        (0..84).map(|i| ((i + 9) as f32 * 0.83).cos()).collect(),
+        (3, 7, 4),
+        &d,
+    )?)?;
+    let expected = geometry::angle_squared(&lhs, &rhs)?;
+    let actual = crate::native::rotation_error(&engine, &lhs, &rhs)?;
+    assert!(maxerr(&expected, &actual)? < 1e-5);
+    let weights = Tensor::from_vec(
+        (0..21).map(|i| (i as f32 * 0.7).cos()).collect(),
+        (3, 7),
+        &d,
+    )?;
+    let baseline = (&expected * &weights)?.sum_all()?.backward()?;
+    let actual = (&actual * &weights)?.sum_all()?.backward()?;
+    for input in [&lhs, &rhs] {
+        assert!(maxerr(baseline.get(input).unwrap(), actual.get(input).unwrap())? < 3e-5);
+    }
+    Ok(())
+}

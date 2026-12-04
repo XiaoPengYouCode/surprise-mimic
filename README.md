@@ -9,14 +9,14 @@ Train a Unitree G1 whole-body motion tracker with SuperMimic in Rust. Nexus simu
 The same workspace also trains the Unitree G1 with differentiable contact physics. The Rust `nabla-po` crate implements PODS action-target regression, Muon, Nesterov Adam, TD(λ) and policy averaging. Both the optimizer and the training loop run in-process. `nabla-engine` dispatches the upstream G1 Metal physics and adjoint kernels. `nabla-mimic` builds the ten-frame observations and scores the motions. [Upstream release and configuration](https://github.com/sailab-ai/NablaMimic/tree/9d6bf3a86fb99940f46ef9f3b696b306b6fd7262)
 
 ```sh
-cargo build --release --locked -p nabla-train
+cargo build --release --locked -p nabla-train --features fast-metal
 target/release/nabla prepare --data data
 target/release/nabla train --data data --output runs/nabla-seed0
 target/release/nabla evaluate --physics metal --data data \
   --checkpoint runs/nabla-seed0/ckpt/actor_000250.npz --output runs/nabla-seed0/metal-250.json
 ```
 
-For a bounded comparison from the same full checkpoint, add `--until-update N` to save and exit after absolute update N. An optional Metal kernel fuses LayerNorm and SiLU in the policy network. Build it with `--features nabla-po/fused-activation`.
+For a bounded comparison from the same full checkpoint, add `--until-update N` to save and exit after absolute update N. The `fast-metal` build fuses LayerNorm and SiLU, clips the action cotangents on the GPU, and allocates the physics tapes at their exact size. On eligible M5 BF16 matrix shapes it uses Metal tensor operations. Other shapes use Candle’s matrix kernels.
 
 The release uses 2,048 environments, 64 control steps per window and 24,000 updates. Each update includes eight policy regression batches of 16,384 and 20 critic updates. On a 16 GB Mac the default optimizer chunk is 1,024 rows. A full checkpoint contains the optimizer, all environments and random streams. Resume it with `train --resume runs/nabla-seed0/ckpt/full_001000 --output runs/nabla-continued`. Its `deployment/` directory contains an averaged policy and a weight digest readable by the upstream NumPy loader.
 

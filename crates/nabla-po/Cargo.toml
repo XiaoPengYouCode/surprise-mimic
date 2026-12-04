@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 metal = ["candle-core/metal", "dep:objc2"]
+m5-gemm = ["metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
 fused-activation = ["metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
 
 [dependencies]
