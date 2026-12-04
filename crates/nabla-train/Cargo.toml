@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+device-window = []
 fast-metal = ["nabla-po/fused-activation", "nabla-po/m5-gemm", "nabla-engine/compact-tape"]
 warp-oracle = ["nabla-engine/warp-oracle"]
 

@@ -102,7 +102,7 @@ fn restore(path: &Path, d: &Device) -> Result<(Learner, State, Cursor)> {
         map.remove(key)
             .with_context(|| format!("checkpoint missing {key}"))
     };
-    let state = State {
+    let state: State = State {
         noise_keys: serde_json::from_reader(File::open(path.join("sensor-seeds.json"))?)?,
         qpos: get("qpos")?,
         qvel: get("qvel")?,

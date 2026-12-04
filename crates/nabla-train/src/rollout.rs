@@ -7,7 +7,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 
-pub(crate) fn physics(s: &State) -> Physics {
+pub(crate) fn physics<F, K>(s: &State<F, K>) -> Physics {
     Physics {
         qpos: s.qpos.clone(),
         qvel: s.qvel.clone(),
@@ -15,7 +15,7 @@ pub(crate) fn physics(s: &State) -> Physics {
     }
 }
 
-pub(crate) fn domain(s: &State) -> Domain {
+pub(crate) fn domain<F, K>(s: &State<F, K>) -> Domain {
     Domain {
         friction: s.friction.clone(),
         com: s.com.clone(),
@@ -35,29 +35,8 @@ fn masked(mask: &Tensor, tensor: &Tensor) -> Result<Tensor> {
     choose(mask, tensor, &tensor.zeros_like()?)
 }
 
-fn splice(done: &Tensor, reset: &State, next: &State) -> Result<State> {
-    let values = done.to_vec1::<u8>()?;
-    if values.iter().all(|v| *v == 0) {
-        return Ok(next.clone());
-    }
-    let mut out = next.clone();
-    for (i, &mask) in values.iter().enumerate() {
-        if mask != 0 {
-            out.frames[i] = reset.frames[i];
-            out.steps[i] = reset.steps[i];
-            out.noise_keys[i] = reset.noise_keys[i];
-        }
-    }
-    out.qpos = choose(done, &reset.qpos, &next.qpos)?;
-    out.qvel = choose(done, &reset.qvel, &next.qvel)?;
-    out.warm = choose(done, &reset.warm, &next.warm)?;
-    out.history = choose(done, &reset.history, &next.history)?;
-    out.previous = choose(done, &reset.previous, &next.previous)?;
-    out.friction = choose(done, &reset.friction, &next.friction)?;
-    out.com = choose(done, &reset.com, &next.com)?;
-    out.bias = choose(done, &reset.bias, &next.bias)?;
-    Ok(out)
-}
+mod metadata;
+use metadata::{WindowFrames, WindowState};
 
 fn leaf(t: &Tensor) -> Result<Tensor> {
     Ok(Var::from_tensor(&t.detach())?.into_inner())
@@ -81,7 +60,7 @@ struct Cotangent {
     previous: Tensor,
 }
 impl Cotangent {
-    fn leaves(s: &State) -> Result<State> {
+    fn leaves<F: Clone, K: Clone>(s: &State<F, K>) -> Result<State<F, K>> {
         Ok(State {
             qpos: leaf(&s.qpos)?,
             qvel: leaf(&s.qvel)?,
@@ -90,7 +69,7 @@ impl Cotangent {
             ..s.clone()
         })
     }
-    fn contribute(&self, s: &State, alive: &Tensor) -> Result<Tensor> {
+    fn contribute<F, K>(&self, s: &State<F, K>, alive: &Tensor) -> Result<Tensor> {
         let mut acc = dot(&s.qpos, &masked(alive, &self.qpos)?)?;
         for (x, g) in [
             (&s.qvel, &self.qvel),
@@ -103,8 +82,8 @@ impl Cotangent {
     }
 }
 
-struct Step {
-    state: State,
+struct Step<F: WindowFrames> {
+    state: WindowState<F>,
     reached: Physics,
     tape: Tape,
     actual: Tensor,
@@ -159,23 +138,44 @@ fn sanitize(t: &Tensor) -> Result<Tensor> {
 impl Window<'_> {
     pub fn run(
         &self,
-        mut state: State,
+        state: State,
         reset: &State,
         horizon: usize,
         rng: &mut impl Rng,
     ) -> Result<Rollout> {
+        #[cfg(feature = "device-window")]
+        {
+            self.run_with_frames(
+                metadata::upload(&state)?,
+                &metadata::upload(reset)?,
+                horizon,
+                rng,
+            )
+        }
+        #[cfg(not(feature = "device-window"))]
+        self.run_with_frames(state, reset, horizon, rng)
+    }
+
+    fn run_with_frames<F: WindowFrames>(
+        &self,
+        mut state: WindowState<F>,
+        reset: &WindowState<F>,
+        horizon: usize,
+        rng: &mut impl Rng,
+    ) -> Result<Rollout> {
         ensure!(horizon > 0, "empty rollout window");
-        let n = state.frames.len();
+        let n = state.qpos.dim(0)?;
         let d = state.qpos.device().clone();
         let mut discount = Tensor::ones(n, DType::F32, &d)?;
         let mut returns = discount.zeros_like()?;
         let mut tape = Vec::with_capacity(horizon);
         let mut records = Vec::with_capacity(horizon);
-        let mut frames = Vec::with_capacity(horizon * n);
+        let mut frames = Vec::with_capacity(horizon);
+        let mut bootstrap = Vec::with_capacity(horizon);
         let timer = std::time::Instant::now();
         for _ in 0..horizon {
             let seed = rng.random();
-            let (next, next_discount, row, record, reached_frames) =
+            let (next, next_discount, row, record, reached_frames, has_bootstrap) =
                 crate::scope(|| -> Result<_> {
                     let mut step_rng = ChaCha8Rng::seed_from_u64(seed);
                     let obs = self.task.observe(&state, Mode::Train, &mut step_rng)?;
@@ -188,7 +188,8 @@ impl Window<'_> {
                     let ctrl = self.task.control(&state, &actual)?;
                     let (reached, tape) =
                         self.engine.step(&physics(&state), &ctrl, &domain(&state))?;
-                    let next = self.task.advance(
+                    let next = F::advance(
+                        self,
                         &state,
                         &actual,
                         (
@@ -196,25 +197,20 @@ impl Window<'_> {
                             reached.qvel.clone(),
                             reached.warm.clone(),
                         ),
-                        Mode::Train,
                     )?;
                     let reward = sanitize(
                         &(self.task.reward(&state, &next, &actual)?.total()?
                             + self.task.penalty(&next)?)?,
                     )?;
                     let (terminal, truncated) = self.task.ends(&next)?;
-                    let timeout = Tensor::from_vec(
-                        next.steps.iter().map(|&t| u8::from(t >= 500)).collect(),
-                        n,
-                        &d,
-                    )?;
-                    let done = terminal.maximum(&truncated)?.maximum(&timeout)?;
+                    let (truncated, has_bootstrap) = F::truncation(self.task, &next, &truncated)?;
+                    let done = terminal.maximum(&truncated)?;
                     let critic_post = self.task.critic_obs(&next)?;
                     let next_value = sanitize(&self.learner.value(&critic_post)?)?;
                     let new_discount =
                         done.where_cond(&discount.ones_like()?, &discount.affine(0.99, 0.)?)?;
                     let reached_frames = next.frames.clone();
-                    let next = splice(&done, reset, &next)?;
+                    let next = F::splice(&done, reset, next)?;
                     let record = Record {
                         history: obs.history.to_dtype(DType::BF16)?,
                         goal: obs.goal.to_dtype(DType::BF16)?,
@@ -237,14 +233,22 @@ impl Window<'_> {
                         done,
                         seed,
                     };
-                    Ok((next, new_discount, step, record, reached_frames))
+                    Ok((
+                        next,
+                        new_discount,
+                        step,
+                        record,
+                        reached_frames,
+                        has_bootstrap,
+                    ))
                 })?;
-            let bootstrap = record.done.minimum(&record.terminal.eq(0u8)?)?;
-            let boot = masked(&bootstrap, &record.next_value.affine(0.99, 0.)?)?;
+            let eligible = record.done.minimum(&record.terminal.eq(0u8)?)?;
+            let boot = masked(&eligible, &record.next_value.affine(0.99, 0.)?)?;
             returns = (returns + (&row.discount * (&record.reward + boot)?)?)?;
             state = next;
             discount = next_discount;
-            frames.extend(reached_frames);
+            frames.push(reached_frames);
+            bootstrap.push(has_bootstrap);
             tape.push(row);
             records.push(record);
         }
@@ -254,12 +258,15 @@ impl Window<'_> {
             .mean_all()?
             .neg()?
             .to_scalar::<f32>()?;
+        let (state, frames, bootstrap) = F::finish(state, frames, bootstrap)?;
         let forward_s = timer.elapsed().as_secs_f64();
         let back_timer = std::time::Instant::now();
         let mut carry = None;
         let mut raw = Vec::with_capacity(horizon);
         for (t, row) in tape.into_iter().enumerate().rev() {
-            let (prev, ga) = crate::scope(|| self.backward(row, carry.as_ref(), t + 1 == horizon))?;
+            let (prev, ga) = crate::scope(|| {
+                self.backward(row, carry.as_ref(), t + 1 == horizon, bootstrap[t])
+            })?;
             carry = Some(prev);
             raw.push(ga);
         }
@@ -293,11 +300,12 @@ impl Window<'_> {
         })
     }
 
-    fn backward(
+    fn backward<F: WindowFrames>(
         &self,
-        row: Step,
+        row: Step<F>,
         carry: Option<&Cotangent>,
         last: bool,
+        has_bootstrap: bool,
     ) -> Result<(Cotangent, Tensor)> {
         let s = Cotangent::leaves(&row.state)?;
         let a = leaf(&row.actual)?;
@@ -305,26 +313,12 @@ impl Window<'_> {
         let v = leaf(&row.reached.qvel)?;
         let mut rng = ChaCha8Rng::seed_from_u64(row.seed);
         let orientation = self.task.actor_orientation(&s, Mode::Train, &mut rng)?;
-        let history = s.history.reshape((s.frames.len(), nabla_po::HISTORY_DIM))?;
+        let history = s.history.reshape((s.qpos.dim(0)?, nabla_po::HISTORY_DIM))?;
         let policy = self.learner.decode(&row.latent, &history, &orientation)?;
-        let next = self.task.advance(
-            &s,
-            &a,
-            (q.clone(), v.clone(), row.reached.warm),
-            Mode::Train,
-        )?;
+        let next = F::advance(self, &s, &a, (q.clone(), v.clone(), row.reached.warm))?;
         let r =
             sanitize(&(self.task.reward(&s, &next, &a)?.total()? + self.task.penalty(&next)?)?)?;
-        let mut has_bootstrap = last || next.steps.iter().any(|&age| age >= 500);
-        if !has_bootstrap {
-            for &frame in &next.frames {
-                if frame == self.task.library().clip_end(frame)? {
-                    has_bootstrap = true;
-                    break;
-                }
-            }
-        }
-        let target = if has_bootstrap {
+        let target = if last || has_bootstrap {
             let bootstrap = if last {
                 row.term.eq(0u8)?
             } else {
@@ -428,6 +422,79 @@ mod tests {
                         .value(&w.task.critic_obs(&state)?)?
                         .to_vec1::<f32>()?[0],
                 ))
+    }
+
+    #[cfg(feature = "device-window")]
+    #[test]
+    #[ignore = "requires the G1 LAFAN1 files and an Apple Metal GPU"]
+    fn device_window_preserves_resets_and_action_gradients() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let engine = std::sync::Arc::new(Engine::new(&device)?);
+        let task =
+            TrackingTask::new(MotionLibrary::load(&dir)?, &device)?.with_engine(engine.clone());
+        let learner = Learner::new(0, &device)?;
+        let window = Window {
+            task: &task,
+            engine: &engine,
+            learner: &learner,
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(71);
+        let end = task.library().clip_end(0)?;
+        let mut initial = task.reset(&[123, 240, end - 1, 340], Mode::Train, &mut rng)?;
+        initial.steps[1] = 499;
+        let mut q = initial.qpos.flatten_all()?.to_vec1::<f32>()?;
+        q[3 * 36 + 2] += 1.;
+        initial.qpos = Tensor::from_vec(q, (4, 36), &device)?;
+        let reset = task.reset(&[355, 955, 456, 555], Mode::Train, &mut rng)?;
+        let mut other_rng = rng.clone();
+        let expected = window.run_with_frames(initial.clone(), &reset, 5, &mut rng)?;
+        let actual = window.run(initial, &reset, 5, &mut other_rng)?;
+        assert_eq!(rng.random::<u64>(), other_rng.random::<u64>());
+        assert_eq!(expected.frames, actual.frames);
+        assert_eq!(expected.state.frames, actual.state.frames);
+        assert_eq!(expected.state.steps, actual.state.steps);
+        assert_eq!(expected.state.noise_keys, actual.state.noise_keys);
+        assert_eq!(expected.loss.to_bits(), actual.loss.to_bits());
+        let first_done = expected.batch.done.get(0)?.to_vec1::<u8>()?;
+        assert_eq!(first_done[1..], [1, 1, 1]);
+        assert_eq!(expected.frames[2], end);
+        let b = &expected.batch;
+        let a = &actual.batch;
+        for (name, lhs, rhs) in [
+            ("qpos", &expected.state.qpos, &actual.state.qpos),
+            ("qvel", &expected.state.qvel, &actual.state.qvel),
+            ("warm", &expected.state.warm, &actual.state.warm),
+            (
+                "state history",
+                &expected.state.history,
+                &actual.state.history,
+            ),
+            ("previous", &expected.state.previous, &actual.state.previous),
+            ("friction", &expected.state.friction, &actual.state.friction),
+            ("com", &expected.state.com, &actual.state.com),
+            ("bias", &expected.state.bias, &actual.state.bias),
+            ("history", &b.history, &a.history),
+            ("goal", &b.goal, &a.goal),
+            ("action", &b.action, &a.action),
+            (
+                "action gradient",
+                &b.raw_loss_action_grad,
+                &a.raw_loss_action_grad,
+            ),
+            ("critic pre", &b.critic_pre, &a.critic_pre),
+            ("critic post", &b.critic_post, &a.critic_post),
+            ("reward", &b.reward, &a.reward),
+            ("terminal", &b.terminal, &a.terminal),
+            ("done", &b.done, &a.done),
+            ("next value", &b.next_value, &a.next_value),
+        ] {
+            ensure!(
+                lhs.eq(rhs)?.min_all()?.to_scalar::<u8>()? != 0,
+                "{name} differs"
+            );
+        }
+        Ok(())
     }
 
     #[test]
