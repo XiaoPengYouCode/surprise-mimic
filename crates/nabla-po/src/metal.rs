@@ -128,13 +128,16 @@ mod tests {
     #[test]
     fn m5_shapes_strides_and_both_gradients() -> Result<()> {
         let d = Device::new_metal(0)?;
-        let aa = values(128, 528, &d)?.narrow(1, 8, 512)?;
-        let bb = values(64, 512, &d)?.t()?;
-        if !supported(&aa, &bb) {
+        let a_base = Var::from_tensor(&values(128, 528, &d)?)?;
+        let b_base = Var::from_tensor(&values(64, 512, &d)?)?;
+        let a = a_base.narrow(1, 8, 512)?;
+        let b = b_base.t()?;
+        assert_eq!(a.layout().start_offset(), 8);
+        assert_eq!(a.stride(), [528, 1]);
+        assert_eq!(b.stride(), [1, 512]);
+        if !supported(&a, &b) {
             return Ok(());
         }
-        let a = Var::from_tensor(&aa)?;
-        let b = Var::from_tensor(&bb)?;
         let y = matmul(&a, &b)?;
         let reference = a.contiguous()?.matmul(&b.contiguous()?)?;
         let target = values(128, 64, &d)?;
@@ -150,8 +153,16 @@ mod tests {
             .backward()?;
         for (label, native, baseline) in [
             ("value", &y, &reference),
-            ("dx", grads.get(&a).unwrap(), expected.get(&a).unwrap()),
-            ("dw", grads.get(&b).unwrap(), expected.get(&b).unwrap()),
+            (
+                "dx",
+                grads.get(&a_base).unwrap(),
+                expected.get(&a_base).unwrap(),
+            ),
+            (
+                "dw",
+                grads.get(&b_base).unwrap(),
+                expected.get(&b_base).unwrap(),
+            ),
         ] {
             let error = native
                 .to_dtype(DType::F32)?

@@ -14,6 +14,7 @@ candle-core.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
+zip = { version = "9.9", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-metal-kernels = { version = "0.11.1", optional = true }

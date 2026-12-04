@@ -9,8 +9,10 @@
 ```sh
 cargo build --release --locked -p nabla-train --features fast-metal
 target/release/nabla prepare --data data
-target/release/nabla train --data data --output runs/nabla-seed0
+target/release/nabla train --data data --output runs/nabla-seed0 --chunk-rows 4096
 ```
+
+同一第 12 轮检查点的后两次完整更新，在 16 GB M5 上从 77.4、72.0 秒降到 14.4、14.0 秒。[分段耗时和实验条件](site/nabla-results.json)
 
 完整检查点保存优化器、环境和采样状态，`deployment/` 内的权重可用上游 NumPy 加载器打开。评测与恢复命令见[英文说明](README.md#nablamimic-on-metal)。
 

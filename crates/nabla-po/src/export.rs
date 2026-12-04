@@ -59,7 +59,7 @@ pub fn export_tracking_policy(
     let dir = directory.as_ref();
     fs::create_dir_all(dir)?;
     let weights = NamedTempFile::new_in(dir)?;
-    Tensor::write_npz(&flat, weights.path())?;
+    crate::npz::write(&flat, weights.path())?;
     let mut hash = Sha256::new();
     io::copy(&mut File::open(weights.path())?, &mut hash)?;
     let mut spec: Value = serde_json::from_str(SPEC).map_err(Error::wrap)?;

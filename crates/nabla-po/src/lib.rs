@@ -6,6 +6,7 @@ mod matmul;
 #[cfg(all(target_os = "macos", feature = "m5-gemm"))]
 mod metal;
 mod network;
+mod npz;
 mod optim;
 mod random;
 mod window;

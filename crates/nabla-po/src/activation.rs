@@ -57,6 +57,9 @@ fn program(d: &MetalDevice) -> Result<Arc<Program>> {
 }
 
 pub(crate) fn live_median_scales(norms: &Tensor) -> Result<Tensor> {
+    if norms.dtype() != DType::F32 || norms.dims() != [crate::WORLDS] || !norms.is_contiguous() {
+        candle_core::bail!("expected 2048 contiguous FP32 norms")
+    }
     let dev = norms.device().as_metal_device()?;
     let program = program(dev)?;
     let output = empty(dev, 2048)?;
