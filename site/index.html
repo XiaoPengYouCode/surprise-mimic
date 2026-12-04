@@ -17,7 +17,7 @@
 <header class="mast">
   <nav class="wrap bar" aria-label="Project navigation">
     <a class="brand" href="#main" aria-label="Surprise Mimic home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>surprise-mimic</a>
-    <div class="navlinks"><a href="#method">Method</a><a href="#data">Dataset</a><a class="nav-source" href="https://github.com/XiaoPengYouCode/surprise-mimic">GitHub <span aria-hidden="true">↗</span></a></div>
+    <div class="navlinks"><a href="#method">Method</a><a href="#data">Dataset</a><a href="#results">Results</a><a class="nav-source" href="https://github.com/XiaoPengYouCode/surprise-mimic">GitHub <span aria-hidden="true">↗</span></a></div>
   </nav>
 </header>
 <main id="main">
@@ -83,6 +83,24 @@
     <div><dt>Joint angles per frame</dt><dd>29</dd></div>
   </dl>
  </div>
+</section>
+<section class="wrap results" id="results" aria-labelledby="results-title">
+  <h2 id="results-title">Training results<span>.</span></h2>
+  <p class="results-intro">Mean normalized return across all 40 G1 LAFAN1 clips.</p>
+  <div class="result-grid">
+    <article>
+      <h3>Apple M5 · 16 GB</h3>
+      <p class="score">0.0106</p>
+      <p>Training started from scratch. Of 16 checkpoints saved in the first four hours, iteration 493 scored highest and completed 0 of 40 clips.</p>
+      <a class="text-link" href="results.json">Evaluation data (JSON)</a>
+    </article>
+    <article>
+      <h3>Published SuperMimic result</h3>
+      <p class="score">0.8661</p>
+      <p>The last checkpoint shown in the authors’ Figure 4(a), after 2.99 hours of training on one NVIDIA H100.</p>
+      <a class="text-link" href="https://arxiv.org/src/2610.28480v3">Figure 4(a) source <span aria-hidden="true">↗</span></a>
+    </article>
+  </div>
 </section>
 </main>
 <footer class="wrap footer">

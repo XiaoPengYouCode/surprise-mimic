@@ -50,7 +50,7 @@ target/release/surprise-mimic evaluate --model "$model" --motions data \
 
 On the 40 LAFAN1 clips, the authors report a mean normalized return of 0.8331 after 1.19272 H100 hours and 0.8661 at the final measurement after 2.98771 hours. Both values come from the plotting data for Figure 4(a) in `sections/results.tex`. This repository has no verified converged checkpoint yet. [Paper](https://arxiv.org/pdf/2610.28480v3) · [Figure source](https://arxiv.org/src/2610.28480v3)
 
-An early Candle Metal run on a 16 GB Apple M5 scored 0.0010 at collection iteration 10. After a warm start at iteration 48, the iteration 58 checkpoint scored 0.0019 across all 40 clips. It completed none and tracked an average of 1.13 seconds per clip.
+On a 16 GB Apple M5, training started from random weights at commit `4cffa30`. The last log entry in the first four hours recorded 620 collection iterations and 2,539,520 Nexus simulator transitions. Of 16 checkpoints evaluated on all 40 clips, iteration 493 scored highest at 0.0106. It tracked an average of 4.48 seconds and completed 0 of 40 clips. The last evaluated checkpoint, iteration 605, scored 0.0081. Figure 4(a) gives H100 wall time and return for each point. The authors did not publish the corresponding collection iterations. [Checkpoint scores and per-clip results for iteration 493](site/results.json) · [Training revision](https://github.com/XiaoPengYouCode/surprise-mimic/tree/4cffa3023141adbd24d0324922967c9abd4295f0)
 
 ## Verify
 

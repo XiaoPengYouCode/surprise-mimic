@@ -1,0 +1,400 @@
+{
+  "run": {
+    "source_commit": "4cffa3023141adbd24d0324922967c9abd4295f0",
+    "seed": 42,
+    "hardware": "Apple M5",
+    "memory_bytes": 17179869184,
+    "backend": "Metal",
+    "dataset_revision": "840e95946493900770f1259d23995fee6b8032c2",
+    "robot_revision": "379c55e88b1dec73f93943e524a879b2ebbf45c5",
+    "started_at": "2026-12-04T06:12:40+08:00",
+    "initial_weights": "random"
+  },
+  "observation": {
+    "hours": 4,
+    "last_logged_iteration": 620,
+    "last_logged_elapsed_seconds": 14315.991408042,
+    "real_transitions_at_last_log": 2539520,
+    "evaluated_checkpoints": 16
+  },
+  "evaluation": {
+    "clip_count": 40,
+    "control_hz": 50,
+    "selection": "Highest mean normalized return among all listed checkpoints. Each score uses the first complete evaluation of all clips.",
+    "checkpoints": [
+      {
+        "iteration": 10,
+        "mean_normalized_return": 0.0035090312097318657,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 50,
+        "mean_normalized_return": 0.0036981251488026985,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 90,
+        "mean_normalized_return": 0.0017521295918938435,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 130,
+        "mean_normalized_return": 0.002637459989564426,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 170,
+        "mean_normalized_return": 0.0022407612824421118,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 210,
+        "mean_normalized_return": 0.0037423182272612217,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 253,
+        "mean_normalized_return": 0.004237002049296864,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 295,
+        "mean_normalized_return": 0.0031804369664010746,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 335,
+        "mean_normalized_return": 0.00668525766638355,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 375,
+        "mean_normalized_return": 0.0033920125191544796,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 415,
+        "mean_normalized_return": 0.0032920862633235735,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 455,
+        "mean_normalized_return": 0.0028668572316623703,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 493,
+        "mean_normalized_return": 0.01063505960179238,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 530,
+        "mean_normalized_return": 0.008064849018180218,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 568,
+        "mean_normalized_return": 0.00508674830727661,
+        "completed_clips": 0
+      },
+      {
+        "iteration": 605,
+        "mean_normalized_return": 0.008079204265494742,
+        "completed_clips": 0
+      }
+    ],
+    "selected": {
+      "checkpoint": "step-000493",
+      "clips": [
+        {
+          "clip": "dance1_subject1",
+          "completed": false,
+          "normalized_return": 0.009218154819539134,
+          "reference_steps": 6573,
+          "steps": 174
+        },
+        {
+          "clip": "dance1_subject2",
+          "completed": false,
+          "normalized_return": 0.05525192189191945,
+          "reference_steps": 6573,
+          "steps": 659
+        },
+        {
+          "clip": "dance1_subject3",
+          "completed": false,
+          "normalized_return": 0.009773326427720415,
+          "reference_steps": 6573,
+          "steps": 150
+        },
+        {
+          "clip": "dance2_subject1",
+          "completed": false,
+          "normalized_return": 0.008594822188485871,
+          "reference_steps": 11283,
+          "steps": 210
+        },
+        {
+          "clip": "dance2_subject2",
+          "completed": false,
+          "normalized_return": 0.021667571737206723,
+          "reference_steps": 11283,
+          "steps": 418
+        },
+        {
+          "clip": "dance2_subject3",
+          "completed": false,
+          "normalized_return": 0.008112832252532565,
+          "reference_steps": 11283,
+          "steps": 182
+        },
+        {
+          "clip": "dance2_subject4",
+          "completed": false,
+          "normalized_return": 0.026746443706641844,
+          "reference_steps": 11283,
+          "steps": 542
+        },
+        {
+          "clip": "dance2_subject5",
+          "completed": false,
+          "normalized_return": 0.006176864015766206,
+          "reference_steps": 11283,
+          "steps": 159
+        },
+        {
+          "clip": "fallAndGetUp1_subject1",
+          "completed": false,
+          "normalized_return": 0.007374664279244681,
+          "reference_steps": 8410,
+          "steps": 131
+        },
+        {
+          "clip": "fallAndGetUp1_subject4",
+          "completed": false,
+          "normalized_return": 0.0043709259269832145,
+          "reference_steps": 8410,
+          "steps": 89
+        },
+        {
+          "clip": "fallAndGetUp1_subject5",
+          "completed": false,
+          "normalized_return": 0.017552016850655862,
+          "reference_steps": 8410,
+          "steps": 327
+        },
+        {
+          "clip": "fallAndGetUp2_subject2",
+          "completed": false,
+          "normalized_return": 0.02105237686321312,
+          "reference_steps": 8195,
+          "steps": 298
+        },
+        {
+          "clip": "fallAndGetUp2_subject3",
+          "completed": false,
+          "normalized_return": 0.004301539561447027,
+          "reference_steps": 8195,
+          "steps": 79
+        },
+        {
+          "clip": "fallAndGetUp3_subject1",
+          "completed": false,
+          "normalized_return": 0.008422314866169551,
+          "reference_steps": 5108,
+          "steps": 122
+        },
+        {
+          "clip": "fight1_subject2",
+          "completed": false,
+          "normalized_return": 0.007880826273852875,
+          "reference_steps": 12243,
+          "steps": 179
+        },
+        {
+          "clip": "fight1_subject3",
+          "completed": false,
+          "normalized_return": 0.008076475988725115,
+          "reference_steps": 12243,
+          "steps": 185
+        },
+        {
+          "clip": "fight1_subject5",
+          "completed": false,
+          "normalized_return": 0.008800196153189267,
+          "reference_steps": 12243,
+          "steps": 275
+        },
+        {
+          "clip": "fightAndSports1_subject1",
+          "completed": false,
+          "normalized_return": 0.006577039234216784,
+          "reference_steps": 12256,
+          "steps": 169
+        },
+        {
+          "clip": "fightAndSports1_subject4",
+          "completed": false,
+          "normalized_return": 0.01373466569398391,
+          "reference_steps": 12256,
+          "steps": 314
+        },
+        {
+          "clip": "jumps1_subject1",
+          "completed": false,
+          "normalized_return": 0.009537139633439846,
+          "reference_steps": 12221,
+          "steps": 231
+        },
+        {
+          "clip": "jumps1_subject2",
+          "completed": false,
+          "normalized_return": 0.028112193439379863,
+          "reference_steps": 12221,
+          "steps": 648
+        },
+        {
+          "clip": "jumps1_subject5",
+          "completed": false,
+          "normalized_return": 0.005453445228849606,
+          "reference_steps": 12221,
+          "steps": 167
+        },
+        {
+          "clip": "run1_subject2",
+          "completed": false,
+          "normalized_return": 0.01753609208057222,
+          "reference_steps": 11890,
+          "steps": 362
+        },
+        {
+          "clip": "run1_subject5",
+          "completed": false,
+          "normalized_return": 0.007915982507369766,
+          "reference_steps": 11890,
+          "steps": 196
+        },
+        {
+          "clip": "run2_subject1",
+          "completed": false,
+          "normalized_return": 0.00363705691491905,
+          "reference_steps": 12240,
+          "steps": 97
+        },
+        {
+          "clip": "run2_subject4",
+          "completed": false,
+          "normalized_return": 0.009380601104983285,
+          "reference_steps": 12240,
+          "steps": 278
+        },
+        {
+          "clip": "sprint1_subject2",
+          "completed": false,
+          "normalized_return": 0.006722628485775614,
+          "reference_steps": 13655,
+          "steps": 167
+        },
+        {
+          "clip": "sprint1_subject4",
+          "completed": false,
+          "normalized_return": 0.0030601069206526725,
+          "reference_steps": 13655,
+          "steps": 97
+        },
+        {
+          "clip": "walk1_subject1",
+          "completed": false,
+          "normalized_return": 0.010677755321135443,
+          "reference_steps": 13065,
+          "steps": 301
+        },
+        {
+          "clip": "walk1_subject2",
+          "completed": false,
+          "normalized_return": 0.010751175967540907,
+          "reference_steps": 13065,
+          "steps": 259
+        },
+        {
+          "clip": "walk1_subject5",
+          "completed": false,
+          "normalized_return": 0.005816382687323942,
+          "reference_steps": 13065,
+          "steps": 163
+        },
+        {
+          "clip": "walk2_subject1",
+          "completed": false,
+          "normalized_return": 0.005886062914192566,
+          "reference_steps": 11908,
+          "steps": 160
+        },
+        {
+          "clip": "walk2_subject3",
+          "completed": false,
+          "normalized_return": 0.002947551242726879,
+          "reference_steps": 11908,
+          "steps": 88
+        },
+        {
+          "clip": "walk2_subject4",
+          "completed": false,
+          "normalized_return": 0.0034599814632892494,
+          "reference_steps": 11908,
+          "steps": 93
+        },
+        {
+          "clip": "walk3_subject1",
+          "completed": false,
+          "normalized_return": 0.005962850166060218,
+          "reference_steps": 12330,
+          "steps": 155
+        },
+        {
+          "clip": "walk3_subject2",
+          "completed": false,
+          "normalized_return": 0.0031611846491017676,
+          "reference_steps": 12330,
+          "steps": 85
+        },
+        {
+          "clip": "walk3_subject3",
+          "completed": false,
+          "normalized_return": 0.013020646730807987,
+          "reference_steps": 12330,
+          "steps": 288
+        },
+        {
+          "clip": "walk3_subject4",
+          "completed": false,
+          "normalized_return": 0.004918058435032287,
+          "reference_steps": 12330,
+          "steps": 139
+        },
+        {
+          "clip": "walk3_subject5",
+          "completed": false,
+          "normalized_return": 0.008091898571416798,
+          "reference_steps": 12330,
+          "steps": 216
+        },
+        {
+          "clip": "walk4_subject1",
+          "completed": false,
+          "normalized_return": 0.005668610875631721,
+          "reference_steps": 8195,
+          "steps": 104
+        }
+      ],
+      "completion_rate": 0.0,
+      "mean_normalized_return": 0.01063505960179238
+    }
+  },
+  "paper": {
+    "figure": "4(a)",
+    "mean_normalized_return": 0.8661,
+    "h100_hours": 2.98771,
+    "source": "https://arxiv.org/src/2610.28480v3"
+  }
+}
