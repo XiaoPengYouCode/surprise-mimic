@@ -22,7 +22,7 @@ The release uses 2,048 environments, 64 control steps per window and 24,000 upda
 
 In a separate crossover from update 51, the synchronous trainer took a median of 32.08 s per update. A one-worker CPU prefetch queue took 32.31 s. The checkpoint tensors and random streams agreed bit for bit. The 64 per-step termination reads waited a median of 7.26 s per update, including the GPU work needed to produce the flags. [Timing data](site/nabla-results.json) · [Prefetch experiment](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/cpu-prefetch)
 
-Keeping frame indices, resets and sensor seeds on Metal for the entire window reduced 64 host reads to one. Across six updates per configuration from checkpoint 85, median time rose from 20.78 to 22.62 s. Peak process footprint rose from 8.71 to 11.61 GiB. Both paths produced identical checkpoint tensors and random streams. The training command above uses the faster synchronous path. [Device-window experiment](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/device-window)
+Keeping frame indices, resets and sensor seeds on Metal replaced 64 per-step termination reads with one metadata transfer at the end of the window. Across six updates per configuration from checkpoint 85, median time rose from 20.78 to 22.62 s. Peak process footprint rose from 8.71 to 11.61 GiB. Both paths produced identical checkpoint tensors and random streams. The training command above uses the faster synchronous path. [Device-window experiment](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/device-window)
 
 The published full-clip metric uses nominal MuJoCo Warp physics, a deterministic FP32 actor and the velocity at each tracked body’s origin. The optional Warp CPU evaluator on macOS needs Python 3.13, MuJoCo 3.17.0 and Warp 1.18.0. With the virtual environment active, install the patched Warp package and build the evaluator as follows.
 
@@ -31,12 +31,12 @@ git clone --depth 1 --branch v0.1.0 https://github.com/sailab-ai/NablaPO upstrea
 python -m pip install 'mujoco==3.17.0' 'warp-lang==1.18.0' 'numpy>=2.2'
 python upstream/NablaPO/src/nablapo/cli/setup_warp.py upstream/mujoco_warp --no-install
 python -m pip install --no-deps ./upstream/mujoco_warp
-PYO3_PYTHON="$VIRTUAL_ENV/bin/python" cargo build --release --locked -p nabla-train --features warp-oracle
-target/release/nabla evaluate --physics warp-cpu --data data \
+PYO3_PYTHON="$VIRTUAL_ENV/bin/python" cargo build --release --locked --target-dir target/warp -p nabla-train --features warp-oracle
+target/warp/release/nabla evaluate --physics warp-cpu --device cpu --data data \
   --checkpoint runs/nabla-seed0/ckpt/actor_000250.npz --output runs/nabla-seed0/warp-250.json
 ```
 
-For background evaluation, pass `--device cpu` to run the FP32 actor, motion tracking and Warp physics on the CPU. Set `RAYON_NUM_THREADS=1` to limit Candle to one worker.
+This command runs the FP32 actor, motion tracking and Warp physics on the CPU. Set `RAYON_NUM_THREADS=1` to limit Candle to one worker while Metal trains the next policy.
 
 The authors report a full-clip return of 0.866 in 4.4 minutes and a plateau of 0.937 for their released configuration on an RTX PRO 6000. The training sampler in this port uses a Rust random stream. Individual trajectories differ from JAX. Motion data and trained weights stay outside the source repository. [Published results](https://sailab.ai/nablamimic/) · [Upstream policy distribution](https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/docs/policy.md#L16-L18)
 

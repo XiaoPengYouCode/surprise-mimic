@@ -762,6 +762,10 @@
         "reference_steps": 8194,
         "steps": 404
       }
-    ]
+    ],
+    "checkpoint": {
+      "file": "actor_000051.npz",
+      "sha256": "6cbd38976b1cd1c735b04ef4d341cefc48e2eaf294799613c5213bca4b5c08ec"
+    }
   }
 }
