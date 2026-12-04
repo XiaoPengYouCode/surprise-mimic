@@ -212,7 +212,7 @@ impl Learner {
             }
             scoped(|| self.actor_opt.step(&actor_params, gr))?;
         }
-        let actor_loss = (Tensor::stack(&losses, 0)?.sum_all()? / 8.)?.to_scalar()?;
+        let actor_loss = (Tensor::stack(&losses, 0)?.sum_all()? / 8.)?;
         let decay =
             0.999f64.min((1. + f64::from(self.iteration)) / (10. + f64::from(self.iteration)));
         scoped(|| -> Result<()> {
@@ -260,7 +260,7 @@ impl Learner {
                 scoped(|| self.critic_opt.step(&params, gr))?;
             }
         }
-        let critic_loss = (Tensor::stack(&losses, 0)?.sum_all()? / 20.)?.to_scalar()?;
+        let critic_loss = (Tensor::stack(&losses, 0)?.sum_all()? / 20.)?;
         let mut mean = self.critic.mean.zeros_like()?;
         let mut square = mean.clone();
         for off in (0..m).step_by(chunk_rows) {
@@ -275,13 +275,14 @@ impl Learner {
         let var = ((square / m as f64)? - mean.sqr()?)?.maximum(1e-6f32)?;
         self.critic.mean = ema(&self.critic.mean, &mean, 0.99)?;
         self.critic.var = ema(&self.critic.var, &var, 0.99)?;
+        let metrics = Tensor::stack(&[actor_loss, critic_loss], 0)?.to_vec1::<f32>()?;
         self.key = self.key.child(0);
         self.iteration += 1;
         self.env_steps += u64::from(m32);
         Ok(Update {
             targets,
-            actor_loss,
-            critic_loss,
+            actor_loss: metrics[0],
+            critic_loss: metrics[1],
         })
     }
 
