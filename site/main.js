@@ -110,6 +110,7 @@ function togglePlayback() {
   } else {
     ++playRequest;
     video.pause();
+    updatePosition();
   }
 }
 
