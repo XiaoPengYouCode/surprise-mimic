@@ -289,6 +289,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_critic_inputs_preserve_shuffled_values_and_weight_gradients() -> Result<()> {
+        let d = &Device::Cpu;
+        let mut critic = Critic::new(Key::seed(5), d)?;
+        critic.mean = Tensor::arange(0f32, CRITIC_DIM as f32, d)?.affine(0.002, -0.5)?;
+        critic.var = Tensor::arange(0f32, CRITIC_DIM as f32, d)?.affine(0.003, 0.01)?;
+        let head = &critic.net.0.last().unwrap().weight.value;
+        head.set(
+            &Tensor::arange(0f32, 128., d)?
+                .affine(0.005, -0.3)?
+                .reshape((128, 1))?,
+        )?;
+        let raw = Tensor::arange(0f32, (9 * CRITIC_DIM) as f32, d)?
+            .affine(0.103, 0.)?
+            .sin()?
+            .affine(15., 0.)?
+            .reshape((9, CRITIC_DIM))?;
+        let ids = Tensor::new(&[8u32, 2, 8, 0, 5], d)?;
+        let inputs = critic.training_inputs(&raw, 4)?;
+        let w = critic.net.training_weights()?;
+        let forward = Forward::Optimize(&w);
+        let a = critic.value(&raw.index_select(&ids, 0)?, forward)?;
+        let b = critic.predict(&inputs.index_select(&ids, 0)?, forward)?;
+        assert_eq!(a.to_vec1::<f32>()?, b.to_vec1::<f32>()?);
+        let ga = a.sqr()?.sum_all()?.backward()?;
+        let gb = b.sqr()?.sum_all()?.backward()?;
+        for p in critic.net.params() {
+            assert_eq!(
+                ga.get(&p.value).unwrap().flatten_all()?.to_vec1::<f32>()?,
+                gb.get(&p.value).unwrap().flatten_all()?.to_vec1::<f32>()?,
+                "gradient for {} differs",
+                p.name
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn official_evaluation_retains_bits_rounded_in_probes() -> Result<()> {
         let d = Device::Cpu;
         let net = Mlp::new("", &[1, 1], 0., false, Key::seed(0), &d)?;
