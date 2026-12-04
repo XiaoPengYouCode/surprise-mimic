@@ -21,7 +21,7 @@
       "reference_csv_sha256": "68c7887438e94f1f3d9ebacd3a8ce59251a22c7b05129a0f5d7cacaedc48c28d",
       "reference_start_s": 4.9,
       "reference_end_s": 9.34,
-      "video_frames": 112,
+      "video_frames": 134,
       "first_threshold_violation": null,
       "peak_root_position_error_m": 0.17561,
       "rms_root_position_error_m": 0.10076,
@@ -249,7 +249,8 @@
         0.172905,
         0.172931,
         0.173072
-      ]
+      ],
+      "poster_time_s": 3.64
     },
     {
       "id": "run",
@@ -257,7 +258,7 @@
       "reference_csv_sha256": "ec02af4447a62214a6fec6afff60c75d0ecc8f80f8fb45e3cd4119fed9ceac8d",
       "reference_start_s": 33.5,
       "reference_end_s": 37.94,
-      "video_frames": 112,
+      "video_frames": 134,
       "first_threshold_violation": null,
       "peak_root_position_error_m": 0.13339,
       "rms_root_position_error_m": 0.09672,
@@ -485,7 +486,8 @@
         0.121752,
         0.12071,
         0.119539
-      ]
+      ],
+      "poster_time_s": 1.36
     },
     {
       "id": "dance",
@@ -493,7 +495,7 @@
       "reference_csv_sha256": "e2a369e92e5ad076c5acffff7bce53157a0e6cd9e7e9f6a08dadfb1eb2928d8f",
       "reference_start_s": 20.0,
       "reference_end_s": 24.44,
-      "video_frames": 112,
+      "video_frames": 134,
       "first_threshold_violation": null,
       "peak_root_position_error_m": 0.30751,
       "rms_root_position_error_m": 0.22767,
@@ -721,7 +723,8 @@
         0.301416,
         0.304828,
         0.307511
-      ]
+      ],
+      "poster_time_s": 1.2
     },
     {
       "id": "jump",
@@ -729,7 +732,7 @@
       "reference_csv_sha256": "3f55c1a0f87564044a71817d62dc2a40aa76332aa1cab3f1c817333a197c78c2",
       "reference_start_s": 6.4,
       "reference_end_s": 10.84,
-      "video_frames": 112,
+      "video_frames": 134,
       "first_threshold_violation": null,
       "peak_root_position_error_m": 0.33644,
       "rms_root_position_error_m": 0.24996,
@@ -957,7 +960,8 @@
         0.334777,
         0.335916,
         0.336445
-      ]
+      ],
+      "poster_time_s": 2.84
     },
     {
       "id": "recovery",
@@ -965,7 +969,7 @@
       "reference_csv_sha256": "97e98a9cac5150917bc5a2ca3517759a3f3c380582cde5e92ad663c1e0553e12",
       "reference_start_s": 6.6,
       "reference_end_s": 11.04,
-      "video_frames": 112,
+      "video_frames": 134,
       "first_threshold_violation": null,
       "peak_root_position_error_m": 0.1938,
       "rms_root_position_error_m": 0.08201,
@@ -1193,7 +1197,8 @@
         0.092214,
         0.093896,
         0.095194
-      ]
+      ],
+      "poster_time_s": 2.08
     }
   ],
   "training_timing": {
@@ -1250,5 +1255,15 @@
     "eval_seed": 1,
     "samples_per_motion": 223,
     "position_error_sample_hz": 50
+  },
+  "visualization": {
+    "solid": "Simulated G1 controlled by the checkpoint",
+    "translucent_blue": "G1 posed from the LAFAN1 reference at the identical control step",
+    "coordinates": "The same world origin and camera are used for both robots in every frame.",
+    "motion_frames": 112,
+    "last_simulated_sample_s": 4.44,
+    "presentation_frames": 134,
+    "presentation_duration_s": 5.36,
+    "outro": "The final simulated pose holds for three additional frames, followed by a 19-frame fade."
   }
 }

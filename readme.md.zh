@@ -30,7 +30,7 @@ target/release/nabla evaluate --physics metal --device metal --data data \
   --checkpoint runs/g1-seed0/ckpt/actor_002000.npz --output runs/g1-seed0/metal-2000.json
 ```
 
-首页展示的是另一组短片实验。第 2,000 轮的 FP32 策略在 MuJoCo Warp CPU 上独立控制 G1 走路、跑步、跳舞、跳跃和倒地起身。每段从参考片段的指定姿态和速度开始，连续运行 4.44 秒。五段均处于评估器的根节点高度和倾斜误差阈值内。每段的起点、根节点位置误差和权重指纹均可查阅。[下载第 2,000 轮权重](https://github.com/XiaoPengYouCode/surprise-mimic/releases/download/nablamimic-2000/actor_002000.npz) · [短片原始测量](site/media/motions/rollouts.json) · [MuJoCo Warp 安装及评估命令](README.md#evaluate-a-checkpoint)
+首页展示的是另一组短片实验。第 2,000 轮的 FP32 策略在 MuJoCo Warp CPU 上独立控制 G1 走路、跑步、跳舞、跳跃和倒地起身。实心 G1 是策略控制的机器人，半透明蓝色 G1 是该时刻的参考目标。两者使用同一世界坐标和相机。每段从参考片段的指定姿态和速度开始，连续运行 4.44 秒，之后定格并淡出，成片总长 5.36 秒。五段均处于评估器的根节点高度和倾斜误差阈值内。可以查阅每段的起点和每个控制步的根节点位置误差。[下载第 2,000 轮权重](https://github.com/XiaoPengYouCode/surprise-mimic/releases/download/nablamimic-2000/actor_002000.npz) · [短片原始测量](site/media/motions/rollouts.json) · [MuJoCo Warp 安装及评估命令](README.md#evaluate-a-checkpoint)
 
 16 GB Apple M5 在第 1,981 至 2,000 轮的耗时中位数为每轮 29.80 秒，按这 20 轮的总耗时计算，吞吐为每秒 4,895 个环境步。[逐轮耗时](site/media/motions/rollouts.json)
 

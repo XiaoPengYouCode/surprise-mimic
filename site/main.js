@@ -1,54 +1,238 @@
+const player = document.querySelector('.player');
 const video = document.querySelector('#motion-video');
-const playButton = document.querySelector('.play-button');
-const motionLinks = [...document.querySelectorAll('.motion-nav a')];
-const motions = new Map(motionLinks.map(link => [link.dataset.motion, {
-  link,
-  name: link.querySelector('span').textContent,
-  reference: link.dataset.reference,
-  source: link.getAttribute('href'),
-  poster: link.querySelector('img').getAttribute('src'),
-}]));
+const poster = document.querySelector('.stage-poster');
+const controls = document.querySelector('.player-controls');
+const playButton = document.querySelector('#motion-play');
+const actionLabel = playButton.querySelector('.player-action');
+const seek = document.querySelector('#motion-seek');
+const time = document.querySelector('#motion-time');
+const fullscreenButton = document.querySelector('#motion-fullscreen');
+const error = document.querySelector('.player-error');
+const errorLink = error.querySelector('a');
 const motionName = document.querySelector('#motion-name');
 const reference = document.querySelector('#motion-reference');
 const file = document.querySelector('#motion-file');
-let selected = motions.get('walk');
 
-function showPoster() {
-  video.controls = false;
-  playButton.hidden = false;
+const motions = new Map([...document.querySelectorAll('.motion-nav a')].map(link => [
+  link.dataset.motion,
+  {
+    link,
+    name: link.querySelector('span').textContent,
+    reference: link.dataset.reference,
+    source: link.getAttribute('href'),
+    poster: link.querySelector('img').getAttribute('src'),
+  },
+]));
+
+const fps = 25;
+const presentationFrames = 134;
+let selected;
+let playRequest = 0;
+let atEnd = false;
+let scrubPointer;
+let resumeAfterScrub = false;
+
+function updatePosition(position = video.currentTime) {
+  const duration = Number.isFinite(video.duration) ? video.duration : presentationFrames / fps;
+  const frameCount = Math.max(1, Math.round(duration * fps));
+  const frame = Math.min(frameCount - 1, Math.round(position * fps));
+  const elapsed = position.toFixed(2);
+  seek.max = frameCount - 1;
+  seek.value = frame;
+  seek.style.setProperty('--played', (100 * frame / Math.max(1, frameCount - 1)) + '%');
+  seek.setAttribute('aria-valuetext', elapsed + ' seconds, frame ' + (frame + 1) + ' of ' + frameCount);
+  time.textContent = elapsed + ' / ' + duration.toFixed(2) + ' s';
 }
 
-function playMotion() {
+function updateAction() {
+  const action = atEnd ? 'Replay' : video.paused ? 'Play' : 'Pause';
+  playButton.dataset.action = action.toLowerCase();
+  actionLabel.textContent = action;
+}
+
+function showNativeControls() {
+  const returnFocus = controls.contains(document.activeElement);
+  if (player.classList.contains('player-expanded')) setExpanded(false);
+  delete player.dataset.view;
+  controls.hidden = true;
+  poster.hidden = true;
   video.controls = true;
-  video.play().catch(() => {
-    // Native controls and the direct MP4 link remain available on failure.
-  });
-  if (document.activeElement === playButton) video.focus({ preventScroll: true });
-  playButton.hidden = true;
+  error.hidden = false;
+  if (returnFocus) errorLink.focus({ preventScroll: true });
 }
 
 function selectMotion(motion) {
   if (motion === selected) return;
-  selected.link.removeAttribute('aria-current');
-  motion.link.setAttribute('aria-current', 'true');
+  ++playRequest;
+  const previous = selected || motions.get('walk');
+  previous.link.removeAttribute('aria-current');
   selected = motion;
+  motion.link.setAttribute('aria-current', 'true');
 
   video.pause();
+  scrubPointer = undefined;
+  resumeAfterScrub = false;
+  atEnd = false;
+  poster.src = motion.poster;
   video.poster = motion.poster;
-  video.src = motion.source;
-  video.load();
+  player.dataset.view = 'poster';
+  poster.hidden = false;
+  video.controls = false;
+  controls.hidden = false;
+  error.hidden = true;
   video.setAttribute('aria-label', motion.name + ' rollout');
   motionName.textContent = motion.name;
   reference.textContent = motion.reference;
   file.href = motion.source;
-  showPoster();
+  errorLink.href = motion.source;
+
+  if (video.getAttribute('src') !== motion.source) {
+    video.preload = 'none';
+    video.src = motion.source;
+  }
+  updateAction();
+  updatePosition(0);
 }
 
-const motionForHash = () => motions.get(location.hash.slice(1));
-selectMotion(motionForHash() || selected);
-showPoster();
+function playMotion() {
+  const request = ++playRequest;
+  if (atEnd || video.ended) video.currentTime = 0;
+  atEnd = false;
+  video.play().catch(failure => {
+    if (request === playRequest && failure.name !== 'AbortError') showNativeControls();
+  });
+  updateAction();
+}
 
-playButton.addEventListener('click', playMotion);
+function togglePlayback() {
+  if (video.paused) {
+    playMotion();
+  } else {
+    ++playRequest;
+    video.pause();
+  }
+}
+
+seek.addEventListener('pointerdown', event => {
+  if (event.button !== 0) return;
+  scrubPointer = event.pointerId;
+  resumeAfterScrub = !video.paused;
+  if (resumeAfterScrub) video.pause();
+});
+
+function finishScrub(event) {
+  if (event.pointerId !== scrubPointer) return;
+  scrubPointer = undefined;
+  if (resumeAfterScrub) playMotion();
+  resumeAfterScrub = false;
+}
+
+window.addEventListener('pointerup', finishScrub);
+window.addEventListener('pointercancel', finishScrub);
+
+seek.addEventListener('input', () => {
+  atEnd = false;
+  video.preload = 'metadata';
+  player.dataset.view = 'video';
+  video.currentTime = seek.valueAsNumber / fps;
+  updatePosition(seek.valueAsNumber / fps);
+  updateAction();
+});
+
+playButton.addEventListener('click', togglePlayback);
+video.addEventListener('click', () => {
+  if (!video.controls) togglePlayback();
+});
+video.addEventListener('playing', () => {
+  // The first frame is ready, so the poster can fade out without a blank flash.
+  if (!video.controls && !video.paused) player.dataset.view = 'video';
+});
+video.addEventListener('play', updateAction);
+video.addEventListener('pause', updateAction);
+video.addEventListener('timeupdate', () => {
+  if (scrubPointer === undefined && !video.seeking) updatePosition();
+});
+video.addEventListener('loadedmetadata', () => updatePosition());
+video.addEventListener('seeked', () => updatePosition());
+video.addEventListener('ended', () => {
+  if (!video.ended) return;
+  atEnd = true;
+  if (!video.controls) player.dataset.view = 'poster';
+  updatePosition();
+  updateAction();
+});
+video.addEventListener('error', () => {
+  if (video.error) showNativeControls();
+});
+
+const fullscreenElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+const requestFullscreen = player.requestFullscreen || player.webkitRequestFullscreen;
+const exitFullscreen = document.exitFullscreen || document.webkitExitFullscreen;
+const pageFullscreen = requestFullscreen && exitFullscreen
+  && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? true);
+
+function setExpanded(expanded) {
+  player.classList.toggle('player-expanded', expanded);
+  updateFullscreenAction();
+  fullscreenButton.focus({ preventScroll: true });
+}
+
+fullscreenButton.addEventListener('click', async () => {
+  if (player.classList.contains('player-expanded')) {
+    setExpanded(false);
+    return;
+  }
+
+  try {
+    if (fullscreenElement()) {
+      await exitFullscreen.call(document);
+      return;
+    }
+    if (pageFullscreen) {
+      await requestFullscreen.call(player);
+      return;
+    }
+  } catch {
+    // Fullscreen may be denied for an embedded or automated browser.
+    if (fullscreenElement()) return;
+  }
+
+  if (video.webkitSupportsFullscreen && video.webkitEnterFullscreen) {
+    try {
+      video.webkitEnterFullscreen();
+      return;
+    } catch {
+      // Keep the inline viewer available if Safari rejects native fullscreen.
+    }
+  }
+  setExpanded(true);
+});
+
+function updateFullscreenAction() {
+  const expanded = fullscreenElement() || player.classList.contains('player-expanded');
+  const label = expanded ? 'Exit full screen' : 'Enter full screen';
+  fullscreenButton.setAttribute('aria-label', label);
+  fullscreenButton.title = label;
+}
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && player.classList.contains('player-expanded')) {
+    setExpanded(false);
+  }
+});
+
+document.addEventListener('focusin', event => {
+  if (player.classList.contains('player-expanded') && !player.contains(event.target)) {
+    playButton.focus({ preventScroll: true });
+  }
+});
+
+document.addEventListener('fullscreenchange', updateFullscreenAction);
+document.addEventListener('webkitfullscreenchange', updateFullscreenAction);
+
+const motionForHash = () => motions.get(location.hash.slice(1));
+selectMotion(motionForHash() || motions.get('walk'));
+
 for (const [id, motion] of motions) {
   motion.link.href = '#' + id;
   motion.link.addEventListener('click', event => {
@@ -59,7 +243,12 @@ for (const [id, motion] of motions) {
     playMotion();
   });
 }
-window.addEventListener('hashchange', () => {
+
+function syncMotionFromHistory() {
   const motion = motionForHash();
   if (motion || !location.hash) selectMotion(motion || motions.get('walk'));
-});
+}
+
+window.addEventListener('popstate', syncMotionFromHistory);
+window.addEventListener('hashchange', syncMotionFromHistory);
+window.addEventListener('pageshow', syncMotionFromHistory);

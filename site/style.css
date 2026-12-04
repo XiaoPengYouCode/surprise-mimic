@@ -61,45 +61,149 @@ h1 { font-size: clamp(42px, 6.25vw, 82px); letter-spacing: -.045em; word-spacing
 
 .screening { display: grid; grid-template-columns: minmax(182px, 1fr) minmax(0, 3.65fr); gap: clamp(16px, 2.3vw, 32px) }
 .screen { grid-column: 2; min-width: 0 }
-.stage {
-  position: relative;
-  isolation: isolate;
+.player {
   overflow: hidden;
-  aspect-ratio: 16 / 9;
   border-radius: 16px;
   background: #efeff0;
 }
 
-.stage:focus-within { outline: 2px solid var(--blue); outline-offset: 4px }
-video { display: block; width: 100%; height: 100%; object-fit: contain }
-.play-button {
+.stage {
+  position: relative;
+  isolation: isolate;
+  aspect-ratio: 16 / 9;
+}
+
+.stage video, .stage-poster { display: block; width: 100%; height: 100%; object-fit: contain }
+.player[data-view] video { cursor: pointer }
+.stage-poster {
   position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 240ms ease;
+}
+
+.player[data-view="poster"] .stage-poster { opacity: 1 }
+.player-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: clamp(6px, 1.3vw, 16px);
+  padding: 3px clamp(4px, 1.2vw, 11px);
+  border: 1px solid #e9e9ed;
+  border-radius: 0 0 16px 16px;
+  background: #f9f9fa;
+}
+
+.player-controls button {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  inset: auto auto clamp(10px, 2.3vw, 28px) clamp(10px, 2.3vw, 28px);
+  justify-content: center;
+  gap: 7px;
+  min-width: 44px;
   min-height: 44px;
-  padding: 0 16px;
-  font: inherit;
-  font-size: 14px;
-  font-weight: 620;
-  border: 1px solid #fff;
-  border-radius: 999px;
-  background: #fffffff2;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
   color: var(--ink);
-  box-shadow: 0 2px 16px #0002;
+  line-height: 1;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
   cursor: pointer;
 }
 
-.play-button:hover { background: #fff; box-shadow: 0 2px 20px #0004 }
-.play-icon {
-  display: block;
-  width: 0;
-  height: 0;
-  margin-inline-start: 4px;
-  border-block: 10px solid transparent;
-  border-inline-start: 16px solid currentColor;
+.player-controls button:hover { background: #ebebef }
+.player-controls :focus-visible { outline-offset: -2px }
+.player-action { width: 41px; text-align: start }
+.player-icon { display: inline-block; width: 14px; height: 14px; color: #353741 }
+[data-action="play"] .player-icon {
+  background: currentColor;
+  clip-path: polygon(13% 0, 13% 100%, 94% 50%);
 }
+
+[data-action="pause"] .player-icon {
+  background: linear-gradient(90deg, transparent 9%, currentColor 9% 36%, transparent 36% 64%, currentColor 64% 91%, transparent 91%);
+}
+
+[data-action="replay"] .player-icon {
+  position: relative;
+  border: 1.5px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+
+[data-action="replay"] .player-icon::after {
+  content: "";
+  position: absolute;
+  inset: -2px -1px auto auto;
+  width: 5px;
+  height: 5px;
+  border-inline-end: 1.5px solid;
+  border-block-end: 1.5px solid;
+}
+
+#motion-seek {
+  appearance: none;
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  --seek-fill: linear-gradient(to right, #5c6373 var(--played, 0%), #dbdce2 var(--played, 0%));
+}
+
+#motion-seek::-webkit-slider-runnable-track { height: 4px; border-radius: 4px; background: var(--seek-fill) }
+#motion-seek::-moz-range-track { height: 4px; border-radius: 4px; background: var(--seek-fill) }
+#motion-seek::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 50%; background: #4f5666 }
+#motion-seek::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: #4f5666 }
+#motion-seek:active::-webkit-slider-thumb { background: var(--blue) }
+#motion-seek:active::-moz-range-thumb { background: var(--blue) }
+#motion-time { color: #50525c; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap }
+
+.fullscreen-icon {
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  border: 1.5px solid currentColor;
+  clip-path: polygon(0 0, 34% 0, 34% 34%, 66% 34%, 66% 0, 100% 0, 100% 34%, 66% 34%, 66% 66%, 100% 66%, 100% 100%, 66% 100%, 66% 66%, 34% 66%, 34% 100%, 0 100%, 0 66%, 34% 66%, 34% 34%, 0 34%);
+}
+
+.player-expanded { position: fixed; z-index: 2; inset: 0 }
+body:has(.player-expanded) { overflow: hidden }
+.player:is(:fullscreen, :-webkit-full-screen, .player-expanded) {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border-radius: 0;
+}
+.player:is(:fullscreen, :-webkit-full-screen, .player-expanded) .stage { min-height: 0 }
+.player:is(:fullscreen, :-webkit-full-screen, .player-expanded) .player-controls { border-radius: 0 }
+.player-error { padding: 10px 14px; font-size: 13px; line-height: 1.45 }
+.player-error a { color: var(--blue); text-decoration: underline }
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-poster { transition: none }
+}
+
+.motion-key {
+  position: absolute;
+  top: clamp(10px, 2vw, 20px);
+  left: clamp(12px, 2vw, 22px);
+  display: flex;
+  gap: 14px;
+  color: #393940;
+  font-size: clamp(11px, 1.2vw, 14px);
+  line-height: 1.2;
+  pointer-events: none;
+}
+
+.motion-key span { display: inline-flex; align-items: center; gap: 5px }
+.motion-key span::before { content: ""; width: .65em; height: .65em; border-radius: 50% }
+.key-policy::before { background: #555861 }
+.key-target::before { background: #91bbec; border: 1px solid #4779b2 }
 
 .film-caption {
   display: flex;
@@ -203,7 +307,7 @@ td { white-space: nowrap }
 
 @media (min-width: 761px) and (max-height: 820px) {
   .intro { padding-block: clamp(30px, 5.5vh, 44px) 26px }
-  .screening { max-width: calc(390px + 85vh); margin-inline: auto }
+  .screening { max-width: calc(330px + 85vh); margin-inline: auto }
 }
 
 @media (max-width: 760px) {
@@ -220,7 +324,8 @@ td { white-space: nowrap }
   .header-inner { flex-wrap: wrap; min-height: auto; padding-block-start: 12px; gap: 0 }
   .header-links { width: 100%; justify-content: space-between }
   .intro { padding-block-start: 38px }
-  .stage { border-radius: 11px }
+  .player, .player-controls { border-end-start-radius: 11px; border-end-end-radius: 11px }
+  .player { border-start-start-radius: 11px; border-start-end-radius: 11px }
   .motion-nav a { font-size: 12px }
   .motion-nav a::after { border-block-width: 3px; border-inline-start-width: 5px }
   .film-caption { font-size: 12px }
