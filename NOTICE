@@ -1,4 +1,27 @@
-The nabla-engine, nabla-po, nabla-mimic and nabla-train crates adapt code and specifications from NablaEngine, NablaPO and NablaMimic. The following material preserves the notices of those upstream distributions. Paths beginning with src/, scripts/, docs/ or fixtures/ in those notices refer to the respective upstream project. The G1 training dataset and pretrained weights are distributed separately by their respective rights holders where available.
+surprise-mimic
+
+This workspace adapts the G1 training configuration from NablaMimic, the policy
+optimizer from NablaPO, and the dynamics and adjoint kernels from NablaEngine.
+The following notices refer to the original upstream distributions. Their file
+paths are relative to those projects.
+
+NablaMimic
+Copyright 2026 The NablaMimic Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It holds configurations, scripts and documentation for the nablapo library (Apache-2.0), which carries its own
+NOTICE and third-party notices; THIRD_PARTY_NOTICES.md lists what the setup scripts fetch.
+
+NablaPO
+Copyright 2026 The NablaPO Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes or adapts third-party material, listed with its licences in THIRD_PARTY_NOTICES.md:
+patches to MuJoCo Warp (Apache-2.0, The Newton Developers), constants transcribed from mjlab (Apache-2.0,
+The mjlab Developers), a re-implementation following rsl_rl's PPO (BSD-3-Clause, ETH Zurich and NVIDIA) and the
+tracking reward terms, observations and adaptive sampling of BeyondMimic (MIT, The Isaac Lab Project Developers).
 
 NablaEngine
 Copyright 2026 The NablaEngine Authors
@@ -23,267 +46,27 @@ Models, https://github.com/Rhoban/bam) by Marc Duclusaud and Grégoire Passault 
 licensed under the Apache License, Version 2.0 (see src/nablaengine/actuators/bam_params/LICENSE).
 
 THIRD_PARTY_NOTICES.md lists the files concerned, their sources and the changes made.
-# Third-party notices
 
-NablaEngine is licensed under the Apache License 2.0 (`LICENSE`). This file lists the third-party material that the
-repository contains or is derived from, with its source, its licence and the changes made. Section 5 lists the
-third-party software that the checks compare with but that the repository does not include.
+Upstream notices and descriptions of the sources and modifications
+https://github.com/sailab-ai/NablaMimic/blob/9d6bf3a86fb99940f46ef9f3b696b306b6fd7262/THIRD_PARTY_NOTICES.md
+https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/THIRD_PARTY_NOTICES.md
+https://github.com/sailab-ai/NablaEngine/blob/8050a65daa71fbbcfe84b1b74d85443c2db960fa/THIRD_PARTY_NOTICES.md
 
-| Material | Licence | Copyright | Used in |
-|---|---|---|---|
-| MuJoCo Warp | Apache-2.0 | 2025 The Newton Developers | `src/nablaengine/g1_engine/step.py` (translated code); `src/nablaengine/g1_engine/adjoint_contact.py`, `src/nablaengine/reference/jax64.py` (built on those translations); conventions in `src/nablaengine/g1_engine/adjoint.py` and `benchmarks/bench/adapters/mjw_pr.py`; the collision code ported in `src/nablaengine/ccd.py` and `src/nablaengine/g1_engine/cylinder.py`, `cylccd.py`, `mesh.py`, `sphbox.py`, `elliptic.py` (each file header states the source and the changes) |
-| MuJoCo | Apache-2.0 | 2021 DeepMind Technologies Limited | through the MuJoCo Warp primitives in `step.py`; the model semantics the engine implements |
-| MuJoCo MJX | Apache-2.0 | 2023 DeepMind Technologies Limited | `src/nablaengine/g1_engine/kinematics.py` (reproduced semantics, no code) |
-| MuJoCo Menagerie, Unitree G1 | BSD-3-Clause | 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics") | `fixtures/mjlab/g1_train.mjb` |
-| mjlab | Apache-2.0 | 2025, The mjlab Developers | `fixtures/mjlab/g1_train.mjb` (parameter values) |
-| BAM (Better Actuator Models, <https://github.com/Rhoban/bam>) | Apache-2.0 | Marc Duclusaud, Grégoire Passault (Rhoban) | `src/nablaengine/actuators/bam_params/xl330/m6.json` (copied unchanged from `bam/params/xl330/m6.json` of Rhoban/bam@ea216102c0624f313d0ca6c0ec8f384008ff56c6), licence text in `src/nablaengine/actuators/bam_params/LICENSE`; `src/nablaengine/actuators/bam.py`, `src/nablaengine/g1_engine/bam_hooks.py`, `src/nablaengine/forest_engine/bam_hooks.py` (the M6 model reimplemented, no code copied) |
-| Livox MID-360 scan pattern (Livox-SDK livox_laser_simulation) | MIT | 2021 livox | `src/nablaengine/sensors/data/livox_mid360.npz` (`scan_mode/mid360.csv`: its 800000 firing directions, converted to npz), licence in `src/nablaengine/sensors/data/LIVOX_MID360_LICENSE` |
-| Pollen Robotics Microduck (microduck_rl), MJCF | Apache-2.0 | 2026 Pollen Robotics | `fixtures/robots/microduck/` (the robot's model, derived), `scripts/robots/microduck/fit_results.json` (the feet's sphere fit). Its 3D model files are CC BY-NC-SA 4.0 and are not included |
+The Unitree G1 robot description and visual meshes come from MuJoCo Menagerie.
+The BSD 3-Clause license and copyright notice are in
+crates/nabla-mimic/assets/UNITREE-LICENSE.
 
-## 1. MuJoCo Warp
+The reference motions come from Ubisoft La Forge's LAFAN1 dataset, retargeted
+to G1. The original data is licensed under CC BY-NC-ND 4.0.
+The trainer downloads the CSVs from lvhaidong/LAFAN1_Retargeting_Dataset.
+The films show the simulated policy following selected references.
+https://github.com/ubisoft/ubisoft-laforge-animation-dataset
+https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239
 
-- Source: <https://github.com/google-deepmind/mujoco_warp>.
-- Licence: Apache License 2.0, the same text as `LICENSE`.
-- Copyright 2025 The Newton Developers. The project's `AUTHORS` file lists Google LLC and NVIDIA Corporation.
-- Version used: the head of the adjoint pull request google-deepmind/mujoco_warp#1535 ("hybrid analytic
-  differentiability"), etaoxing/mujoco_warp@357a75d60a56d67d476942a1b6e54b3045ee8e87 (MuJoCo Warp 3.12 with an
-  analytic adjoint).
+The initialization and optimizer ports in crates/nabla-po follow JAX (Copyright The JAX Authors, https://github.com/jax-ml/jax) and Optax (Copyright Google LLC, https://github.com/google-deepmind/optax), licensed under the Apache License, Version 2.0.
 
-Files:
+rsl_rl (BSD 3-Clause)
 
-- `src/nablaengine/g1_engine/step.py`, CUDA source `STEP_DEVICE`. It contains CUDA C++ translations of these
-  functions:
-  - from `mujoco_warp/_src/collision_primitive_core.py`: `plane_sphere`, `plane_capsule`, `plane_box`,
-    `sphere_sphere`, `sphere_capsule`, `capsule_capsule`, `sphere_box`, `capsule_box` (with `capsule_box_witness`)
-    and `box_box` (with `_compute_rotmore`);
-  - from `mujoco_warp/_src/math.py`: `orthogonals` and `make_frame`, and the quaternion-to-matrix convention of the
-    box primitives.
-
-  Changes made:
-  - rewritten as CUDA C++ device functions for one warp per simulated world, with the contact pairs spread over the
-    lanes of the warp;
-  - float32 arithmetic with explicit roundings, so that the analytic adjoint can replay the contacts bit for bit;
-  - zero contact margin only, and pairs whose bounding spheres do not overlap are skipped;
-  - intermediate values are recorded on the forward tape for the adjoint.
-
-  The box primitives are compiled only for models with box geoms; the G1 model in `fixtures/mjlab` has none. The
-  file header states the source, the copyright, the licence and the changes.
-- `src/nablaengine/g1_engine/adjoint_contact.py`: new code, the vector-Jacobian products of the translated
-  primitives of the G1 model (plane-sphere, plane-capsule, sphere-sphere, sphere-capsule, capsule-capsule) and of
-  `make_frame`. So that its results can be compared with the pull request's adjoint, it follows that adjoint's
-  conventions (`collision_adjoint.py`, `adjoint_util.py`, `constraint_adjoint.py`): the signs of the residual terms
-  and the names of the cotangents. The file header states this.
-- `src/nablaengine/reference/jax64.py`: float64 JAX ports of the five primitives above and of `make_frame`, written
-  after the translations in `step.py`, so they derive from the same MuJoCo Warp functions. They are the reference of
-  the unit checks of the adjoint.
-- `src/nablaengine/g1_engine/adjoint.py`: an independent implementation of the step's adjoint; no code is copied.
-  So that the two can be compared, it uses the conventions of the pull request's adjoint: the quaternion-integration
-  VJP (`_adj_quat_integrate`), `actuator_lam`, `_dof_to_qpos` and `_contact_any_active`.
-- `benchmarks/bench/adapters/mjw_pr.py`: the backward of this benchmark adapter follows the adjoint-graph pattern of
-  the pull request's `contrib/diffsim/_rollout.py` (`Rollout._backward_step` and `_capture`; Copyright 2026 The Newton
-  Developers, Apache License 2.0), applied to one control step.
-
-## 2. MuJoCo
-
-- Source: <https://github.com/google-deepmind/mujoco>.
-- Licence: Apache License 2.0.
-- Copyright 2021 DeepMind Technologies Limited.
-
-Parts of the MuJoCo Warp collision primitives of section 1 follow MuJoCo's C implementation, and the translations in
-`step.py` carry those parts over. The rest of the engine is its own code. It implements MuJoCo's documented model
-semantics:
-
-- in `src/nablaengine/g1_engine/source.py`: the composite-rigid-body mass matrix and the recursive Newton-Euler
-  algorithm;
-- in `src/nablaengine/g1_engine/step.py`: the constraint impedance from `solref` / `solimp`, pyramidal friction
-  cones, the primal Newton solver and the `implicitfast` integrator.
-
-No other MuJoCo source code is included. The package and the checks use the MuJoCo Python bindings (`mujoco` 3.17.0)
-at run time.
-
-## 3. MuJoCo MJX
-
-- Source: `mujoco-mjx` 3.17.0, `mujoco/mjx/_src/smooth.py` (<https://github.com/google-deepmind/mujoco>).
-- Licence: Apache License 2.0.
-- Copyright 2023 DeepMind Technologies Limited.
-
-`src/nablaengine/g1_engine/kinematics.py` is an independent CUDA implementation that reproduces the outputs of
-`mjx.kinematics`, `com_pos` and `com_vel`. Its docstring cites MJX source line numbers and quotes one statement; no
-MJX code is included. `scripts/kinematics_check.py` compares with MJX at run time.
-
-## 4. The G1 model: MuJoCo Menagerie (Unitree G1) and mjlab
-
-`fixtures/mjlab/g1_train.mjb` is a compiled MuJoCo model in the binary format of MuJoCo 3.17.0. It is derived from two
-sources; `fixtures/mjlab/README.md` lists every change.
-
-- **MuJoCo Menagerie**, `unitree_g1/scene_mjx.xml` (which includes `unitree_g1/g1_mjx.xml`) at commit
-  f3b6013629c7b94f8ee93fd977b161fa8350f9bc:
-  <https://github.com/google-deepmind/mujoco_menagerie/tree/f3b6013629c7b94f8ee93fd977b161fa8350f9bc/unitree_g1>.
-  - Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics").
-  - BSD 3-Clause License. `fixtures/mjlab/LICENSE` is a verbatim copy of Menagerie's `unitree_g1/LICENSE`; its text
-    is reproduced below.
-  - Changes made: the foot collision geoms and the contact pairs replaced, contact, joint and actuator parameters
-    changed, the timestep set to 5 ms, the meshes and textures removed.
-- **mjlab**, <https://github.com/mujocolab/mjlab>.
-  - Apache License 2.0. Copyright 2025, The mjlab Developers.
-  - The model takes over values of mjlab's G1 configuration (`mjlab.asset_zoo.robots.unitree_g1`): the sole
-    capsules, the contact set, the contact and joint parameters, the PD gains and the setpoint range. No mjlab code
-    is included.
-
-Unitree Robotics, Google DeepMind and the mjlab developers do not endorse this project.
-
-The licence of the Unitree G1 description (`unitree_g1/LICENSE` of MuJoCo Menagerie):
-
-```
-Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics")
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-* Neither the name of the copyright holder nor the names of its
-  contributors may be used to endorse or promote products derived from
-  this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-## 5. Used for comparison, not included
-
-- **MuJoCo Warp 3.17.0** (PyPI `mujoco-warp`, Apache-2.0): the released reference for the forward step.
-- **The adjoint pull request google-deepmind/mujoco_warp#1535**, the reference for the gradients, in two trees:
-  - etaoxing/mujoco_warp@357a75d60a56d67d476942a1b6e54b3045ee8e87, the head of the pull request, unmodified;
-  - etaoxing/mujoco_warp@4af093f02a3f48f0009ca7c916674b928136f310, the same tree with etaoxing/mujoco_warp#1: two
-    public fixes of the pull request's adjoint by Ruslan Rakhimov (commits c8c8890d0cf431c6e2b92f035cfb235d924e73c8 and
-    4af093f02a3f48f0009ca7c916674b928136f310).
-
-  Both trees are fetched from GitHub at these commits; this repository includes none of their code.
-- **NVIDIA Warp 1.18.0** (`warp-lang`, Apache-2.0): the runtime of MuJoCo Warp.
-- **MuJoCo 3.17.0** (the C engine, through its Python bindings, in float64): the finite-difference reference.
-- **jaxlib's XLA FFI headers** (Apache-2.0): the FFI library is compiled against the headers that the installed jaxlib
-  provides (`jax.ffi.include_dir()`). No header is copied into this repository.
-
-## 6. Cited algorithms
-
-- `src/nablaengine/fixtures.py`: the closest distance between two segments, reimplemented in numpy after C. Ericson,
-  *Real-Time Collision Detection* (2005), section 5.1.9.
-
-## 7. Microduck (`fixtures/robots/microduck/`, `scripts/robots/microduck/`)
-
-- **Pollen Robotics, microduck_rl**, <https://github.com/pollen-robotics/microduck_rl>, commit bae39f5
-  (`src/mjlab_microduck/robot/microduck/`).
-  - The MJCF robot descriptions and configurations: Apache License 2.0, Copyright 2026 Pollen Robotics
-    (`fixtures/robots/microduck/LICENSE` is a verbatim copy of the repository's `LICENSE`). The 3D model files
-    (`assets/*.stl`): CC BY-NC-SA 4.0 (the repository's `LICENSE-MODELS.md`). **No mesh file is included here.**
-  - `fixtures/robots/microduck/` holds an engine model derived from the walk model's MJCF: the Velocity task's
-    simulation options, explicit floor-foot contact pairs, the visual geoms and the collision geoms without a contact
-    pair dropped, the sole meshes replaced by four spheres per foot. It references no mesh.
-  - `scripts/robots/microduck/fit_results.json`: the centres and radii of those spheres (and of 6- and 8-sphere fits),
-    fitted to the sole meshes' convex hulls by `fit_feet.py`; no mesh data.
-
-Pollen Robotics does not endorse this project.
-
-NablaPO
-Copyright 2026 The NablaPO Authors
-
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-
-It includes or adapts third-party material, listed with its licences in THIRD_PARTY_NOTICES.md:
-patches to MuJoCo Warp (Apache-2.0, The Newton Developers), constants transcribed from mjlab (Apache-2.0,
-The mjlab Developers), a re-implementation following rsl_rl's PPO (BSD-3-Clause, ETH Zurich and NVIDIA) and the
-tracking reward terms, observations and adaptive sampling of BeyondMimic (MIT, The Isaac Lab Project Developers).
-# Third-party notices
-
-This repository is licensed under the Apache License 2.0 (`LICENSE`, `NOTICE`). It contains, adapts or re-implements
-the third-party material below, and its setup scripts fetch further third-party code and data that are not part of the
-repository. Each item names where it is used.
-
-## Code and models
-
-### MuJoCo Warp (Apache License 2.0, Copyright 2025 The Newton Developers)
-
-<https://github.com/google-deepmind/mujoco_warp>; the analytic-adjoint fork <https://github.com/etaoxing/mujoco_warp>
-(commit `357a75d`, pull request #1 at `4af093f`) is fetched by `nablapo-setup-warp` (`scripts/setup_mujoco_warp.sh`), not shipped.
-
-- `patches/mujoco_warp/0001-0004`: modifications of `mujoco_warp/_src/collision_primitive_core.py`,
-  `mujoco_warp/_src/forward_adjoint.py` and `mujoco_warp/_src/adjoint.py` (backward-pass switches); each patched file
-  carries a modification notice. Distributed under the Apache License 2.0, in the repository and in the wheel
-  (`nablapo/patches/mujoco_warp`).
-- `src/nablapo/physics/_smooth_gen.py` generates a Warp kernel whose formulas follow `mujoco_warp/_src/smooth.py`.
-- `src/nablapo/physics/_warp_rne.py` replaces `smooth_qvel_backward` of `mujoco_warp/_src/forward_adjoint.py` at run
-  time with a version that follows it and calls its kernels.
-- `src/nablapo/physics/warp.py` drives MuJoCo Warp as a library.
-
-### MuJoCo and MJX (Apache License 2.0, Google DeepMind)
-
-<https://github.com/google-deepmind/mujoco>; used as libraries (pinned `mujoco==3.17.0`, `mujoco-mjx==3.17.0`), including
-the internal modules `mujoco.mjx._src.math` and `mujoco.mjx._src.smooth`.
-
-### mjlab (Apache License 2.0, Copyright 2025 The mjlab Developers)
-
-<https://github.com/mujocolab/mjlab>. `src/nablapo/tasks/g1/robot.py` transcribes the G1 model settings of
-`mjlab.asset_zoo.robots.unitree_g1`: the seven sole capsules per foot, the contact pairs and excluded body pairs, solref
-/ solimp, the joint parameters and the widened setpoint range. `src/nablapo/tasks/g1/model.py` uses mjlab's PD-gain rule
-(kp = armature x (2 pi 10 Hz)^2, kd = 4 x armature x 2 pi 10 Hz) and its knees-bent keyframe.
-
-### MuJoCo Menagerie, Unitree G1 (BSD 3-Clause License, Unitree Robotics)
-
-<https://github.com/google-deepmind/mujoco_menagerie>, `unitree_g1/` at commit `f3b6013`; fetched by
-`scripts/setup_menagerie.sh`, not shipped. Licence of `unitree_g1/`:
-
-```
-Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics")
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-* Neither the name of the copyright holder nor the names of its
-  contributors may be used to endorse or promote products derived from
-  this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-### rsl_rl (BSD 3-Clause License, ETH Zurich and NVIDIA)
-
-<https://github.com/leggedrobotics/rsl_rl>. `baselines/ppo.py` is an independent JAX implementation that follows
-rsl_rl's PPO update, its adaptive-KL learning-rate schedule and the motion-tracking hyperparameters used with it; no
-rsl_rl source is copied (the differences are listed in the module docstring). rsl_rl's licence:
-
-```
 Copyright (c) 2026, ETH Zurich
 Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES
 All rights reserved.
@@ -312,15 +95,9 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
 ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
 
-### BeyondMimic, whole_body_tracking (MIT License, The Isaac Lab Project Developers)
+BeyondMimic whole_body_tracking (MIT)
 
-<https://github.com/HybridRobotics/whole_body_tracking>. `baselines/ppo.py` re-implements its adaptive sampling
-(`MotionCommand._adaptive_sampling`); `src/nablapo/tasks/tracking/env.py` follows its tracking reward terms and anchor-relative
-observation. No source is copied. Its licence:
-
-```
 Copyright (c) 2024, The Isaac Lab Project Developers.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -340,110 +117,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-```
-
-### NablaEngine
-
-A separate package (<https://github.com/sailab-ai/NablaEngine>, distribution `nablaengine`, import package
-`nablaengine`, pinned to its release 1.0.5, commit `8050a65`), licensed under the Apache License 2.0 with its
-own notices; installed by `scripts/setup_env.sh`, not shipped here.
-
-## Data (never redistributed)
-
-- **LAFAN1** (Ubisoft La Forge), licensed CC BY-NC-ND 4.0, and its Unitree G1 retargets in the Hugging Face dataset
-  `lvhaidong/LAFAN1_Retargeting_Dataset`: downloaded by `scripts/download_lafan1.sh`. The repository contains only
-  their SHA-256 checksums (`scripts/lafan1_g1.sha256`). The dataset's repository (at the revision the script pins)
-  declares the BSD 3-Clause License in its `LICENSE` file ("Copyright (c) 2016-2024 HangZhou YuShu TECHNOLOGY CO.,LTD.
-  ("Unitree Robotics")"), and its dataset card states that LAFAN1 is licensed under the Creative Commons
-  Attribution-NonCommercial-NoDerivatives 4.0 International Public License; the card's metadata names no licence.
-- **OmniRetarget** robot-object clips (Hugging Face dataset `omniretarget/OmniRetarget_Dataset`, `robot-object.zip`;
-  MIT licence per its dataset card; the motions are retargeted from OMOMO; Yang et al., arXiv:2509.26633): downloaded by
-  `scripts/download_omniretarget.sh`. `src/nablapo/tasks/hoi/scene.py` holds the size, centre and axes of the
-  minimum-volume oriented box of the dataset's `largebox` mesh.
-
-## Methods followed
-
-The code follows, and cites in its docstrings, these published works: SuperMimic (Liao et al. 2026, arXiv:2610.28480;
-environment, actor, reset sampling), SHAC (Xu et al. 2022, arXiv:2204.07137; baseline), PODS (Zamora Mora et al. 2021, "PODS: Policy Optimization via Differentiable Simulation"; action targets),
-BeyondMimic (Liao et al. 2025, arXiv:2508.08241; reward, observations, adaptive sampling), PPO (Schulman et al. 2017,
-arXiv:1707.06347; baseline), BlinkMimic (Chen 2026, <https://github.com/fuyichen0725/blinkmimic>; Muon on the actor, the early learning-rate boost and the evaluation-guided resets) and InstantTrack (its structured world model and its mirror augmentation, which
-`src/nablapo/wm/models.py` re-implements in JAX from their description; no InstantTrack code is used). The DeepMind
-Control Suite and Brax tasks come from NablaEngine's `nablaengine.envs`, which load the original suites' assets from the
-installed `dm_control` and `brax` packages (Apache License 2.0); the bench policy checks run in those packages.
-NablaMimic
-Copyright 2026 The NablaMimic Authors
-
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-
-It holds configurations, scripts and documentation for the nablapo library (Apache-2.0), which carries its own
-NOTICE and third-party notices; THIRD_PARTY_NOTICES.md lists what the setup scripts fetch.
-# Third-party notices
-
-This repository is licensed under the Apache License 2.0 (`LICENSE`, `NOTICE`). It holds configurations, scripts and
-documentation; the code is the `nablapo` library (<https://github.com/sailab-ai/NablaPO>, pinned to 0.1.0), whose own
-`THIRD_PARTY_NOTICES.md` lists the third-party code it contains, adapts or re-implements (MuJoCo Warp patches, mjlab
-constants, BeyondMimic's tracking reward terms and observations, and others). The setup scripts fetch the third-party
-code and data below, which are not part of the repository.
-
-## Code and models
-
-### MuJoCo Menagerie, Unitree G1 (BSD 3-Clause License, Unitree Robotics)
-
-<https://github.com/google-deepmind/mujoco_menagerie>, `unitree_g1/` at commit `f3b6013`; fetched by
-`scripts/setup_menagerie.sh`, not shipped. Licence of `unitree_g1/`:
-
-```
-Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics")
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-* Neither the name of the copyright holder nor the names of its
-  contributors may be used to endorse or promote products derived from
-  this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-### nablapo and NablaEngine
-
-Separate packages, licensed under the Apache License 2.0 with their own notices: `nablapo` 0.1.0
-(<https://github.com/sailab-ai/NablaPO>) and NablaEngine 1.0.5 (<https://github.com/sailab-ai/NablaEngine>, distribution
-`nablaengine`); installed by `scripts/setup_env.sh` from PyPI, not shipped here.
-
-## Data (never redistributed)
-
-- **LAFAN1** (Ubisoft La Forge), licensed CC BY-NC-ND 4.0, and its Unitree G1 retargets in the Hugging Face dataset
-  `lvhaidong/LAFAN1_Retargeting_Dataset`: downloaded by `scripts/download_lafan1.sh`. The repository contains only
-  their SHA-256 checksums (`scripts/lafan1_g1.sha256`). The dataset's repository (at the revision the script pins)
-  declares the BSD 3-Clause License in its `LICENSE` file ("Copyright (c) 2016-2024 HangZhou YuShu TECHNOLOGY CO.,LTD.
-  ("Unitree Robotics")"), and its dataset card states that LAFAN1 is licensed under the Creative Commons
-  Attribution-NonCommercial-NoDerivatives 4.0 International Public License; the card's metadata names no licence.
-
-## Methods followed
-
-The configurations use the methods of these published works (the library code cites them in its docstrings): SuperMimic (Liao et al. 2026, arXiv:2610.28480;
-environment, actor, reset sampling), PODS (Zamora Mora et al. 2021, "PODS: Policy Optimization via Differentiable
-Simulation"; action targets), BeyondMimic (Liao et al. 2025, arXiv:2508.08241; reward, observations), BlinkMimic (Chen
-2026, <https://github.com/fuyichen0725/blinkmimic>; Muon on the actor, the early learning-rate boost and the
-evaluation-guided resets) and InstantTrack (<https://github.com/Huy-Quang-Dao/instantTrack>; policy averaging and
-residual actions).
-
-The initialization and optimizer ports in crates/nabla-po follow JAX (Copyright The JAX Authors, https://github.com/jax-ml/jax) and Optax (Copyright Google LLC, https://github.com/google-deepmind/optax), licensed under the Apache License, Version 2.0.
