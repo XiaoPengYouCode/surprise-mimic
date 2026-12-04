@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod encoder_parity;
+mod window_codes;
+
 use anyhow::{Result, ensure};
 use candle_core::{DType, Device, Tensor, Var, backprop::GradStore};
 use nabla_engine::{Domain, Engine, State as Physics, Tape};
@@ -6,6 +10,7 @@ use nabla_po::{Learner, WindowBatch, clip_cotangents};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
+use window_codes::WindowCodes;
 
 pub(crate) fn physics(s: &State) -> Physics {
     Physics {
@@ -159,10 +164,21 @@ fn sanitize(t: &Tensor) -> Result<Tensor> {
 impl Window<'_> {
     pub fn run(
         &self,
+        state: State,
+        reset: &State,
+        horizon: usize,
+        rng: &mut impl Rng,
+    ) -> Result<Rollout> {
+        self.run_encoded(state, reset, horizon, rng, cfg!(feature = "window-encoder"))
+    }
+
+    fn run_encoded(
+        &self,
         mut state: State,
         reset: &State,
         horizon: usize,
         rng: &mut impl Rng,
+        hoist: bool,
     ) -> Result<Rollout> {
         ensure!(horizon > 0, "empty rollout window");
         let n = state.frames.len();
@@ -173,13 +189,27 @@ impl Window<'_> {
         let mut records = Vec::with_capacity(horizon);
         let mut frames = Vec::with_capacity(horizon * n);
         let timer = std::time::Instant::now();
+        let codes = hoist
+            .then(|| {
+                WindowCodes::new(
+                    self.task,
+                    self.learner,
+                    &state.frames,
+                    &reset.frames,
+                    horizon,
+                )
+            })
+            .transpose()?;
         for _ in 0..horizon {
             let seed = rng.random();
             let (next, next_discount, row, record, reached_frames) =
                 crate::scope(|| -> Result<_> {
                     let mut step_rng = ChaCha8Rng::seed_from_u64(seed);
                     let obs = self.task.observe(&state, Mode::Train, &mut step_rng)?;
-                    let latent = self.learner.encode(&obs.goal.narrow(1, 0, 680)?)?.detach();
+                    let latent = match &codes {
+                        Some(codes) => codes.select(&state.frames)?,
+                        None => self.learner.encode(&obs.goal.narrow(1, 0, 680)?)?.detach(),
+                    };
                     let action = self
                         .learner
                         .decode(&latent, &obs.history, &obs.goal.narrow(1, 680, 6)?)?
@@ -248,6 +278,7 @@ impl Window<'_> {
             tape.push(row);
             records.push(record);
         }
+        drop(codes);
         d.synchronize()?;
         let final_value = sanitize(&self.learner.value(&self.task.critic_obs(&state)?)?)?;
         let loss = (returns + (&discount * final_value)?)?
