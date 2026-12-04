@@ -35,3 +35,34 @@ target/release/nabla evaluate --physics metal --device metal --data data \
 16 GB Apple M5 在第 1,981 至 2,000 轮的耗时中位数为每轮 29.80 秒，按这 20 轮的总耗时计算，吞吐为每秒 4,895 个环境步。[逐轮耗时](site/media/motions/rollouts.json)
 
 工作区由四个 crate 组成。`nabla-engine` 负责物理和梯度，`nabla-mimic` 负责参考动作和跟踪任务，`nabla-po` 实现优化器，`nabla-train` 提供命令行。执行 `cargo test --locked --workspace` 可运行默认测试。Rust 源码采用 Apache-2.0 许可，G1 资产和原始 LAFAN1 动作沿用各自的上游许可。[许可证](LICENSE) · [第三方声明](NOTICE)
+
+## 引用
+
+`surprise-mimic` 是 Rust 移植版。引用原始动作跟踪方法、策略优化器或可微物理引擎时，请使用对应的上游条目。
+
+- NablaMimic 介绍动作跟踪方法。[论文](https://arxiv.org/abs/2610.41654) · [上游引用](https://github.com/sailab-ai/NablaMimic#-citation)
+- NablaPO 介绍策略优化器。[论文](https://arxiv.org/abs/2611.39503) · [上游引用](https://github.com/sailab-ai/NablaPO#-citation)
+- NablaEngine 提供可微物理引擎。[上游软件引用](https://github.com/sailab-ai/NablaEngine#citation)
+
+```bibtex
+@article{lu2026nablamimic,
+  title   = {$\nabla$Mimic: Ultra-Efficient Humanoid Control with Differentiable Simulation},
+  author  = {Lu, Weyl and Chen, Yubei},
+  journal = {arXiv preprint arXiv:2610.41654},
+  year    = {2026}
+}
+
+@article{lu2026nablapo,
+  title   = {$\nabla$PO: Ultra-Efficient Policy Optimization Through Environment Gradients},
+  author  = {Lu, Weyl and Zhu, Gao and Lai, Weijie and Xia, Zaishuo and Chen, Yubei},
+  journal = {arXiv preprint arXiv:2611.39503},
+  year    = {2026}
+}
+
+@software{nablaengine,
+  title  = {NablaEngine: fast and exact differentiable physics simulation for embodied AI},
+  author = {Lu, Weyl and Zhu, Gao and Yao, Shaoxiong and Chen, Yubei and {The NablaEngine contributors}},
+  year   = {2026},
+  url    = {https://github.com/sailab-ai/NablaEngine}
+}
+```
