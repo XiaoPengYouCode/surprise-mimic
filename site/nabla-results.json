@@ -218,5 +218,176 @@
       "physics": "MuJoCo Warp CPU in both cases",
       "max_clip_return_difference": 1.67e-08
     }
+  },
+  "device_window_crossover": {
+    "from_update": 85,
+    "to_update": 88,
+    "run_order": [
+      "A1",
+      "B1",
+      "B2",
+      "A2"
+    ],
+    "config": "2048 worlds, 64 steps, 4096 optimizer chunk rows. Every leg resumed the same seed-0 complete training state. The full-clip CPU evaluator was suspended for timing. Each leg starts a new process.",
+    "source": {
+      "A": "a031e7a (fast-metal)",
+      "B": "a031e7a (fast-metal,device-window)"
+    },
+    "legs": {
+      "A1": {
+        "peak_footprint_bytes": 8968423560,
+        "updates": [
+          {
+            "update": 86,
+            "update_s": 20.908027084,
+            "forward_s": 4.650594,
+            "backward_s": 8.509574375,
+            "optimizer_s": 7.720349625,
+            "reward": 0.052563443779945374
+          },
+          {
+            "update": 87,
+            "update_s": 20.692497333,
+            "forward_s": 4.548382708,
+            "backward_s": 7.967564208,
+            "optimizer_s": 8.165395292,
+            "reward": 0.05315186083316803
+          },
+          {
+            "update": 88,
+            "update_s": 21.297688,
+            "forward_s": 4.625050416,
+            "backward_s": 8.674925833,
+            "optimizer_s": 7.981419833,
+            "reward": 0.05326003581285477
+          }
+        ]
+      },
+      "B1": {
+        "peak_footprint_bytes": 12465259888,
+        "updates": [
+          {
+            "update": 86,
+            "update_s": 22.343542708,
+            "forward_s": 5.599954834,
+            "backward_s": 8.651816292,
+            "optimizer_s": 8.074139291,
+            "reward": 0.052563443779945374
+          },
+          {
+            "update": 87,
+            "update_s": 22.284626334,
+            "forward_s": 4.565964,
+            "backward_s": 9.757508916,
+            "optimizer_s": 7.93771075,
+            "reward": 0.05315186083316803
+          },
+          {
+            "update": 88,
+            "update_s": 22.064847541,
+            "forward_s": 4.731827792,
+            "backward_s": 9.292994542,
+            "optimizer_s": 8.009383,
+            "reward": 0.05326003581285477
+          }
+        ]
+      },
+      "B2": {
+        "peak_footprint_bytes": 12449498480,
+        "updates": [
+          {
+            "update": 86,
+            "update_s": 23.396573416,
+            "forward_s": 5.389812542,
+            "backward_s": 9.529877542,
+            "optimizer_s": 8.461342125,
+            "reward": 0.052563443779945374
+          },
+          {
+            "update": 87,
+            "update_s": 22.900928084,
+            "forward_s": 4.622915166,
+            "backward_s": 9.608061416,
+            "optimizer_s": 8.646961708,
+            "reward": 0.05315186083316803
+          },
+          {
+            "update": 88,
+            "update_s": 22.957714458,
+            "forward_s": 5.0805075,
+            "backward_s": 9.605856208,
+            "optimizer_s": 8.253571792,
+            "reward": 0.05326003581285477
+          }
+        ]
+      },
+      "A2": {
+        "peak_footprint_bytes": 9357297824,
+        "updates": [
+          {
+            "update": 86,
+            "update_s": 20.874474375,
+            "forward_s": 4.598680417,
+            "backward_s": 8.026142041,
+            "optimizer_s": 8.23404975,
+            "reward": 0.052563443779945374
+          },
+          {
+            "update": 87,
+            "update_s": 20.266579791,
+            "forward_s": 4.475785541,
+            "backward_s": 7.922519708,
+            "optimizer_s": 7.850397667,
+            "reward": 0.05315186083316803
+          },
+          {
+            "update": 88,
+            "update_s": 20.090730458,
+            "forward_s": 4.480116875,
+            "backward_s": 7.832539375,
+            "optimizer_s": 7.761086375,
+            "reward": 0.05326003581285477
+          }
+        ]
+      }
+    },
+    "median": {
+      "synchronous": {
+        "update_s": 20.783485854,
+        "forward_s": 4.5735315624999995,
+        "backward_s": 7.996853124499999,
+        "optimizer_s": 7.91590875,
+        "mean_update_s": 20.688332840166666,
+        "max_peak_footprint_bytes": 9357297824
+      },
+      "device_window": {
+        "update_s": 22.622235396,
+        "forward_s": 4.906167646,
+        "backward_s": 9.567866875,
+        "optimizer_s": 8.1638555415,
+        "mean_update_s": 22.658038756833335,
+        "max_peak_footprint_bytes": 12465259888
+      }
+    },
+    "state_against_A1": {
+      "B1": {
+        "learner.safetensors": {
+          "count": 173,
+          "different": []
+        },
+        "continuation.safetensors": {
+          "count": 10,
+          "different": []
+        },
+        "cursor.json": true,
+        "sensor-seeds.json": true
+      }
+    },
+    "exploratory_cached_observations": {
+      "commit": "ff5830c",
+      "result": "Metal insufficient memory before the first finished update",
+      "peak_footprint_bytes": 15377515720,
+      "production_adopted": false
+    }
   }
 }

@@ -1,6 +1,6 @@
 # surprise-mimic
 
-Train a Unitree G1 whole-body motion tracker with SuperMimic in Rust. Nexus simulates the robot. A learned dynamics model predicts eight steps of recorded transitions during training. The policy updates through 32 imagined control steps. The experiment uses all 40 G1-retargeted LAFAN1 clips.
+Train a Unitree G1 to track all 40 G1-retargeted LAFAN1 motions in Rust. NablaMimic differentiates through contact dynamics on Metal. SuperMimic learns a dynamics model from Nexus transitions and trains the policy on imagined trajectories.
 
 [Project site](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [SuperMimic paper](https://arxiv.org/pdf/2610.28480)
 
@@ -21,6 +21,8 @@ For a bounded comparison from the same full checkpoint, add `--until-update N` t
 The release uses 2,048 environments, 64 control steps per window and 24,000 updates. Each update includes eight policy regression batches of 16,384 and 20 critic updates. The optimizer defaults to 1,024 rows per chunk. The command above uses 4,096 on a 16 GB M5. From the same update-12 checkpoint, the original implementation took 77.4 and 72.0 s. The optimized run took 14.4 and 14.0 s for the same two updates. [Per-phase timings and conditions](site/nabla-results.json) A full checkpoint contains the optimizer, all environments and random streams. Resume it with `train --resume runs/nabla-seed0/ckpt/full_001000 --output runs/nabla-continued`. Its `deployment/` directory contains an averaged policy and a weight digest readable by the upstream NumPy loader.
 
 In a separate crossover from update 51, the synchronous trainer took a median of 32.08 s per update. A one-worker CPU prefetch queue took 32.31 s. The checkpoint tensors and random streams agreed bit for bit. The 64 per-step termination reads waited a median of 7.26 s per update, including the GPU work needed to produce the flags. [Timing data](site/nabla-results.json) · [Prefetch experiment](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/cpu-prefetch)
+
+Keeping frame indices, resets and sensor seeds on Metal for the entire window reduced 64 host reads to one. Across six updates per configuration from checkpoint 85, median time rose from 20.78 to 22.62 s. Peak process footprint rose from 8.71 to 11.61 GiB. Both paths produced identical checkpoint tensors and random streams. The training command above uses the faster synchronous path. [Device-window experiment](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/device-window)
 
 The published full-clip metric uses nominal MuJoCo Warp physics, a deterministic FP32 actor and the velocity at each tracked body’s origin. The optional Warp CPU evaluator on macOS needs Python 3.13, MuJoCo 3.17.0 and Warp 1.18.0. With the virtual environment active, install the patched Warp package and build the evaluator as follows.
 
