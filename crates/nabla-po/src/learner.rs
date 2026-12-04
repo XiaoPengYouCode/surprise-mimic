@@ -301,7 +301,7 @@ impl Learner {
             "__meta__".into(),
             Tensor::from_vec(meta, len, &Device::Cpu)?,
         ));
-        atomic_write(path.as_ref(), |f| Tensor::write_npz(&trees, f))
+        atomic_write(path.as_ref(), |f| crate::npz::write(&trees, f))
     }
 
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
