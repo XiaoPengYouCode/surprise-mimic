@@ -15,8 +15,6 @@ pub(super) fn supported(x: &Tensor, w: &Tensor) -> bool {
         && *k >= 32
         && *m >= 64
         && *n >= 64
-        && m.is_multiple_of(64)
-        && n.is_multiple_of(64)
         && m.checked_mul(*n).is_some_and(|v| i32::try_from(v).is_ok())
         && matrix_layout(x)
         && matrix_layout(w)
@@ -95,8 +93,8 @@ pub(super) fn gemm(
     enc.set_bytes(3, &params);
     enc.dispatch_thread_groups(
         MTLSize {
-            width: n / 64,
-            height: m / 64,
+            width: n.div_ceil(64),
+            height: m.div_ceil(64),
             depth: 1,
         },
         MTLSize {
@@ -175,6 +173,121 @@ mod tests {
         Ok(())
     }
 
+    fn assert_exact(lhs: &Tensor, rhs: &Tensor, operation: &str) -> Result<()> {
+        let difference = lhs
+            .to_dtype(DType::F32)?
+            .sub(&rhs.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(difference, 0., "{operation}");
+        Ok(())
+    }
+
+    fn strided_operand(
+        rows: usize,
+        cols: usize,
+        transposed: bool,
+        d: &Device,
+    ) -> Result<(Var, Tensor)> {
+        let (r, c) = if transposed {
+            (cols, rows)
+        } else {
+            (rows, cols)
+        };
+        let backing = Var::from_tensor(&values(r + 2, c + 8, d)?)?;
+        let view = backing.narrow(0, 1, r)?.narrow(1, 3, c)?;
+        let view = if transposed { view.t()? } else { view };
+        assert!(view.layout().start_offset() > 0);
+        Ok((backing, view))
+    }
+
+    #[test]
+    fn partial_m5_tiles_support_offset_views_and_both_adjoints() -> Result<()> {
+        let d = Device::new_metal(0)?;
+        let probe = values(64, 64, &d)?;
+        if !supported(&probe, &probe) {
+            return Ok(());
+        }
+        for (ta, tb) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (xa, a) = strided_operand(65, 83, ta, &d)?;
+            let (xb, b) = strided_operand(83, 129, tb, &d)?;
+            assert!(supported(&a, &b));
+            let y = matmul(&a, &b)?;
+            let reference = a.contiguous()?.matmul(&b.contiguous()?)?;
+            assert_exact(&y, &reference, "forward: rectangular corner")?;
+            let cot = values(65, 129, &d)?;
+            assert!(supported(&a.t()?, &cot));
+            assert!(supported(&cot, &b.t()?));
+            let vjp = |output: &Tensor| {
+                output
+                    .mul(&cot)?
+                    .to_dtype(DType::F32)?
+                    .sum_all()?
+                    .backward()
+            };
+            let fast = vjp(&y)?;
+            let old = vjp(&reference)?;
+            assert_exact(
+                fast.get(&xa).unwrap(),
+                old.get(&xa).unwrap(),
+                "dA: offset view",
+            )?;
+            assert_exact(
+                fast.get(&xb).unwrap(),
+                old.get(&xb).unwrap(),
+                "dB: offset view",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "M5 policy and critic gradients at the production 4096-row chunk"]
+    fn m5_gradient_edges_at_training_shapes() -> Result<()> {
+        let d = Device::new_metal(0)?;
+        for (input, output, needs_dx) in [(680, 2048, false), (968, 2048, true), (825, 256, false)]
+        {
+            let x = values(4096, input, &d)?;
+            let x = if needs_dx {
+                Var::from_tensor(&x)?.into_inner()
+            } else {
+                x
+            };
+            let w = Var::from_tensor(&values(input, output, &d)?)?;
+            let cot = values(4096, output, &d)?;
+            assert!(supported(&x.t()?, &cot));
+            let out = matmul(&x, &w)?;
+            let reference = x.matmul(&w)?;
+            assert_exact(&out, &reference, "forward")?;
+            let vjp = |output: &Tensor| {
+                output
+                    .mul(&cot)?
+                    .to_dtype(DType::F32)?
+                    .sum_all()?
+                    .backward()
+            };
+            let fast = vjp(&out)?;
+            let old = vjp(&reference)?;
+            assert_exact(
+                fast.get(&w).unwrap(),
+                old.get(&w).unwrap(),
+                "dW: transposed lhs",
+            )?;
+            if needs_dx {
+                assert!(supported(&cot, &w.t()?));
+                assert_exact(
+                    fast.get(&x).unwrap(),
+                    old.get(&x).unwrap(),
+                    "dX: transposed rhs",
+                )?;
+            } else {
+                assert!(fast.get(&x).is_none());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn critic_odd_inner_dimension_matches_cpu_fp32_accumulation() -> Result<()> {
         let d = Device::new_metal(0)?;
@@ -240,6 +353,10 @@ mod tests {
             (2048, 1024, 1024, "tn"),
             (2048, 968, 2048, "nn"),
             (1024, 825, 256, "nn"),
+            (680, 4096, 2048, "tn"),
+            (968, 4096, 2048, "tn"),
+            (4096, 2048, 968, "nt"),
+            (825, 4096, 256, "tn"),
         ] {
             let a = if orientation == "tn" {
                 values(k, m, &d)?.t()?
