@@ -389,5 +389,379 @@
       "peak_footprint_bytes": 15377515720,
       "production_adopted": false
     }
+  },
+  "full_clip_evaluation": {
+    "update": 51,
+    "seed": 0,
+    "backend": "MuJoCo Warp CPU",
+    "solver_iterations": 10,
+    "policy_device": "CPU FP32",
+    "protocol": "lafan1_nominal_origin",
+    "full_norm_return": 0.04995080858328852,
+    "mean_fraction_tracked": 0.06479303406970752,
+    "failed_clips": 40,
+    "mean_seconds_tracked": 14.16,
+    "per_clip": [
+      {
+        "alive_frac": 0.11455956184390689,
+        "cause": "height",
+        "clip": "dance1_subject1",
+        "fall_s": 15.06,
+        "normalized_return": 0.09209739638964605,
+        "reference_steps": 6573,
+        "steps": 753
+      },
+      {
+        "alive_frac": 0.08839190628328009,
+        "cause": "height",
+        "clip": "dance1_subject2",
+        "fall_s": 11.620000000000001,
+        "normalized_return": 0.07697383563433831,
+        "reference_steps": 6573,
+        "steps": 581
+      },
+      {
+        "alive_frac": 0.018865054008823975,
+        "cause": "height",
+        "clip": "dance1_subject3",
+        "fall_s": 2.48,
+        "normalized_return": 0.016187760832719,
+        "reference_steps": 6573,
+        "steps": 124
+      },
+      {
+        "alive_frac": 0.032704068067003454,
+        "cause": "height",
+        "clip": "dance2_subject1",
+        "fall_s": 7.38,
+        "normalized_return": 0.027562048574651724,
+        "reference_steps": 11283,
+        "steps": 369
+      },
+      {
+        "alive_frac": 0.007267570681556324,
+        "cause": "height",
+        "clip": "dance2_subject2",
+        "fall_s": 1.6400000000000001,
+        "normalized_return": 0.005603962785853755,
+        "reference_steps": 11283,
+        "steps": 82
+      },
+      {
+        "alive_frac": 0.08889479748293894,
+        "cause": "height",
+        "clip": "dance2_subject3",
+        "fall_s": 20.06,
+        "normalized_return": 0.0746915946691579,
+        "reference_steps": 11283,
+        "steps": 1003
+      },
+      {
+        "alive_frac": 0.0499867056633874,
+        "cause": "height",
+        "clip": "dance2_subject4",
+        "fall_s": 11.28,
+        "normalized_return": 0.0460072565290909,
+        "reference_steps": 11283,
+        "steps": 564
+      },
+      {
+        "alive_frac": 0.19409731454400425,
+        "cause": "height",
+        "clip": "dance2_subject5",
+        "fall_s": 43.800000000000004,
+        "normalized_return": 0.1569478298766113,
+        "reference_steps": 11283,
+        "steps": 2190
+      },
+      {
+        "alive_frac": 0.049351884885242,
+        "cause": "height",
+        "clip": "fallAndGetUp1_subject1",
+        "fall_s": 8.3,
+        "normalized_return": 0.036796304509474624,
+        "reference_steps": 8409,
+        "steps": 415
+      },
+      {
+        "alive_frac": 0.043405874658104415,
+        "cause": "height",
+        "clip": "fallAndGetUp1_subject4",
+        "fall_s": 7.3,
+        "normalized_return": 0.034807539476982126,
+        "reference_steps": 8409,
+        "steps": 365
+      },
+      {
+        "alive_frac": 0.05244381020335355,
+        "cause": "height",
+        "clip": "fallAndGetUp1_subject5",
+        "fall_s": 8.82,
+        "normalized_return": 0.038980875217483106,
+        "reference_steps": 8409,
+        "steps": 441
+      },
+      {
+        "alive_frac": 0.012448132780082987,
+        "cause": "height",
+        "clip": "fallAndGetUp2_subject2",
+        "fall_s": 2.04,
+        "normalized_return": 0.009837172143798392,
+        "reference_steps": 8194,
+        "steps": 102
+      },
+      {
+        "alive_frac": 0.09433731999023676,
+        "cause": "height",
+        "clip": "fallAndGetUp2_subject3",
+        "fall_s": 15.46,
+        "normalized_return": 0.0713122961090333,
+        "reference_steps": 8194,
+        "steps": 773
+      },
+      {
+        "alive_frac": 0.09886452623335944,
+        "cause": "height",
+        "clip": "fallAndGetUp3_subject1",
+        "fall_s": 10.1,
+        "normalized_return": 0.07757917386122858,
+        "reference_steps": 5108,
+        "steps": 505
+      },
+      {
+        "alive_frac": 0.02213509760679572,
+        "cause": "height",
+        "clip": "fight1_subject2",
+        "fall_s": 5.42,
+        "normalized_return": 0.018137623707738814,
+        "reference_steps": 12243,
+        "steps": 271
+      },
+      {
+        "alive_frac": 0.04051294617332353,
+        "cause": "height",
+        "clip": "fight1_subject3",
+        "fall_s": 9.92,
+        "normalized_return": 0.02809656951287906,
+        "reference_steps": 12243,
+        "steps": 496
+      },
+      {
+        "alive_frac": 0.027934329821122275,
+        "cause": "height",
+        "clip": "fight1_subject5",
+        "fall_s": 6.84,
+        "normalized_return": 0.020435007137595444,
+        "reference_steps": 12243,
+        "steps": 342
+      },
+      {
+        "alive_frac": 0.01974543080939948,
+        "cause": "height",
+        "clip": "fightAndSports1_subject1",
+        "fall_s": 4.84,
+        "normalized_return": 0.01784458891119936,
+        "reference_steps": 12256,
+        "steps": 242
+      },
+      {
+        "alive_frac": 0.02733355091383812,
+        "cause": "height",
+        "clip": "fightAndSports1_subject4",
+        "fall_s": 6.7,
+        "normalized_return": 0.02423892695773186,
+        "reference_steps": 12256,
+        "steps": 335
+      },
+      {
+        "alive_frac": 0.03829473856476557,
+        "cause": "height",
+        "clip": "jumps1_subject1",
+        "fall_s": 9.36,
+        "normalized_return": 0.02901288566783793,
+        "reference_steps": 12221,
+        "steps": 468
+      },
+      {
+        "alive_frac": 0.010719253743556173,
+        "cause": "height",
+        "clip": "jumps1_subject2",
+        "fall_s": 2.62,
+        "normalized_return": 0.008783256298371778,
+        "reference_steps": 12221,
+        "steps": 131
+      },
+      {
+        "alive_frac": 0.017510841993290237,
+        "cause": "height",
+        "clip": "jumps1_subject5",
+        "fall_s": 4.28,
+        "normalized_return": 0.015177804001978937,
+        "reference_steps": 12221,
+        "steps": 214
+      },
+      {
+        "alive_frac": 0.39389351501387837,
+        "cause": "height",
+        "clip": "run1_subject2",
+        "fall_s": 93.66,
+        "normalized_return": 0.24600642267636522,
+        "reference_steps": 11889,
+        "steps": 4683
+      },
+      {
+        "alive_frac": 0.03675666582555303,
+        "cause": "height",
+        "clip": "run1_subject5",
+        "fall_s": 8.74,
+        "normalized_return": 0.025370359584102654,
+        "reference_steps": 11889,
+        "steps": 437
+      },
+      {
+        "alive_frac": 0.03709453386714601,
+        "cause": "height",
+        "clip": "run2_subject1",
+        "fall_s": 9.08,
+        "normalized_return": 0.028123457764914563,
+        "reference_steps": 12239,
+        "steps": 454
+      },
+      {
+        "alive_frac": 0.11765667129667456,
+        "cause": "height",
+        "clip": "run2_subject4",
+        "fall_s": 28.8,
+        "normalized_return": 0.07255515534704639,
+        "reference_steps": 12239,
+        "steps": 1440
+      },
+      {
+        "alive_frac": 0.0072506225281968656,
+        "cause": "height",
+        "clip": "sprint1_subject2",
+        "fall_s": 1.98,
+        "normalized_return": 0.005797285606271842,
+        "reference_steps": 13654,
+        "steps": 99
+      },
+      {
+        "alive_frac": 0.03332356818514721,
+        "cause": "height",
+        "clip": "sprint1_subject4",
+        "fall_s": 9.1,
+        "normalized_return": 0.025425021380529163,
+        "reference_steps": 13654,
+        "steps": 455
+      },
+      {
+        "alive_frac": 0.058098591549295774,
+        "cause": "height",
+        "clip": "walk1_subject1",
+        "fall_s": 15.18,
+        "normalized_return": 0.04800977825359345,
+        "reference_steps": 13064,
+        "steps": 759
+      },
+      {
+        "alive_frac": 0.03513472137170851,
+        "cause": "height",
+        "clip": "walk1_subject2",
+        "fall_s": 9.18,
+        "normalized_return": 0.03039472956003495,
+        "reference_steps": 13064,
+        "steps": 459
+      },
+      {
+        "alive_frac": 0.1308175137783221,
+        "cause": "height",
+        "clip": "walk1_subject5",
+        "fall_s": 34.18,
+        "normalized_return": 0.09827729131469483,
+        "reference_steps": 13064,
+        "steps": 1709
+      },
+      {
+        "alive_frac": 0.029559959690964057,
+        "cause": "height",
+        "clip": "walk2_subject1",
+        "fall_s": 7.04,
+        "normalized_return": 0.025862383722454908,
+        "reference_steps": 11908,
+        "steps": 352
+      },
+      {
+        "alive_frac": 0.02032247228753779,
+        "cause": "height",
+        "clip": "walk2_subject3",
+        "fall_s": 4.84,
+        "normalized_return": 0.01846729001296396,
+        "reference_steps": 11908,
+        "steps": 242
+      },
+      {
+        "alive_frac": 0.032163251595566,
+        "cause": "height",
+        "clip": "walk2_subject4",
+        "fall_s": 7.66,
+        "normalized_return": 0.028009580938952824,
+        "reference_steps": 11908,
+        "steps": 383
+      },
+      {
+        "alive_frac": 0.1581636791305053,
+        "cause": "height",
+        "clip": "walk3_subject1",
+        "fall_s": 39.0,
+        "normalized_return": 0.12383278603690537,
+        "reference_steps": 12329,
+        "steps": 1950
+      },
+      {
+        "alive_frac": 0.060183307648633305,
+        "cause": "height",
+        "clip": "walk3_subject2",
+        "fall_s": 14.84,
+        "normalized_return": 0.05581020737581163,
+        "reference_steps": 12329,
+        "steps": 742
+      },
+      {
+        "alive_frac": 0.02530618866088085,
+        "cause": "height",
+        "clip": "walk3_subject3",
+        "fall_s": 6.24,
+        "normalized_return": 0.022039559542642043,
+        "reference_steps": 12329,
+        "steps": 312
+      },
+      {
+        "alive_frac": 0.1794954984183632,
+        "cause": "height",
+        "clip": "walk3_subject4",
+        "fall_s": 44.26,
+        "normalized_return": 0.14590108595650803,
+        "reference_steps": 12329,
+        "steps": 2213
+      },
+      {
+        "alive_frac": 0.037391515938032284,
+        "cause": "height",
+        "clip": "walk3_subject5",
+        "fall_s": 9.22,
+        "normalized_return": 0.02588309240462534,
+        "reference_steps": 12329,
+        "steps": 461
+      },
+      {
+        "alive_frac": 0.04930436905052477,
+        "cause": "height",
+        "clip": "walk4_subject1",
+        "fall_s": 8.08,
+        "normalized_return": 0.04515514704772146,
+        "reference_steps": 8194,
+        "steps": 404
+      }
+    ]
   }
 }
