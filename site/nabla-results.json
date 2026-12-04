@@ -809,5 +809,63 @@
     "parallel_mean_s": 34.5230885,
     "completed_work_throughput_ratio": 2.01548594066258,
     "verification": "All four evaluation JSON files have the same SHA-256. All 173 learner and 10 simulation tensors, sampler and RNG states match exactly at update 132 in all four legs. Training wall clocks excluded."
+  },
+  "m5_optimizer_candidate": {
+    "commit": "36dc5f952f3313a1016d98c394a65123437bee4c",
+    "base_checkpoint": 130,
+    "settings": "2048 worlds, horizon 64, 4096 optimizer rows per chunk. Two full updates in each run. Both compared training phases ran without the CPU evaluator.",
+    "changes": "M5 BF16 edge tiles, critic input normalization shared across its five epochs and deferred scalar loss readback.",
+    "baseline": [
+      {
+        "update": 131,
+        "update_s": 14.118756541,
+        "forward_s": 3.126150958,
+        "backward_s": 5.342287042,
+        "optimizer_s": 5.642947167,
+        "reward": 0.055551677942276
+      },
+      {
+        "update": 132,
+        "update_s": 14.700489083,
+        "forward_s": 3.424473625,
+        "backward_s": 5.491625334,
+        "optimizer_s": 5.7677809159999995,
+        "reward": 0.054947011172771454
+      }
+    ],
+    "candidate": [
+      {
+        "update": 131,
+        "update_s": 11.828838167,
+        "forward_s": 2.887579292,
+        "backward_s": 4.589731208,
+        "optimizer_s": 4.344290791,
+        "reward": 0.055551677942276
+      },
+      {
+        "update": 132,
+        "update_s": 11.991578375,
+        "forward_s": 2.987888167,
+        "backward_s": 4.438057584,
+        "optimizer_s": 4.553395625,
+        "reward": 0.05495818331837654
+      }
+    ],
+    "candidate_peak_footprint_bytes": 9224358024,
+    "comparison": "On 2048 identical checkpoint-130 states and their recorded ten-frame histories, the CPU FP32 EMA policies at update 132 produce the action differences below. Small BF16 differences changed some reset decisions. The fixed-state comparison measures action agreement only.",
+    "compared_joint_values": 59392,
+    "all_finite": true,
+    "normalized_action_difference": {
+      "max_absolute": 0.006536245346069336,
+      "p95_absolute": 0.0013087898492813088,
+      "p99_absolute": 0.002220879793167114,
+      "rms": 0.0006308061869761806
+    },
+    "scaled_action_difference_rad": {
+      "max_absolute": 0.0035788979115380926,
+      "p95_absolute": 0.0005863688290280277,
+      "p99_absolute": 0.0010315184956730037,
+      "rms": 0.0002863943090924127
+    }
   }
 }
