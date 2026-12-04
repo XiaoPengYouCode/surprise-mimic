@@ -195,10 +195,10 @@ mod tests {
         } else {
             (rows, cols)
         };
-        let backing = Var::from_tensor(&values(r + 2, c + 8, d)?)?;
+        let backing = Var::from_tensor(&values(r + 2, c + 9, d)?)?;
         let view = backing.narrow(0, 1, r)?.narrow(1, 3, c)?;
         let view = if transposed { view.t()? } else { view };
-        assert!(view.layout().start_offset() > 0);
+        assert_eq!(view.layout().start_offset() % 2, 1);
         Ok((backing, view))
     }
 
