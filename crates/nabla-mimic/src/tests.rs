@@ -383,3 +383,43 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn scored_evaluation_reuses_actor_inputs_and_fall_flags() -> Result<()> {
+    let d = &Device::Cpu;
+    let task = small_task(d)?;
+    let mut rng = StdRng::seed_from_u64(19);
+    let frames = (0..40).map(|i| (i * 7) % 16).collect::<Vec<u32>>();
+    let mut s = task.reset(&frames, Mode::Eval, &mut rng)?;
+    let obs = task.observe(&s, Mode::Eval, &mut rng)?;
+    let (history, goal) = task.eval_actor_inputs(&s)?;
+    assert_eq!(history.to_vec2::<f32>()?, obs.history.to_vec2::<f32>()?);
+    assert_eq!(goal.to_vec2::<f32>()?, obs.goal.to_vec2::<f32>()?);
+
+    let mut q = s.qpos.to_vec2::<f32>()?;
+    let mut v = s.qvel.to_vec2::<f32>()?;
+    for (i, (q, v)) in q.iter_mut().zip(&mut v).enumerate() {
+        match i % 6 {
+            1 => q[2] += 0.5,
+            2 => q[3..7].copy_from_slice(&[0., 1., 0., 0.]),
+            3 => {
+                q[2] += 0.5;
+                q[3..7].copy_from_slice(&[0., 1., 0., 0.]);
+            }
+            4 => v[0] = f32::NAN,
+            5 => v[0] = f32::INFINITY,
+            _ => {}
+        }
+    }
+    s.qpos = Tensor::from_vec(q.into_iter().flatten().collect::<Vec<_>>(), (40, 36), d)?;
+    s.qvel = Tensor::from_vec(v.into_iter().flatten().collect::<Vec<_>>(), (40, 35), d)?;
+    let (term, trunc) = task.ends(&s)?;
+    let (_, causes) = task.eval_errors(&s)?;
+    let term = term.to_vec1::<u8>()?;
+    let trunc = trunc.to_vec1::<u8>()?;
+    for (i, &f) in frames.iter().enumerate() {
+        assert_eq!(term[i] != 0, causes[i].is_some());
+        assert_eq!(trunc[i] != 0, f >= task.library().clip_end(f)?);
+    }
+    Ok(())
+}

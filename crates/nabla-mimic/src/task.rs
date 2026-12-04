@@ -386,6 +386,11 @@ impl TrackingTask {
     pub fn actor_orientation(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Tensor> {
         self.orientation_noise(part(&self.anchor(s)?, 3, 6)?, mode, rng)
     }
+    pub fn eval_actor_inputs(&self, s: &State) -> Result<(Tensor, Tensor)> {
+        let orientation = part(&self.anchor(s)?, 3, 6)?;
+        let goal = Tensor::cat(&[&self.static_goal(&s.frames)?, &orientation], 1)?;
+        Ok((s.history.reshape((s.frames.len(), 930))?, goal))
+    }
     pub fn observe(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Observation> {
         let n = s.frames.len();
         let anchor = self.anchor(s)?;

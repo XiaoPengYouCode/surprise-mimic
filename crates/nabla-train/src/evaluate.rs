@@ -36,10 +36,11 @@ pub fn run(
     };
     for _ in 0..horizon {
         state = crate::scope(|| -> Result<_> {
-            let obs = task.observe(&state, Mode::Eval, &mut rng)?;
             let a = if scores.is_some() {
-                policy.eval_act(&obs.history, &obs.goal)?
+                let (history, goal) = task.eval_actor_inputs(&state)?;
+                policy.eval_act(&history, &goal)?
             } else {
+                let obs = task.observe(&state, Mode::Eval, &mut rng)?;
                 policy.ema_act(&obs.history, &obs.goal)?
             };
             let ctrl = task.control(&state, &a)?;
@@ -51,10 +52,7 @@ pub fn run(
                 Backend::WarpCpu(oracle) => oracle.forward(&physics(&state), &ctrl)?,
             };
             let next = task.advance(&state, &a, (p.qpos, p.qvel, p.warm), Mode::Eval)?;
-            let (terr, end) = task.ends(&next)?;
-            let term = terr.to_vec1::<u8>()?;
-            let trunc = end.to_vec1::<u8>()?;
-            if let Some(ev) = scores.as_deref_mut() {
+            let (term, trunc) = if let Some(ev) = scores.as_deref_mut() {
                 let terms = task.reward(&state, &next, &a)?.values.to_vec2::<f32>()?;
                 let (joints, fall) = task.eval_errors(&next)?;
                 let joints = joints.to_vec2::<f32>()?;
@@ -68,7 +66,17 @@ pub fn run(
                         )?;
                     }
                 }
-            }
+                let term = fall.iter().map(|f| u8::from(f.is_some())).collect();
+                let trunc = next
+                    .frames
+                    .iter()
+                    .map(|&f| Ok(u8::from(f >= task.library().clip_end(f)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                (term, trunc)
+            } else {
+                let (term, trunc) = task.ends(&next)?;
+                (term.to_vec1::<u8>()?, trunc.to_vec1::<u8>()?)
+            };
             for (i, active) in live.iter_mut().enumerate() {
                 if *active {
                     result.steps[i] += 1;
