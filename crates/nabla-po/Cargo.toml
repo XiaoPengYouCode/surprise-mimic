@@ -1,0 +1,20 @@
+[package]
+name = "nabla-po"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+metal = ["candle-core/metal", "dep:objc2"]
+fused-activation = ["metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
+
+[dependencies]
+candle-core.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-metal-kernels = { version = "0.11.1", optional = true }
+objc2-metal = { version = "0.3.2", optional = true }
+objc2 = { version = "0.6", optional = true }

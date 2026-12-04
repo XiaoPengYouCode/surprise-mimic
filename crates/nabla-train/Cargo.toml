@@ -1,0 +1,32 @@
+[package]
+name = "nabla-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+warp-oracle = ["nabla-engine/warp-oracle"]
+
+[[bin]]
+name = "nabla"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+rand.workspace = true
+rand_chacha = { workspace = true, features = ["serde"] }
+rand_distr = "0.5"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile = "3"
+candle-core.workspace = true
+nabla-engine = { path = "../nabla-engine" }
+nabla-mimic = { path = "../nabla-mimic" }
+nabla-po = { path = "../nabla-po" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { workspace = true, features = ["metal"] }
+objc2 = "0.6"
+nabla-po = { path = "../nabla-po", features = ["metal"] }

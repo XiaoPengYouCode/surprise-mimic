@@ -1,0 +1,42 @@
+[package]
+name = "nabla-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+warp-oracle = ["dep:pyo3"]
+rebuild-kernels = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["auto-initialize"], optional = true }
+candle-core.workspace = true
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { workspace = true, features = ["metal"] }
+candle-metal-kernels = "0.11.1"
+objc2-metal = "0.3.2"
+
+[[example]]
+name = "generate_g1"
+required-features = ["rebuild-kernels"]
+
+[dev-dependencies]
+sha2 = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+
+[package.metadata.nabla-engine]
+engine = "https://github.com/sailab-ai/NablaEngine"
+engine_revision = "8050a65daa71fbbcfe84b1b74d85443c2db960fa"
+recipe = "https://github.com/sailab-ai/NablaPO"
+recipe_revision = "55ba53a86121ddcceec908cc233bd3335ce92a48"
+menagerie_revision = "f3b6013629c7b94f8ee93fd977b161fa8350f9bc"
+upstream_generator = "src/nablaengine/metal/ffi_source.py and to_metal.py"
+model = "Unitree G1, NablaPO tasks.g1.model.build_model, 10 Newton iterations"
+generator_constants_sha256 = "695812e392a4ce393d462b8b89efd54f1d564371a37c2ded41d6e542515c4c80"
+metal_shader_sha256 = "9345288865574ae504ae215ec426b42883cf733d136516553fa77ac8570e5a3b"
+metal_prelude_sha256 = "0fb7e46299697f1410c3bdd7cbc06b089bee84da8c090b6ac9fbac5b47712801"
+warp_oracle_model_sha256 = "757b0997d992073b645732a1daaeab92587f00e29691b93aa76094a3f02ef379"
+native_generator = "build.rs and codegen/ generate G1 joint topology and its sparse Cholesky factorization and solve."

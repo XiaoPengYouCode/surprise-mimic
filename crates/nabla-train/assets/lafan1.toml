@@ -1,0 +1,190 @@
+# Resolved NablaPO 0.1.0 LAFAN1 tracking configuration.
+techniques = []
+
+[task]
+family = "tracking"
+dataset = "lafan1"
+data_dir = ""
+clips = ["all"]
+physics = "engine"
+solver_iterations = 10
+engine = "tree"
+engine_normal = 3
+engine_clamp_kv = 0
+warp_adj_normal = 0
+warp_adj_parallel = 0
+warp_ift_solve = 0
+residual_action = true
+action_rate_space = "setpoint"
+anchor_to_decoder = true
+obs_applied_action = true
+ref_vel_point = "origin"
+term_height = 0.25
+term_tilt = 0.8
+bin_seconds = 1.0
+
+[task.dr]
+friction = "on"
+friction_range = [0.3, 1.2]
+enc_bias = "on"
+enc_bias_range = [-0.01, 0.01]
+com = "on"
+com_range = [0.025, 0.05, 0.05]
+obs_noise = "on"
+reset_noise = "on"
+
+[task.reward]
+body_pos = 1.0
+body_ori = 1.0
+body_lin_vel = 1.0
+body_ang_vel = 1.0
+root_pos = 0.5
+root_ori = 0.5
+action_rate = -0.1
+joint_limit = -2.0
+
+[learner]
+num_envs = 2048
+gamma = 0.99
+aux = []
+
+[learner.actor]
+hidden = [2048, 1024, 512, 256]
+latent = 32
+out_scale = 0.0
+precision = "bf16x"
+init = "mup"
+input_norm = false
+input_ema = 0.0
+activation = "silu"
+norm = "ln1p"
+
+[learner.collector]
+replay_steps = 0
+envs = 0
+noise = 0.1
+utd = 0.4
+
+[learner.critic]
+hidden = [256, 128]
+lam = 0.95
+epochs = 5
+minibatches = 4
+state = "pre"
+value_bound = false
+init = "mup"
+activation = "silu"
+norm = "ln1p"
+out_scale = 0.0
+lr = -1.0
+grad_clip = -1.0
+b1 = 0.9
+b2 = 0.999
+norm_rate = 0.01
+norm_kind = "ema"
+norm_eps = 1e-05
+norm_source = "post"
+
+[learner.ema]
+decay = 0.999
+warmup = true
+
+[learner.optim]
+lr = 0.0002
+b1 = 0.9
+b2 = 0.95
+global_clip = 1.0
+elem_clip = 0.1
+halt_grad_norm = 0.0
+muon_rms = 0.1
+mup_scale = true
+mup_base = 256.0
+
+[learner.schedule]
+warmup_steps = 100
+decay_steps = 16000
+decay_to = 0.1
+decay_start = 1000
+critic_decay_to = 0.1
+boost = [3.0, 500.0, 300.0]
+drop = [16000.0, 0.02]
+
+[learner.targets]
+enabled = true
+steps = 8
+windows = 1
+step_rms = 0.03
+step_floor = 0.3
+lr = 0.0006
+batch = 16384
+clip = -1.0
+action_bound = 0.0
+eps = 1e-08
+mirror_loss = 0.0
+
+[learner.window]
+horizon = 64
+max_episode_steps = 500
+act_noise = 0.1
+cot_clip = 3.0
+mask_after_done = false
+truncation_value = "next"
+term_penalty = 2.0
+term_penalty_offsets = [0.08, 0.1]
+restart_value = true
+remat = false
+hoist_encoder = true
+group_stats = false
+
+[wm]
+mode = "off"
+arch = "it"
+hidden = [1024, 1024, 1024]
+lr = 0.0004
+lr_const = false
+optimizer = "muon"
+muon_rms = 0.2
+batches = 5
+batch = 2048
+window = 8
+start = 0
+use_after = 0
+act_noise = 0.1
+mirror = 0.0
+survival_tau = [0.02, 0.04]
+collect_warmup = 64
+
+[sampler]
+reset = "std"
+uniform_over = "bins"
+mix = [0.5, 0.4, 0.1]
+temperature = 25.0
+stat_rate = 0.1
+past_rate = 0.005
+probe_share = 0.15
+probe_every = 150
+probe_start = 300
+probe_tile = 300
+probe_lead = [200, 450]
+probe_window = 10
+probe_decay = 0.7
+start = "uniform"
+env_reset_every = 16
+collector_noise = "constant"
+
+[eval]
+protocol = "lafan1_nominal_v1"
+extra_protocols = ["lafan1_nominal_origin"]
+every = 0
+dense_until = 0
+dense_every = 250
+actor = "ema"
+
+[run]
+seed = 0
+updates = 24000
+hours = 0.0
+out = ""
+log_every = 10
+ckpt_every = 250
+full_ckpt_every = 1000
