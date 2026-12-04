@@ -63,8 +63,16 @@ enum Command {
         data: PathBuf,
         #[arg(long)]
         checkpoint: PathBuf,
-        #[arg(long, value_enum, default_value = "metal")]
+        #[arg(
+            long,
+            value_enum,
+            default_value = "metal",
+            default_value_if("device", "cpu", "warp-cpu")
+        )]
         physics: EvalPhysics,
+        /// Device for the FP32 policy, observations and rewards.
+        #[arg(long, value_enum, default_value = "metal")]
+        device: EvalDevice,
         #[arg(long)]
         output: PathBuf,
     },
@@ -75,6 +83,14 @@ enum EvalPhysics {
     Metal,
     #[cfg(feature = "warp-oracle")]
     WarpCpu,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum EvalDevice {
+    Metal,
+    #[cfg(feature = "warp-oracle")]
+    Cpu,
 }
 
 fn main() -> Result<()> {
@@ -113,23 +129,41 @@ fn main() -> Result<()> {
             data,
             checkpoint,
             physics,
+            device: eval_device,
             output,
         } => {
+            let device = match eval_device {
+                EvalDevice::Metal => Device::new_metal(0)?,
+                #[cfg(feature = "warp-oracle")]
+                EvalDevice::Cpu => {
+                    anyhow::ensure!(
+                        matches!(physics, EvalPhysics::WarpCpu),
+                        "CPU evaluation requires --physics warp-cpu"
+                    );
+                    Device::Cpu
+                }
+            };
             assets::prepare(&data, false)?;
-            let device = Device::new_metal(0)?;
-            let engine = std::sync::Arc::new(Engine::new(&device)?);
-            let task = TrackingTask::new(MotionLibrary::load(&data)?, &device)?
-                .with_engine(engine.clone());
+            let task = TrackingTask::new(MotionLibrary::load(&data)?, &device)?;
             let mut policy = Learner::new(0, &device)?;
             policy.load_policy(&checkpoint)?;
             let (backend, protocol, scores) = match physics {
-                EvalPhysics::Metal => (
-                    "NablaEngine G1 Metal",
-                    "lafan1_nominal_origin_metal",
-                    evaluate::all(evaluate::Backend::Metal(&engine), &task, &policy)?,
-                ),
+                EvalPhysics::Metal => {
+                    let engine = std::sync::Arc::new(Engine::new(&device)?);
+                    let task = task.with_engine(engine.clone());
+                    (
+                        "NablaEngine G1 Metal",
+                        "lafan1_nominal_origin_metal",
+                        evaluate::all(evaluate::Backend::Metal(&engine), &task, &policy)?,
+                    )
+                }
                 #[cfg(feature = "warp-oracle")]
                 EvalPhysics::WarpCpu => {
+                    let task = if device.is_metal() {
+                        task.with_engine(std::sync::Arc::new(Engine::new(&device)?))
+                    } else {
+                        task
+                    };
                     let model = assets::oracle_model(&data)?;
                     let mut oracle =
                         nabla_engine::WarpOracle::new(&model, task.library().clips.len())?;
@@ -142,7 +176,7 @@ fn main() -> Result<()> {
             };
             training::put_json(
                 &output,
-                &serde_json::json!({"backend":backend,"solver_iterations":10,"protocol":protocol,"checkpoint":checkpoint.file_name().and_then(|p|p.to_str()),"scores":scores}),
+                &serde_json::json!({"backend":backend,"device":eval_device,"solver_iterations":10,"protocol":protocol,"checkpoint":checkpoint.file_name().and_then(|p|p.to_str()),"scores":scores}),
             )?;
         }
     }

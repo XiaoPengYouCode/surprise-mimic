@@ -32,6 +32,8 @@ target/release/nabla evaluate --physics warp-cpu --data data \
   --checkpoint runs/nabla-seed0/ckpt/actor_000250.npz --output runs/nabla-seed0/warp-250.json
 ```
 
+For background evaluation, pass `--device cpu` to run the FP32 actor, motion tracking and Warp physics on the CPU. Set `RAYON_NUM_THREADS=1` to limit Candle to one worker.
+
 The authors report a full-clip return of 0.866 in 4.4 minutes and a plateau of 0.937 for their released configuration on an RTX PRO 6000. The training sampler in this port uses a Rust random stream. Individual trajectories differ from JAX. Motion data and trained weights stay outside the source repository. [Published results](https://sailab.ai/nablamimic/) · [Upstream policy distribution](https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/docs/policy.md#L16-L18)
 
 ## Prepare SuperMimic
