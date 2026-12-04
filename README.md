@@ -11,14 +11,14 @@ The same workspace also trains the Unitree G1 with differentiable contact physic
 ```sh
 cargo build --release --locked -p nabla-train --features fast-metal
 target/release/nabla prepare --data data
-target/release/nabla train --data data --output runs/nabla-seed0
+target/release/nabla train --data data --output runs/nabla-seed0 --chunk-rows 4096
 target/release/nabla evaluate --physics metal --data data \
   --checkpoint runs/nabla-seed0/ckpt/actor_000250.npz --output runs/nabla-seed0/metal-250.json
 ```
 
 For a bounded comparison from the same full checkpoint, add `--until-update N` to save and exit after absolute update N. The `fast-metal` build fuses LayerNorm and SiLU, clips the action cotangents on the GPU, and allocates the physics tapes at their exact size. On eligible M5 BF16 matrix shapes it uses Metal tensor operations. Other shapes use Candle’s matrix kernels.
 
-The release uses 2,048 environments, 64 control steps per window and 24,000 updates. Each update includes eight policy regression batches of 16,384 and 20 critic updates. On a 16 GB Mac the default optimizer chunk is 1,024 rows. A full checkpoint contains the optimizer, all environments and random streams. Resume it with `train --resume runs/nabla-seed0/ckpt/full_001000 --output runs/nabla-continued`. Its `deployment/` directory contains an averaged policy and a weight digest readable by the upstream NumPy loader.
+The release uses 2,048 environments, 64 control steps per window and 24,000 updates. Each update includes eight policy regression batches of 16,384 and 20 critic updates. The optimizer defaults to 1,024 rows per chunk. The command above uses 4,096 on a 16 GB M5. From the same update-12 checkpoint, the original implementation took 77.4 and 72.0 s. The optimized run took 14.4 and 14.0 s for the same two updates. [Per-phase timings and conditions](site/nabla-results.json) A full checkpoint contains the optimizer, all environments and random streams. Resume it with `train --resume runs/nabla-seed0/ckpt/full_001000 --output runs/nabla-continued`. Its `deployment/` directory contains an averaged policy and a weight digest readable by the upstream NumPy loader.
 
 The published full-clip metric uses nominal MuJoCo Warp physics, a deterministic FP32 actor and the velocity at each tracked body’s origin. The optional Warp CPU evaluator on macOS needs Python 3.13, MuJoCo 3.17.0 and Warp 1.18.0. With the virtual environment active, install the patched Warp package and build the evaluator as follows.
 

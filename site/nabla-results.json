@@ -1,0 +1,111 @@
+{
+  "hardware": "Apple M5, 16 GB unified memory",
+  "os": "macOS 26.6.2",
+  "seed": 0,
+  "from_full_checkpoint": 12,
+  "worlds": 2048,
+  "window": 64,
+  "actor_samples_per_batch": 16384,
+  "actor_batches": 8,
+  "critic_batches": 20,
+  "measurement": "Train wall clock for two updates from the same full optimizer and simulation checkpoint. Load, checkpoint writing and full-clip evaluation excluded. GPU also drives the display. A sub-second GPU microtest overlapped the baseline segment.",
+  "source_commit": "953b960ea9ba23eaaab42ca3771d59f34693a63d",
+  "workloads": {
+    "baseline": {
+      "chunk_rows": 1024,
+      "updates": [
+        {
+          "update": 13,
+          "update_s": 77.399939333,
+          "forward_s": 15.965559042,
+          "backward_s": 25.224039542,
+          "optimizer_s": 36.191057375,
+          "reward": 0.038039758801460266
+        },
+        {
+          "update": 14,
+          "update_s": 72.018427708,
+          "forward_s": 14.2557115,
+          "backward_s": 23.825661333,
+          "optimizer_s": 33.924925333,
+          "reward": 0.038874946534633636
+        }
+      ],
+      "warp_at_14": {
+        "full_norm_return": 0.0035259690468190307,
+        "failed_clips": 40
+      }
+    },
+    "fused_activation": {
+      "chunk_rows": 1024,
+      "updates": [
+        {
+          "update": 13,
+          "update_s": 39.866542125,
+          "forward_s": 9.235190042,
+          "backward_s": 14.420138417,
+          "optimizer_s": 16.193980125,
+          "reward": 0.03804228827357292
+        },
+        {
+          "update": 14,
+          "update_s": 37.669514041,
+          "forward_s": 8.242975459,
+          "backward_s": 13.389908667,
+          "optimizer_s": 16.015062875,
+          "reward": 0.0388154499232769
+        }
+      ],
+      "warp_at_14": {
+        "full_norm_return": 0.0035223517142472086,
+        "failed_clips": 40
+      }
+    },
+    "m5_gemm_and_fused_geometry": {
+      "chunk_rows": 1024,
+      "updates": [
+        {
+          "update": 13,
+          "update_s": 30.753962875,
+          "forward_s": 8.327780958,
+          "backward_s": 9.781672792,
+          "optimizer_s": 12.632660917,
+          "reward": 0.03803116828203201
+        },
+        {
+          "update": 14,
+          "update_s": 30.094511083,
+          "forward_s": 7.198755417,
+          "backward_s": 9.768113209,
+          "optimizer_s": 13.103740792,
+          "reward": 0.038865916430950165
+        }
+      ],
+      "warp_at_14": {
+        "full_norm_return": 0.0035241105597528127,
+        "failed_clips": 40
+      }
+    },
+    "compact_tape_4096": {
+      "chunk_rows": 4096,
+      "updates": [
+        {
+          "update": 13,
+          "update_s": 14.430049667,
+          "forward_s": 3.374283541,
+          "backward_s": 4.990158833,
+          "optimizer_s": 6.057563334,
+          "reward": 0.03803116828203201
+        },
+        {
+          "update": 14,
+          "update_s": 14.020294834,
+          "forward_s": 3.4531643340000002,
+          "backward_s": 4.497245167,
+          "optimizer_s": 6.050616209,
+          "reward": 0.0388706773519516
+        }
+      ]
+    }
+  }
+}
