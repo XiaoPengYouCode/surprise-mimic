@@ -1,4 +1,5 @@
 mod assets;
+mod cpu_scores;
 mod evaluate;
 mod rollout;
 mod sampler;
@@ -56,6 +57,9 @@ enum Command {
         /// Save and exit after this absolute update number.
         #[arg(long)]
         until_update: Option<usize>,
+        /// Score saved policies in the background with a warp-oracle build of nabla.
+        #[arg(long)]
+        cpu_evaluator: Option<PathBuf>,
     },
     /// Evaluate the EMA actor from the start of every full clip.
     Evaluate {
@@ -106,7 +110,12 @@ fn main() -> Result<()> {
             chunk_rows,
             resume,
             until_update,
+            cpu_evaluator,
         } => {
+            let cpu_evaluator = cpu_evaluator
+                .as_deref()
+                .map(cpu_scores::resolve_evaluator)
+                .transpose()?;
             assets::prepare(&data, false)?;
             let device = Device::new_metal(0)?;
             let engine = std::sync::Arc::new(Engine::new(&device)?);
@@ -122,6 +131,9 @@ fn main() -> Result<()> {
                 training::Schedule {
                     resume: resume.as_deref(),
                     until: until_update,
+                    cpu_evaluation: cpu_evaluator
+                        .as_deref()
+                        .map(|binary| (binary, data.as_path())),
                 },
             )?;
         }
