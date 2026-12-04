@@ -139,7 +139,8 @@ impl Batch<'_> {
         let mut shared = Vec::with_capacity(count);
         for (b, &idx) in self.indices.iter().enumerate() {
             let times = self.replay.history(idx);
-            let first = times.iter().rposition(|t| *t == times[0]).unwrap_or(0);
+            let past = &times[..times.len() - 1];
+            let first = past.iter().rposition(|t| *t == past[0]).unwrap_or(0);
             for (i, time) in times.into_iter().enumerate() {
                 indices.push(Index { time, env: idx.env });
                 shared.push(u32::try_from(b * 10 + i.max(first))?);
@@ -558,7 +559,11 @@ mod tests {
                 ],
             });
         }
-        let indices = [Index { time: 3, env: 1 }, Index { time: 3, env: 0 }];
+        let indices = [
+            Index { time: 3, env: 1 },
+            Index { time: 3, env: 0 },
+            Index { time: 2, env: 1 },
+        ];
         let batch = Batch {
             replay: &replay,
             indices: &indices,
@@ -571,6 +576,7 @@ mod tests {
             .zip([
                 [2, 2, 2, 2, 2, 2, 2, 2, 2, 3],
                 [0, 0, 0, 0, 0, 0, 0, 1, 2, 3],
+                [2; 10],
             ])
             .enumerate()
         {
@@ -584,6 +590,8 @@ mod tests {
         assert!(noisy[1][..7].iter().all(|v| v == &noisy[1][6]));
         assert_ne!(noisy[0][8], histories[0][8]);
         assert_ne!(noisy[0][8][..3], noisy[0][9][..3]);
+        assert!(noisy[2][..9].iter().all(|v| v == &noisy[2][8]));
+        assert_ne!(noisy[2][8], noisy[2][9]);
         Ok(())
     }
 

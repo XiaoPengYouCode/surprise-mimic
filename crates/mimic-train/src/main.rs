@@ -285,7 +285,7 @@ impl Simulation {
                     errors[i],
                     reward[i],
                     f == corpus.last(f),
-                    self.training && self.elapsed[i] >= EPISODE_STEPS,
+                    self.training.then_some(self.elapsed[i]),
                 )
                 .with_context(|| {
                     format!("invalid transition in environment {i} at motion frame {f}")
@@ -360,19 +360,22 @@ impl Simulation {
         Ok(())
     }
 }
-fn episode_end(error: f32, reward: f32, at_last: bool, timed_out: bool) -> Result<End> {
+fn episode_end(
+    error: f32,
+    reward: f32,
+    at_last: bool,
+    training_steps: Option<usize>,
+) -> Result<End> {
     ensure!(
         error.is_finite() && reward.is_finite(),
         "nonfinite tracking error or reward"
     );
-    Ok(if timed_out {
-        End::Timeout
-    } else if error > 1. {
-        End::Terminated
-    } else if at_last {
-        End::Clip
-    } else {
-        End::Continue
+    Ok(match training_steps {
+        Some(_) if at_last => End::Clip,
+        Some(steps) if steps >= EPISODE_STEPS => End::Timeout,
+        _ if error > 1. => End::Terminated,
+        _ if at_last => End::Clip,
+        _ => End::Continue,
     })
 }
 
@@ -626,12 +629,24 @@ mod tests {
     }
     #[test]
     fn final_frame_failure_is_not_a_completed_clip() -> Result<()> {
-        assert_eq!(episode_end(1.01, 0.01, true, false)?, End::Terminated);
-        assert_eq!(episode_end(1., 0.1, true, false)?, End::Clip);
-        assert_eq!(episode_end(2., 0.01, true, true)?, End::Timeout);
+        assert_eq!(episode_end(1.01, 0.01, true, None)?, End::Terminated);
+        assert_eq!(episode_end(1., 0.1, true, None)?, End::Clip);
         for (e, r) in [(f32::NAN, 0.), (1., f32::NAN), (f32::INFINITY, 0.)] {
-            assert!(episode_end(e, r, true, false).is_err());
+            assert!(episode_end(e, r, true, None).is_err());
+            assert!(episode_end(e, r, true, Some(EPISODE_STEPS)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn training_sampler_prioritizes_clip_end_then_timeout_over_fall() -> Result<()> {
+        let limit = Some(EPISODE_STEPS);
+        let earlier = Some(EPISODE_STEPS - 1);
+        assert_eq!(episode_end(2., 0.01, true, earlier)?, End::Clip);
+        assert_eq!(episode_end(2., 0.01, true, limit)?, End::Clip);
+        assert_eq!(episode_end(2., 0.01, false, limit)?, End::Timeout);
+        assert_eq!(episode_end(2., 0.01, false, earlier)?, End::Terminated);
+        assert_eq!(episode_end(1., 0.01, false, earlier)?, End::Continue);
         Ok(())
     }
 }
