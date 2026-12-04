@@ -2,9 +2,13 @@ use crate::optim::fraction;
 use candle_core::{DType, Device, Result, Tensor};
 
 pub fn clip_cotangents(rows: &Tensor) -> Result<Tensor> {
+    rows.dims2()?;
+    if rows.dtype() != DType::F32 {
+        candle_core::bail!("action cotangents must be FP32")
+    }
     let norms = rows.sqr()?.sum(1)?.sqrt()?;
     #[cfg(all(target_os = "macos", feature = "fused-activation"))]
-    if norms.device().is_metal() && norms.elem_count() == 2048 {
+    if !rows.track_op() && norms.device().is_metal() && norms.elem_count() == crate::WORLDS {
         let scale = crate::activation::live_median_scales(&norms)?;
         return rows.broadcast_mul(&scale.unsqueeze(1)?);
     }
@@ -89,6 +93,40 @@ pub(crate) fn indices(v: &[u32], d: &Device) -> Result<Tensor> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clipping_rejects_non_fp32_or_non_matrix_input() -> Result<()> {
+        let host = Device::Cpu;
+        assert!(clip_cotangents(&Tensor::zeros((2048, 1), DType::BF16, &host)?).is_err());
+        assert!(clip_cotangents(&Tensor::zeros((1024, 1, 2), DType::F32, &host)?).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fused-activation"))]
+    #[test]
+    #[ignore = "requires Metal"]
+    fn clipping_preserves_row_norm_derivatives() -> Result<()> {
+        let mut data = vec![1f32; crate::WORLDS * 2];
+        data[0] = 100.;
+        let row_grad = |device: &Device| -> Result<Vec<f32>> {
+            let v = candle_core::Var::from_vec(data.clone(), (crate::WORLDS, 2), device)?;
+            let g = clip_cotangents(&v)?
+                .narrow(0, 0, 1)?
+                .sum_all()?
+                .backward()?;
+            g.get(&v)
+                .expect("row gradient")
+                .narrow(0, 0, 1)?
+                .flatten_all()?
+                .to_vec1()
+        };
+        let expected = row_grad(&Device::Cpu)?;
+        let actual = row_grad(&Device::new_metal(0)?)?;
+        for (g, e) in actual.iter().zip(expected) {
+            assert!((g - e).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
     #[cfg(all(target_os = "macos", feature = "fused-activation"))]
     #[test]
     #[ignore = "requires Metal"]
@@ -111,6 +149,16 @@ mod tests {
             for (a, b) in target.iter().zip(got) {
                 assert!((a - b).abs() < 2e-5 * a.abs().max(1.));
             }
+        }
+        let mut values = vec![1f32; crate::WORLDS * 2];
+        values[..2].copy_from_slice(&[f32::NAN, 7.]);
+        let input = Tensor::from_vec(values, (crate::WORLDS, 2), &Device::Cpu)?;
+        for device in [Device::Cpu, metal] {
+            let first = clip_cotangents(&input.to_device(&device)?)?
+                .narrow(0, 0, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(first.iter().all(|value| value.is_nan()));
         }
         Ok(())
     }
