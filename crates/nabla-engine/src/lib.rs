@@ -5,6 +5,9 @@ use candle_core::{Device, Tensor};
 #[cfg(target_os = "macos")]
 mod metal;
 
+mod sensor;
+pub use sensor::{pack_sensor_keys, unpack_sensor_keys};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("G1 simulation requires an Apple Metal device")]
@@ -62,6 +65,9 @@ pub struct Engine {
 #[cfg(not(target_os = "macos"))]
 impl Engine {
     pub fn new(_: &Device) -> Result<Self> {
+        Err(Error::Unsupported)
+    }
+    pub fn sensor_noise(&self, _: &Tensor) -> Result<(Tensor, Tensor)> {
         Err(Error::Unsupported)
     }
     pub fn step(&self, _: &State, _: &Tensor, _: &Domain) -> Result<(State, Tape)> {

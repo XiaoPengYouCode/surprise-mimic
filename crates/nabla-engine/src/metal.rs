@@ -31,6 +31,7 @@ pub struct Engine {
 }
 
 struct TrackingPipelines {
+    sensor: ComputePipeline,
     anchor: ComputePipeline,
     anchor_vjp: ComputePipeline,
     angle: ComputePipeline,
@@ -49,14 +50,21 @@ impl Engine {
         #[allow(deprecated)]
         options.setFastMathEnabled(false);
         options.setLanguageVersion(MTLLanguageVersion::Version3_1);
-        let tracking_lib =
-            raw.new_library_with_source(include_str!("../kernels/tracking.metal"), Some(&options))?;
+        let tracking_lib = raw.new_library_with_source(
+            concat!(
+                include_str!("../kernels/tracking.metal"),
+                "\n",
+                include_str!("../kernels/sensor.metal")
+            ),
+            Some(&options),
+        )?;
         let tracking_pipeline = |name| -> Result<_> {
             Ok(raw.new_compute_pipeline_state_with_function(
                 &tracking_lib.get_function(name, None)?,
             )?)
         };
         let tracking = TrackingPipelines {
+            sensor: tracking_pipeline("tracking_sensor_noise")?,
             anchor: tracking_pipeline("tracking_anchor")?,
             anchor_vjp: tracking_pipeline("tracking_anchor_vjp")?,
             angle: tracking_pipeline("tracking_angle")?,
@@ -92,10 +100,10 @@ impl Engine {
     }
 
     fn empty(&self, shape: impl Into<Shape>) -> Result<Tensor> {
-        self.allocate(shape.into(), Allocation::Scratch)
+        self.allocate(shape.into(), Allocation::Scratch, DType::F32)
     }
 
-    fn allocate(&self, shape: Shape, allocation: Allocation) -> Result<Tensor> {
+    fn allocate(&self, shape: Shape, allocation: Allocation, dtype: DType) -> Result<Tensor> {
         let count = shape
             .dims()
             .iter()
@@ -110,9 +118,9 @@ impl Engine {
                     | MTLResourceOptions::HazardTrackingModeUntracked;
                 metal.device().new_buffer(count * 4, options)?.into()
             }
-            _ => metal.new_buffer(count, DType::F32, "Nabla G1")?,
+            _ => metal.new_buffer(count, dtype, "Nabla G1")?,
         };
-        let s = MetalStorage::new(buffer, metal.clone(), count, DType::F32);
+        let s = MetalStorage::new(buffer, metal.clone(), count, dtype);
         Ok(Tensor::from_storage(
             Storage::Metal(s),
             shape,
@@ -139,7 +147,7 @@ impl Engine {
     pub fn step(&self, state: &State, ctrl: &Tensor, domain: &Domain) -> Result<(State, Tape)> {
         let n = batch(&state.qpos)?;
         let tape = Tape {
-            data: self.allocate((n, SUBSTEPS, RECORD).into(), Allocation::Tape)?,
+            data: self.allocate((n, SUBSTEPS, RECORD).into(), Allocation::Tape, DType::F32)?,
         };
         Ok((self.advance(state, ctrl, domain, n, Some(&tape))?, tape))
     }
@@ -258,6 +266,34 @@ impl Engine {
             32,
         )?;
         Ok((q, v, u))
+    }
+
+    pub fn sensor_noise(&self, keys: &Tensor) -> Result<(Tensor, Tensor)> {
+        let n = batch(keys)?;
+        if keys.dims() != [n, 2]
+            || keys.dtype() != DType::U32
+            || !self.device.same_device(keys.device())
+        {
+            return Err(Error::Invalid(
+                "expected u32 sensor keys on the engine device, shape [worlds, 2]".into(),
+            ));
+        }
+        let keys = keys.contiguous()?;
+        let samples = self.empty((n, 93))?;
+        let next = self.allocate((n, 2).into(), Allocation::Scratch, DType::U32)?;
+        dispatch(
+            &self.device,
+            &self.tracking.sensor,
+            &[
+                Read(&keys),
+                Write(&samples),
+                Write(&next),
+                Params([int(n)?, 0, 0, 0, 0, 0]),
+            ],
+            n.div_ceil(32),
+            32,
+        )?;
+        Ok((samples, next))
     }
 
     pub fn torso_anchor(&self, q: &Tensor, reference: &Tensor, offset: [f32; 3]) -> Result<Tensor> {
