@@ -309,16 +309,18 @@ impl TrackingTask {
             None => self.kin.bodies(&s.qpos, &s.qvel)?,
         })
     }
-    fn static_goal(&self, frames: &[u32]) -> Result<Tensor> {
+    /// Ten consecutive 68-channel reference frames per row, padded with the clip's last frame.
+    pub fn static_actor_goal(&self, frames: &[u32]) -> Result<Tensor> {
         let mut ids = Vec::with_capacity(frames.len() * 10);
         for &f in frames {
             let end = self.library.clip_end(f)?;
             ids.extend((0..10).map(|k| (f + k).min(end)));
         }
+        let ids = Tensor::from_vec(ids, frames.len() * 10, &self.device)?;
         Ok(self
             .library
             .goal
-            .index_select(&self.ids(&ids)?, 0)?
+            .index_select(&ids, 0)?
             .reshape((frames.len(), 680))?)
     }
     fn anchor(&self, s: &State) -> Result<Tensor> {
@@ -365,7 +367,10 @@ impl TrackingTask {
     }
     pub fn critic_obs(&self, s: &State) -> Result<Tensor> {
         let anchor = self.anchor(s)?;
-        let goal = Tensor::cat(&[&self.static_goal(&s.frames)?, &part(&anchor, 3, 6)?], 1)?;
+        let goal = Tensor::cat(
+            &[&self.static_actor_goal(&s.frames)?, &part(&anchor, 3, 6)?],
+            1,
+        )?;
         self.critic(s, &anchor, &goal)
     }
     fn orientation_noise(
@@ -388,13 +393,13 @@ impl TrackingTask {
     }
     pub fn eval_actor_inputs(&self, s: &State) -> Result<(Tensor, Tensor)> {
         let orientation = part(&self.anchor(s)?, 3, 6)?;
-        let goal = Tensor::cat(&[&self.static_goal(&s.frames)?, &orientation], 1)?;
+        let goal = Tensor::cat(&[&self.static_actor_goal(&s.frames)?, &orientation], 1)?;
         Ok((s.history.reshape((s.frames.len(), 930))?, goal))
     }
     pub fn observe(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Observation> {
         let n = s.frames.len();
         let anchor = self.anchor(s)?;
-        let ref_goal = self.static_goal(&s.frames)?;
+        let ref_goal = self.static_actor_goal(&s.frames)?;
         let orient = part(&anchor, 3, 6)?;
         let critic = self.critic(s, &anchor, &Tensor::cat(&[&ref_goal, &orient], 1)?)?;
         let orient = self.orientation_noise(orient, mode, rng)?;

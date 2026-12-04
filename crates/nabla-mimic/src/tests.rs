@@ -33,7 +33,7 @@ fn small_task(d: &Device) -> Result<TrackingTask> {
                     .map(|x| x as f32),
             );
         }
-        feature.extend(std::iter::repeat_n(i as f32, 68));
+        feature.extend((0..68).map(|channel| i as f32 + channel as f32 / 128.));
     }
     let lib = MotionLibrary {
         clips: vec![Clip {
@@ -49,6 +49,23 @@ fn small_task(d: &Device) -> Result<TrackingTask> {
         goal: Tensor::from_vec(feature, (n, 68), d)?,
     };
     TrackingTask::new(lib, d)
+}
+
+#[test]
+fn static_actor_goal_keeps_channel_frame_and_batch_order() -> Result<()> {
+    let task = small_task(&Device::Cpu)?;
+    let frames = [13, 1, 15, 13];
+    let goals = task.static_actor_goal(&frames)?.to_vec2::<f32>()?;
+    for (row, frame) in goals.iter().zip(frames) {
+        let expected = (0..10)
+            .flat_map(|t| {
+                (0..68).map(move |channel| (frame + t).min(15) as f32 + channel as f32 / 128.)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(row, &expected);
+    }
+    assert!(task.static_actor_goal(&[16]).is_err());
+    Ok(())
 }
 
 #[test]
@@ -203,6 +220,24 @@ fn full_corpus_matches_mujoco_reference() -> Result<()> {
     ];
     for (a, b) in body.iter().zip(expected) {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+    let task = TrackingTask::new(lib, &Device::Cpu)?;
+    for clip in &task.library().clips {
+        let end = clip.start + clip.frames - 1;
+        let frames = [clip.start, end - 2, end];
+        let actual = task.static_actor_goal(&frames)?.to_vec2::<f32>()?;
+        for (row, frame) in actual.iter().zip(frames) {
+            let count = 10.min(end - frame + 1) as usize;
+            let reference = task
+                .library()
+                .goal
+                .narrow(0, frame as usize, count)?
+                .to_vec2::<f32>()?;
+            assert_eq!(row.len(), 680);
+            for (step, features) in row.chunks_exact(68).enumerate() {
+                assert_eq!(features, &reference[step.min(count - 1)], "{}", clip.name);
+            }
+        }
     }
     Ok(())
 }
