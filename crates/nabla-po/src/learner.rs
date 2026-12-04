@@ -234,7 +234,10 @@ impl Learner {
         )?
         .detach();
         let y = targets.flatten_all()?;
-        let pre = batch.critic_pre.reshape((m, CRITIC_DIM))?;
+        let pre = self.critic.training_inputs(
+            &batch.critic_pre.detach().reshape((m, CRITIC_DIM))?,
+            chunk_rows,
+        )?;
         let post = batch.critic_post.reshape((m, CRITIC_DIM))?;
         let params = self.critic.net.params().collect::<Vec<_>>();
         let mini = m / 4;
@@ -249,7 +252,7 @@ impl Learner {
                         let ix = indices(ids, dev)?;
                         let pred = self
                             .critic
-                            .value(&pre.index_select(&ix, 0)?, Forward::Optimize(&matrices))?;
+                            .predict(&pre.index_select(&ix, 0)?, Forward::Optimize(&matrices))?;
                         let loss =
                             ((pred - y.index_select(&ix, 0)?)?.sqr()?.sum_all()? / (mini as f64))?;
                         gr.add(&loss, &params)?;

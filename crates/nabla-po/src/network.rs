@@ -260,12 +260,27 @@ impl Critic {
             var: Tensor::ones(CRITIC_DIM, DType::F32, d)?,
         })
     }
-    pub(crate) fn value(&self, obs: &Tensor, pass: Forward<'_>) -> Result<Tensor> {
-        let x = obs
-            .broadcast_sub(&self.mean)?
+    fn normalize(&self, obs: &Tensor) -> Result<Tensor> {
+        obs.broadcast_sub(&self.mean)?
             .broadcast_div(&(&self.var + 1e-5)?.sqrt()?)?
-            .clamp(-10f32, 10f32)?;
-        self.net.apply(&x, pass)?.squeeze(1)
+            .clamp(-10f32, 10f32)
+    }
+    pub(crate) fn training_inputs(&self, obs: &Tensor, chunk_rows: usize) -> Result<Tensor> {
+        let rows = obs.dim(0)?;
+        let inputs = Tensor::zeros(obs.shape(), DType::BF16, obs.device())?;
+        for offset in (0..rows).step_by(chunk_rows) {
+            crate::scoped(|| {
+                let x = obs.narrow(0, offset, chunk_rows.min(rows - offset))?;
+                inputs.slice_set(&self.normalize(&x)?.to_dtype(DType::BF16)?, 0, offset)
+            })?;
+        }
+        Ok(inputs)
+    }
+    pub(crate) fn value(&self, obs: &Tensor, pass: Forward<'_>) -> Result<Tensor> {
+        self.predict(&self.normalize(obs)?, pass)
+    }
+    pub(crate) fn predict(&self, inputs: &Tensor, pass: Forward<'_>) -> Result<Tensor> {
+        self.net.apply(inputs, pass)?.squeeze(1)
     }
 }
 
