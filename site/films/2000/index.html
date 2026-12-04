@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f9f8f5">
+  <meta name="description" content="Five films of the same G1 walking trial from NablaMimic checkpoint 2,000, including synchronized reference motion and ankle trajectories.">
+  <meta property="og:title" content="Surprise Mimic · Motion studies">
+  <meta property="og:image" content="https://xiaopengyoucode.github.io/surprise-mimic/films/2000/01-studio.webp">
+  <title>Motion studies · Surprise Mimic</title>
+  <link rel="icon" href="../../media/favicon.png">
+  <link rel="stylesheet" href="../../style.css">
+  <style>
+    main {padding-block: clamp(18px,4vw,62px) 60px}
+    .film-heading {margin-bottom:clamp(23px,3.2vw,50px)}
+    .film-heading h1 {font-size:clamp(48px,6vw,96px);line-height:1}
+    .film-heading p,.film-note {margin-top:15px;color:var(--dim);font-size:1rem;line-height:1.5}
+    .screening {display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,24%);gap:clamp(20px,3vw,50px);align-items:start}
+    video {width:100%;display:block;aspect-ratio:16/9;max-height:70vh;object-fit:contain;border-radius:18px;background:#20211e}
+    video[data-cut="footwork"] {aspect-ratio:144/67}
+    video[data-cut="portrait"] {width:auto;height:min(70svh,760px);max-width:100%;aspect-ratio:9/16;margin-inline:auto}
+    .film-caption {display:flex;align-items:baseline;flex-wrap:wrap;justify-content:space-between;gap:12px;margin-top:17px}
+    .film-caption h2 {font-size:clamp(22px,2.3vw,34px);letter-spacing:-.045em}
+    .film-caption a {font-size:15px;text-decoration:underline;text-underline-offset:4px}
+    .film-note {margin-top:8px}
+    .cuts {display:grid;gap:4px}
+    .cuts a {min-width:0;display:flex;align-items:center;gap:14px;padding:12px 9px;border:1px solid transparent;border-radius:12px}
+    .cuts a[aria-current="true"] {background:#eae9e3;border-color:#deddd5}
+    .cuts a:hover {background:#efeee8;text-decoration:none}
+    .cuts img {width:72px;height:48px;flex:none;object-fit:contain;background:#e7e6df;border-radius:5px}
+    .cuts b,.cuts small {display:block}
+    .cuts b {font-weight:600;font-size:16px;letter-spacing:-.025em}
+    .cuts small {font-size:13px;line-height:1.4;color:var(--dim);margin-top:3px}
+    @media(max-width:790px) {
+      .screening {grid-template-columns:1fr}
+      .cuts {grid-template-columns:repeat(2,minmax(0,1fr))}
+      .cuts a {gap:8px;padding:8px 5px}
+      .cuts img {width:46px;height:37px}
+      video {border-radius:12px}
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to films</a>
+  <header><nav class="wrap bar" aria-label="Project navigation">
+    <a class="brand" href="../../"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>surprise-mimic</a>
+    <a href="../../#nabla">Project overview</a>
+  </nav></header>
+  <main class="wrap" id="main">
+    <div class="film-heading"><h1>Motion studies<span>.</span></h1><p>Unitree G1 · NablaMimic checkpoint 2,000 · G1 LAFAN1 / walk1_subject1</p></div>
+    <div class="screening">
+      <div>
+        <video controls playsinline preload="metadata" aria-label="Studio film" src="01-studio.mp4" poster="01-studio.webp"></video>
+        <div class="film-caption"><h2 id="film-name">Studio</h2><a id="download" href="01-studio.mp4" download>Download MP4</a></div>
+        <p class="film-note" id="film-note">The first eight seconds of the policy rollout, rendered from the project studio camera.</p>
+      </div>
+      <nav class="cuts" aria-label="Choose a film">
+        <a href="01-studio.mp4" data-key="studio" data-note="The first eight seconds of the policy rollout, rendered from the project studio camera." aria-current="true"><img src="01-studio.webp" alt=""><span><b>Studio</b><small>Wide · 0–8 s</small></span></a>
+        <a href="02-tracking.mp4" data-key="tracking" data-note="Reference on the left, policy on the right. Both use the same clock and camera. The readout measures horizontal pelvis error."><img src="02-tracking.webp" alt=""><span><b>Tracking in sync</b><small>Comparison · 4–8 s</small></span></a>
+        <a href="03-portrait.mp4" data-key="portrait" data-note="A vertical cut of the full rollout. At four seconds the camera switches to the side as the robot begins to walk."><img src="03-portrait.webp" alt=""><span><b>G1 in motion</b><small>Portrait · 0–8 s</small></span></a>
+        <a href="04-footwork.mp4" data-key="footwork" data-note="A low camera follows the steps. The traces show the height of each simulated ankle above the ground."><img src="04-footwork.webp" alt=""><span><b>Footwork</b><small>Close-up · 4–8 s</small></span></a>
+        <a href="05-stride-sequence.mp4" data-key="sequence" data-note="The panels show the policy at three instants, spaced 0.32 seconds apart. Each panel runs at normal speed."><img src="05-stride-sequence.webp" alt=""><span><b>Stride sequence</b><small>Three phases · side view</small></span></a>
+      </nav>
+    </div>
+  </main>
+<script>
+const cuts = [...document.querySelectorAll('.cuts a')];
+const screen = document.querySelector('video');
+function selectCut() {
+  const cut = cuts.find(link => link.dataset.key === location.hash.slice(1)) || cuts[0];
+  const title = cut.querySelector('b').textContent;
+  for (const link of cuts) {
+    if (link === cut) link.setAttribute('aria-current', 'true');
+    else link.removeAttribute('aria-current');
+  }
+  screen.dataset.cut = cut.dataset.key;
+  const source = cut.getAttribute('href');
+  if (source !== screen.getAttribute('src')) {
+    screen.pause();
+    screen.poster = cut.querySelector('img').src;
+    screen.src = source;
+    screen.load();
+  }
+  screen.setAttribute('aria-label', title + ' film');
+  document.getElementById('film-name').textContent = title;
+  document.getElementById('film-note').textContent = cut.dataset.note;
+  document.getElementById('download').href = source;
+}
+for (const cut of cuts) {
+  cut.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    location.hash = cut.dataset.key;
+  });
+}
+window.addEventListener('hashchange', selectCut);
+selectCut();
+</script>
+</body>
+</html>
