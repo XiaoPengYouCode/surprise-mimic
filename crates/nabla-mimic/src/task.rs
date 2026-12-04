@@ -7,6 +7,8 @@ use anyhow::{Result, ensure};
 use candle_core::{D, DType, Device, Tensor};
 use glam::{DQuat, DVec3};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
+mod reference;
+pub use reference::ReferenceBatch;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -14,7 +16,7 @@ pub enum Mode {
     Eval,
 }
 #[derive(Clone)]
-pub struct State {
+pub struct State<F = Vec<u32>, K = Vec<u64>> {
     pub qpos: Tensor,
     pub qvel: Tensor,
     pub warm: Tensor,
@@ -23,9 +25,26 @@ pub struct State {
     pub friction: Tensor,
     pub com: Tensor,
     pub bias: Tensor,
-    pub frames: Vec<u32>,
-    pub steps: Vec<u32>,
-    pub noise_keys: Vec<u64>,
+    pub frames: F,
+    pub steps: F,
+    pub noise_keys: K,
+}
+impl<F, K> State<F, K> {
+    pub fn with_metadata<G, L>(&self, frames: G, steps: G, noise_keys: L) -> State<G, L> {
+        State {
+            qpos: self.qpos.clone(),
+            qvel: self.qvel.clone(),
+            warm: self.warm.clone(),
+            history: self.history.clone(),
+            previous: self.previous.clone(),
+            friction: self.friction.clone(),
+            com: self.com.clone(),
+            bias: self.bias.clone(),
+            frames,
+            steps,
+            noise_keys,
+        }
+    }
 }
 pub struct Observation {
     pub history: Tensor,
@@ -66,6 +85,7 @@ pub struct TrackingTask {
     params: Parameters,
     engine: Option<std::sync::Arc<nabla_engine::Engine>>,
     tracked_ids: Tensor,
+    tables: std::sync::OnceLock<reference::Tables>,
     device: Device,
 }
 impl TrackingTask {
@@ -98,6 +118,7 @@ impl TrackingTask {
             params,
             engine: None,
             tracked_ids,
+            tables: std::sync::OnceLock::new(),
             device: d.clone(),
         })
     }
@@ -239,17 +260,13 @@ impl TrackingTask {
             noise_keys,
         })
     }
-    fn base(&self, frames: &[u32]) -> Result<Tensor> {
-        Ok(part(
-            &self
-                .library
-                .qpos
-                .index_select(&self.ids(&self.next(frames)?)?, 0)?,
-            7,
-            29,
-        )?)
+    fn base<F: ReferenceBatch>(&self, frames: &F) -> Result<Tensor> {
+        self.base_at(&frames.next_frame(self)?.indices(self)?)
     }
-    pub fn control(&self, s: &State, a: &Tensor) -> Result<Tensor> {
+    fn base_at(&self, ids: &Tensor) -> Result<Tensor> {
+        Ok(part(&self.library.qpos.index_select(ids, 0)?, 7, 29)?)
+    }
+    pub fn control<F: ReferenceBatch, K>(&self, s: &State<F, K>, a: &Tensor) -> Result<Tensor> {
         self.ctrl(a, &self.base(&s.frames)?)
     }
     fn ctrl(&self, a: &Tensor, base: &Tensor) -> Result<Tensor> {
@@ -260,7 +277,7 @@ impl TrackingTask {
     fn applied(&self, a: &Tensor, base: &Tensor) -> Result<Tensor> {
         Ok((self.ctrl(a, base)? - base)?.broadcast_div(&self.params.scale)?)
     }
-    pub fn action_bounds(&self, s: &State) -> Result<(Tensor, Tensor)> {
+    pub fn action_bounds<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<(Tensor, Tensor)> {
         let base = self.base(&s.frames)?;
         Ok((
             self.params
@@ -280,14 +297,23 @@ impl TrackingTask {
         physics: (Tensor, Tensor, Tensor),
         mode: Mode,
     ) -> Result<State> {
+        self.advance_with_sensor(s, a, physics, |clean| {
+            let mut keys = s.noise_keys.clone();
+            let p = self.sensor_reading(clean, &mut keys, mode)?;
+            Ok((p, keys))
+        })
+    }
+
+    pub fn advance_with_sensor<F: ReferenceBatch, K, L>(
+        &self,
+        s: &State<F, K>,
+        a: &Tensor,
+        physics: (Tensor, Tensor, Tensor),
+        apply_sensor: impl FnOnce(Tensor) -> Result<(Tensor, L)>,
+    ) -> Result<State<F, L>> {
         let (qpos, qvel, warm) = physics;
         let pa = self.applied(a, &self.base(&s.frames)?)?;
-        let mut noise_keys = s.noise_keys.clone();
-        let p = self.sensor_reading(
-            self.proprio(&qpos, &qvel, &s.bias, &pa)?,
-            &mut noise_keys,
-            mode,
-        )?;
+        let (p, noise_keys) = apply_sensor(self.proprio(&qpos, &qvel, &s.bias, &pa)?)?;
         let history = Tensor::cat(&[&s.history.narrow(1, 1, 9)?, &p.unsqueeze(1)?], 1)?;
         Ok(State {
             qpos,
@@ -298,34 +324,30 @@ impl TrackingTask {
             friction: s.friction.clone(),
             com: s.com.clone(),
             bias: s.bias.clone(),
-            frames: self.next(&s.frames)?,
-            steps: s.steps.iter().map(|t| t + 1).collect(),
+            frames: s.frames.next_frame(self)?,
+            steps: s.steps.increment_age(self)?,
             noise_keys,
         })
     }
-    pub fn bodies(&self, s: &State) -> Result<Tensor> {
+    pub fn bodies<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<Tensor> {
         Ok(match &self.engine {
             Some(engine) => crate::native::bodies(engine, &self.tracked_ids, s)?,
             None => self.kin.bodies(&s.qpos, &s.qvel)?,
         })
     }
-    fn static_goal(&self, frames: &[u32]) -> Result<Tensor> {
-        let mut ids = Vec::with_capacity(frames.len() * 10);
-        for &f in frames {
-            let end = self.library.clip_end(f)?;
-            ids.extend((0..10).map(|k| (f + k).min(end)));
-        }
+    fn static_goal<F: ReferenceBatch>(&self, frames: &F) -> Result<Tensor> {
+        let ids = frames.lookahead_indices(self)?;
         Ok(self
             .library
             .goal
-            .index_select(&self.ids(&ids)?, 0)?
-            .reshape((frames.len(), 680))?)
+            .index_select(&ids, 0)?
+            .reshape((ids.dim(0)? / 10, 680))?)
     }
-    fn anchor(&self, s: &State) -> Result<Tensor> {
+    fn anchor<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<Tensor> {
         let ref_b = self
             .library
             .bodies
-            .index_select(&self.ids(&s.frames)?, 0)?
+            .index_select(&s.frames.indices(self)?, 0)?
             .narrow(1, 7, 1)?
             .squeeze(1)?;
         #[cfg(target_os = "macos")]
@@ -343,10 +365,18 @@ impl TrackingTask {
             1,
         )?)
     }
-    fn critic(&self, s: &State, anchor: &Tensor, goal: &Tensor) -> Result<Tensor> {
-        let ref_q = self.library.qpos.index_select(&self.ids(&s.frames)?, 0)?;
-        let prev_frames: Vec<_> = s.frames.iter().map(|f| f.saturating_sub(1)).collect();
-        let pa = self.applied(&s.previous, &self.base(&prev_frames)?)?;
+    fn critic<F: ReferenceBatch, K>(
+        &self,
+        s: &State<F, K>,
+        anchor: &Tensor,
+        goal: &Tensor,
+    ) -> Result<Tensor> {
+        let ref_q = self
+            .library
+            .qpos
+            .index_select(&s.frames.indices(self)?, 0)?;
+        let previous_base = self.base_at(&s.frames.previous_base_indices(self)?)?;
+        let pa = self.applied(&s.previous, &previous_base)?;
         let p = self.proprio(&s.qpos, &s.qvel, &s.bias, &pa)?;
         let lin = rotate(&con(&yaw(&part(&s.qpos, 3, 4)?)?)?, &part(&s.qvel, 0, 3)?)?;
         Ok(Tensor::cat(
@@ -363,7 +393,7 @@ impl TrackingTask {
             1,
         )?)
     }
-    pub fn critic_obs(&self, s: &State) -> Result<Tensor> {
+    pub fn critic_obs<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<Tensor> {
         let anchor = self.anchor(s)?;
         let goal = Tensor::cat(&[&self.static_goal(&s.frames)?, &part(&anchor, 3, 6)?], 1)?;
         self.critic(s, &anchor, &goal)
@@ -383,11 +413,21 @@ impl TrackingTask {
             .collect::<Vec<_>>();
         Ok((orientation + Tensor::from_vec(noise, (n, 6), &self.device)?)?)
     }
-    pub fn actor_orientation(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Tensor> {
+    pub fn actor_orientation<F: ReferenceBatch, K>(
+        &self,
+        s: &State<F, K>,
+        mode: Mode,
+        rng: &mut impl Rng,
+    ) -> Result<Tensor> {
         self.orientation_noise(part(&self.anchor(s)?, 3, 6)?, mode, rng)
     }
-    pub fn observe(&self, s: &State, mode: Mode, rng: &mut impl Rng) -> Result<Observation> {
-        let n = s.frames.len();
+    pub fn observe<F: ReferenceBatch, K>(
+        &self,
+        s: &State<F, K>,
+        mode: Mode,
+        rng: &mut impl Rng,
+    ) -> Result<Observation> {
+        let n = s.qpos.dim(0)?;
         let anchor = self.anchor(s)?;
         let ref_goal = self.static_goal(&s.frames)?;
         let orient = part(&anchor, 3, 6)?;
@@ -399,8 +439,11 @@ impl TrackingTask {
             critic,
         })
     }
-    fn term_errors(&self, s: &State) -> Result<(Tensor, Tensor)> {
-        let r = self.library.qpos.index_select(&self.ids(&s.frames)?, 0)?;
+    fn term_errors<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<(Tensor, Tensor)> {
+        let r = self
+            .library
+            .qpos
+            .index_select(&s.frames.indices(self)?, 0)?;
         Ok((
             (part(&s.qpos, 2, 1)? - part(&r, 2, 1)?)?
                 .abs()?
@@ -411,7 +454,7 @@ impl TrackingTask {
             .squeeze(1)?,
         ))
     }
-    pub fn penalty(&self, s: &State) -> Result<Tensor> {
+    pub fn penalty<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<Tensor> {
         let (z, tilt) = self.term_errors(s)?;
         Ok((z.affine(1., -0.08)?.relu()?.affine(1. / 0.17, 0.)?.sqr()?
             + tilt
@@ -421,7 +464,10 @@ impl TrackingTask {
                 .sqr()?)?
         .affine(-0.04, 0.)?)
     }
-    pub fn eval_errors(&self, s: &State) -> Result<(Tensor, Vec<Option<crate::Fall>>)> {
+    pub fn eval_errors<F: ReferenceBatch, K>(
+        &self,
+        s: &State<F, K>,
+    ) -> Result<(Tensor, Vec<Option<crate::Fall>>)> {
         let (height, tilt) = self.term_errors(s)?;
         let height = height.gt(0.25f32)?.to_vec1::<u8>()?;
         let tilt = tilt.gt(0.8f32)?.to_vec1::<u8>()?;
@@ -442,37 +488,34 @@ impl TrackingTask {
                 (false, false, true) => None,
             })
             .collect();
-        let reference = self.library.qpos.index_select(&self.ids(&s.frames)?, 0)?;
+        let reference = self
+            .library
+            .qpos
+            .index_select(&s.frames.indices(self)?, 0)?;
         Ok(((part(&s.qpos, 7, 29)? - part(&reference, 7, 29)?)?, falls))
     }
-    pub fn ends(&self, s: &State) -> Result<(Tensor, Tensor)> {
+    pub fn ends<F: ReferenceBatch, K>(&self, s: &State<F, K>) -> Result<(Tensor, Tensor)> {
         let (z, t) = self.term_errors(s)?;
         let finite = Tensor::cat(&[&s.qpos, &s.qvel], 1)?
             .abs()?
             .le(f32::MAX)?
             .min(1)?;
-        let truncated: Vec<u8> = s
-            .frames
-            .iter()
-            .map(|&f| u8::from(f >= self.library.last[f as usize]))
-            .collect();
         Ok((
             ((z.gt(0.25f32)? + t.gt(0.8f32)?)? + finite.eq(0u8)?)?.gt(0u8)?,
-            Tensor::from_vec(truncated, s.frames.len(), &self.device)?,
+            s.frames.at_clip_end(self)?,
         ))
     }
-    fn change(&self, s: &State, a: &Tensor) -> Result<Tensor> {
+    fn change<F: ReferenceBatch, K>(&self, s: &State<F, K>, a: &Tensor) -> Result<Tensor> {
         let base = self.base(&s.frames)?;
         let now = part(
-            &self.library.qpos.index_select(&self.ids(&s.frames)?, 0)?,
+            &self
+                .library
+                .qpos
+                .index_select(&s.frames.indices(self)?, 0)?,
             7,
             29,
         )?;
-        let fresh = Tensor::from_vec(
-            s.steps.iter().map(|&x| u8::from(x == 0)).collect(),
-            (s.steps.len(), 1),
-            &self.device,
-        )?;
+        let fresh = s.steps.fresh(self)?;
         let same = s
             .history
             .broadcast_eq(&s.history.narrow(1, 0, 1)?)?
@@ -494,9 +537,17 @@ impl TrackingTask {
         }
         angle_squared(q, r)
     }
-    pub fn reward(&self, prev: &State, s: &State, a: &Tensor) -> Result<Terms> {
+    pub fn reward<F: ReferenceBatch, K>(
+        &self,
+        prev: &State<F, K>,
+        s: &State<F, K>,
+        a: &Tensor,
+    ) -> Result<Terms> {
         let actual = self.bodies(s)?;
-        let r = self.library.bodies.index_select(&self.ids(&s.frames)?, 0)?;
+        let r = self
+            .library
+            .bodies
+            .index_select(&s.frames.indices(self)?, 0)?;
         let ap = part(&actual, 0, 3)?;
         let aq = part(&actual, 3, 4)?;
         let rp = part(&r, 0, 3)?;

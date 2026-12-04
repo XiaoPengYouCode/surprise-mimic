@@ -9,7 +9,11 @@ use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Tensor};
 use candle_core::{MetalStorage, Storage};
 use nabla_engine::{Domain, Engine, Kinematics};
 
-pub(crate) fn bodies(engine: &Arc<Engine>, ids: &Tensor, state: &State) -> Result<Tensor> {
+pub(crate) fn bodies<F, K>(
+    engine: &Arc<Engine>,
+    ids: &Tensor,
+    state: &State<F, K>,
+) -> Result<Tensor> {
     let domain = Domain {
         friction: state.friction.clone(),
         com: state.com.clone(),

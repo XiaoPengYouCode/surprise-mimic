@@ -383,3 +383,76 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
     }
     Ok(())
 }
+
+fn verify_device_reference(task: TrackingTask, d: &Device) -> Result<()> {
+    let mut rng = StdRng::seed_from_u64(28);
+    let mut host = task.reset(&[0, 5, 14, 15], Mode::Train, &mut rng)?;
+    host.steps = vec![0, 499, 33, 1];
+    let q = Var::from_tensor(&host.qpos)?;
+    host.qpos = q.as_tensor().clone();
+    let device = host.with_metadata(
+        Tensor::from_slice(&host.frames, 4, d)?,
+        Tensor::from_slice(&host.steps, 4, d)?,
+        (),
+    );
+    let action = Var::from_tensor(&Tensor::from_vec(
+        (0..116).map(|i| (i as f32).sin() * 0.2).collect(),
+        (4, 29),
+        d,
+    )?)?;
+    let check = |a: &Tensor, b: &Tensor| -> Result<()> {
+        assert_eq!(a.dims(), b.dims());
+        let error = (a - b)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(error <= 2e-6, "max error {error}");
+        Ok(())
+    };
+    let host_obs = task.observe(&host, Mode::Train, &mut rng.clone())?;
+    let obs = task.observe(&device, Mode::Train, &mut rng.clone())?;
+    check(&obs.goal, &host_obs.goal)?;
+    check(&obs.critic, &host_obs.critic)?;
+    check(&obs.history, &host_obs.history)?;
+    check(
+        &task.control(&host, &action)?,
+        &task.control(&device, &action)?,
+    )?;
+    let (host_lo, host_hi) = task.action_bounds(&host)?;
+    let (lo, hi) = task.action_bounds(&device)?;
+    check(&host_lo, &lo)?;
+    check(&host_hi, &hi)?;
+    let physics = (host.qpos.clone(), host.qvel.clone(), host.warm.clone());
+    let host_next = task.advance(&host, &action, physics.clone(), Mode::Eval)?;
+    let next = task.advance_with_sensor(&device, &action, physics, |p| Ok((p, ())))?;
+    assert_eq!(next.frames.to_vec1::<u32>()?, [1, 6, 15, 15]);
+    assert_eq!(next.steps.to_vec1::<u32>()?, [1, 500, 34, 2]);
+    check(&next.history, &host_next.history)?;
+    check(&task.critic_obs(&next)?, &task.critic_obs(&host_next)?)?;
+    let (term, clip) = task.ends(&next)?;
+    let (host_term, host_clip) = task.ends(&host_next)?;
+    assert_eq!(term.to_vec1::<u8>()?, host_term.to_vec1::<u8>()?);
+    assert_eq!(clip.to_vec1::<u8>()?, host_clip.to_vec1::<u8>()?);
+    assert_eq!(clip.to_vec1::<u8>()?, [0, 0, 1, 1]);
+    let terms = task.reward(&device, &next, &action)?;
+    let host_terms = task.reward(&host, &host_next, &action)?;
+    check(&terms.values, &host_terms.values)?;
+    let objective = (terms.total()? + task.penalty(&next)?)?.sum_all()?;
+    let host_objective = (host_terms.total()? + task.penalty(&host_next)?)?.sum_all()?;
+    let grads = objective.backward()?;
+    let host_grads = host_objective.backward()?;
+    for var in [&q, &action] {
+        check(grads.get(var).unwrap(), host_grads.get(var).unwrap())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn device_reference_matches_host_cpu() -> Result<()> {
+    verify_device_reference(small_task(&Device::Cpu)?, &Device::Cpu)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn device_reference_matches_host_metal() -> Result<()> {
+    let d = Device::new_metal(0)?;
+    let task = small_task(&d)?.with_engine(std::sync::Arc::new(nabla_engine::Engine::new(&d)?));
+    verify_device_reference(task, &d)
+}
