@@ -19,7 +19,9 @@ pub fn unpack_sensor_keys(keys: &Tensor) -> Result<Vec<u64>> {
     Ok(keys
         .flatten_all()?
         .to_vec1::<u32>()?
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
         .collect())
 }
@@ -52,11 +54,12 @@ mod tests {
         let mut gpu = reset.clone();
         for step in 0..16 {
             let (samples, next) = engine.sensor_noise(&gpu)?;
+            assert_eq!(samples.dims(), [keys.len(), 93]);
             let actual = samples.to_vec2::<f32>()?;
             for (row, key) in keys.iter_mut().enumerate() {
                 let mut stream = SmallRng::seed_from_u64(*key);
                 *key = stream.random();
-                for i in 0..93 {
+                for (i, sample) in actual[row].iter().enumerate() {
                     let expected: f32 = match i {
                         0..29 => stream.random_range(-0.01..0.01),
                         29..61 => stream.random_range(-0.1..0.1),
@@ -64,7 +67,7 @@ mod tests {
                         _ => 0.,
                     };
                     assert_eq!(
-                        actual[row][i].to_bits(),
+                        sample.to_bits(),
                         expected.to_bits(),
                         "step {step}, world {row}, channel {i}"
                     );
