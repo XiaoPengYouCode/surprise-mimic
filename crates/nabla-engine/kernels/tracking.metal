@@ -68,7 +68,8 @@ inline float4 relative(float4 q, float4 r) {
 }
 
 kernel void tracking_anchor(device const float* q, device const float* ref, device float* result,
-                            constant int* args, uint i [[thread_position_in_grid]]) {
+                            constant int* args, uint index [[thread_position_in_grid]]) {
+    const size_t i = index;
     if (i >= uint(args[0])) return;
     tracking::Vector p,x,y;
     tracking::anchor(q+i*36, ref+i*13, as_type<float3>(int3(args[1],args[2],args[3])),36,p,x,y);
@@ -81,7 +82,8 @@ kernel void tracking_anchor(device const float* q, device const float* ref, devi
 
 kernel void tracking_anchor_vjp(device const float* q, device const float* ref, device const float* grad,
                                 device float* output, constant int* args,
-                                uint i [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+                                uint index [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    const size_t i = index;
     for (uint col=lane;col<36;col+=32) {
         float g=0;
         if (col<7 || (col>=19 && col<=21)) {
@@ -96,7 +98,8 @@ kernel void tracking_anchor_vjp(device const float* q, device const float* ref, 
 }
 
 kernel void tracking_angle(device const float* q, device const float* r, device float* out,
-                           constant int* args, uint i [[thread_position_in_grid]]) {
+                           constant int* args, uint index [[thread_position_in_grid]]) {
+    const size_t i = index;
     if (i>=uint(args[0])) return;
     float4 e=tracking::relative(tracking::quat(q+4*i),tracking::quat(r+4*i));
     float t=2.f*atan2(sqrt(dot(e.yzw,e.yzw)+1e-12f),abs(e.x));
@@ -104,7 +107,8 @@ kernel void tracking_angle(device const float* q, device const float* r, device 
 }
 
 kernel void tracking_angle_vjp(device const float* qraw, device const float* rraw, device const float* grad,
-                               device float* dq, device float* dr, constant int* args, uint i [[thread_position_in_grid]]) {
+                               device float* dq, device float* dr, constant int* args, uint index [[thread_position_in_grid]]) {
+    const size_t i = index;
     if (i>=uint(args[0])) return;
     float4 q=tracking::quat(qraw+4*i),r=tracking::quat(rraw+4*i),e=tracking::relative(q,r);
     float b=sqrt(dot(e.yzw,e.yzw)+1e-12f), a=abs(e.x);
