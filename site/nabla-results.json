@@ -767,5 +767,47 @@
       "file": "actor_000051.npz",
       "sha256": "6cbd38976b1cd1c735b04ef4d341cefc48e2eaf294799613c5213bca4b5c08ec"
     }
+  },
+  "independent_cpu_and_metal": {
+    "work": "Two full Metal training updates (131 and 132) from the same update-130 checkpoint, plus one independent single-worker FP32 evaluation of actor 14 on the full 40 clips in MuJoCo Warp CPU. Serial runs evaluate after training finishes. Parallel runs start the two processes together.",
+    "measurement": "End-to-end process wall time including launch, data load and checkpoint/report writes. S1, P1, P2, S2 in order on a shared desktop. Two timings per mode.",
+    "runs": {
+      "S1": {
+        "total_wall_s": 71.556682,
+        "training_update_s": [
+          16.577529292,
+          16.938159792
+        ],
+        "evaluation_sha256": "bab665214464c15a54aab45f6e9ffb11068fae92d5f3ac9f5fb5f214f4ccb704"
+      },
+      "P1": {
+        "total_wall_s": 34.127707,
+        "training_update_s": [
+          13.622578583,
+          13.788870292
+        ],
+        "evaluation_sha256": "bab665214464c15a54aab45f6e9ffb11068fae92d5f3ac9f5fb5f214f4ccb704"
+      },
+      "P2": {
+        "total_wall_s": 34.91847,
+        "training_update_s": [
+          13.287856042,
+          14.169426708
+        ],
+        "evaluation_sha256": "bab665214464c15a54aab45f6e9ffb11068fae92d5f3ac9f5fb5f214f4ccb704"
+      },
+      "S2": {
+        "total_wall_s": 67.604917,
+        "training_update_s": [
+          14.118756541,
+          14.700489083
+        ],
+        "evaluation_sha256": "bab665214464c15a54aab45f6e9ffb11068fae92d5f3ac9f5fb5f214f4ccb704"
+      }
+    },
+    "serial_mean_s": 69.5807995,
+    "parallel_mean_s": 34.5230885,
+    "completed_work_throughput_ratio": 2.01548594066258,
+    "verification": "All four evaluation JSON files have the same SHA-256. All 173 learner and 10 simulation tensors, sampler and RNG states match exactly at update 132 in all four legs. Training wall clocks excluded."
   }
 }

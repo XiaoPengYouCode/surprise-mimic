@@ -38,6 +38,8 @@ target/warp/release/nabla evaluate --physics warp-cpu --device cpu --data data \
 
 This command runs the FP32 actor, motion tracking and Warp physics on the CPU. Set `RAYON_NUM_THREADS=1` to limit Candle to one worker while Metal trains the next policy.
 
+Two Metal training updates and a full 40-clip CPU evaluation took 69.58 s on average when run in sequence and 34.52 s when run together. Both runs used the update-130 training checkpoint and evaluated the same frozen update-14 actor. Four runs in serial/parallel/parallel/serial order produced identical evaluation files and training state. [Paired timings](site/nabla-results.json)
+
 The authors report a full-clip return of 0.866 in 4.4 minutes and a plateau of 0.937 for their released configuration on an RTX PRO 6000. The training sampler in this port uses a Rust random stream. Individual trajectories differ from JAX. Motion data and trained weights stay outside the source repository. [Published results](https://sailab.ai/nablamimic/) · [Upstream policy distribution](https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/docs/policy.md#L16-L18)
 
 ## Prepare SuperMimic
