@@ -123,6 +123,7 @@ impl<'a> CpuScorer<'a> {
             .arg(policy)
             .arg("--output")
             .arg(snapshot.path().join("report.json"))
+            .env("CANDLE_NUM_THREADS", "1")
             .env("RAYON_NUM_THREADS", "1")
             .spawn()
             .with_context(|| format!("start CPU evaluation of update {update}"))?;
@@ -227,7 +228,7 @@ mod tests {
             root,
             r#"
 test "$1 $2 $3 $4 $5 $6" = 'evaluate --physics warp-cpu --device cpu --data'
-test "$8" = '--checkpoint' && test "${10}" = '--output' && test "$RAYON_NUM_THREADS" = 1
+test "$8" = '--checkpoint' && test "${10}" = '--output' && test "$RAYON_NUM_THREADS" = 1 && test "$CANDLE_NUM_THREADS" = 1
 while ! test -f "$7/ready"; do sleep 0.02; done
 cp "$7/$(cat "$9").json" "${11}"
 "#,

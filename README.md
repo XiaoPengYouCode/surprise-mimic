@@ -18,7 +18,7 @@ target/release/nabla evaluate --physics metal --data data \
 
 For a bounded comparison from the same full checkpoint, add `--until-update N` to save and exit after absolute update N. The `fast-metal` build fuses LayerNorm and SiLU, clips the action cotangents on the GPU, and allocates the physics tapes at their exact size. On eligible M5 BF16 matrix shapes it uses Metal tensor operations. Other shapes use Candle’s matrix kernels.
 
-The release uses 2,048 environments, 64 control steps per window and 24,000 updates. Each update includes eight policy regression batches of 16,384 and 20 critic updates. The optimizer defaults to 1,024 rows per chunk. The command above uses 4,096 on a 16 GB M5. From the same update-12 checkpoint, the original implementation took 77.4 and 72.0 s. The optimized run took 14.4 and 14.0 s for the same two updates. [Per-phase timings and conditions](site/nabla-results.json) A full checkpoint contains the optimizer, all environments and random streams. Resume it with `train --resume runs/nabla-seed0/ckpt/full_001000 --output runs/nabla-continued`. Its `deployment/` directory contains an averaged policy and a weight digest readable by the upstream NumPy loader.
+The release uses 2,048 environments, 64 control steps per window and 24,000 updates. Each update includes eight policy regression batches of 16,384 and 20 critic updates. The optimizer defaults to 1,024 rows per chunk. The command above uses 4,096 on a 16 GB M5. From the same update-12 checkpoint, the original implementation took 77.4 and 72.0 s. The optimized run took 14.4 and 14.0 s for the same two updates. [Per-phase timings and conditions](site/nabla-results.json) A full checkpoint contains the optimizer, all environments and random streams. Resume it with `train --resume runs/nabla-seed0/ckpt/full_001000 --output runs/nabla-continued --chunk-rows 4096`. Its `deployment/` directory contains an averaged policy and a weight digest readable by the upstream NumPy loader.
 
 In a separate crossover from update 51, the synchronous trainer took a median of 32.08 s per update. A one-worker CPU prefetch queue took 32.31 s. The checkpoint tensors and random streams agreed bit for bit. The 64 per-step termination reads waited a median of 7.26 s per update, including the GPU work needed to produce the flags. [Timing data](site/nabla-results.json) · [Prefetch experiment](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/cpu-prefetch)
 
@@ -36,7 +36,7 @@ target/warp/release/nabla evaluate --physics warp-cpu --device cpu --data data \
   --checkpoint runs/nabla-seed0/ckpt/actor_000250.npz --output runs/nabla-seed0/warp-250.json
 ```
 
-This command runs the FP32 actor, motion tracking and Warp physics on the CPU. Set `RAYON_NUM_THREADS=1` to limit Candle to one worker while Metal trains the next policy.
+This command runs the FP32 actor, motion tracking and Warp physics on the CPU. Set `CANDLE_NUM_THREADS=1` and `RAYON_NUM_THREADS=1` to use one worker while Metal trains the next policy.
 
 To evaluate checkpoints while training, keep the Warp virtual environment active and pass its evaluator to the Metal trainer.
 
