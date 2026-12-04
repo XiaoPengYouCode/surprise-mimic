@@ -206,10 +206,10 @@ body:has(.player-expanded) { overflow: hidden }
 .key-target::before { background: #91bbec; border: 1px solid #4779b2 }
 
 .film-caption {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
-  gap: 8px 18px;
+  gap: 4px 18px;
   padding: 12px 0 0;
   font-size: 14px;
   line-height: 1.4;
@@ -217,7 +217,29 @@ body:has(.player-expanded) { overflow: hidden }
 
 #motion-caption { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 11px }
 #motion-reference { color: var(--muted); overflow-wrap: anywhere }
-#motion-file { flex: none; color: var(--blue) }
+#motion-file { color: var(--blue) }
+.film-result {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+#motion-stop {
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--blue);
+  font: inherit;
+  cursor: pointer;
+}
+
+#motion-stop:hover { text-decoration: underline; text-underline-offset: .22em }
 .motion-nav {
   grid-area: 1 / 1;
   align-self: start;
@@ -295,7 +317,8 @@ th, td { padding-block: 12px; border-bottom: 1px solid var(--rule); text-align: 
 th { color: var(--ink); font-weight: 590 }
 th:not(:first-child), td { padding-inline-start: 12px; text-align: right; font-variant-numeric: tabular-nums }
 thead th { font-size: 13px }
-td { white-space: nowrap }
+td:not(:nth-child(4)) { white-space: nowrap }
+th:nth-child(4), td:nth-child(4) { text-align: left }
 .result-note { font-size: 14px }
 .timing { display: flex; flex-wrap: wrap; gap: 14px 30px; margin-block: 12px 2px }
 .timing div { display: flex; flex-direction: column-reverse }
@@ -329,5 +352,7 @@ td { white-space: nowrap }
   .motion-nav a { font-size: 12px }
   .motion-nav a::after { border-block-width: 3px; border-inline-start-width: 5px }
   .film-caption { font-size: 12px }
+  .result-table table, .result-table thead th { font-size: 12px }
+  .result-table th:not(:first-child), .result-table td { padding-inline-start: 6px }
   .footer { align-items: start; flex-direction: column }
 }

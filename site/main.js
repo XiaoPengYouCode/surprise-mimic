@@ -12,6 +12,12 @@ const errorLink = error.querySelector('a');
 const motionName = document.querySelector('#motion-name');
 const reference = document.querySelector('#motion-reference');
 const file = document.querySelector('#motion-file');
+const outcome = document.querySelector('#motion-outcome');
+const stopButton = document.querySelector('#motion-stop');
+const results = new Map([...document.querySelectorAll('.result-table tbody tr')].map(row => [
+  row.dataset.motion,
+  row,
+]));
 
 const motions = new Map([...document.querySelectorAll('.motion-nav a')].map(link => [
   link.dataset.motion,
@@ -21,31 +27,53 @@ const motions = new Map([...document.querySelectorAll('.motion-nav a')].map(link
     reference: link.dataset.reference,
     source: link.getAttribute('href'),
     poster: link.querySelector('img').getAttribute('src'),
+    result: results.get(link.dataset.motion),
   },
 ]));
 
-const fps = 25;
-const presentationFrames = 134;
 let selected;
 let playRequest = 0;
-let atEnd = false;
 let scrubPointer;
 let resumeAfterScrub = false;
 
+function formatTime(seconds, showMinutes = seconds >= 60) {
+  if (!showMinutes) return seconds.toFixed(2);
+  const hundredths = Math.round(seconds * 100);
+  const minutes = Math.floor(hundredths / 6000);
+  const remainder = (hundredths % 6000 / 100).toFixed(2).padStart(5, '0');
+  return minutes + ':' + remainder;
+}
+
+const framesPerSecond = () => Number(selected.result?.dataset.fps) || 25;
+
 function updatePosition(position = video.currentTime) {
-  const duration = Number.isFinite(video.duration) ? video.duration : presentationFrames / fps;
-  const frameCount = Math.max(1, Math.round(duration * fps));
+  const fps = framesPerSecond();
+  const duration = Number.isFinite(video.duration)
+    ? video.duration
+    : Number(selected.result?.dataset.frames) / fps;
+  const frameCount = Math.round(duration * fps);
+  if (!(frameCount > 0)) {
+    seek.disabled = true;
+    seek.max = 0;
+    seek.value = 0;
+    seek.style.setProperty('--played', '0%');
+    seek.removeAttribute('aria-valuetext');
+    time.textContent = '0.00 s';
+    return;
+  }
+
   const frame = Math.min(frameCount - 1, Math.round(position * fps));
-  const elapsed = position.toFixed(2);
+  seek.disabled = frameCount <= 1;
   seek.max = frameCount - 1;
   seek.value = frame;
   seek.style.setProperty('--played', (100 * frame / Math.max(1, frameCount - 1)) + '%');
-  seek.setAttribute('aria-valuetext', elapsed + ' seconds, frame ' + (frame + 1) + ' of ' + frameCount);
-  time.textContent = elapsed + ' / ' + duration.toFixed(2) + ' s';
+  seek.setAttribute('aria-valuetext', position.toFixed(2) + ' seconds, frame ' + (frame + 1) + ' of ' + frameCount);
+  time.textContent = formatTime(position, duration >= 60) + ' / ' + formatTime(duration)
+    + (duration < 60 ? ' s' : '');
 }
 
 function updateAction() {
-  const action = atEnd ? 'Replay' : video.paused ? 'Play' : 'Pause';
+  const action = video.ended ? 'Replay' : video.paused ? 'Play' : 'Pause';
   playButton.dataset.action = action.toLowerCase();
   actionLabel.textContent = action;
 }
@@ -58,6 +86,7 @@ function showNativeControls() {
   poster.hidden = true;
   video.controls = true;
   error.hidden = false;
+  stopButton.hidden = true;
   if (returnFocus) errorLink.focus({ preventScroll: true });
 }
 
@@ -72,7 +101,6 @@ function selectMotion(motion) {
   video.pause();
   scrubPointer = undefined;
   resumeAfterScrub = false;
-  atEnd = false;
   poster.src = motion.poster;
   video.poster = motion.poster;
   player.dataset.view = 'poster';
@@ -85,6 +113,14 @@ function selectMotion(motion) {
   reference.textContent = motion.reference;
   file.href = motion.source;
   errorLink.href = motion.source;
+  stopButton.hidden = !motion.result;
+  if (motion.result) {
+    const { stop, elapsed } = motion.result.dataset;
+    const stopTime = Number(elapsed);
+    outcome.textContent = stop + ' at ' + formatTime(stopTime) + (stopTime < 60 ? ' s' : '');
+  } else {
+    outcome.textContent = '';
+  }
 
   if (video.getAttribute('src') !== motion.source) {
     video.preload = 'none';
@@ -96,8 +132,7 @@ function selectMotion(motion) {
 
 function playMotion() {
   const request = ++playRequest;
-  if (atEnd || video.ended) video.currentTime = 0;
-  atEnd = false;
+  if (video.ended) video.currentTime = 0;
   video.play().catch(failure => {
     if (request === playRequest && failure.name !== 'AbortError') showNativeControls();
   });
@@ -131,13 +166,20 @@ function finishScrub(event) {
 window.addEventListener('pointerup', finishScrub);
 window.addEventListener('pointercancel', finishScrub);
 
-seek.addEventListener('input', () => {
-  atEnd = false;
+function seekToFrame(frame) {
   video.preload = 'metadata';
   player.dataset.view = 'video';
-  video.currentTime = seek.valueAsNumber / fps;
-  updatePosition(seek.valueAsNumber / fps);
+  const position = frame / framesPerSecond();
+  video.currentTime = position;
+  updatePosition(position);
   updateAction();
+}
+
+seek.addEventListener('input', () => seekToFrame(seek.valueAsNumber));
+stopButton.addEventListener('click', () => {
+  ++playRequest;
+  video.pause();
+  seekToFrame(Number(selected.result.dataset.terminalFrame));
 });
 
 playButton.addEventListener('click', togglePlayback);
@@ -154,10 +196,12 @@ video.addEventListener('timeupdate', () => {
   if (scrubPointer === undefined && !video.seeking) updatePosition();
 });
 video.addEventListener('loadedmetadata', () => updatePosition());
-video.addEventListener('seeked', () => updatePosition());
+video.addEventListener('seeked', () => {
+  updatePosition();
+  updateAction();
+});
 video.addEventListener('ended', () => {
   if (!video.ended) return;
-  atEnd = true;
   if (!video.controls) player.dataset.view = 'poster';
   updatePosition();
   updateAction();
