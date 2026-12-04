@@ -1,5 +1,4 @@
 use crate::{
-    cpu_scores::CpuScorer,
     evaluate,
     rollout::Window,
     sampler::{PROBE_STEPS, Sampler, probe_starts},
@@ -43,10 +42,6 @@ pub fn put_json(path: &Path, object: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn actor_name(update: usize) -> String {
-    format!("actor_{update:06}.npz")
-}
-
 fn save(out: &Path, learner: &Learner, state: &State, cursor: &Cursor) -> Result<()> {
     let dir = out.join("ckpt");
     let stage = tempfile::Builder::new()
@@ -75,7 +70,7 @@ fn save(out: &Path, learner: &Learner, state: &State, cursor: &Cursor) -> Result
     safetensors::save(&data, stage.path().join("continuation.safetensors"))?;
     put_json(&stage.path().join("cursor.json"), cursor)?;
     put_json(&stage.path().join("sensor-seeds.json"), &state.noise_keys)?;
-    let name = actor_name(cursor.update);
+    let name = format!("actor_{:06}.npz", cursor.update);
     learner.save_policy_at(stage.path().join(&name), cursor.seconds)?;
     nabla_po::export_tracking_policy(stage.path().join(&name), stage.path().join("deployment"))?;
     let to = dir.join(format!("full_{:06}", cursor.update));
@@ -93,7 +88,7 @@ fn save(out: &Path, learner: &Learner, state: &State, cursor: &Cursor) -> Result
             .context("invalid full checkpoint name")?
             .parse()?;
         if number != 1 && !number.is_multiple_of(250) {
-            fs::remove_file(dir.join(actor_name(number)))?;
+            fs::remove_file(dir.join(format!("actor_{number:06}.npz")))?;
         }
         fs::remove_dir_all(entry.path())?;
     }
@@ -133,7 +128,6 @@ fn restore(path: &Path, d: &Device) -> Result<(Learner, State, Cursor)> {
 pub struct Schedule<'a> {
     pub resume: Option<&'a Path>,
     pub until: Option<usize>,
-    pub cpu_evaluation: Option<(&'a Path, &'a Path)>,
 }
 
 pub fn run(
@@ -197,16 +191,10 @@ pub fn run(
         "tracking_source":"9d6bf3a86fb99940f46ef9f3b696b306b6fd7262"}),
     )?;
     let mut log = File::create(out.join("training.jsonl"))?;
-    let mut scorer = schedule
-        .cpu_evaluation
-        .map(|(binary, data)| CpuScorer::new(binary, data, out))
-        .transpose()?;
     let mut last_save = Instant::now();
+    let mut last_light = cursor.update;
     let gmax = 0.1 * (1. - 0.99f64.powi(500)) / (1. - 0.99);
     for it in cursor.update..until {
-        if let Some(s) = &mut scorer {
-            s.poll();
-        }
         let start = Instant::now();
         let frames = cursor.sampler.draw(&valid, WORLDS, &mut cursor.rng)?;
         let reset = task.reset(&frames, Mode::Train, &mut cursor.rng)?;
@@ -268,16 +256,13 @@ pub fn run(
         {
             save(out, &learner, &state, &cursor)?;
             last_save = Instant::now();
-        } else if cursor.update % 250 == 0 {
+            last_light = cursor.update;
+        }
+        if cursor.update % 250 == 0 && last_light != cursor.update {
             let rel = out.join("ckpt");
             let tmp = tempfile::NamedTempFile::new_in(&rel)?;
             learner.save_policy_at(tmp.path(), cursor.seconds)?;
-            tmp.persist(rel.join(actor_name(cursor.update)))?;
-        } else {
-            continue;
-        }
-        if let Some(s) = &mut scorer {
-            s.checkpoint(cursor.update, cursor.update == until)?;
+            tmp.persist(rel.join(format!("actor_{:06}.npz", cursor.update)))?;
         }
     }
     if cursor.update < UPDATES {

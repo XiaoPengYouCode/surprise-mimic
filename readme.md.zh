@@ -14,9 +14,7 @@ target/release/nabla train --data data --output runs/nabla-seed0 --chunk-rows 40
 
 同一第 12 轮检查点的后两次完整更新，在 16 GB M5 上从 77.4、72.0 秒降到 14.4、14.0 秒。[分段耗时和实验条件](site/nabla-results.json)
 
-CPU 提前准备随机噪声后，每轮耗时中位数从 32.08 秒变为 32.31 秒。另一次实验从第 85 轮的完整检查点出发，在 GPU 连续维护 64 步的动作帧、重置和随机种子，把每步读回终止标志的 64 次操作合并为窗口结束时的一次元数据传输。两种实现各跑六轮，每轮耗时中位数从 20.78 秒增至 22.62 秒，最高进程内存从 8.71 GiB 增至 11.61 GiB，两版保存的张量和随机状态逐位相同。上面的命令使用较快的同步版本。另一次对照让 GPU 从第 130 轮开始训练两轮，让单线程 CPU 用第 14 轮的固定策略评测全部 40 段动作。同样的两项任务串行平均 69.58 秒，并行平均 34.52 秒。四次评测文件和最终训练状态均一致。[实验记录](site/nabla-results.json) · [GPU 窗口实现](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/device-window)
-
-按英文说明构建独立 Warp 评测器，保持其 Python 虚拟环境激活，然后在训练命令末尾加 `--cpu-evaluator target/warp/release/nabla`。训练时只有一个 CPU 评分进程；繁忙时跳过中间检查点，退出前评完最后一个检查点。每次评分写入训练目录下的 `scores/warp-NNNNNN.json`，最高分权重保存为 `scores/best.npz`。
+CPU 提前准备随机噪声后，每轮耗时中位数从 32.08 秒变为 32.31 秒。另一次实验从第 85 轮的完整检查点出发，在 GPU 连续维护 64 步的动作帧、重置和随机种子，把每步读回终止标志的 64 次操作合并为窗口结束时的一次元数据传输。两种实现各跑六轮，每轮耗时中位数从 20.78 秒增至 22.62 秒，最高进程内存从 8.71 GiB 增至 11.61 GiB，两版保存的张量和随机状态逐位相同。上面的命令使用较快的同步版本。[实验记录](site/nabla-results.json) · [GPU 窗口实现](https://github.com/XiaoPengYouCode/surprise-mimic/tree/experiment/device-window)
 
 完整检查点保存优化器、环境和采样状态，`deployment/` 内的权重可用上游 NumPy 加载器打开。评测与恢复命令见[英文说明](README.md#nablamimic-on-metal)。
 
