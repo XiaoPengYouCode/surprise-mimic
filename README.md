@@ -46,7 +46,7 @@ target/warp/release/nabla evaluate --physics warp-cpu --device cpu --data data \
 
 ## Measurements
 
-Each film shows the FP32 actor from update 5,356 controlling the G1 in MuJoCo Warp on CPU. Each trial starts with the pose and velocity of the first reference frame and ends at the last frame or the first tracking failure. Both robots share the same camera and world coordinates. The silver robot follows the policy and the translucent blue robot shows its synchronized target. [Ten rollout measurements](site/media/5356/rollouts.json) · [Update 2,000 films](https://xiaopengyoucode.github.io/surprise-mimic/films/2000/)
+Each film shows the FP32 actor from update 5,356 controlling the G1 in MuJoCo Warp on CPU. Each trial starts with the pose and velocity of the first reference frame and ends at the last frame or the first tracking failure. Both robots share the same camera and world coordinates. The silver robot follows the policy and the translucent blue robot shows its synchronized target. [Ten rollout measurements](site/media/5356/rollouts.json)
 
 Training stopped after update 5,364. The complete record covers 703,070,208 environment steps on a 16 GB Apple M5. [Training curves](https://xiaopengyoucode.github.io/surprise-mimic/#curves) · [Per-update data](site/media/training/updates.csv)
 

@@ -30,7 +30,7 @@ target/release/nabla evaluate --physics metal --device metal --data data \
   --checkpoint runs/g1-seed0/ckpt/actor_002000.npz --output runs/g1-seed0/metal-2000.json
 ```
 
-首页十段视频使用第 5,356 轮的 FP32 策略，在 MuJoCo Warp CPU 上从各自参考动作的第一帧开始，一直跟到动作结束或首次触发跟踪失败。银色 G1 是策略控制的机器人，半透明蓝色 G1 是同一时刻、同一世界坐标下的参考目标。[十段动作测量](site/media/5356/rollouts.json) · [第 2,000 轮视频](https://xiaopengyoucode.github.io/surprise-mimic/films/2000/)
+首页十段视频使用第 5,356 轮的 FP32 策略，在 MuJoCo Warp CPU 上从各自参考动作的第一帧开始，一直跟到动作结束或首次触发跟踪失败。银色 G1 是策略控制的机器人，半透明蓝色 G1 是同一时刻、同一世界坐标下的参考目标。[十段动作测量](site/media/5356/rollouts.json)
 
 训练在第 5,364 轮停止，16 GB Apple M5 共完成 703,070,208 个环境步。[完整训练曲线](https://xiaopengyoucode.github.io/surprise-mimic/#curves) · [逐轮数据](site/media/training/updates.csv)
 
