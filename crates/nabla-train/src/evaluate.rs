@@ -1,20 +1,32 @@
-use crate::rollout::{domain, physics};
+use crate::rollout::{domain, flags, physics};
 use anyhow::{Result, ensure};
-use nabla_engine::Engine;
-use nabla_mimic::{Evaluation, Mode, Scores, TrackingTask};
+use burn::tensor::Tensor;
+use nabla_engine::{Engine, State as Physics};
+use nabla_mimic::{Evaluation, Mode, Scores, State, TrackingTask};
 use nabla_po::Learner;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
+/// Tracking duration and reason for termination for the adaptive sampler.
 pub struct Trials {
     pub steps: Vec<u32>,
     pub fell: Vec<bool>,
 }
 
 pub enum Backend<'a> {
-    Metal(&'a Engine),
+    CubeCl(&'a Engine),
     #[cfg(feature = "warp-oracle")]
     WarpCpu(&'a mut nabla_engine::WarpOracle),
+}
+
+impl Backend<'_> {
+    fn forward(&mut self, state: &State, ctrl: &Tensor<2>) -> Result<Physics> {
+        match self {
+            Self::CubeCl(engine) => Ok(engine.forward(&physics(state), ctrl, &domain(state))?),
+            #[cfg(feature = "warp-oracle")]
+            Self::WarpCpu(oracle) => Ok(oracle.forward(&physics(state), ctrl)?),
+        }
+    }
 }
 
 pub fn run(
@@ -35,57 +47,49 @@ pub fn run(
         fell: vec![false; n],
     };
     for _ in 0..horizon {
-        state = crate::scope(|| -> Result<_> {
-            let a = if scores.is_some() {
-                let (history, goal) = task.eval_actor_inputs(&state)?;
-                policy.eval_act(&history, &goal)?
-            } else {
-                let obs = task.observe(&state, Mode::Eval, &mut rng)?;
-                policy.ema_act(&obs.history, &obs.goal)?
-            };
-            let ctrl = task.control(&state, &a)?;
-            let p = match &mut backend {
-                Backend::Metal(engine) => {
-                    engine.forward(&physics(&state), &ctrl, &domain(&state))?
-                }
-                #[cfg(feature = "warp-oracle")]
-                Backend::WarpCpu(oracle) => oracle.forward(&physics(&state), &ctrl)?,
-            };
-            let next = task.advance(&state, &a, (p.qpos, p.qvel, p.warm), Mode::Eval)?;
-            let (term, trunc) = if let Some(ev) = scores.as_deref_mut() {
-                let terms = task.reward(&state, &next, &a)?.values.to_vec2::<f32>()?;
-                let (joints, fall) = task.eval_errors(&next)?;
-                let joints = joints.to_vec2::<f32>()?;
-                for (i, &active) in live.iter().enumerate() {
-                    if active {
-                        ev.record(
-                            i,
-                            terms[i].as_slice().try_into()?,
-                            joints[i].as_slice().try_into()?,
-                            fall[i],
-                        )?;
-                    }
-                }
-                let term = fall.iter().map(|f| u8::from(f.is_some())).collect();
-                let trunc = next
-                    .frames
-                    .iter()
-                    .map(|&f| Ok(u8::from(f >= task.library().clip_end(f)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                (term, trunc)
-            } else {
-                let (term, trunc) = task.ends(&next)?;
-                (term.to_vec1::<u8>()?, trunc.to_vec1::<u8>()?)
-            };
-            for (i, active) in live.iter_mut().enumerate() {
-                if *active {
-                    result.steps[i] += 1;
-                    result.fell[i] = term[i] != 0;
-                    *active = term[i] == 0 && trunc[i] == 0;
+        let (history, goal) = task.eval_actor_inputs(&state)?;
+        let action = if scores.is_some() {
+            policy.eval_act(&history, &goal)?
+        } else {
+            policy.ema_act(&history, &goal)?
+        };
+        let ctrl = task.control(&state, &action)?;
+        let p = backend.forward(&state, &ctrl)?;
+        let next = task.advance(&state, &action, (p.qpos, p.qvel, p.warm), Mode::Eval)?;
+        let (term, trunc) = if let Some(ev) = scores.as_deref_mut() {
+            let terms = task
+                .reward(&state, &next, &action)?
+                .values
+                .try_into_data()?
+                .try_into_vec::<f32>()?;
+            let (joints, fall) = task.eval_errors(&next)?;
+            let joints = joints.try_into_data()?.try_into_vec::<f32>()?;
+            for (i, &active) in live.iter().enumerate() {
+                if active {
+                    ev.record(
+                        i,
+                        terms[i * 8..(i + 1) * 8].try_into()?,
+                        joints[i * 29..(i + 1) * 29].try_into()?,
+                        fall[i],
+                    )?;
                 }
             }
-            Ok(next)
-        })?;
+            let trunc = next
+                .frames
+                .iter()
+                .map(|&f| Ok(f >= task.library().clip_end(f)?))
+                .collect::<Result<Vec<_>>>()?;
+            (fall.iter().map(Option::is_some).collect(), trunc)
+        } else {
+            let (term, trunc) = task.ends(&next)?;
+            (flags(&term)?, flags(&trunc)?)
+        };
+        for (i, active) in live.iter_mut().enumerate().filter(|(_, active)| **active) {
+            result.steps[i] += 1;
+            result.fell[i] = term[i];
+            *active = !term[i] && !trunc[i];
+        }
+        state = next;
         if !live.iter().any(|&v| v) {
             break;
         }
@@ -98,14 +102,14 @@ pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Resul
     ensure!(clips.len() == 40, "expected all 40 LAFAN1 clips");
     let starts = clips.iter().map(|c| c.start).collect::<Vec<_>>();
     let horizon = clips.iter().map(|c| c.frames - 1).max().unwrap_or(0);
-    let mut evaluation = Evaluation::new(clips)?;
+    let mut scores = Evaluation::new(clips)?;
     run(
         backend,
         task,
         policy,
         &starts,
         usize::try_from(horizon)?,
-        Some(&mut evaluation),
+        Some(&mut scores),
     )?;
-    evaluation.finish()
+    scores.finish()
 }

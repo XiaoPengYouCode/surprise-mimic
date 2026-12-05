@@ -1,68 +1,28 @@
-use super::*;
-use anyhow::Result;
-use candle_core::{DType, Device, Tensor, Var};
+use crate::{Mode, MotionLibrary, State, TrackingTask, fixture::fixture};
+use anyhow::{Context, Result};
+use burn::tensor::{Device, Tensor, TensorData};
 use rand::{SeedableRng, rngs::StdRng};
 
-fn small_task(d: &Device) -> Result<TrackingTask> {
-    let n = 16usize;
-    let model = model::Model::new()?;
-    let mut qs = vec![];
-    let mut vs = vec![];
-    let mut bs = vec![];
-    let mut feature = vec![];
-    for i in 0..n {
-        let mut q = [0.; 36];
-        q[0] = i as f64 / 200.;
-        q[2] = 0.8;
-        q[3] = 1.;
-        for j in 0..29 {
-            q[j + 7] = model.offset[j] + 0.05 * (i as f64 * 0.1 + j as f64).sin();
-        }
-        let v = std::array::from_fn(|j| (j as f64 * 0.25 + i as f64 * 0.15).sin() * 0.04);
-        qs.extend(q.map(|x| x as f32));
-        vs.extend(v.map(|x| x as f32));
-        let bodies = model.bodies(&q, &v);
-        for &j in &model.tracked {
-            let b = bodies[j];
-            bs.extend(
-                b.p.to_array()
-                    .into_iter()
-                    .chain(model::wxyz(b.q))
-                    .chain(b.v.to_array())
-                    .chain(b.w.to_array())
-                    .map(|x| x as f32),
-            );
-        }
-        feature.extend((0..68).map(|channel| i as f32 + channel as f32 / 128.));
-    }
-    let lib = MotionLibrary {
-        clips: vec![Clip {
-            name: "fixture".into(),
-            start: 0,
-            frames: n as u32,
-        }],
-        frames: n as u32,
-        last: vec![n as u32 - 1; n],
-        qpos: Tensor::from_vec(qs, (n, 36), d)?,
-        qvel: Tensor::from_vec(vs, (n, 35), d)?,
-        bodies: Tensor::from_vec(bs, (n, 14, 13), d)?,
-        goal: Tensor::from_vec(feature, (n, 68), d)?,
-    };
-    TrackingTask::new(lib, d)
+fn small_task(device: &Device) -> Result<TrackingTask> {
+    TrackingTask::new(fixture(device)?, device)
+}
+
+fn floats<const D: usize>(tensor: Tensor<D>) -> Result<Vec<f32>> {
+    Ok(tensor.try_into_data()?.try_into_vec::<f32>()?)
 }
 
 #[test]
 fn static_actor_goal_keeps_channel_frame_and_batch_order() -> Result<()> {
-    let task = small_task(&Device::Cpu)?;
+    let task = small_task(&Device::flex())?;
     let frames = [13, 1, 15, 13];
-    let goals = task.static_actor_goal(&frames)?.to_vec2::<f32>()?;
-    for (row, frame) in goals.iter().zip(frames) {
+    let goals = floats(task.static_actor_goal(&frames)?)?;
+    for (row, frame) in goals.as_chunks::<680>().0.iter().zip(frames) {
         let expected = (0..10)
             .flat_map(|t| {
                 (0..68).map(move |channel| (frame + t).min(15) as f32 + channel as f32 / 128.)
             })
             .collect::<Vec<_>>();
-        assert_eq!(row, &expected);
+        assert_eq!(row.as_slice(), expected);
     }
     assert!(task.static_actor_goal(&[16]).is_err());
     Ok(())
@@ -70,7 +30,7 @@ fn static_actor_goal_keeps_channel_frame_and_batch_order() -> Result<()> {
 
 #[test]
 fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
-    let task = small_task(&Device::Cpu)?;
+    let task = small_task(&Device::flex())?;
     let mut rng = StdRng::seed_from_u64(45);
     let reset = task.reset(&[3, 3], Mode::Train, &mut rng)?;
     let step = |s: &State| {
@@ -81,7 +41,7 @@ fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
             Mode::Train,
         )
     };
-    let last = |s: &State| s.history.narrow(1, 9, 1)?.squeeze(1)?.to_vec2::<f32>();
+    let last = |s: &State| floats(s.history.clone().slice_dim(1, 9..10));
     let first = step(&reset)?;
     let second = step(&first)?;
     let replay = step(&step(&reset)?)?;
@@ -96,7 +56,7 @@ fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
         (reset.qpos.clone(), reset.qvel.clone(), reset.warm.clone()),
         Mode::Eval,
     )?)?;
-    for (i, (&y, &x)) in values[0].iter().zip(&clean[0]).enumerate() {
+    for (i, (&y, &x)) in values[..93].iter().zip(&clean[..93]).enumerate() {
         let limit = match i {
             0..29 => 0.01,
             29..61 => 0.1,
@@ -105,104 +65,89 @@ fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
         };
         assert!((y - x).abs() <= limit + f32::EPSILON);
     }
-    assert_ne!(values[0], values[1]);
-    let mut swapped = reset.clone();
+    assert_ne!(values[..93], values[93..]);
+    let mut swapped = reset;
     swapped.noise_keys.swap(0, 1);
     let swapped = last(&step(&swapped)?)?;
-    assert_eq!(values[0], swapped[1]);
-    assert_eq!(values[1], swapped[0]);
+    assert_eq!(values[..93], swapped[93..]);
+    assert_eq!(values[93..], swapped[..93]);
     Ok(())
 }
 
-fn verify(d: &Device) -> Result<()> {
-    let task = small_task(d)?;
+#[test]
+fn tracking_observations_and_rewards() -> Result<()> {
+    let device = Device::flex();
+    check_tracking(small_task(&device)?, &device)
+}
+
+fn check_tracking(task: TrackingTask, device: &Device) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(239);
-    let s = task.reset(&[0, 13], Mode::Eval, &mut rng)?;
-    let obs = task.observe(&s, Mode::Eval, &mut rng)?;
+    let state = task.reset(&[0, 13], Mode::Eval, &mut rng)?;
+    let obs = task.observe(&state, Mode::Eval, &mut rng)?;
     assert_eq!(obs.history.dims(), [2, 930]);
     assert_eq!(obs.goal.dims(), [2, 686]);
     assert_eq!(obs.critic.dims(), [2, 825]);
-    let goal = obs.goal.to_vec2::<f32>()?;
-    assert_eq!(goal[0][612], 9.);
-    assert_eq!(goal[1][612], 15.);
-    let id = Tensor::new(&[1u32, 14], d)?;
-    let q = task.library().qpos.index_select(&id, 0)?;
-    let v = task.library().qvel.index_select(&id, 0)?;
-    let a = Tensor::zeros((2, 29), DType::F32, d)?;
-    let next = task.advance(&s, &a, (q.clone(), v.clone(), s.warm.clone()), Mode::Eval)?;
-    let reward = task.reward(&s, &next, &a)?.values.to_vec2::<f32>()?;
-    for row in &reward {
+    let goal = floats(obs.goal)?;
+    assert_eq!(goal[612], 9.);
+    assert_eq!(goal[686 + 612], 15.);
+    let reference = task.reset(&[1, 14], Mode::Eval, &mut rng)?;
+    let action = Tensor::zeros([2, 29], device);
+    let next = task.advance(
+        &state,
+        &action,
+        (reference.qpos, reference.qvel, state.warm.clone()),
+        Mode::Eval,
+    )?;
+    let reward = floats(task.reward(&state, &next, &action)?.values)?;
+    for row in reward.as_chunks::<8>().0 {
         for (i, value) in row.iter().take(6).enumerate() {
             let expected = if i < 4 { 0.02 } else { 0.01 };
             assert!((value - expected).abs() < 1e-6);
         }
     }
-    let b = task.bodies(&next)?;
-    let reference = task.library().bodies.index_select(&id, 0)?;
-    let error = (b - reference)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    let frames = Tensor::from_data([1i32, 14], device);
+    let expected = task.library().bodies.clone().select(0, frames);
+    let error = (task.bodies(&next)? - expected)
+        .abs()
+        .max()
+        .into_scalar::<f32>();
     assert!(error < 2e-6, "body error {error}");
-    let noise1 = task
-        .observe(&s, Mode::Train, &mut StdRng::seed_from_u64(599))?
-        .goal;
-    let noise2 = task
-        .observe(&s, Mode::Train, &mut StdRng::seed_from_u64(599))?
-        .goal;
-    assert_eq!((noise1 - noise2)?.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
-    let qn = q.to_vec2::<f32>()?;
-    let objective = |q: Tensor| -> Result<Tensor> {
-        let mut next = next.clone();
-        next.qpos = q;
-        Ok(task.reward(&s, &next, &a)?.total()?.sum_all()?)
+    let noise = || -> Result<Vec<f32>> {
+        floats(
+            task.observe(&state, Mode::Train, &mut StdRng::seed_from_u64(599))?
+                .goal,
+        )
     };
-    let direction = |x: f32| -> Result<Tensor> {
-        let mut qs = qn.clone();
-        qs[0][10] += x;
-        Ok(Tensor::from_vec(
-            qs.into_iter().flatten().collect(),
-            (2, 36),
-            d,
-        )?)
-    };
-    let var = Var::from_tensor(&direction(0.11)?)?;
-    let gradients = objective(var.as_tensor().clone())?.backward()?;
-    let gradient = gradients.get(&var).unwrap().to_vec2::<f32>()?[0][10];
-    let finite = (objective(direction(0.111)?)?.to_scalar::<f32>()?
-        - objective(direction(0.109)?)?.to_scalar::<f32>()?)
-        / 0.002;
-    assert!(
-        gradient.abs() > 1e-5 && (finite - gradient).abs() < 3e-5,
-        "gradient {gradient}, finite difference {finite}"
+    assert_eq!(noise()?, noise()?);
+    let (terminated, truncated) = task.ends(&next)?;
+    assert_eq!(
+        terminated.try_into_data()?.try_into_vec_as::<bool>()?,
+        [false; 2]
     );
-    let (term, trunc) = task.ends(&next)?;
-    assert_eq!(term.to_vec1::<u8>()?, [0, 0]);
-    assert_eq!(trunc.to_vec1::<u8>()?, [0, 0]);
+    assert_eq!(
+        truncated.try_into_data()?.try_into_vec_as::<bool>()?,
+        [false; 2]
+    );
     let (error, fall) = task.eval_errors(&next)?;
-    assert_eq!(error.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+    assert_eq!(error.abs().max().into_scalar::<f32>(), 0.);
     assert!(fall.iter().all(Option::is_none));
     Ok(())
 }
-#[test]
-fn cpu_tracking_reward_and_gradients() -> Result<()> {
-    verify(&Device::Cpu)
-}
-#[cfg(all(target_os = "macos", feature = "metal"))]
-#[test]
-fn metal_tracking_reward_and_gradients() -> Result<()> {
-    verify(&Device::new_metal(0)?)
-}
+
 #[test]
 #[ignore = "requires all 40 official G1 LAFAN1 motion files (LAFAN1_G1_DIR)"]
 fn full_corpus_matches_mujoco_reference() -> Result<()> {
     let dir = std::env::var("LAFAN1_G1_DIR")?;
-    let lib = MotionLibrary::load(std::path::Path::new(&dir))?;
+    let device = Device::flex();
+    let lib = MotionLibrary::load(std::path::Path::new(&dir), &device)?;
     assert_eq!(lib.frames, 441_120);
     assert_eq!(lib.clips.len(), 40);
     assert_eq!(lib.clips[0].name, "dance1_subject1");
     assert_eq!(lib.clips[0].frames, 6574);
     assert_eq!(lib.valid_frames().iter().filter(|&&b| b).count(), 441080);
-    let qp = lib.qpos.get(123)?.to_vec1::<f32>()?;
+    let qp = floats(lib.qpos.clone().slice_dim(0, 123..124))?;
     assert!((qp[2] - 0.8008058).abs() < 1e-6);
-    let body = lib.bodies.get(123)?.get(3)?.to_vec1::<f32>()?;
+    let body = floats(lib.bodies.clone().slice_dim(0, 123..124).slice_dim(1, 3..4))?;
     let expected = [
         -0.05396311,
         0.130_522_9,
@@ -221,65 +166,26 @@ fn full_corpus_matches_mujoco_reference() -> Result<()> {
     for (a, b) in body.iter().zip(expected) {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
     }
-    let task = TrackingTask::new(lib, &Device::Cpu)?;
+    let task = TrackingTask::new(lib, &device)?;
     for clip in &task.library().clips {
         let end = clip.start + clip.frames - 1;
         let frames = [clip.start, end - 2, end];
-        let actual = task.static_actor_goal(&frames)?.to_vec2::<f32>()?;
-        for (row, frame) in actual.iter().zip(frames) {
+        let actual = floats(task.static_actor_goal(&frames)?)?;
+        for (row, frame) in actual.as_chunks::<680>().0.iter().zip(frames) {
             let count = 10.min(end - frame + 1) as usize;
-            let reference = task
-                .library()
-                .goal
-                .narrow(0, frame as usize, count)?
-                .to_vec2::<f32>()?;
-            assert_eq!(row.len(), 680);
-            for (step, features) in row.chunks_exact(68).enumerate() {
-                assert_eq!(features, &reference[step.min(count - 1)], "{}", clip.name);
+            let start = frame as usize;
+            let reference = floats(
+                task.library()
+                    .goal
+                    .clone()
+                    .slice_dim(0, start..start + count),
+            )?;
+            for (step, features) in row.as_chunks::<68>().0.iter().enumerate() {
+                let offset = step.min(count - 1) * 68;
+                assert_eq!(features, &reference[offset..offset + 68], "{}", clip.name);
             }
         }
     }
-    Ok(())
-}
-
-#[cfg(all(target_os = "macos", feature = "metal"))]
-#[test]
-fn native_g1_body_origins_and_full_vjp_match_tensor_tree() -> Result<()> {
-    let d = Device::new_metal(0)?;
-    let task = small_task(&d)?;
-    let s = task.reset(&[4, 7, 11], Mode::Train, &mut StdRng::seed_from_u64(6677))?;
-    let q = Var::from_tensor(&s.qpos)?;
-    let v = Var::from_tensor(&s.qvel)?;
-    let s = State {
-        qpos: q.as_tensor().clone(),
-        qvel: v.as_tensor().clone(),
-        ..s
-    };
-    let g: Vec<f32> = (0..3 * 14 * 13)
-        .map(|i| ((i * 371 % 3991) as f32 * 0.79).sin())
-        .collect();
-    let g = Tensor::from_vec(g, (3, 14, 13), &d)?;
-    let tensor = task.bodies(&s)?;
-    let baseline = (&g * &tensor)?.sum_all()?.backward()?;
-    let evaluator = task.with_engine(std::sync::Arc::new(nabla_engine::Engine::new(&d)?));
-    let engine = evaluator.bodies(&s)?;
-    let native = (&g * &engine)?.sum_all()?.backward()?;
-    let error = (&tensor - engine)?.abs()?.max_all()?.to_scalar::<f32>()?;
-    assert!(error < 1.5e-5, "native body maximum forward error {error}");
-    for v in [&q, &v] {
-        let a = baseline.get(v).unwrap();
-        let b = native.get(v).unwrap();
-        let error = (a - b)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(error < 1.5e-4, "native full VJP maximum error {error}");
-    }
-    let mut rng = StdRng::seed_from_u64(532);
-    let mut end = evaluator.reset(&[5, 8, 12], Mode::Train, &mut rng)?;
-    end.qpos = s.qpos.clone();
-    end.qvel = s.qvel.clone();
-    let a = s.previous.zeros_like()?.affine(0., 0.14)?;
-    let full = evaluator.reward(&s, &end, &a)?.total()?.sum_all()?;
-    let vg = full.backward()?;
-    assert!(vg.get(&q).unwrap().abs()?.max_all()?.to_scalar::<f32>()? > 1e-3);
     Ok(())
 }
 
@@ -295,145 +201,99 @@ struct JaxOracle {
     da: Vec<f32>,
 }
 
-fn official_gradients(task: TrackingTask, d: &Device) -> Result<()> {
-    let ref_data: JaxOracle = serde_json::from_str(include_str!("../tests/golden/tracking.json"))?;
+fn official_gradients(task: TrackingTask, device: &Device) -> Result<()> {
+    let oracle: JaxOracle = serde_json::from_str(include_str!("../tests/golden/tracking.json"))?;
     let cmp = |actual: Vec<f32>, expected: &[f32], tol: f32| {
         assert_eq!(actual.len(), expected.len());
-        let e = actual
+        let error = actual
             .iter()
             .zip(expected)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
-        assert!(e < tol, "maximum error {e}, expected {tol}");
+        assert!(error < tol, "maximum error {error}, expected {tol}");
     };
     let mut rng = StdRng::seed_from_u64(7);
-    let s = task.reset(&[4], Mode::Eval, &mut rng)?;
-    let mut qp = task.library().qpos.get(5)?.to_vec1::<f32>()?;
+    let state = task.reset(&[4], Mode::Eval, &mut rng)?;
+    let mut qp = floats(task.library().qpos.clone().slice_dim(0, 5..6))?;
     for (i, x) in [(0, 0.13), (2, 0.11), (10, 0.27), (24, -0.09)] {
         qp[i] += x;
     }
-    let mut qv = task.library().qvel.get(5)?.to_vec1::<f32>()?;
+    let mut qv = floats(task.library().qvel.clone().slice_dim(0, 5..6))?;
     for (i, v) in qv.iter_mut().enumerate() {
         *v += 0.07 * (i as f32).cos();
     }
-    let q = Var::from_slice(&qp, (1, 36), d)?;
-    let v = Var::from_slice(&qv, (1, 35), d)?;
-    let actions: Vec<f32> = (0..29).map(|i| -0.12f32 + i as f32 * 0.31 / 28.).collect();
-    let a = Var::from_slice(&actions, (1, 29), d)?;
+    let q = Tensor::from_data(TensorData::new(qp, [1, 36]), device).require_grad();
+    let v = Tensor::from_data(TensorData::new(qv, [1, 35]), device).require_grad();
+    let actions: Vec<_> = (0..29).map(|i| -0.12f32 + i as f32 * 0.31 / 28.).collect();
+    let a = Tensor::from_data(TensorData::new(actions, [1, 29]), device).require_grad();
     let next = task.advance(
-        &s,
+        &state,
         &a,
-        (q.as_tensor().clone(), v.as_tensor().clone(), s.warm.clone()),
+        (q.clone(), v.clone(), state.warm.clone()),
         Mode::Eval,
     )?;
-    let terms = task.reward(&s, &next, &a)?;
+    let terms = task.reward(&state, &next, &a)?;
+    cmp(floats(terms.values.clone())?, &oracle.terms, 1e-6);
+    let penalty = task.penalty(&next)?;
+    assert!((f64::from(penalty.clone().into_scalar::<f32>()) - oracle.penalty).abs() < 1e-6);
+    let obs = task.observe(&next, Mode::Eval, &mut rng)?;
     cmp(
-        terms.values.flatten_all()?.to_vec1()?,
-        &ref_data.terms,
-        1e-6,
-    );
-    let p = task.penalty(&next)?;
-    assert!((f64::from(p.to_vec1::<f32>()?[0]) - ref_data.penalty).abs() < 1e-6);
-    let o = task.observe(&next, Mode::Eval, &mut rng)?;
-    cmp(
-        o.goal.narrow(1, 680, 6)?.flatten_all()?.to_vec1()?,
-        &ref_data.anchor,
+        floats(obs.goal.slice_dim(1, 680..686))?,
+        &oracle.anchor,
         3e-6,
     );
     cmp(
-        o.critic.narrow(1, 825 - 46, 13)?.flatten_all()?.to_vec1()?,
-        &ref_data.critic_root_anchor,
+        floats(obs.critic.slice_dim(1, 779..792))?,
+        &oracle.critic_root_anchor,
         3e-6,
     );
-    let value = (terms.total()? + p)?.sum_all()?;
-    assert!((f64::from(value.to_scalar::<f32>()?) - ref_data.value).abs() < 1e-6);
-    let grads = value.backward()?;
-    for (var, goal) in [(&q, ref_data.dq), (&v, ref_data.dv), (&a, ref_data.da)] {
+    let value = (terms.total()? + penalty).sum();
+    assert!((f64::from(value.clone().into_scalar::<f32>()) - oracle.value).abs() < 1e-6);
+    let grads = value.backward();
+    for (var, expected) in [(&q, oracle.dq), (&v, oracle.dv), (&a, oracle.da)] {
         cmp(
-            grads.get(var).unwrap().flatten_all()?.to_vec1()?,
-            &goal,
+            floats(var.grad(&grads).context("missing tracking gradient")?)?,
+            &expected,
             7e-6,
         );
     }
     Ok(())
 }
+
 #[test]
 fn official_mjx_tracking_vjp_cpu() -> Result<()> {
-    let d = Device::Cpu;
-    official_gradients(small_task(&d)?, &d)
-}
-#[cfg(all(target_os = "macos", feature = "metal"))]
-#[test]
-fn official_mjx_tracking_vjp_native_metal() -> Result<()> {
-    let d = Device::new_metal(0)?;
-    official_gradients(
-        small_task(&d)?.with_engine(std::sync::Arc::new(nabla_engine::Engine::new(&d)?)),
-        &d,
-    )
+    let device = Device::flex().autodiff();
+    official_gradients(small_task(&device)?, &device)
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
-fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
-    let d = Device::new_metal(0)?;
-    let task = small_task(&d)?;
-    let mut rng = StdRng::seed_from_u64(124);
-    let mut state = task.reset(&[4, 6, 11], Mode::Train, &mut rng)?;
-    let q = Var::from_tensor(&state.qpos)?;
-    state.qpos = q.as_tensor().clone();
-    let expected = task.critic_obs(&state)?;
-    let weights: Vec<_> = (0..expected.elem_count())
-        .map(|i| (i as f32 * 0.577).sin())
-        .collect();
-    let weights = Tensor::from_vec(weights, expected.shape(), &d)?;
-    let baseline = (&expected * &weights)?.sum_all()?.backward()?;
-    let engine = std::sync::Arc::new(nabla_engine::Engine::new(&d)?);
-    let got = task.with_engine(engine.clone()).critic_obs(&state)?;
-    let actual = (&got * &weights)?.sum_all()?.backward()?;
-    let maxerr = |a: &Tensor, b: &Tensor| (a - b)?.abs()?.max_all()?.to_scalar::<f32>();
-    assert!(maxerr(&expected, &got)? < 3e-6);
-    assert!(maxerr(baseline.get(&q).unwrap(), actual.get(&q).unwrap())? < 3e-5);
-    let lhs = Var::from_tensor(&Tensor::from_vec(
-        (0..84).map(|i| ((i + 1) as f32 * 0.51).sin()).collect(),
-        (3, 7, 4),
-        &d,
-    )?)?;
-    let rhs = Var::from_tensor(&Tensor::from_vec(
-        (0..84).map(|i| ((i + 9) as f32 * 0.83).cos()).collect(),
-        (3, 7, 4),
-        &d,
-    )?)?;
-    let expected = geometry::angle_squared(&lhs, &rhs)?;
-    let actual = crate::native::rotation_error(&engine, &lhs, &rhs)?;
-    assert!(maxerr(&expected, &actual)? < 1e-5);
-    let weights = Tensor::from_vec(
-        (0..21).map(|i| (i as f32 * 0.7).cos()).collect(),
-        (3, 7),
-        &d,
-    )?;
-    let baseline = (&expected * &weights)?.sum_all()?.backward()?;
-    let actual = (&actual * &weights)?.sum_all()?.backward()?;
-    for input in [&lhs, &rhs] {
-        assert!(maxerr(baseline.get(input).unwrap(), actual.get(input).unwrap())? < 3e-5);
-    }
-    Ok(())
+fn official_mjx_tracking_vjp_metal() -> Result<()> {
+    let device = nabla_engine::Engine::default_device()?.autodiff();
+    official_gradients(small_task(&device)?, &device)
 }
 
 #[test]
 fn scored_evaluation_reuses_actor_inputs_and_fall_flags() -> Result<()> {
-    let d = &Device::Cpu;
-    let task = small_task(d)?;
+    let device = &Device::flex();
+    let task = small_task(device)?;
     let mut rng = StdRng::seed_from_u64(19);
     let frames = (0..40).map(|i| (i * 7) % 16).collect::<Vec<u32>>();
-    let mut s = task.reset(&frames, Mode::Eval, &mut rng)?;
-    let obs = task.observe(&s, Mode::Eval, &mut rng)?;
-    let (history, goal) = task.eval_actor_inputs(&s)?;
-    assert_eq!(history.to_vec2::<f32>()?, obs.history.to_vec2::<f32>()?);
-    assert_eq!(goal.to_vec2::<f32>()?, obs.goal.to_vec2::<f32>()?);
+    let mut state = task.reset(&frames, Mode::Eval, &mut rng)?;
+    let obs = task.observe(&state, Mode::Eval, &mut rng)?;
+    let (history, goal) = task.eval_actor_inputs(&state)?;
+    assert_eq!(floats(history)?, floats(obs.history)?);
+    assert_eq!(floats(goal)?, floats(obs.goal)?);
 
-    let mut q = s.qpos.to_vec2::<f32>()?;
-    let mut v = s.qvel.to_vec2::<f32>()?;
-    for (i, (q, v)) in q.iter_mut().zip(&mut v).enumerate() {
+    let mut q = floats(state.qpos)?;
+    let mut v = floats(state.qvel)?;
+    for (i, (q, v)) in q
+        .as_chunks_mut::<36>()
+        .0
+        .iter_mut()
+        .zip(v.as_chunks_mut::<35>().0)
+        .enumerate()
+    {
         match i % 6 {
             1 => q[2] += 0.5,
             2 => q[3..7].copy_from_slice(&[0., 1., 0., 0.]),
@@ -446,15 +306,245 @@ fn scored_evaluation_reuses_actor_inputs_and_fall_flags() -> Result<()> {
             _ => {}
         }
     }
-    s.qpos = Tensor::from_vec(q.into_iter().flatten().collect::<Vec<_>>(), (40, 36), d)?;
-    s.qvel = Tensor::from_vec(v.into_iter().flatten().collect::<Vec<_>>(), (40, 35), d)?;
-    let (term, trunc) = task.ends(&s)?;
-    let (_, causes) = task.eval_errors(&s)?;
-    let term = term.to_vec1::<u8>()?;
-    let trunc = trunc.to_vec1::<u8>()?;
+    state.qpos = Tensor::from_data(TensorData::new(q, [40, 36]), device);
+    state.qvel = Tensor::from_data(TensorData::new(v, [40, 35]), device);
+    let (term, trunc) = task.ends(&state)?;
+    let (_, causes) = task.eval_errors(&state)?;
+    let term = term.try_into_data()?.try_into_vec_as::<bool>()?;
+    let trunc = trunc.try_into_data()?.try_into_vec_as::<bool>()?;
     for (i, &f) in frames.iter().enumerate() {
-        assert_eq!(term[i] != 0, causes[i].is_some());
-        assert_eq!(trunc[i] != 0, f >= task.library().clip_end(f)?);
+        assert_eq!(term[i], causes[i].is_some());
+        assert_eq!(trunc[i], f >= task.library().clip_end(f)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn task_state_and_action_gradients_match_finite_difference() -> Result<()> {
+    let device = Device::flex().autodiff();
+    check_gradients(small_task(&device)?, &device)
+}
+
+fn check_gradients(task: TrackingTask, d: &Device) -> Result<()> {
+    let mut rng = StdRng::seed_from_u64(29);
+    let state = task.reset(&[2], Mode::Eval, &mut rng)?;
+    let objective = |qpos: Tensor<2>, action: &Tensor<2>| -> Result<Tensor<1>> {
+        let next = task.advance(
+            &state,
+            action,
+            (qpos, state.qvel.clone(), state.warm.clone()),
+            Mode::Eval,
+        )?;
+        let (history, goal) = task.eval_actor_inputs(&next)?;
+        Ok(task.reward(&state, &next, action)?.total()?
+            + task.penalty(&next)?
+            + (history.sum() + goal.slice_dim(1, 680..686).sum()) * 0.001)
+    };
+    let direction = |size, index| {
+        let mut values = vec![0f32; size];
+        values[index] = 1.;
+        Tensor::from_data(TensorData::new(values, [1, size]), d)
+    };
+    let qdir = direction(36, 10);
+    let adir = direction(29, 12);
+    let qp = state.qpos.clone() + qdir.clone() * 0.11;
+    let action = Tensor::full([1, 29], 0.14, d);
+    let qvar = qp.clone().require_grad();
+    let avar = action.clone().require_grad();
+    let grads = objective(qvar.clone(), &avar)?.backward();
+    let qgrad = qvar
+        .grad(&grads)
+        .context("missing pose gradient")?
+        .into_data()
+        .try_into_vec::<f32>()?[10];
+    let agrad = avar
+        .grad(&grads)
+        .context("missing action gradient")?
+        .into_data()
+        .try_into_vec::<f32>()?[12];
+    let scalar = |qp, a| -> Result<f32> { Ok(objective(qp, &a)?.into_scalar()) };
+    let h = 0.001;
+    let qfd = (scalar(qp.clone() + qdir.clone() * h, action.clone())?
+        - scalar(qp.clone() - qdir * h, action.clone())?)
+        / (2. * h);
+    let afd = (scalar(qp.clone(), action.clone() + adir.clone() * h)?
+        - scalar(qp, action - adir * h)?)
+        / (2. * h);
+    assert!(
+        (qgrad - qfd).abs() < 4e-5,
+        "pose derivative {qgrad} versus {qfd}"
+    );
+    assert!(
+        (agrad - afd).abs() < 4e-5,
+        "action derivative {agrad} versus {afd}"
+    );
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn tracking_and_gradients_on_cubecl_metal() -> Result<()> {
+    use nabla_engine::Engine;
+    use std::sync::Arc;
+
+    let device = Engine::default_device()?;
+    let engine = Arc::new(Engine::new(&device)?);
+    check_tracking(small_task(&device)?, &device)?;
+    check_tracking(small_task(&device)?.with_engine(engine.clone()), &device)?;
+    let autodiff = device.autodiff();
+    check_gradients(small_task(&autodiff)?.with_engine(engine), &autodiff)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
+    use nabla_engine::{Domain, Engine, Kinematics, State};
+
+    let device = Engine::default_device()?;
+    let engine = Engine::new(&device)?;
+    let task = small_task(&device)?;
+    let mut state = task.reset(&[2, 9], Mode::Train, &mut StdRng::seed_from_u64(31))?;
+    let physical = State {
+        qpos: state.qpos.clone(),
+        qvel: state.qvel.clone(),
+        warm: state.warm.clone(),
+    };
+    let domain = Domain {
+        friction: state.friction.clone(),
+        com: state.com.clone(),
+    };
+    let weights = (0..2 * 14 * 13).map(|i| (i as f32 * 0.13).sin()).collect();
+    let weights = Tensor::from_data(TensorData::new(weights, [2, 14, 13]), &device);
+    state.qpos = state.qpos.autodiff().require_grad();
+    state.qvel = state.qvel.autodiff().require_grad();
+    let reference = (task.bodies(&state)? * weights.clone()).sum().backward();
+
+    let k = engine.kinematics(&physical, &domain)?;
+    let pos = k.xpos.autodiff().require_grad();
+    let rot = k.xquat.autodiff().require_grad();
+    let vel = k.cvel.autodiff().require_grad();
+    let com = k.subtree_com.autodiff().require_grad();
+    let bodies = task.tracked_bodies(pos.clone(), rot.clone(), vel.clone(), com.clone());
+    let grads = (bodies * weights).sum().backward();
+    let (dq, dv) = engine.kinematics_vjp(
+        &physical,
+        &domain,
+        &Kinematics {
+            qpos: k.qpos.zeros_like(),
+            xpos: pos.grad(&grads).context("body positions")?,
+            xquat: rot.grad(&grads).context("body orientations")?,
+            cvel: vel.grad(&grads).context("body velocities")?,
+            subtree_com: com.grad(&grads).context("subtree centers of mass")?,
+        },
+    )?;
+    for (actual, expected) in [
+        (
+            dq,
+            state
+                .qpos
+                .grad(&reference)
+                .context("generalized positions")?,
+        ),
+        (
+            dv,
+            state
+                .qvel
+                .grad(&reference)
+                .context("generalized velocities")?,
+        ),
+    ] {
+        let error = (actual - expected).abs().max().into_scalar::<f32>();
+        assert!(error < 5e-5, "maximum absolute error {error}");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
+    use crate::{
+        Model,
+        geometry::{Kinematics, angle_squared, cat, columns, conjugate, multiply, part, rotate},
+    };
+    use nabla_engine::Engine;
+
+    let device = Engine::default_device()?;
+    let engine = Engine::new(&device)?;
+    let d = &device.autodiff();
+    let task = small_task(d)?;
+    let frames = [4, 6, 11];
+    let q = task
+        .reset(&frames, Mode::Train, &mut StdRng::seed_from_u64(124))?
+        .qpos
+        .require_grad();
+    let reference = task
+        .library()
+        .bodies
+        .clone()
+        .select(0, Tensor::from_data([4i32, 6, 11], d))
+        .slice_dim(1, 7..8)
+        .squeeze_dim(1);
+    let model = Model::new()?;
+    let offset = model.links[14].offset.map(|v| v as f32);
+    let (position, orientation) = Kinematics::new(&model, d)?.torso_pose(&q);
+    let inv = conjugate(&orientation);
+    let expected = cat(vec![
+        rotate(&inv, &(part(&reference, 0, 3) - position)),
+        columns(&multiply(&inv, &part(&reference, 3, 4))),
+    ]);
+    let actual = engine.torso_anchor(&q.clone().inner(), &reference.clone().inner(), offset)?;
+    assert!((expected.clone() - actual).abs().max().into_scalar::<f32>() < 3e-6);
+    let weights = Tensor::from_data(
+        TensorData::new(
+            (0..27)
+                .map(|i| (i as f32 * 0.577).sin())
+                .collect::<Vec<_>>(),
+            [3, 9],
+        ),
+        d,
+    );
+    let baseline = (expected * weights.clone()).sum().backward();
+    let expected = q.grad(&baseline).context("torso anchor gradient")?;
+    let actual =
+        engine.torso_anchor_vjp(&q.inner(), &reference.inner(), offset, &weights.inner())?;
+    assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
+
+    let lhs = Tensor::from_data(
+        TensorData::new(
+            (0..84)
+                .map(|i| ((i + 1) as f32 * 0.51).sin())
+                .collect::<Vec<_>>(),
+            [21, 4],
+        ),
+        d,
+    )
+    .require_grad();
+    let rhs = Tensor::from_data(
+        TensorData::new(
+            (0..84)
+                .map(|i| ((i + 9) as f32 * 0.83).cos())
+                .collect::<Vec<_>>(),
+            [21, 4],
+        ),
+        d,
+    )
+    .require_grad();
+    let expected = angle_squared(&lhs, &rhs).squeeze_dim::<1>(1);
+    let actual = engine.rotation_error(&lhs.clone().inner(), &rhs.clone().inner())?;
+    assert!((expected.clone() - actual).abs().max().into_scalar::<f32>() < 1e-5);
+    let weights = Tensor::from_data(
+        TensorData::new(
+            (0..21).map(|i| (i as f32 * 0.7).cos()).collect::<Vec<_>>(),
+            [21],
+        ),
+        d,
+    );
+    let baseline = (expected * weights.clone()).sum().backward();
+    let (dl, dr) =
+        engine.rotation_error_vjp(&lhs.clone().inner(), &rhs.clone().inner(), &weights.inner())?;
+    for (actual, input) in [(dl, lhs), (dr, rhs)] {
+        let expected = input.grad(&baseline).context("rotation error gradient")?;
+        assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
     }
     Ok(())
 }

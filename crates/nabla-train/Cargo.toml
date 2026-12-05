@@ -3,32 +3,31 @@ name = "nabla-train"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
-[features]
-window-encoder = []
-fast-metal = ["nabla-po/fused-activation", "nabla-po/m5-gemm", "nabla-engine/compact-tape"]
-warp-oracle = ["nabla-engine/warp-oracle"]
+repository.workspace = true
 
 [[bin]]
 name = "nabla"
 path = "src/main.rs"
 
+[features]
+warp-oracle = ["nabla-engine/warp-oracle", "burn/flex", "burn/rayon", "burn/simd"]
+
 [dependencies]
 anyhow.workspace = true
+burn = { workspace = true, features = ["std", "autodiff"] }
 clap = { version = "4", features = ["derive"] }
+nabla-engine = { path = "../nabla-engine" }
+nabla-mimic = { path = "../nabla-mimic" }
+nabla-po = { path = "../nabla-po" }
 rand.workspace = true
 rand_chacha = { workspace = true, features = ["serde"] }
 rand_distr = "0.5"
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tempfile = "3"
-candle-core.workspace = true
-nabla-engine = { path = "../nabla-engine" }
-nabla-mimic = { path = "../nabla-mimic" }
-nabla-po = { path = "../nabla-po" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { workspace = true, features = ["metal"] }
-objc2 = "0.6"
+nabla-mimic = { path = "../nabla-mimic", features = ["metal"] }
 nabla-po = { path = "../nabla-po", features = ["metal"] }

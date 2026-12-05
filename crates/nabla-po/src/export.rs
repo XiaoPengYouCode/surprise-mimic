@@ -1,35 +1,39 @@
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-use candle_core::{DType, Error, Result, Tensor};
+use safetensors::Dtype;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::network::{DECODER_DIMS, ENCODER_DIMS};
+use crate::{Error, Result, npz};
 
 const SPEC: &str = include_str!("../assets/g1-policy.json");
 
+/// Exports the policy weights and deployment specification from a light checkpoint.
 pub fn export_tracking_policy(
     checkpoint: impl AsRef<Path>,
     directory: impl AsRef<Path>,
 ) -> Result<()> {
-    let mut arrays: HashMap<_, _> = Tensor::read_npz(checkpoint)?.into_iter().collect();
+    let mut arrays = npz::read(checkpoint.as_ref())?;
     let encoded = arrays
         .remove("__meta__")
-        .ok_or_else(|| Error::Msg("missing checkpoint metadata".into()))?;
-    let meta: Value = serde_json::from_slice(&encoded.to_vec1::<u8>()?).map_err(Error::wrap)?;
+        .ok_or_else(|| Error::Invalid("missing checkpoint metadata".into()))?;
+    if encoded.dtype != Dtype::U8 || encoded.shape.len() != 1 {
+        return Err(Error::Invalid("invalid checkpoint metadata tensor".into()));
+    }
+    let meta: Value = serde_json::from_slice(&encoded.bytes)?;
     if meta["format"] != "nablapo.ckpt/1" {
-        candle_core::bail!("expected a NablaPO light checkpoint")
+        return Err(Error::Invalid("expected a NablaPO light checkpoint".into()));
     }
     let update = meta["update"]
         .as_u64()
-        .ok_or_else(|| Error::Msg("missing checkpoint update".into()))?;
+        .ok_or_else(|| Error::Invalid("missing checkpoint update".into()))?;
     let actor = meta["actor"].as_str().unwrap_or("live");
     if !matches!(actor, "ema" | "live") {
-        candle_core::bail!("unknown checkpoint actor {actor}")
+        return Err(Error::Invalid(format!("unknown checkpoint actor {actor}")));
     }
     let mut flat = Vec::with_capacity(36);
     for (part, dims) in [("enc", ENCODER_DIMS), ("dec", DECODER_DIMS)] {
@@ -43,26 +47,28 @@ pub fn export_tracking_policy(
                 let key = format!("actor/['{part}'][{i}][{j}]");
                 let value = arrays
                     .remove(&key)
-                    .ok_or_else(|| Error::Msg(format!("missing {key}")))?;
+                    .ok_or_else(|| Error::Invalid(format!("missing {key}")))?;
                 let expected = if j == 0 { shape } else { &shape[1..] };
-                if value.dims() != expected || value.dtype() != DType::F32 {
-                    candle_core::bail!("invalid policy tensor {key}")
+                if value.shape != expected || value.dtype != Dtype::F32 {
+                    return Err(Error::Invalid(format!("invalid policy tensor {key}")));
                 }
                 flat.push((format!("{part}/{i}/{name}"), value));
             }
         }
     }
     if arrays.keys().any(|k| k.starts_with("actor/")) {
-        candle_core::bail!("checkpoint has parameters outside the G1 LAFAN1 actor")
+        return Err(Error::Invalid(
+            "checkpoint has parameters outside the G1 LAFAN1 actor".into(),
+        ));
     }
 
     let dir = directory.as_ref();
     fs::create_dir_all(dir)?;
     let weights = NamedTempFile::new_in(dir)?;
-    crate::npz::write(&flat, weights.path())?;
+    npz::write(&flat, weights.path())?;
     let mut hash = Sha256::new();
     io::copy(&mut File::open(weights.path())?, &mut hash)?;
-    let mut spec: Value = serde_json::from_str(SPEC).map_err(Error::wrap)?;
+    let mut spec: Value = serde_json::from_str(SPEC)?;
     let provenance = &mut spec["provenance"];
     provenance["weights_sha256"] = json!(format!("{:x}", hash.finalize()));
     provenance["update"] = json!(update);
@@ -71,15 +77,15 @@ pub fn export_tracking_policy(
     provenance["nablapo_commit"] = json!("55ba53a86121ddcceec908cc233bd3335ce92a48");
     provenance["menagerie_commit"] = json!("f3b6013629c7b94f8ee93fd977b161fa8350f9bc");
     let mut spec_file = NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut spec_file, &spec).map_err(Error::wrap)?;
+    serde_json::to_writer_pretty(&mut spec_file, &spec)?;
     writeln!(spec_file)?;
     let path = dir.join("actor.npz");
     weights
         .persist_noclobber(&path)
-        .map_err(|e| Error::wrap(e.error))?;
+        .map_err(|e| Error::Io(e.error))?;
     if let Err(e) = spec_file.persist_noclobber(dir.join("policy_spec.json")) {
         fs::remove_file(path)?;
-        return Err(Error::wrap(e.error));
+        return Err(Error::Io(e.error));
     }
     Ok(())
 }

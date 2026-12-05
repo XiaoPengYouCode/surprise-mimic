@@ -5,14 +5,17 @@ version.workspace = true
 license.workspace = true
 
 [features]
-metal = ["candle-core/metal"]
+metal = ["burn/metal", "burn/autodiff", "dep:nabla-engine"]
 
 [dependencies]
 anyhow.workspace = true
-candle-core.workspace = true
+burn = { workspace = true, features = ["std"] }
 glam = "0.30"
+nabla-engine = { path = "../nabla-engine", optional = true }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-nabla-engine = { path = "../nabla-engine" }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["std", "flex", "autodiff"] }

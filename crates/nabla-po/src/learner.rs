@@ -1,34 +1,41 @@
-use std::collections::HashMap;
-use std::path::Path;
-
 use crate::random::Key;
-use candle_core::{DType, Device, Result, Tensor, Var};
+use burn::tensor::{Bool, DType, Device, Tensor};
 
-use crate::network::{Actor, Critic, Forward, Parameter};
+use crate::network::{Actor, Critic, LATENT, TAIL};
 use crate::optim::{Accumulator, Optimizer, ema};
 use crate::window::{action_targets, indices};
-use crate::{CRITIC_DIM, GOAL_DIM, HISTORY_DIM, JOINTS, scoped, td_lambda};
+use crate::{CRITIC_DIM, Error, GOAL_DIM, HISTORY_DIM, JOINTS, Result, td_lambda};
 
+const REGRESSION_ROWS: u32 = 16384;
+const ACTOR_STEPS: u32 = 8;
+const CRITIC_EPOCHS: u32 = 5;
+const CRITIC_MINIBATCHES: usize = 4;
+
+/// A time-major rollout consumed by one learner update.
 pub struct WindowBatch {
-    pub history: Tensor,
-    pub goal: Tensor,
-    pub action: Tensor,
-    pub raw_loss_action_grad: Tensor,
-    pub critic_pre: Tensor,
-    pub critic_post: Tensor,
-    pub reward: Tensor,
-    pub terminal: Tensor,
-    pub done: Tensor,
-    pub next_value: Tensor,
+    pub history: Tensor<3>,
+    pub goal: Tensor<3>,
+    pub action: Tensor<3>,
+    pub raw_loss_action_grad: Tensor<3>,
+    pub critic_pre: Tensor<3>,
+    pub critic_post: Tensor<3>,
+    pub reward: Tensor<2>,
+    pub terminal: Tensor<2, Bool>,
+    pub done: Tensor<2, Bool>,
+    pub next_value: Tensor<2>,
 }
 
 impl WindowBatch {
-    fn shape(&self) -> Result<(usize, usize)> {
-        let (h, n) = self.reward.dims2()?;
-        if h == 0 || n == 0 || h * n < 4 || !(h * n).is_multiple_of(4) {
-            candle_core::bail!("window must contain four equal nonempty critic minibatches")
-        }
-        for (x, d) in [
+    fn shape(&self) -> Result<(usize, usize, u32)> {
+        let [h, n] = self.reward.dims();
+        let rows = h
+            .checked_mul(n)
+            .and_then(|m| u32::try_from(m).ok())
+            .filter(|m| *m > 0 && m.is_multiple_of(CRITIC_MINIBATCHES as u32))
+            .ok_or_else(|| {
+                Error::Invalid("window must contain four equal nonempty critic minibatches".into())
+            })?;
+        for (tensor, width) in [
             (&self.history, HISTORY_DIM),
             (&self.goal, GOAL_DIM),
             (&self.action, JOINTS),
@@ -36,67 +43,66 @@ impl WindowBatch {
             (&self.critic_pre, CRITIC_DIM),
             (&self.critic_post, CRITIC_DIM),
         ] {
-            if x.dims() != [h, n, d] {
-                candle_core::bail!("expected [{h},{n},{d}], got {:?}", x.dims())
+            if tensor.dims() != [h, n, width] {
+                return Err(Error::Invalid(format!(
+                    "expected [{h},{n},{width}], got {:?}",
+                    tensor.dims()
+                )));
             }
         }
-        for x in [&self.terminal, &self.done, &self.next_value] {
-            if x.dims() != [h, n] {
-                candle_core::bail!("expected scalar per window transition")
-            }
+        if [
+            self.terminal.dims(),
+            self.done.dims(),
+            self.next_value.dims(),
+        ]
+        .iter()
+        .any(|shape| *shape != [h, n])
+        {
+            return Err(Error::Invalid(
+                "expected scalar per window transition".into(),
+            ));
         }
-        Ok((h, n))
+        Ok((h, n, rows))
     }
 }
 
+/// The TD targets and mean losses for a complete window.
 pub struct Update {
-    pub targets: Tensor,
+    pub targets: Tensor<2>,
     pub actor_loss: f32,
     pub critic_loss: f32,
 }
 
+/// Owns the live actor, its evaluation EMA, and the critic and optimizer states.
+#[derive(Clone)]
 pub struct Learner {
-    actor: Actor,
-    ema: Actor,
-    critic: Critic,
-    actor_opt: Optimizer,
-    critic_opt: Optimizer,
-    seed: u64,
-    key: Key,
-    iteration: u32,
-    env_steps: u64,
-}
-
-fn copy_params<'a>(
-    dst: impl Iterator<Item = &'a Parameter>,
-    src: impl Iterator<Item = &'a Parameter>,
-) -> Result<()> {
-    for (d, s) in dst.zip(src) {
-        d.value.set(&s.value)?;
-    }
-    Ok(())
-}
-
-fn atomic_write(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let temp = tempfile::NamedTempFile::new_in(parent)?;
-    write(temp.path())?;
-    temp.persist(path)
-        .map_err(|e| candle_core::Error::wrap(e.error))?;
-    Ok(())
+    pub(crate) actor: Actor,
+    pub(crate) ema: Actor,
+    pub(crate) critic: Critic,
+    pub(crate) actor_opt: Optimizer,
+    pub(crate) critic_opt: Optimizer,
+    pub(crate) seed: u64,
+    pub(crate) key: Key,
+    pub(crate) iteration: u32,
+    pub(crate) env_steps: u64,
+    precision: DType,
 }
 
 impl Learner {
+    /// Initializes the actor and critic using the reference Threefry initialization.
     pub fn new(seed: u64, device: &Device) -> Result<Self> {
+        let device = device.clone().without_autodiff();
+        let precision = if device.supports_dtype(DType::BF16) {
+            DType::BF16
+        } else {
+            DType::F32
+        };
         let root = Key::seed(seed);
-        let actor = Actor::new(root.child(1), device)?;
-        let critic = Critic::new(root.child(2), device)?;
-        let ema = actor.copy()?;
-        let actor_opt = Optimizer::new(&actor.params().collect::<Vec<_>>(), true)?;
-        let critic_opt = Optimizer::new(&critic.net.params().collect::<Vec<_>>(), false)?;
+        let actor = Actor::new(root.child(1), &device);
+        let critic = Critic::new(root.child(2), &device);
+        let ema = actor.clone();
+        let actor_opt = Optimizer::new(actor.params(), true);
+        let critic_opt = Optimizer::new(critic.net.params(), false);
         Ok(Self {
             actor,
             ema,
@@ -107,316 +113,351 @@ impl Learner {
             key: root.child(0).child(0).child(0),
             iteration: 0,
             env_steps: 0,
+            precision,
         })
     }
+
+    /// Returns the number of completed learner updates.
     pub fn iteration(&self) -> u32 {
         self.iteration
     }
-    pub fn act(&self, history: &Tensor, goal: &Tensor) -> Result<Tensor> {
-        self.actor.apply(history, goal, Forward::Rollout)
-    }
-    pub fn ema_act(&self, history: &Tensor, goal: &Tensor) -> Result<Tensor> {
-        self.ema.apply(history, goal, Forward::Rollout)
-    }
-    pub fn eval_act(&self, history: &Tensor, goal: &Tensor) -> Result<Tensor> {
-        self.ema.apply(history, goal, Forward::Evaluate)
-    }
-    pub fn value(&self, obs: &Tensor) -> Result<Tensor> {
-        self.critic.value(obs, Forward::Rollout)
-    }
-    pub fn encode(&self, static_goal: &Tensor) -> Result<Tensor> {
-        self.actor.encode(static_goal, Forward::Rollout)
-    }
-    pub fn decode(&self, z: &Tensor, history: &Tensor, tail: &Tensor) -> Result<Tensor> {
-        self.actor.decode(z, history, tail, Forward::Rollout)
+
+    fn check_actor_inputs(history: &Tensor<2>, goal: &Tensor<2>) -> Result<()> {
+        let [rows, width] = history.dims();
+        if width != HISTORY_DIM || goal.dims() != [rows, GOAL_DIM] {
+            return Err(Error::Invalid(format!(
+                "expected history [B,{HISTORY_DIM}] and goal [B,{GOAL_DIM}]"
+            )));
+        }
+        Ok(())
     }
 
+    /// Runs the live actor at rollout precision.
+    pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
+        Self::check_actor_inputs(history, goal)?;
+        Ok(self.actor.apply(history, goal, self.precision))
+    }
+
+    /// Runs the EMA actor at rollout precision.
+    pub fn ema_act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
+        Self::check_actor_inputs(history, goal)?;
+        Ok(self.ema.apply(history, goal, self.precision))
+    }
+
+    /// Runs the EMA actor with FP32 matrices for official evaluation.
+    pub fn eval_act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
+        Self::check_actor_inputs(history, goal)?;
+        Ok(self.ema.apply(history, goal, DType::F32))
+    }
+
+    /// Estimates values for critic observations.
+    pub fn value(&self, obs: &Tensor<2>) -> Result<Tensor<1>> {
+        if obs.dims()[1] != CRITIC_DIM {
+            return Err(Error::Invalid(format!(
+                "expected critic observation [B,{CRITIC_DIM}]"
+            )));
+        }
+        Ok(self.critic.value(obs, self.precision))
+    }
+
+    /// Encodes the static portion of an actor goal at rollout precision.
+    pub fn encode(&self, static_goal: &Tensor<2>) -> Result<Tensor<2>> {
+        if static_goal.dims()[1] != GOAL_DIM - TAIL {
+            return Err(Error::Invalid(format!(
+                "expected static goal [B,{}]",
+                GOAL_DIM - TAIL
+            )));
+        }
+        Ok(self.actor.encode(static_goal, self.precision))
+    }
+
+    /// Decodes an action from cached goal latents and current actor observations.
+    pub fn decode(
+        &self,
+        latent: &Tensor<2>,
+        history: &Tensor<2>,
+        tail: &Tensor<2>,
+    ) -> Result<Tensor<2>> {
+        let [rows, width] = history.dims();
+        if width != HISTORY_DIM || latent.dims() != [rows, LATENT] || tail.dims() != [rows, TAIL] {
+            return Err(Error::Invalid(
+                "invalid actor decoder input dimensions".into(),
+            ));
+        }
+        Ok(self.actor.decode(latent, history, tail, self.precision))
+    }
+
+    /// Returns the action cotangent projected into both actor observation inputs.
     pub fn actor_vjp(
         &self,
-        history: &Tensor,
-        goal: &Tensor,
-        cot: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
-        let h = Var::from_tensor(&history.detach())?;
-        let g = Var::from_tensor(&goal.detach())?;
-        let backward = (self.act(&h, &g)? * cot.detach())?.sum_all()?.backward()?;
-        let input_grad = |x: &Tensor| {
-            backward
-                .get(x)
-                .cloned()
-                .ok_or_else(|| candle_core::Error::Msg("missing actor observation gradient".into()))
+        history: &Tensor<2>,
+        goal: &Tensor<2>,
+        cotangent: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        if cotangent.dims() != [history.dims()[0], JOINTS] {
+            return Err(Error::Invalid(format!(
+                "expected actor cotangent [B,{JOINTS}]"
+            )));
+        }
+        let h = history.clone().without_autodiff().autodiff().require_grad();
+        let g = goal.clone().without_autodiff().autodiff().require_grad();
+        let mut grads = (self.act(&h, &g)? * cotangent.clone().without_autodiff())
+            .sum()
+            .backward();
+        let observation_grad = |grads: &mut _, leaf: &Tensor<2>, name: &str| {
+            leaf.grad_remove(grads)
+                .ok_or_else(|| Error::MissingGradient(name.into()))
         };
-        Ok((input_grad(&h)?, input_grad(&g)?))
+        Ok((
+            observation_grad(&mut grads, &h, "actor history")?,
+            observation_grad(&mut grads, &g, "actor goal")?,
+        ))
     }
 
+    /// Fits the actor and critic with the reference per-update regression sample count.
     pub fn update(
         &mut self,
         batch: &WindowBatch,
-        action_scale: &Tensor,
+        action_scale: &Tensor<1>,
         chunk_rows: usize,
     ) -> Result<Update> {
-        let (h, n) = batch.shape()?;
-        if chunk_rows == 0 {
-            candle_core::bail!("optimizer chunk_rows must be positive")
+        self.update_with_regression_rows(batch, action_scale, chunk_rows, REGRESSION_ROWS)
+    }
+
+    /// Fits the actor and critic with a caller-selected actor sample count.
+    pub fn update_with_regression_rows(
+        &mut self,
+        batch: &WindowBatch,
+        action_scale: &Tensor<1>,
+        chunk_rows: usize,
+        regression_rows: u32,
+    ) -> Result<Update> {
+        let mut candidate = self.clone();
+        let update = candidate.fit_window(batch, action_scale, chunk_rows, regression_rows)?;
+        *self = candidate;
+        Ok(update)
+    }
+
+    fn fit_window(
+        &mut self,
+        batch: &WindowBatch,
+        action_scale: &Tensor<1>,
+        chunk_rows: usize,
+        regression_rows: u32,
+    ) -> Result<Update> {
+        let (history, worlds, rows) = batch.shape()?;
+        if chunk_rows == 0 || regression_rows == 0 {
+            return Err(Error::Invalid(
+                "optimizer chunk and regression rows must be positive".into(),
+            ));
         }
-        let m = h * n;
-        let m32 = u32::try_from(m).map_err(candle_core::Error::wrap)?;
-        let dev = batch.action.device();
-        let (tgt, weights) = scoped(|| {
-            action_targets(
-                &batch.action.reshape((m, JOINTS))?,
-                &batch.raw_loss_action_grad.reshape((m, JOINTS))?,
-                action_scale,
-                self.iteration,
-            )
-        })?;
-        let hist = batch
+        if self.iteration >= u32::MAX / (CRITIC_EPOCHS * CRITIC_MINIBATCHES as u32) {
+            return Err(Error::Invalid("learner step count exhausted".into()));
+        }
+        let env_steps = self
+            .env_steps
+            .checked_add(u64::from(rows))
+            .ok_or_else(|| Error::Invalid("environment step count exhausted".into()))?;
+        let m = history * worlds;
+        let t =
+            u32::try_from(history).map_err(|_| Error::Invalid("too many rollout frames".into()))?;
+        let w =
+            u32::try_from(worlds).map_err(|_| Error::Invalid("too many rollout worlds".into()))?;
+        let device = batch.action.device().without_autodiff();
+        let scale = action_scale.clone().without_autodiff();
+        let (target, live) = action_targets(
+            &batch.action.clone().without_autodiff().reshape([m, JOINTS]),
+            &batch
+                .raw_loss_action_grad
+                .clone()
+                .without_autodiff()
+                .reshape([m, JOINTS]),
+            &scale,
+            self.iteration,
+        )?;
+        let history = batch
             .history
-            .detach()
-            .reshape((m, HISTORY_DIM))?
-            .to_dtype(DType::BF16)?;
+            .clone()
+            .without_autodiff()
+            .reshape([m, HISTORY_DIM])
+            .cast(self.precision);
         let goal = batch
             .goal
-            .detach()
-            .reshape((m, GOAL_DIM))?
-            .to_dtype(DType::BF16)?;
+            .clone()
+            .without_autodiff()
+            .reshape([m, GOAL_DIM])
+            .cast(self.precision);
         let reg_key = self.key.child(1).child(2);
-        let critic_key = self.key.child(2);
-        let actor_params = self.actor.params().collect::<Vec<_>>();
         let mut losses = Vec::new();
-        let frames = u32::try_from(h).map_err(candle_core::Error::wrap)?;
-        let worlds = u32::try_from(n).map_err(candle_core::Error::wrap)?;
-        for step in 0..8 {
-            let matrices = self.actor.training_weights()?;
+        for step in 0..ACTOR_STEPS {
+            let model = self.actor.trainable(self.precision);
             let ids = reg_key
                 .child(step)
-                .regression_indices(16384, frames, worlds);
-            let mask = weights.index_select(&indices(&ids, dev)?, 0)?;
-            let sum = mask.sum_all()?.maximum(1f32)?;
-            let mut gr = Accumulator::new();
-            for (j, subset) in ids.chunks(chunk_rows).enumerate() {
-                let loss = scoped(|| -> Result<Tensor> {
-                    let ix = indices(subset, dev)?;
-                    let x = hist.index_select(&ix, 0)?.to_dtype(DType::F32)?;
-                    let g = goal.index_select(&ix, 0)?.to_dtype(DType::F32)?;
-                    let y = tgt.index_select(&ix, 0)?;
-                    let out = self.actor.apply(&x, &g, Forward::Optimize(&matrices))?;
-                    let err = (out - y)?.broadcast_mul(action_scale)?.sqr()?.mean(1)?;
-                    let loss = (err * mask.narrow(0, j * chunk_rows, subset.len())?)?
-                        .sum_all()?
-                        .div(&sum)?;
-                    gr.add(&loss, &actor_params)?;
-                    Ok(loss.detach())
-                })?;
-                losses.push(loss);
+                .regression_indices(regression_rows, t, w);
+            let mask = live.clone().select(0, indices(&ids, &device));
+            let divisor = mask.clone().sum().clamp_min(1.);
+            let mut gradients = Accumulator::default();
+            for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
+                let ix = indices(subset, &device);
+                let x = history.clone().select(0, ix.clone()).cast(DType::F32);
+                let g = goal.clone().select(0, ix.clone()).cast(DType::F32);
+                let y = target.clone().select(0, ix);
+                let err = ((model.apply(&x, &g, self.precision) - y)
+                    * scale.clone().unsqueeze_dim(0))
+                .square()
+                .mean_dim(1)
+                .squeeze_dim::<1>(1);
+                let row = chunk * chunk_rows;
+                let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
+                    / divisor.clone();
+                gradients.add(&loss, model.params())?;
+                losses.push(loss.without_autodiff());
             }
-            scoped(|| self.actor_opt.step(&actor_params, gr))?;
+            self.actor_opt.step(self.actor.params_mut(), gradients)?;
         }
-        let actor_loss = (Tensor::stack(&losses, 0)?.sum_all()? / 8.)?.to_scalar()?;
+        let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
         let decay =
             0.999f64.min((1. + f64::from(self.iteration)) / (10. + f64::from(self.iteration)));
-        scoped(|| -> Result<()> {
-            for (old, new) in self.ema.params().zip(&actor_params) {
-                old.value.set(&ema(
-                    &old.value.as_detached_tensor(),
-                    &new.value.as_detached_tensor(),
-                    decay,
-                )?)?;
-            }
-            Ok(())
-        })?;
+        for (old, new) in self.ema.params_mut().zip(self.actor.params()) {
+            old.value = ema(&old.value, &new.value, decay);
+        }
 
         let targets = td_lambda(
-            &batch.reward,
-            &batch.terminal,
-            &batch.done,
-            &batch.next_value,
-        )?
-        .detach();
-        let y = targets.flatten_all()?;
-        let pre = batch.critic_pre.reshape((m, CRITIC_DIM))?;
-        let post = batch.critic_post.reshape((m, CRITIC_DIM))?;
-        let params = self.critic.net.params().collect::<Vec<_>>();
-        let mini = m / 4;
+            &batch.reward.clone().without_autodiff(),
+            &batch.terminal.clone().without_autodiff(),
+            &batch.done.clone().without_autodiff(),
+            &batch.next_value.clone().without_autodiff(),
+        )?;
+        let y = targets.clone().reshape([m]);
+        let pre = batch
+            .critic_pre
+            .clone()
+            .without_autodiff()
+            .reshape([m, CRITIC_DIM]);
+        let post = batch
+            .critic_post
+            .clone()
+            .without_autodiff()
+            .reshape([m, CRITIC_DIM]);
+        let critic_key = self.key.child(2);
+        let mini = m / CRITIC_MINIBATCHES;
+        let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
         let mut losses = Vec::new();
-        for epoch in 0..5 {
-            let perm = critic_key.child(epoch).permutation(m32);
+        for epoch in 0..CRITIC_EPOCHS {
+            let perm = critic_key.child(epoch).permutation(rows);
             for ids in perm.chunks_exact(mini) {
-                let matrices = self.critic.net.training_weights()?;
-                let mut gr = Accumulator::new();
-                for ids in ids.chunks(chunk_rows) {
-                    let loss = scoped(|| -> Result<Tensor> {
-                        let ix = indices(ids, dev)?;
-                        let pred = self
-                            .critic
-                            .value(&pre.index_select(&ix, 0)?, Forward::Optimize(&matrices))?;
-                        let loss =
-                            ((pred - y.index_select(&ix, 0)?)?.sqr()?.sum_all()? / (mini as f64))?;
-                        gr.add(&loss, &params)?;
-                        Ok(loss.detach())
-                    })?;
-                    losses.push(loss);
+                let model = self.critic.trainable(self.precision);
+                let mut gradients = Accumulator::default();
+                for subset in ids.chunks(chunk_rows) {
+                    let ix = indices(subset, &device);
+                    let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
+                    let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
+                    gradients.add(&loss, model.net.params())?;
+                    losses.push(loss.without_autodiff());
                 }
-                scoped(|| self.critic_opt.step(&params, gr))?;
+                self.critic_opt
+                    .step(self.critic.net.params_mut(), gradients)?;
             }
         }
-        let critic_loss = (Tensor::stack(&losses, 0)?.sum_all()? / 20.)?.to_scalar()?;
-        let mut mean = self.critic.mean.zeros_like()?;
+        let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
+        let mut mean = self.critic.mean.zeros_like();
         let mut square = mean.clone();
-        for off in (0..m).step_by(chunk_rows) {
-            scoped(|| -> Result<()> {
-                let x = post.narrow(0, off, chunk_rows.min(m - off))?;
-                mean = (&mean + x.sum(0)?)?;
-                square = (&square + x.sqr()?.sum(0)?)?;
-                Ok(())
-            })?;
+        for offset in (0..m).step_by(chunk_rows) {
+            let values = post
+                .clone()
+                .slice_dim(0, offset..offset + chunk_rows.min(m - offset));
+            mean = mean + values.clone().sum_dim(0).squeeze_dim(0);
+            square = square + values.square().sum_dim(0).squeeze_dim(0);
         }
-        mean = (mean / m as f64)?;
-        let var = ((square / m as f64)? - mean.sqr()?)?.maximum(1e-6f32)?;
-        self.critic.mean = ema(&self.critic.mean, &mean, 0.99)?;
-        self.critic.var = ema(&self.critic.var, &var, 0.99)?;
+        let mean = mean / f64::from(rows);
+        let var = (square / f64::from(rows) - mean.clone().square()).clamp_min(1e-6);
+        self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
+        self.critic.var = ema(&self.critic.var, &var, 0.99);
         self.key = self.key.child(0);
         self.iteration += 1;
-        self.env_steps += u64::from(m32);
+        self.env_steps = env_steps;
         Ok(Update {
             targets,
             actor_loss,
             critic_loss,
         })
     }
+}
 
-    pub fn save_policy_at(&self, path: impl AsRef<Path>, wall_seconds: f64) -> Result<()> {
-        if !wall_seconds.is_finite() || wall_seconds < 0. {
-            candle_core::bail!("invalid training duration")
-        }
-        let mut trees: Vec<_> = self
-            .ema
-            .params()
-            .map(|p| (format!("actor/{}", p.name), p.value.as_detached_tensor()))
-            .collect();
-        let meta = serde_json::json!({"format":"nablapo.ckpt/1","update":self.iteration,"actor":"ema","wall_s":wall_seconds,"env_steps":self.env_steps});
-        let meta = meta.to_string().into_bytes();
-        let len = meta.len();
-        trees.push((
-            "__meta__".into(),
-            Tensor::from_vec(meta, len, &Device::Cpu)?,
-        ));
-        atomic_write(path.as_ref(), |f| crate::npz::write(&trees, f))
+fn mean_loss(losses: Vec<Tensor<1>>, count: f64) -> f32 {
+    (Tensor::cat(losses, 0).sum() / count).into_scalar()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_with_multiple_chunks_and_reuses_actor_for_vjps() -> Result<()> {
+        exercise_update(&Device::flex())
     }
 
-    pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let mut arrays: HashMap<_, _> = Tensor::read_npz(path)?.into_iter().collect();
-        let mut weights = Vec::new();
-        for p in self.ema.params() {
-            let key = format!("actor/{}", p.name);
-            let source = arrays
-                .remove(&key)
-                .ok_or_else(|| candle_core::Error::Msg(format!("missing {key}")))?;
-            if source.dims() != p.value.dims() || source.dtype() != p.value.dtype() {
-                candle_core::bail!("invalid policy parameter {key}")
-            }
-            weights.push((p, source.to_device(p.value.device())?));
-        }
-        for (p, value) in weights {
-            p.value.set(&value)?;
-        }
-        copy_params(self.actor.params(), self.ema.params())
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[test]
+    fn metal_updates_with_multiple_chunks_and_reuses_actor_for_vjps() -> Result<()> {
+        exercise_update(&Device::metal(Default::default()))
     }
 
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let mut tensors = HashMap::new();
-        for (prefix, params) in [
-            ("actor", self.actor.params().collect::<Vec<_>>()),
-            ("ema", self.ema.params().collect()),
-            ("critic", self.critic.net.params().collect()),
-        ] {
-            for p in params {
-                tensors.insert(format!("{prefix}/{}", p.name), p.value.as_detached_tensor());
-            }
-        }
-        tensors.insert(
-            "env_steps".into(),
-            Tensor::from_slice(&self.env_steps.to_le_bytes(), 8, &Device::Cpu)?,
-        );
-        tensors.insert("critic.mean".into(), self.critic.mean.clone());
-        tensors.insert("critic.var".into(), self.critic.var.clone());
-        tensors.extend(
-            self.actor_opt
-                .tensors("actor_opt", &self.actor.params().collect::<Vec<_>>()),
-        );
-        tensors.extend(
-            self.critic_opt
-                .tensors("critic_opt", &self.critic.net.params().collect::<Vec<_>>()),
-        );
-        tensors.insert(
-            "seed".into(),
-            Tensor::from_slice(&self.seed.to_le_bytes(), 8, &Device::Cpu)?,
-        );
-        tensors.insert(
-            "iteration".into(),
-            Tensor::new(self.iteration, &Device::Cpu)?,
-        );
-        atomic_write(path.as_ref(), |f| {
-            candle_core::safetensors::save(&tensors, f)
-        })
-    }
-
-    pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
-        let tensors = candle_core::safetensors::load(path, &Device::Cpu)?;
-        let get = |k: &str| {
-            tensors
-                .get(k)
-                .ok_or_else(|| candle_core::Error::Msg(format!("missing tensor {k}")))
+    fn exercise_update(d: &Device) -> Result<()> {
+        let root = Key::seed(1);
+        let actor = Actor::small_for_test(root.child(1), d);
+        let ema = actor.clone();
+        let critic = Critic::new(root.child(2), d);
+        let actor_opt = Optimizer::new(actor.params(), true);
+        let critic_opt = Optimizer::new(critic.net.params(), false);
+        let mut learner = Learner {
+            actor,
+            ema,
+            critic,
+            actor_opt,
+            critic_opt,
+            seed: 1,
+            key: root.child(0).child(0).child(0),
+            iteration: 0,
+            env_steps: 0,
+            precision: DType::BF16,
         };
-        let bytes = get("seed")?.to_vec1::<u8>()?;
-        let seed = u64::from_le_bytes(bytes.try_into().map_err(|_| {
-            candle_core::Error::Msg("checkpoint seed must have eight bytes".into())
-        })?);
-        let iteration = get("iteration")?.to_scalar::<u32>()?;
-        let mut learner = Self::new(seed, device)?;
-        let load = |k: &str, like: &Tensor| -> Result<Tensor> {
-            let t = get(k)?;
-            if t.dims() != like.dims() || t.dtype() != like.dtype() {
-                candle_core::bail!("invalid checkpoint tensor {k}")
-            }
-            t.to_device(device)
+        let batch = WindowBatch {
+            history: Tensor::ones([2, 2, HISTORY_DIM], d) * 0.1,
+            goal: Tensor::ones([2, 2, GOAL_DIM], d) * 0.2,
+            action: Tensor::zeros([2, 2, JOINTS], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, JOINTS], d),
+            critic_pre: Tensor::ones([2, 2, CRITIC_DIM], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, CRITIC_DIM], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: Tensor::zeros([2, 2], d),
+            next_value: Tensor::zeros([2, 2], d),
         };
-        for (prefix, params) in [
-            ("actor", learner.actor.params().collect::<Vec<_>>()),
-            ("ema", learner.ema.params().collect()),
-            ("critic", learner.critic.net.params().collect()),
-        ] {
-            for p in params {
-                p.value
-                    .set(&load(&format!("{prefix}/{}", p.name), &p.value)?)?;
-            }
+        let scale = Tensor::ones([JOINTS], d);
+        let update = learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
+        assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
+        assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
+        assert_eq!(learner.iteration(), 1);
+        assert_eq!(learner.actor_opt.count, 8);
+        assert_eq!(learner.critic_opt.count, 20);
+        assert_eq!(learner.env_steps, 4);
+        let h = batch.history.reshape([4, HISTORY_DIM]);
+        let g = batch.goal.reshape([4, GOAL_DIM]);
+        let cotangent = Tensor::ones([4, JOINTS], d);
+        let action = learner.act(&h, &g)?;
+        let eval = learner.eval_act(&h, &g)?;
+        let latent = learner.encode(&g.clone().slice_dim(1, 0..GOAL_DIM - TAIL))?;
+        let tail = g.clone().slice_dim(1, GOAL_DIM - TAIL..GOAL_DIM);
+        let decoded = learner.decode(&latent, &h, &tail)?;
+        assert!((action.clone() - decoded).abs().max().into_scalar::<f32>() < 1e-6);
+        assert!(action.clone().abs().max().into_scalar::<f32>() > 0.);
+        assert!(eval.abs().max().into_scalar::<f32>() > 0.);
+        for _ in 0..2 {
+            let (dh, dg) = learner.actor_vjp(&h, &g, &cotangent)?;
+            assert!(dh.abs().max().into_scalar::<f32>() > 0.);
+            assert!(dg.abs().max().into_scalar::<f32>() > 0.);
         }
-        learner.critic.mean = load("critic.mean", &learner.critic.mean)?;
-        learner.critic.var = load("critic.var", &learner.critic.var)?;
-        learner.actor_opt.restore(
-            "actor_opt",
-            &learner.actor.params().collect::<Vec<_>>(),
-            &load,
-        )?;
-        learner.critic_opt.restore(
-            "critic_opt",
-            &learner.critic.net.params().collect::<Vec<_>>(),
-            &load,
-        )?;
-        learner.actor_opt.count = iteration
-            .checked_mul(8)
-            .ok_or_else(|| candle_core::Error::Msg("invalid actor step count".into()))?;
-        learner.critic_opt.count = iteration
-            .checked_mul(20)
-            .ok_or_else(|| candle_core::Error::Msg("invalid critic step count".into()))?;
-        for _ in 0..iteration {
-            learner.key = learner.key.child(0);
-        }
-        let sample_bytes = get("env_steps")?.to_vec1::<u8>()?;
-        learner.env_steps = u64::from_le_bytes(sample_bytes.try_into().map_err(|_| {
-            candle_core::Error::Msg("checkpoint sample count must have eight bytes".into())
-        })?);
-        learner.iteration = iteration;
-        Ok(learner)
+        Ok(())
     }
 }

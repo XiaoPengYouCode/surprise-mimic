@@ -133,7 +133,6 @@ term_penalty = 2.0
 term_penalty_offsets = [0.08, 0.1]
 restart_value = true
 remat = false
-hoist_encoder = true
 group_stats = false
 
 [wm]

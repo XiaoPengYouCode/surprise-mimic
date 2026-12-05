@@ -1,16 +1,14 @@
-#[cfg(test)]
-mod encoder_parity;
-mod window_codes;
-
+//! Each control step records the simulator tape. Reverse traversal combines its
+//! explicit adjoint with Burn gradients for reward, feedback and PD control.
 use anyhow::{Result, ensure};
-use candle_core::{DType, Device, Tensor, Var, backprop::GradStore};
-use nabla_engine::{Domain, Engine, State as Physics, Tape};
+use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
+use nabla_engine::{Domain, Engine, Kinematics, State as Physics, Tape};
 use nabla_mimic::{Mode, State, TrackingTask};
-use nabla_po::{Learner, WindowBatch, clip_cotangents};
+use nabla_po::{HISTORY_DIM, Learner, WindowBatch, clip_cotangents};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
-use window_codes::WindowCodes;
+use std::time::Instant;
 
 pub(crate) fn physics(s: &State) -> Physics {
     Physics {
@@ -27,84 +25,85 @@ pub(crate) fn domain(s: &State) -> Domain {
     }
 }
 
-fn choose(mask: &Tensor, yes: &Tensor, no: &Tensor) -> Result<Tensor> {
-    let mut shape = vec![1; yes.rank()];
-    shape[0] = yes.dim(0)?;
+pub fn flags(mask: &Tensor<1, Bool>) -> Result<Vec<bool>> {
     Ok(mask
-        .reshape(shape)?
-        .broadcast_as(yes.shape())?
-        .where_cond(yes, no)?)
+        .clone()
+        .try_into_data_as::<bool>()?
+        .try_into_vec::<bool>()?)
 }
 
-fn masked(mask: &Tensor, tensor: &Tensor) -> Result<Tensor> {
-    choose(mask, tensor, &tensor.zeros_like()?)
-}
-
-fn splice(done: &Tensor, reset: &State, next: &State) -> Result<State> {
-    let values = done.to_vec1::<u8>()?;
-    if values.iter().all(|v| *v == 0) {
-        return Ok(next.clone());
+fn splice(done: &Tensor<1, Bool>, reset: &State, mut next: State) -> Result<State> {
+    let ended = flags(done)?;
+    if !ended.iter().any(|v| *v) {
+        return Ok(next);
     }
-    let mut out = next.clone();
-    for (i, &mask) in values.iter().enumerate() {
-        if mask != 0 {
-            out.frames[i] = reset.frames[i];
-            out.steps[i] = reset.steps[i];
-            out.noise_keys[i] = reset.noise_keys[i];
-        }
+    for (i, _) in ended.into_iter().enumerate().filter(|(_, done)| *done) {
+        next.frames[i] = reset.frames[i];
+        next.steps[i] = reset.steps[i];
+        next.noise_keys[i] = reset.noise_keys[i];
     }
-    out.qpos = choose(done, &reset.qpos, &next.qpos)?;
-    out.qvel = choose(done, &reset.qvel, &next.qvel)?;
-    out.warm = choose(done, &reset.warm, &next.warm)?;
-    out.history = choose(done, &reset.history, &next.history)?;
-    out.previous = choose(done, &reset.previous, &next.previous)?;
-    out.friction = choose(done, &reset.friction, &next.friction)?;
-    out.com = choose(done, &reset.com, &next.com)?;
-    out.bias = choose(done, &reset.bias, &next.bias)?;
-    Ok(out)
+    let rows = done.clone().unsqueeze_dim::<2>(1);
+    let choose = |no: Tensor<2>, yes: &Tensor<2>| no.mask_where(rows.clone(), yes.clone());
+    next.qpos = choose(next.qpos, &reset.qpos);
+    next.qvel = choose(next.qvel, &reset.qvel);
+    next.warm = choose(next.warm, &reset.warm);
+    next.previous = choose(next.previous, &reset.previous);
+    next.com = choose(next.com, &reset.com);
+    next.bias = choose(next.bias, &reset.bias);
+    next.friction = next
+        .friction
+        .mask_where(done.clone(), reset.friction.clone());
+    next.history = next
+        .history
+        .mask_where(rows.unsqueeze_dim(2), reset.history.clone());
+    Ok(next)
 }
 
-fn leaf(t: &Tensor) -> Result<Tensor> {
-    Ok(Var::from_tensor(&t.detach())?.into_inner())
+fn leaf<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+    t.clone().inner().autodiff().require_grad()
 }
 
-fn gradient(g: &GradStore, t: &Tensor) -> Result<Tensor> {
-    match g.get(t) {
-        Some(v) => Ok(v.detach()),
-        None => Ok(t.zeros_like()?),
-    }
+fn gradient<const D: usize>(t: &Tensor<D>, g: &Gradients) -> Tensor<D> {
+    t.grad(g).unwrap_or_else(|| t.zeros_like().inner())
 }
 
-fn dot(x: &Tensor, y: &Tensor) -> Result<Tensor> {
-    Ok((x * y)?.sum_all()?)
+fn dot<const D: usize>(lhs: Tensor<D>, rhs: Tensor<D>) -> Tensor<1> {
+    (lhs * rhs).sum()
 }
 
 struct Cotangent {
-    qpos: Tensor,
-    qvel: Tensor,
-    history: Tensor,
-    previous: Tensor,
+    qpos: Tensor<2>,
+    qvel: Tensor<2>,
+    history: Tensor<3>,
+    previous: Tensor<2>,
 }
+
 impl Cotangent {
-    fn leaves(s: &State) -> Result<State> {
-        Ok(State {
-            qpos: leaf(&s.qpos)?,
-            qvel: leaf(&s.qvel)?,
-            history: leaf(&s.history)?,
-            previous: leaf(&s.previous)?,
+    fn leaves(s: &State) -> State {
+        State {
+            qpos: leaf(&s.qpos),
+            qvel: leaf(&s.qvel),
+            history: leaf(&s.history),
+            previous: leaf(&s.previous),
             ..s.clone()
-        })
-    }
-    fn contribute(&self, s: &State, alive: &Tensor) -> Result<Tensor> {
-        let mut acc = dot(&s.qpos, &masked(alive, &self.qpos)?)?;
-        for (x, g) in [
-            (&s.qvel, &self.qvel),
-            (&s.history, &self.history),
-            (&s.previous, &self.previous),
-        ] {
-            acc = (&acc + dot(x, &masked(alive, g)?)?)?;
         }
-        Ok(acc)
+    }
+
+    fn contribute(&self, s: &State, done: Tensor<1, Bool>) -> Tensor<1> {
+        let rows = done.unsqueeze_dim::<2>(1);
+        dot(
+            s.qpos.clone(),
+            self.qpos.clone().mask_fill(rows.clone(), 0.),
+        ) + dot(
+            s.qvel.clone(),
+            self.qvel.clone().mask_fill(rows.clone(), 0.),
+        ) + dot(
+            s.previous.clone(),
+            self.previous.clone().mask_fill(rows.clone(), 0.),
+        ) + dot(
+            s.history.clone(),
+            self.history.clone().mask_fill(rows.unsqueeze_dim(2), 0.),
+        )
     }
 }
 
@@ -112,24 +111,12 @@ struct Step {
     state: State,
     reached: Physics,
     tape: Tape,
-    actual: Tensor,
-    latent: Tensor,
-    discount: Tensor,
-    term: Tensor,
-    done: Tensor,
+    actual: Tensor<2>,
+    latent: Tensor<2>,
+    discount: Tensor<1>,
+    term: Tensor<1, Bool>,
+    done: Tensor<1, Bool>,
     seed: u64,
-}
-
-struct Record {
-    history: Tensor,
-    goal: Tensor,
-    action: Tensor,
-    critic_pre: Tensor,
-    critic_post: Tensor,
-    reward: Tensor,
-    terminal: Tensor,
-    done: Tensor,
-    next_value: Tensor,
 }
 
 pub struct Rollout {
@@ -147,177 +134,149 @@ pub struct Window<'a> {
     pub learner: &'a Learner,
 }
 
-fn noise(shape: (usize, usize), d: &Device, rng: &mut impl Rng) -> Result<Tensor> {
-    let values = (0..shape.0 * shape.1)
+fn noise(shape: [usize; 2], d: &Device, rng: &mut impl Rng) -> Tensor<2> {
+    let values = (0..shape.iter().product::<usize>())
         .map(|_| {
             let x: f32 = StandardNormal.sample(rng);
             x * 0.1
         })
-        .collect::<Vec<_>>();
-    Ok(Tensor::from_vec(values, shape, d)?)
+        .collect();
+    Tensor::from_data(TensorData::new(values, shape), d)
 }
 
-fn sanitize(t: &Tensor) -> Result<Tensor> {
-    Ok(t.abs()?.le(f32::MAX)?.where_cond(t, &t.zeros_like()?)?)
+fn sanitize(t: Tensor<1>) -> Tensor<1> {
+    let invalid = t.clone().is_finite().bool_not();
+    t.mask_fill(invalid, 0.)
 }
 
 impl Window<'_> {
     pub fn run(
         &self,
-        state: State,
-        reset: &State,
-        horizon: usize,
-        rng: &mut impl Rng,
-    ) -> Result<Rollout> {
-        self.run_encoded(state, reset, horizon, rng, cfg!(feature = "window-encoder"))
-    }
-
-    fn run_encoded(
-        &self,
         mut state: State,
         reset: &State,
         horizon: usize,
         rng: &mut impl Rng,
-        hoist: bool,
     ) -> Result<Rollout> {
         ensure!(horizon > 0, "empty rollout window");
         let n = state.frames.len();
-        let d = state.qpos.device().clone();
-        let mut discount = Tensor::ones(n, DType::F32, &d)?;
-        let mut returns = discount.zeros_like()?;
+        let d = state.qpos.device();
+        let storage = if d.supports_dtype(FloatDType::BF16) {
+            FloatDType::BF16
+        } else {
+            FloatDType::F32
+        };
+        let mut discount = Tensor::ones([n], &d);
+        let mut returns = discount.zeros_like();
         let mut tape = Vec::with_capacity(horizon);
-        let mut records = Vec::with_capacity(horizon);
         let mut frames = Vec::with_capacity(horizon * n);
-        let timer = std::time::Instant::now();
-        let codes = hoist
-            .then(|| {
-                WindowCodes::new(
-                    self.task,
-                    self.learner,
-                    &state.frames,
-                    &reset.frames,
-                    horizon,
-                )
-            })
-            .transpose()?;
+        let mut history = Vec::with_capacity(horizon);
+        let mut goal = Vec::with_capacity(horizon);
+        let mut actions = Vec::with_capacity(horizon);
+        let mut critic_pre = Vec::with_capacity(horizon);
+        let mut critic_post = Vec::with_capacity(horizon);
+        let mut rewards = Vec::with_capacity(horizon);
+        let mut terminals = Vec::with_capacity(horizon);
+        let mut dones = Vec::with_capacity(horizon);
+        let mut next_values = Vec::with_capacity(horizon);
+        let timer = Instant::now();
         for _ in 0..horizon {
             let seed = rng.random();
-            let (next, next_discount, row, record, reached_frames) =
-                crate::scope(|| -> Result<_> {
-                    let mut step_rng = ChaCha8Rng::seed_from_u64(seed);
-                    let obs = self.task.observe(&state, Mode::Train, &mut step_rng)?;
-                    let latent = match &codes {
-                        Some(codes) => codes.select(&state.frames)?,
-                        None => self.learner.encode(&obs.goal.narrow(1, 0, 680)?)?.detach(),
-                    };
-                    let action = self
-                        .learner
-                        .decode(&latent, &obs.history, &obs.goal.narrow(1, 680, 6)?)?
-                        .detach();
-                    let actual = (&action + noise(action.dims2()?, &d, &mut step_rng)?)?;
-                    let ctrl = self.task.control(&state, &actual)?;
-                    let (reached, tape) =
-                        self.engine.step(&physics(&state), &ctrl, &domain(&state))?;
-                    let next = self.task.advance(
-                        &state,
-                        &actual,
-                        (
-                            reached.qpos.clone(),
-                            reached.qvel.clone(),
-                            reached.warm.clone(),
-                        ),
-                        Mode::Train,
-                    )?;
-                    let reward = sanitize(
-                        &(self.task.reward(&state, &next, &actual)?.total()?
-                            + self.task.penalty(&next)?)?,
-                    )?;
-                    let (terminal, truncated) = self.task.ends(&next)?;
-                    let timeout = Tensor::from_vec(
-                        next.steps.iter().map(|&t| u8::from(t >= 500)).collect(),
-                        n,
-                        &d,
-                    )?;
-                    let done = terminal.maximum(&truncated)?.maximum(&timeout)?;
-                    let critic_post = self.task.critic_obs(&next)?;
-                    let next_value = sanitize(&self.learner.value(&critic_post)?)?;
-                    let new_discount =
-                        done.where_cond(&discount.ones_like()?, &discount.affine(0.99, 0.)?)?;
-                    let reached_frames = next.frames.clone();
-                    let next = splice(&done, reset, &next)?;
-                    let record = Record {
-                        history: obs.history.to_dtype(DType::BF16)?,
-                        goal: obs.goal.to_dtype(DType::BF16)?,
-                        action,
-                        critic_pre: obs.critic,
-                        critic_post,
-                        reward,
-                        terminal: terminal.clone(),
-                        done: done.clone(),
-                        next_value,
-                    };
-                    let step = Step {
-                        state,
-                        reached,
-                        tape,
-                        actual,
-                        latent,
-                        discount,
-                        term: terminal,
-                        done,
-                        seed,
-                    };
-                    Ok((next, new_discount, step, record, reached_frames))
-                })?;
-            let bootstrap = record.done.minimum(&record.terminal.eq(0u8)?)?;
-            let boot = masked(&bootstrap, &record.next_value.affine(0.99, 0.)?)?;
-            returns = (returns + (&row.discount * (&record.reward + boot)?)?)?;
+            let mut step_rng = ChaCha8Rng::seed_from_u64(seed);
+            let obs = self.task.observe(&state, Mode::Train, &mut step_rng)?;
+            let latent = self
+                .learner
+                .encode(&obs.goal.clone().narrow(1, 0, 680))?
+                .inner();
+            let action = self
+                .learner
+                .decode(&latent, &obs.history, &obs.goal.clone().narrow(1, 680, 6))?
+                .inner();
+            let actual = action.clone() + noise(action.dims(), &d, &mut step_rng);
+            let ctrl = self.task.control(&state, &actual)?;
+            let (reached, physics_tape) =
+                self.engine.step(&physics(&state), &ctrl, &domain(&state))?;
+            let next = self.task.advance(
+                &state,
+                &actual,
+                (
+                    reached.qpos.clone(),
+                    reached.qvel.clone(),
+                    reached.warm.clone(),
+                ),
+                Mode::Train,
+            )?;
+            let reward = sanitize(
+                self.task.reward(&state, &next, &actual)?.total()? + self.task.penalty(&next)?,
+            );
+            let (term, trunc) = self.task.ends(&next)?;
+            let timeout = Tensor::from_data(
+                TensorData::new(next.steps.iter().map(|s| *s >= 500).collect(), [n]),
+                &d,
+            );
+            let done = term.clone().bool_or(trunc).bool_or(timeout);
+            let post = self.task.critic_obs(&next)?;
+            let value = sanitize(self.learner.value(&post)?.inner());
+            let bootstrap = done.clone().bool_and(term.clone().bool_not());
+            let boot = (value.clone() * 0.99).mask_fill(bootstrap.bool_not(), 0.);
+            returns = returns + discount.clone() * (reward.clone() + boot);
+            frames.extend_from_slice(&next.frames);
+            history.push(obs.history.cast(storage));
+            goal.push(obs.goal.cast(storage));
+            actions.push(action);
+            critic_pre.push(obs.critic);
+            critic_post.push(post);
+            rewards.push(reward);
+            terminals.push(term.clone());
+            dones.push(done.clone());
+            next_values.push(value);
+            let new_discount = (discount.clone() * 0.99).mask_fill(done.clone(), 1.);
+            let next = splice(&done, reset, next)?;
+            tape.push(Step {
+                state,
+                reached,
+                tape: physics_tape,
+                actual,
+                latent,
+                discount,
+                term,
+                done,
+                seed,
+            });
             state = next;
-            discount = next_discount;
-            frames.extend(reached_frames);
-            tape.push(row);
-            records.push(record);
+            discount = new_discount;
         }
-        drop(codes);
-        d.synchronize()?;
-        let final_value = sanitize(&self.learner.value(&self.task.critic_obs(&state)?)?)?;
-        let loss = (returns + (&discount * final_value)?)?
-            .mean_all()?
-            .neg()?
-            .to_scalar::<f32>()?;
+        let value = sanitize(self.learner.value(&self.task.critic_obs(&state)?)?.inner());
+        let loss = (returns + discount * value)
+            .mean()
+            .neg()
+            .into_scalar::<f32>();
         let forward_s = timer.elapsed().as_secs_f64();
-        let back_timer = std::time::Instant::now();
-        let mut carry = None;
+        let timer = Instant::now();
         let mut raw = Vec::with_capacity(horizon);
+        let mut carry = None;
         for (t, row) in tape.into_iter().enumerate().rev() {
-            let (prev, ga) = crate::scope(|| self.backward(row, carry.as_ref(), t + 1 == horizon))?;
+            let (prev, ga) = self.backward(row, carry.as_ref(), t + 1 == horizon)?;
             carry = Some(prev);
             raw.push(ga);
         }
         raw.reverse();
-        fn stack(
-            records: &[Record],
-            f: impl Fn(&Record) -> &Tensor,
-        ) -> candle_core::Result<Tensor> {
-            Tensor::stack(&records.iter().map(f).collect::<Vec<_>>(), 0)
-        }
         let batch = WindowBatch {
-            history: stack(&records, |r| &r.history)?,
-            goal: stack(&records, |r| &r.goal)?,
-            action: stack(&records, |r| &r.action)?,
-            raw_loss_action_grad: Tensor::stack(&raw, 0)?,
-            critic_pre: stack(&records, |r| &r.critic_pre)?,
-            critic_post: stack(&records, |r| &r.critic_post)?,
-            reward: stack(&records, |r| &r.reward)?,
-            terminal: stack(&records, |r| &r.terminal)?,
-            done: stack(&records, |r| &r.done)?,
-            next_value: stack(&records, |r| &r.next_value)?,
+            history: Tensor::stack(history, 0),
+            goal: Tensor::stack(goal, 0),
+            action: Tensor::stack(actions, 0),
+            raw_loss_action_grad: Tensor::stack(raw, 0),
+            critic_pre: Tensor::stack(critic_pre, 0),
+            critic_post: Tensor::stack(critic_post, 0),
+            reward: Tensor::stack(rewards, 0),
+            terminal: Tensor::stack(terminals, 0),
+            done: Tensor::stack(dones, 0),
+            next_value: Tensor::stack(next_values, 0),
         };
-        d.synchronize()?;
+        d.sync()?;
         Ok(Rollout {
             loss,
             forward_s,
-            backward_s: back_timer.elapsed().as_secs_f64(),
+            backward_s: timer.elapsed().as_secs_f64(),
             state,
             batch,
             frames,
@@ -329,120 +288,140 @@ impl Window<'_> {
         row: Step,
         carry: Option<&Cotangent>,
         last: bool,
-    ) -> Result<(Cotangent, Tensor)> {
-        let s = Cotangent::leaves(&row.state)?;
-        let a = leaf(&row.actual)?;
-        let q = leaf(&row.reached.qpos)?;
-        let v = leaf(&row.reached.qvel)?;
-        let mut rng = ChaCha8Rng::seed_from_u64(row.seed);
-        let orientation = self.task.actor_orientation(&s, Mode::Train, &mut rng)?;
-        let history = s.history.reshape((s.frames.len(), nabla_po::HISTORY_DIM))?;
-        let policy = self.learner.decode(&row.latent, &history, &orientation)?;
+    ) -> Result<(Cotangent, Tensor<2>)> {
+        let s = Cotangent::leaves(&row.state);
+        let a = leaf(&row.actual);
+        let q = leaf(&row.reached.qpos);
+        let v = leaf(&row.reached.qvel);
         let next = self.task.advance(
             &s,
             &a,
-            (q.clone(), v.clone(), row.reached.warm),
+            (q.clone(), v.clone(), row.reached.warm.clone()),
             Mode::Train,
         )?;
-        let r =
-            sanitize(&(self.task.reward(&s, &next, &a)?.total()? + self.task.penalty(&next)?)?)?;
-        let mut has_bootstrap = last || next.steps.iter().any(|&age| age >= 500);
-        if !has_bootstrap {
-            for &frame in &next.frames {
-                if frame == self.task.library().clip_end(frame)? {
-                    has_bootstrap = true;
-                    break;
-                }
-            }
-        }
-        let target = if has_bootstrap {
-            let bootstrap = if last {
-                row.term.eq(0u8)?
+        let domain = domain(&row.state);
+        let k = self.engine.kinematics(&row.reached, &domain)?;
+        let pos = leaf(&k.xpos);
+        let rot = leaf(&k.xquat);
+        let vel = leaf(&k.cvel);
+        let com = leaf(&k.subtree_com);
+        let bodies = self
+            .task
+            .tracked_bodies(pos.clone(), rot.clone(), vel.clone(), com.clone());
+        let mut target = sanitize(
+            self.task
+                .reward_from_bodies(&s, &next, &a, bodies)?
+                .total()?
+                + self.task.penalty(&next)?,
+        );
+        let timeout = next.steps.iter().any(|age| *age >= 500);
+        let clip_end = next.frames.iter().try_fold(false, |end, &f| {
+            Ok::<_, anyhow::Error>(end || f == self.task.library().clip_end(f)?)
+        })?;
+        if last || timeout || clip_end {
+            let skip = if last {
+                row.term.clone()
             } else {
-                row.done.minimum(&row.term.eq(0u8)?)?
+                row.term.clone().bool_or(row.done.clone().bool_not())
             };
-            let value = sanitize(&self.learner.value(&self.task.critic_obs(&next)?)?)?;
-            (r + masked(&bootstrap, &value.affine(0.99, 0.)?)?)?
-        } else {
-            r
-        };
-        let mut obj = (&row.discount * target)?.mean_all()?.neg()?;
-        if let Some(g) = carry {
-            obj = (obj + g.contribute(&next, &row.done.eq(0u8)?)?)?;
+            let value = sanitize(self.learner.value(&self.task.critic_obs(&next)?)?);
+            target = target + (value * 0.99).mask_fill(skip, 0.);
         }
-        let direct = obj.backward()?;
+        let mut objective = (row.discount * target).mean().neg();
+        if let Some(carry) = carry {
+            objective = objective + carry.contribute(&next, row.done);
+        }
+        let direct = objective.backward();
+        let (body_q, body_v) = self.engine.kinematics_vjp(
+            &row.reached,
+            &domain,
+            &Kinematics {
+                qpos: k.qpos.zeros_like(),
+                xpos: gradient(&pos, &direct),
+                xquat: gradient(&rot, &direct),
+                cvel: gradient(&vel, &direct),
+                subtree_com: gradient(&com, &direct),
+            },
+        )?;
         let (dq, dv, du) = self.engine.vjp(
             &row.tape,
-            &domain(&s),
-            &gradient(&direct, &q)?,
-            &gradient(&direct, &v)?,
+            &domain,
+            &(gradient(&q, &direct) + body_q),
+            &(gradient(&v, &direct) + body_v),
         )?;
-        let control = dot(&self.task.control(&s, &a)?, &du.detach())?.backward()?;
-        let ga = (gradient(&direct, &a)? + gradient(&control, &a)?)?.detach();
-        let feedback = dot(&policy, &clip_cotangents(&ga)?.detach())?.backward()?;
-        let sum = |x: &Tensor| -> Result<Tensor> {
-            Ok((gradient(&direct, x)? + gradient(&control, x)?)?
-                .add(&gradient(&feedback, x)?)?
-                .detach())
-        };
+        let control = dot(self.task.control(&s, &a)?, du.inner()).backward();
+        let ga = gradient(&a, &direct) + gradient(&a, &control);
+        let mut rng = ChaCha8Rng::seed_from_u64(row.seed);
+        let orient = self.task.actor_orientation(&s, Mode::Train, &mut rng)?;
+        let history = s.history.clone().reshape([s.frames.len(), HISTORY_DIM]);
+        let policy = self.learner.decode(&row.latent, &history, &orient)?;
+        let feedback = dot(policy, clip_cotangents(&ga)?.inner()).backward();
+        fn sum<const D: usize>(
+            x: &Tensor<D>,
+            a: &Gradients,
+            b: &Gradients,
+            c: &Gradients,
+        ) -> Tensor<D> {
+            gradient(x, a) + gradient(x, b) + gradient(x, c)
+        }
         Ok((
             Cotangent {
-                qpos: (sum(&s.qpos)? + dq)?.detach(),
-                qvel: (sum(&s.qvel)? + dv)?.detach(),
-                history: sum(&s.history)?,
-                previous: sum(&s.previous)?,
+                qpos: sum(&s.qpos, &direct, &control, &feedback) + dq,
+                qvel: sum(&s.qvel, &direct, &control, &feedback) + dv,
+                history: sum(&s.history, &direct, &control, &feedback),
+                previous: sum(&s.previous, &direct, &control, &feedback),
             },
             ga,
         ))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use nabla_mimic::MotionLibrary;
+    use crate::runtime;
     use std::path::Path;
 
-    fn loss(
-        w: &Window<'_>,
+    // Independent objective using untaped dynamics and a perturbation of the first action.
+    fn perturbed_loss(
+        window: &Window<'_>,
         mut state: State,
         reset: &State,
-        seed: u64,
-        direction: &Tensor,
-        epsilon: f64,
+        perturbation: Tensor<2>,
     ) -> Result<f64> {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(19);
         let mut cost = 0.;
         let mut discount = 1.;
         for t in 0..3 {
             let mut step_rng = ChaCha8Rng::seed_from_u64(rng.random());
-            let obs = w.task.observe(&state, Mode::Train, &mut step_rng)?;
-            let action = w.learner.act(&obs.history, &obs.goal)?;
-            let mut a = (&action + noise(action.dims2()?, action.device(), &mut step_rng)?)?;
+            let obs = window.task.observe(&state, Mode::Train, &mut step_rng)?;
+            let policy = window.learner.act(&obs.history, &obs.goal)?;
+            let mut a = policy.clone() + noise(policy.dims(), &policy.device(), &mut step_rng);
             if t == 0 {
-                a = (&a + direction.affine(epsilon, 0.)?)?;
+                a = a + perturbation.clone();
             }
-            let p = w.engine.forward(
+            let p = window.engine.forward(
                 &physics(&state),
-                &w.task.control(&state, &a)?,
+                &window.task.control(&state, &a)?,
                 &domain(&state),
             )?;
-            let next = w
+            let next = window
                 .task
                 .advance(&state, &a, (p.qpos, p.qvel, p.warm), Mode::Train)?;
-            let r = (w.task.reward(&state, &next, &a)?.total()? + w.task.penalty(&next)?)?
-                .to_vec1::<f32>()?[0];
-            cost -= discount * f64::from(r);
+            let reward =
+                window.task.reward(&state, &next, &a)?.total()? + window.task.penalty(&next)?;
+            cost -= discount * f64::from(reward.into_scalar::<f32>());
             discount *= 0.99;
-            let (term, trunc) = w.task.ends(&next)?;
-            let term = term.to_vec1::<u8>()?[0] != 0;
-            let trunc = trunc.to_vec1::<u8>()?[0] != 0 || next.steps[0] >= 500;
-            if !term && trunc {
+            let (term, trunc) = window.task.ends(&next)?;
+            let term = flags(&term)?[0];
+            let trunc = flags(&trunc)?[0] || next.steps[0] >= 500;
+            if trunc && !term {
                 cost -= discount
                     * f64::from(
-                        w.learner
-                            .value(&w.task.critic_obs(&next)?)?
-                            .to_vec1::<f32>()?[0],
+                        window
+                            .learner
+                            .value(&window.task.critic_obs(&next)?)?
+                            .into_scalar::<f32>(),
                     );
             }
             state = if term || trunc {
@@ -455,51 +434,51 @@ mod tests {
         Ok(cost
             - discount
                 * f64::from(
-                    w.learner
-                        .value(&w.task.critic_obs(&state)?)?
-                        .to_vec1::<f32>()?[0],
+                    window
+                        .learner
+                        .value(&window.task.critic_obs(&state)?)?
+                        .into_scalar::<f32>(),
                 ))
     }
 
     #[test]
-    #[ignore = "requires the G1 LAFAN1 files and an Apple Metal GPU"]
-    fn rollout_action_gradient_matches_independent_perturbation() -> Result<()> {
-        let d = Device::new_metal(0)?;
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let engine = std::sync::Arc::new(Engine::new(&d)?);
-        let task = TrackingTask::new(MotionLibrary::load(&data)?, &d)?.with_engine(engine.clone());
+    #[ignore = "requires the 40 G1 LAFAN1 clips and an Apple Metal GPU"]
+    fn rollout_directional_derivative() -> Result<()> {
+        let (d, engine, task) = runtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))?;
         let learner = Learner::new(0, &d)?;
         let window = Window {
-            task: &task,
             engine: &engine,
+            task: &task,
             learner: &learner,
         };
         let mut rng = ChaCha8Rng::seed_from_u64(7);
-        let mut s = task.reset(&[123], Mode::Eval, &mut rng)?;
-        let mut q = s.qpos.to_vec2::<f32>()?.remove(0);
+        let mut state = task.reset(&[123], Mode::Eval, &mut rng)?;
+        let mut q = state.qpos.try_into_data()?.try_into_vec::<f32>()?;
         q[2] += 0.12;
-        s.qpos = Tensor::from_vec(q, (1, 36), &d)?;
+        state.qpos = Tensor::from_data(TensorData::new(q, [1, 36]), &d);
         let reset = task.reset(&[250], Mode::Eval, &mut rng)?;
         for age in [0, 499] {
-            s.steps[0] = age;
-            let r = window.run(s.clone(), &reset, 3, &mut ChaCha8Rng::seed_from_u64(19))?;
-            let grad = r.batch.raw_loss_action_grad.get(0)?;
-            let norm = grad.sqr()?.sum_all()?.sqrt()?.to_scalar::<f32>()?;
+            state.steps[0] = age;
+            let rollout =
+                window.run(state.clone(), &reset, 3, &mut ChaCha8Rng::seed_from_u64(19))?;
+            let gradient: Tensor<2> = rollout
+                .batch
+                .raw_loss_action_grad
+                .narrow(0, 0, 1)
+                .squeeze_dim(0);
+            let analytic = gradient.clone().square().sum().sqrt().into_scalar::<f32>();
             ensure!(
-                norm.is_finite() && norm > 1e-6,
-                "invalid action gradient {norm}"
+                analytic.is_finite() && analytic > 1e-6,
+                "invalid gradient {analytic}"
             );
-            let v = grad.affine(1. / f64::from(norm), 0.)?;
-            let e = 0.005;
-            let numerical = (loss(&window, s.clone(), &reset, 19, &v, e)?
-                - loss(&window, s.clone(), &reset, 19, &v, -e)?)
-                / (2. * e);
-            eprintln!(
-                "G1 three-step action directional derivative: age {age}, analytic {norm}, central difference {numerical}"
-            );
+            let epsilon = 0.005;
+            let delta = gradient * (epsilon / f64::from(analytic));
+            let plus = perturbed_loss(&window, state.clone(), &reset, delta.clone())?;
+            let minus = perturbed_loss(&window, state.clone(), &reset, -delta)?;
+            let numerical = (plus - minus) / (2. * epsilon);
             ensure!(
-                (f64::from(norm) - numerical).abs() <= 0.05 * f64::from(norm) + 1e-4,
-                "window derivative mismatch"
+                (f64::from(analytic) - numerical).abs() < f64::from(analytic) * 0.05 + 1e-4,
+                "age {age}, analytic {analytic}, finite difference {numerical}"
             );
         }
         Ok(())

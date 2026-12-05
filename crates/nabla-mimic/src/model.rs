@@ -27,7 +27,7 @@ pub(crate) fn wxyz(q: DQuat) -> [f64; 4] {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Link {
+pub struct Link {
     pub name: String,
     pub parent: usize,
     pub offset: [f64; 3],
@@ -50,7 +50,7 @@ struct Geometry {
     feet: Vec<Capsule>,
 }
 
-pub(crate) struct Model {
+pub struct Model {
     pub links: Vec<Link>,
     feet: Vec<Capsule>,
     pub tracked: Vec<usize>,
@@ -113,7 +113,7 @@ impl Model {
             soft,
         })
     }
-    pub fn bodies(&self, qpos: &[f64; 36], qvel: &[f64; 35]) -> [Body; 30] {
+    pub(crate) fn bodies(&self, qpos: &[f64; 36], qvel: &[f64; 35]) -> [Body; 30] {
         let mut out = [Body::default(); 30];
         let q = quat(&qpos[3..7]);
         out[0] = Body {

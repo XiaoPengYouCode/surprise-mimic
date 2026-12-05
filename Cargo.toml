@@ -15,11 +15,22 @@ repository = "https://github.com/XiaoPengYouCode/surprise-mimic"
 
 [workspace.dependencies]
 anyhow = "1"
-candle-core = "=0.11.1"
+burn = { version = "=0.22.1", default-features = false }
+safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.9"
 rand_chacha = "0.9"
+
+[patch.crates-io]
+# Metal BF16 inputs with FP32 accumulation: https://github.com/tracel-ai/cubecl/issues/1951
+# Pin the CubeCL crates imported by Nabla, Burn and CubeK so they share types.
+cubecl = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
+cubecl-common = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
+cubecl-environment = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
+cubecl-ir = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
+cubecl-server = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
+cubecl-zspace = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
 
 [profile.dev]
 debug = 0

@@ -1,6 +1,6 @@
 use crate::model::{Model, quat, wxyz};
 use anyhow::{Context, Result, ensure};
-use candle_core::{Device, Tensor};
+use burn::tensor::{Device, Tensor, TensorData};
 use glam::{DQuat, DVec3};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -14,16 +14,17 @@ pub struct Clip {
 pub struct MotionLibrary {
     pub clips: Vec<Clip>,
     pub frames: u32,
-    pub qpos: Tensor,
-    pub qvel: Tensor,
-    pub bodies: Tensor,
-    pub goal: Tensor,
+    pub qpos: Tensor<2>,
+    pub qvel: Tensor<2>,
+    pub bodies: Tensor<3>,
+    pub goal: Tensor<2>,
     pub(crate) last: Vec<u32>,
 }
 pub const LAFAN1_G1_MANIFEST: &str = include_str!("../assets/lafan1_g1.sha256");
 
 impl MotionLibrary {
-    pub fn load(directory: &Path) -> Result<Self> {
+    /// Verify the official clips, resample them, and upload their references to `device`.
+    pub fn load(directory: &Path, device: &Device) -> Result<Self> {
         let manifest: BTreeMap<_, _> = LAFAN1_G1_MANIFEST
             .lines()
             .filter(|l| !l.starts_with('#'))
@@ -105,23 +106,24 @@ impl MotionLibrary {
             }
         }
         let f = last.len();
-        let d = &Device::Cpu;
         Ok(Self {
             clips,
             frames: u32::try_from(f)?,
             last,
-            qpos: Tensor::from_vec(qs, (f, 36), d)?,
-            qvel: Tensor::from_vec(vs, (f, 35), d)?,
-            bodies: Tensor::from_vec(geom, (f, 14, 13), d)?,
-            goal: Tensor::from_vec(goals, (f, 68), d)?,
+            qpos: Tensor::from_data(TensorData::new(qs, [f, 36]), device),
+            qvel: Tensor::from_data(TensorData::new(vs, [f, 35]), device),
+            bodies: Tensor::from_data(TensorData::new(geom, [f, 14, 13]), device),
+            goal: Tensor::from_data(TensorData::new(goals, [f, 68]), device),
         })
     }
-    pub(crate) fn move_to_device(&mut self, d: &Device) -> Result<()> {
-        self.qpos = self.qpos.to_device(d)?;
-        self.qvel = self.qvel.to_device(d)?;
-        self.bodies = self.bodies.to_device(d)?;
-        self.goal = self.goal.to_device(d)?;
-        Ok(())
+    pub(crate) fn into_device(self, device: &Device) -> Self {
+        Self {
+            qpos: self.qpos.to_device(device),
+            qvel: self.qvel.to_device(device),
+            bodies: self.bodies.to_device(device),
+            goal: self.goal.to_device(device),
+            ..self
+        }
     }
     pub fn valid_frames(&self) -> Vec<bool> {
         self.last

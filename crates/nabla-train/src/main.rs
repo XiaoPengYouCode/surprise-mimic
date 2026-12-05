@@ -1,47 +1,39 @@
-mod assets;
+mod continuation;
 mod evaluate;
 mod rollout;
-mod sampler;
 mod training;
 
 use anyhow::Result;
-use candle_core::Device;
+use burn::tensor::Device;
 use clap::{Parser, Subcommand};
 use nabla_engine::Engine;
 use nabla_mimic::{MotionLibrary, TrackingTask};
 use nabla_po::Learner;
-use std::path::PathBuf;
-
-pub fn scope<T>(f: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "macos")]
-    {
-        objc2::rc::autoreleasepool(|_| f())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        f()
-    }
-}
+use nabla_train::{assets, checkpoint::put_json};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Parser)]
 #[command(
     name = "nabla",
     version,
-    about = "Train a G1 policy through differentiable physics"
+    about = "Train and evaluate the G1 with Burn and CubeCL"
 )]
 struct Options {
     #[command(subcommand)]
-    action: Command,
+    command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download and verify the forty G1 LAFAN1 motions.
+    /// Download and verify the forty LAFAN1 motions.
     Prepare {
         #[arg(long, default_value = "data")]
         data: PathBuf,
     },
-    /// Train the released 24,000-update LAFAN1 configuration on Metal.
+    /// Train a differentiable G1 tracking policy on Apple Metal.
     Train {
         #[arg(long, default_value = "data")]
         data: PathBuf,
@@ -53,26 +45,30 @@ enum Command {
         chunk_rows: usize,
         #[arg(long)]
         resume: Option<PathBuf>,
+        /// Start a fresh run with the live and EMA actors initialized from a policy NPZ.
+        #[arg(long, conflicts_with = "resume")]
+        init_policy: Option<PathBuf>,
         /// Save and exit after this absolute update number.
         #[arg(long)]
         until_update: Option<usize>,
+        /// Parallel environments (2048 for a fresh run).
+        #[arg(long)]
+        worlds: Option<usize>,
+        /// Control steps per window (64 for a fresh run).
+        #[arg(long)]
+        horizon: Option<usize>,
+        /// Samples per actor regression step (16384 for a fresh run).
+        #[arg(long)]
+        regression_rows: Option<u32>,
     },
-    /// Evaluate the EMA actor from the start of every full clip.
+    /// Evaluate an exported FP32 EMA actor from the start of every clip.
     Evaluate {
         #[arg(long, default_value = "data")]
         data: PathBuf,
         #[arg(long)]
         checkpoint: PathBuf,
-        #[arg(
-            long,
-            value_enum,
-            default_value = "metal",
-            default_value_if("device", "cpu", "warp-cpu")
-        )]
+        #[arg(long, value_enum, default_value = "cubecl")]
         physics: EvalPhysics,
-        /// Device for the FP32 policy, observations and rewards.
-        #[arg(long, value_enum, default_value = "metal")]
-        device: EvalDevice,
         #[arg(long)]
         output: PathBuf,
     },
@@ -80,21 +76,26 @@ enum Command {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum EvalPhysics {
-    Metal,
+    Cubecl,
     #[cfg(feature = "warp-oracle")]
     WarpCpu,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-enum EvalDevice {
-    Metal,
-    #[cfg(feature = "warp-oracle")]
-    Cpu,
+fn runtime(data: &Path) -> Result<(Device, Arc<Engine>, TrackingTask)> {
+    anyhow::ensure!(
+        cfg!(target_os = "macos"),
+        "G1 physics requires an Apple Metal GPU"
+    );
+    let device = Engine::default_device()?;
+    let engine = Arc::new(Engine::new(&device)?);
+    let task = TrackingTask::new(MotionLibrary::load(data, &device)?, &device)?;
+    #[cfg(target_os = "macos")]
+    let task = task.with_engine(engine.clone());
+    Ok((device, engine, task))
 }
 
 fn main() -> Result<()> {
-    match Options::parse().action {
+    match Options::parse().command {
         Command::Prepare { data } => {
             assets::prepare(&data, true)?;
             println!("Verified all 40 G1 LAFAN1 motions");
@@ -105,23 +106,27 @@ fn main() -> Result<()> {
             seed,
             chunk_rows,
             resume,
+            init_policy,
             until_update,
+            worlds,
+            horizon,
+            regression_rows,
         } => {
-            assets::prepare(&data, false)?;
-            let device = Device::new_metal(0)?;
-            let engine = std::sync::Arc::new(Engine::new(&device)?);
-            let task = TrackingTask::new(MotionLibrary::load(&data)?, &device)?
-                .with_engine(engine.clone());
+            let (device, engine, task) = runtime(&data)?;
             training::run(
                 &task,
                 &engine,
                 &device,
                 &output,
-                seed,
-                chunk_rows,
                 training::Schedule {
+                    seed,
+                    chunk_rows,
                     resume: resume.as_deref(),
-                    until: until_update,
+                    init_policy: init_policy.as_deref(),
+                    until_update,
+                    worlds,
+                    horizon,
+                    regression_rows,
                 },
             )?;
         }
@@ -129,54 +134,43 @@ fn main() -> Result<()> {
             data,
             checkpoint,
             physics,
-            device: eval_device,
             output,
         } => {
-            let device = match eval_device {
-                EvalDevice::Metal => Device::new_metal(0)?,
-                #[cfg(feature = "warp-oracle")]
-                EvalDevice::Cpu => {
-                    anyhow::ensure!(
-                        matches!(physics, EvalPhysics::WarpCpu),
-                        "CPU evaluation requires --physics warp-cpu"
-                    );
-                    Device::Cpu
-                }
-            };
-            assets::prepare(&data, false)?;
-            let task = TrackingTask::new(MotionLibrary::load(&data)?, &device)?;
-            let mut policy = Learner::new(0, &device)?;
-            policy.load_policy(&checkpoint)?;
-            let (backend, protocol, scores) = match physics {
-                EvalPhysics::Metal => {
-                    let engine = std::sync::Arc::new(Engine::new(&device)?);
-                    let task = task.with_engine(engine.clone());
+            let (scores, backend, device, protocol) = match physics {
+                EvalPhysics::Cubecl => {
+                    let (device, engine, task) = runtime(&data)?;
+                    let mut learner = Learner::new(0, &device)?;
+                    learner.load_policy(&checkpoint)?;
+                    let scores =
+                        evaluate::all(evaluate::Backend::CubeCl(&engine), &task, &learner)?;
                     (
-                        "NablaEngine G1 Metal",
+                        scores,
+                        "NablaEngine G1 CubeCL",
+                        "metal",
                         "lafan1_nominal_origin_metal",
-                        evaluate::all(evaluate::Backend::Metal(&engine), &task, &policy)?,
                     )
                 }
                 #[cfg(feature = "warp-oracle")]
                 EvalPhysics::WarpCpu => {
-                    let task = if device.is_metal() {
-                        task.with_engine(std::sync::Arc::new(Engine::new(&device)?))
-                    } else {
-                        task
-                    };
+                    let device = Device::flex();
+                    let task = TrackingTask::new(MotionLibrary::load(&data, &device)?, &device)?;
+                    let mut learner = Learner::new(0, &device)?;
+                    learner.load_policy(&checkpoint)?;
                     let model = assets::oracle_model(&data)?;
                     let mut oracle =
                         nabla_engine::WarpOracle::new(&model, task.library().clips.len())?;
-                    (
-                        "MuJoCo Warp CPU",
-                        "lafan1_nominal_origin",
-                        evaluate::all(evaluate::Backend::WarpCpu(&mut oracle), &task, &policy)?,
-                    )
+                    let scores =
+                        evaluate::all(evaluate::Backend::WarpCpu(&mut oracle), &task, &learner)?;
+                    (scores, "MuJoCo Warp CPU", "cpu", "lafan1_nominal_origin")
                 }
             };
-            training::put_json(
+            put_json(
                 &output,
-                &serde_json::json!({"backend":backend,"device":eval_device,"solver_iterations":10,"protocol":protocol,"checkpoint":checkpoint.file_name().and_then(|p|p.to_str()),"scores":scores}),
+                &serde_json::json!({
+                    "backend": backend, "device": device,
+                    "solver_iterations": 10, "protocol": protocol,
+                    "checkpoint": checkpoint.file_name().and_then(|p|p.to_str()), "scores": scores
+                }),
             )?;
         }
     }

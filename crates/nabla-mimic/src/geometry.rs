@@ -1,97 +1,110 @@
-use crate::model::Model;
-use candle_core::{D, DType, Device, Result, Tensor};
+use crate::Model;
+use anyhow::Result;
+use burn::tensor::{Device, Int, Tensor, TensorData};
 
-pub(crate) fn part(x: &Tensor, i: usize, n: usize) -> Result<Tensor> {
-    x.narrow(D::Minus1, i, n)
+pub fn part<const D: usize>(x: &Tensor<D>, start: usize, count: usize) -> Tensor<D> {
+    x.clone().slice_dim(D - 1, start..start + count)
 }
-fn cat(v: &[&Tensor]) -> Result<Tensor> {
-    Tensor::cat(v, D::Minus1)
+
+pub fn cat<const D: usize>(tensors: Vec<Tensor<D>>) -> Tensor<D> {
+    Tensor::cat(tensors, D - 1)
 }
-pub(crate) fn con(q: &Tensor) -> Result<Tensor> {
-    cat(&[&part(q, 0, 1)?, &part(q, 1, 3)?.neg()?])
+
+pub fn conjugate<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
+    cat(vec![part(q, 0, 1), -part(q, 1, 3)])
 }
-pub(crate) fn cross(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    let (ax, ay, az) = (part(a, 0, 1)?, part(a, 1, 1)?, part(a, 2, 1)?);
-    let (bx, by, bz) = (part(b, 0, 1)?, part(b, 1, 1)?, part(b, 2, 1)?);
-    cat(&[
-        &(ay.broadcast_mul(&bz)? - az.broadcast_mul(&by)?)?,
-        &(az.broadcast_mul(&bx)? - ax.broadcast_mul(&bz)?)?,
-        &(ax.broadcast_mul(&by)? - ay.broadcast_mul(&bx)?)?,
+
+pub fn cross<const D: usize>(a: &Tensor<D>, b: &Tensor<D>) -> Tensor<D> {
+    let (ax, ay, az) = (part(a, 0, 1), part(a, 1, 1), part(a, 2, 1));
+    let (bx, by, bz) = (part(b, 0, 1), part(b, 1, 1), part(b, 2, 1));
+    cat(vec![
+        ay.clone() * bz.clone() - az.clone() * by.clone(),
+        az * bx.clone() - ax.clone() * bz,
+        ax * by - ay * bx,
     ])
 }
-pub(crate) fn mulq(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    let (w, v) = (part(a, 0, 1)?, part(a, 1, 3)?);
-    let (z, u) = (part(b, 0, 1)?, part(b, 1, 3)?);
-    cat(&[
-        &(w.broadcast_mul(&z)? - v.broadcast_mul(&u)?.sum_keepdim(D::Minus1)?)?,
-        &((w.broadcast_mul(&u)? + z.broadcast_mul(&v)?)? + cross(&v, &u)?)?,
+
+pub fn multiply<const D: usize>(a: &Tensor<D>, b: &Tensor<D>) -> Tensor<D> {
+    let (w, v) = (part(a, 0, 1), part(a, 1, 3));
+    let (z, u) = (part(b, 0, 1), part(b, 1, 3));
+    cat(vec![
+        w.clone() * z.clone() - (v.clone() * u.clone()).sum_dim(D - 1),
+        w * u.clone() + z * v.clone() + cross(&v, &u),
     ])
 }
-pub(crate) fn rotate(q: &Tensor, x: &Tensor) -> Result<Tensor> {
-    let u = part(q, 1, 3)?;
-    let t = cross(&u, x)?.affine(2., 0.)?;
-    x.broadcast_add(&(part(q, 0, 1)?.broadcast_mul(&t)? + cross(&u, &t)?)?)
+
+pub fn rotate<const D: usize>(q: &Tensor<D>, x: &Tensor<D>) -> Tensor<D> {
+    let u = part(q, 1, 3);
+    let t = cross(&u, x) * 2.;
+    x.clone() + part(q, 0, 1) * t.clone() + cross(&u, &t)
 }
-pub(crate) fn gravity(q: &Tensor) -> Result<Tensor> {
-    let g = Tensor::new(&[0f32, 0., -1.], q.device())?;
-    rotate(&con(q)?, &g)
+
+fn vector<const D: usize, const N: usize>(v: [f32; N], device: &Device) -> Tensor<D> {
+    let mut dims = [1; D];
+    dims[D - 1] = N;
+    Tensor::from_data(TensorData::new(v.to_vec(), dims), device)
 }
-pub(crate) fn yaw(q: &Tensor) -> Result<Tensor> {
-    let (w, x, y, z) = (
-        part(q, 0, 1)?,
-        part(q, 1, 1)?,
-        part(q, 2, 1)?,
-        part(q, 3, 1)?,
-    );
-    let a = ((&w * &z)? + (&x * &y)?)?.affine(2., 0.)?;
-    let b = (y.sqr()? + z.sqr()?)?.affine(-2., 1.)?;
-    let n = (a.sqr()? + b.sqr()?)?.sqrt()?;
-    let pos = b.ge(0.)?;
-    let real = pos.where_cond(&(&n + &b)?, &a)?;
-    let imag = pos.where_cond(&a, &(&n - &b)?)?;
-    let norm = (real.sqr()? + imag.sqr()?)?.sqrt()?.maximum(1e-20f32)?;
-    let zero = real.zeros_like()?;
-    cat(&[&(&real / &norm)?, &zero, &zero, &(&imag / &norm)?])
+
+pub fn gravity<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
+    rotate(&conjugate(q), &vector([0., 0., -1.], &q.device()))
 }
-pub(crate) fn columns(q: &Tensor) -> Result<Tensor> {
-    let d = q.device();
-    cat(&[
-        &rotate(q, &Tensor::new(&[1f32, 0., 0.], d)?)?,
-        &rotate(q, &Tensor::new(&[0f32, 1., 0.], d)?)?,
+
+pub fn columns<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
+    cat(vec![
+        rotate(q, &vector([1., 0., 0.], &q.device())),
+        rotate(q, &vector([0., 1., 0.], &q.device())),
     ])
 }
-pub(crate) fn angle_squared(q: &Tensor, r: &Tensor) -> Result<Tensor> {
-    let e = mulq(q, &con(r)?)?;
-    let a = part(&e, 0, 1)?.abs()?;
-    let b = part(&e, 1, 3)?
-        .sqr()?
-        .sum_keepdim(D::Minus1)?
-        .affine(1., 1e-12)?
-        .sqrt()?;
-    // Two half-angle reductions keep atan's argument below tan(pi/8).
-    let t = (&b / ((a.sqr()? + b.sqr()?)?.sqrt()? + &a)?)?;
-    let x = (&t / (t.sqr()?.affine(1., 1.)?.sqrt()?.affine(1., 1.)?))?;
-    let x2 = x.sqr()?;
-    let mut p = x2.ones_like()?.affine(1. / 17., 0.)?;
+
+pub fn yaw<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
+    let (w, x, y, z) = (part(q, 0, 1), part(q, 1, 1), part(q, 2, 1), part(q, 3, 1));
+    let a = (w * z.clone() + x * y.clone()) * 2.;
+    let b = (y.square() + z.square()).mul_scalar(-2.).add_scalar(1.);
+    let n = (a.clone().square() + b.clone().square())
+        .clamp_min(1e-40)
+        .sqrt();
+    let positive = b.clone().greater_equal_elem(0.);
+    let real = a
+        .clone()
+        .mask_where(positive.clone(), n.clone() + b.clone());
+    let imag = (n - b).mask_where(positive, a);
+    let norm = (real.clone().square() + imag.clone().square())
+        .clamp_min(1e-40)
+        .sqrt();
+    let zero = real.zeros_like();
+    cat(vec![real / norm.clone(), zero.clone(), zero, imag / norm])
+}
+
+pub fn angle_squared<const D: usize>(q: &Tensor<D>, r: &Tensor<D>) -> Tensor<D> {
+    let e = multiply(q, &conjugate(r));
+    let a = part(&e, 0, 1).abs();
+    let b = (part(&e, 1, 3).square().sum_dim(D - 1) + 1e-12).sqrt();
+    // Two half-angle reductions keep the atan series below tan(pi/8).
+    let t = b.clone() / ((a.clone().square() + b.square()).sqrt() + a);
+    let x = t.clone() / ((t.square() + 1.).sqrt() + 1.);
+    let x2 = x.clone().square();
+    let mut p = x2.ones_like() / 17.;
     for k in (0..8).rev() {
         let c = if k % 2 == 0 { 1. } else { -1. } / f64::from(2 * k + 1);
-        p = (&p * &x2)?.affine(1., c)?;
+        p = p * x2.clone() + c;
     }
-    (&x * p)?.affine(8., 0.)?.sqr()?.squeeze(D::Minus1)
+    (x * p * 8.).square()
 }
 
 struct Layer {
-    index: Tensor,
-    axis: Tensor,
-    offset: Tensor,
-    rotation: Tensor,
+    index: Tensor<1, Int>,
+    axis: Tensor<3>,
+    offset: Tensor<3>,
+    rotation: Tensor<3>,
 }
-pub(crate) struct Kinematics {
+
+pub struct Kinematics {
     layers: Vec<Layer>,
-    waist_offset: Tensor,
+    waist_offset: Tensor<2>,
 }
+
 impl Kinematics {
-    pub fn new(model: &Model, d: &Device) -> Result<Self> {
+    pub fn new(model: &Model, device: &Device) -> Result<Self> {
         let paths: Vec<_> = model
             .tracked
             .iter()
@@ -100,88 +113,101 @@ impl Kinematics {
                 let mut path = Vec::new();
                 while id != 0 {
                     path.push(id);
-                    id = model.links[id].parent
+                    id = model.links[id].parent;
                 }
                 path.reverse();
                 path
             })
             .collect();
-        let mut layers = Vec::new();
-        for depth in 0..paths.iter().map(Vec::len).max().unwrap_or(0) {
-            let mut index = Vec::new();
-            let mut axis = Vec::new();
-            let mut offset = Vec::new();
-            let mut rot = Vec::new();
-            for p in &paths {
-                let id = p.get(depth).copied().unwrap_or(0);
-                let link = &model.links[id];
-                index.push(if id == 0 {
-                    29u32
-                } else {
-                    u32::try_from(id - 1)?
-                });
-                axis.extend(link.axis.map(|v| v as f32));
-                offset.extend(link.offset.map(|v| v as f32));
-                rot.extend(
-                    crate::model::wxyz(crate::model::quat(&link.rotation)).map(|v| v as f32),
-                );
-            }
-            layers.push(Layer {
-                index: Tensor::from_vec(index, 14, d)?,
-                axis: Tensor::from_vec(axis, (14, 3), d)?,
-                offset: Tensor::from_vec(offset, (14, 3), d)?,
-                rotation: Tensor::from_vec(rot, (14, 4), d)?,
-            });
-        }
-        let waist_offset = Tensor::from_slice(&model.links[14].offset.map(|v| v as f32), 3, d)?;
+        let count = paths.len();
+        let layers = (0..paths.iter().map(Vec::len).max().unwrap_or_default())
+            .map(|depth| {
+                let mut indices = Vec::with_capacity(count);
+                let mut axes = Vec::with_capacity(3 * count);
+                let mut offsets = Vec::with_capacity(3 * count);
+                let mut rotations = Vec::with_capacity(4 * count);
+                for path in &paths {
+                    let id = path.get(depth).copied().unwrap_or(0);
+                    let link = &model.links[id];
+                    indices.push(if id == 0 { 29 } else { i32::try_from(id - 1)? });
+                    axes.extend(link.axis.map(|v| v as f32));
+                    offsets.extend(link.offset.map(|v| v as f32));
+                    let norm = link.rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    rotations.extend(link.rotation.map(|v| (v / norm) as f32));
+                }
+                Ok(Layer {
+                    index: Tensor::from_data(TensorData::new(indices, [count]), device),
+                    axis: Tensor::from_data(TensorData::new(axes, [1, count, 3]), device),
+                    offset: Tensor::from_data(TensorData::new(offsets, [1, count, 3]), device),
+                    rotation: Tensor::from_data(TensorData::new(rotations, [1, count, 4]), device),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let waist_offset = vector(model.links[14].offset.map(|v| v as f32), device);
         Ok(Self {
             layers,
             waist_offset,
         })
     }
-    pub fn torso_pose(&self, qpos: &Tensor) -> Result<Tensor> {
-        let root = part(qpos, 3, 4)?;
-        let root = root.broadcast_div(&root.sqr()?.sum_keepdim(1)?.sqrt()?.maximum(1e-20f32)?)?;
-        let q = part(qpos, 19, 3)?.affine(0.5, 0.)?;
-        let (c, s) = (q.cos()?, q.sin()?);
-        let z = part(&s, 0, 1)?.zeros_like()?;
-        let yaw = cat(&[&part(&c, 0, 1)?, &z, &z, &part(&s, 0, 1)?])?;
-        let roll = cat(&[&part(&c, 1, 1)?, &part(&s, 1, 1)?, &z, &z])?;
-        let pitch = cat(&[&part(&c, 2, 1)?, &z, &part(&s, 2, 1)?, &z])?;
-        let waist = mulq(&root, &yaw)?;
-        cat(&[
-            &(part(qpos, 0, 3)? + rotate(&waist, &self.waist_offset)?)?,
-            &mulq(&waist, &mulq(&roll, &pitch)?)?,
-        ])
+
+    pub fn torso_pose(&self, qpos: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        let root = unit_root(qpos);
+        let theta = part(qpos, 19, 3) * 0.5;
+        let (c, s) = (theta.clone().cos(), theta.sin());
+        let zero = part(&s, 0, 1).zeros_like();
+        let yaw = cat(vec![
+            part(&c, 0, 1),
+            zero.clone(),
+            zero.clone(),
+            part(&s, 0, 1),
+        ]);
+        let roll = cat(vec![
+            part(&c, 1, 1),
+            part(&s, 1, 1),
+            zero.clone(),
+            zero.clone(),
+        ]);
+        let pitch = cat(vec![part(&c, 2, 1), zero.clone(), part(&s, 2, 1), zero]);
+        let waist = multiply(&root, &yaw);
+        let position = part(qpos, 0, 3) + rotate(&waist, &self.waist_offset);
+        let orientation = multiply(&waist, &multiply(&roll, &pitch));
+        (position, orientation)
     }
-    pub fn bodies(&self, qpos: &Tensor, qvel: &Tensor) -> Result<Tensor> {
-        let n = qpos.dim(0)?;
-        let d = qpos.device();
-        let pad = Tensor::zeros((n, 1), DType::F32, d)?;
-        let angles = Tensor::cat(&[&part(qpos, 7, 29)?, &pad], 1)?;
-        let speeds = Tensor::cat(&[&part(qvel, 6, 29)?, &pad], 1)?;
-        let mut pos = part(qpos, 0, 3)?.unsqueeze(1)?;
-        let root = part(qpos, 3, 4)?;
-        let norm = root.sqr()?.sum_keepdim(1)?.sqrt()?.maximum(1e-20f32)?;
-        let mut q = root.broadcast_div(&norm)?.unsqueeze(1)?;
-        let mut v = part(qvel, 0, 3)?.unsqueeze(1)?;
-        let mut w = rotate(&q, &part(qvel, 3, 3)?.unsqueeze(1)?)?;
-        for l in &self.layers {
-            let delta = rotate(&q, &l.offset)?;
-            pos = pos.broadcast_add(&delta)?;
-            v = v.broadcast_add(&cross(&w, &delta)?)?;
-            let start = mulq(&q, &l.rotation)?;
-            let theta = angles
-                .index_select(&l.index, 1)?
-                .unsqueeze(2)?
-                .affine(0.5, 0.)?;
-            let vel = speeds.index_select(&l.index, 1)?.unsqueeze(2)?;
-            w = w.broadcast_add(&rotate(&start, &l.axis)?.broadcast_mul(&vel)?)?;
-            q = mulq(
+
+    pub fn bodies(&self, qpos: &Tensor<2>, qvel: &Tensor<2>) -> Tensor<3> {
+        let [n, _] = qpos.dims();
+        let pad = Tensor::zeros([n, 1], &qpos.device());
+        let angles = cat(vec![part(qpos, 7, 29), pad.clone()]);
+        let speeds = cat(vec![part(qvel, 6, 29), pad]);
+        let mut pos = part(qpos, 0, 3).unsqueeze_dim(1);
+        let mut q = unit_root(qpos).unsqueeze_dim(1);
+        let mut v = part(qvel, 0, 3).unsqueeze_dim(1);
+        let mut w = rotate(&q, &part(qvel, 3, 3).unsqueeze_dim(1));
+        for layer in &self.layers {
+            let delta = rotate(&q, &layer.offset);
+            pos = pos + delta.clone();
+            v = v + cross(&w, &delta);
+            let start = multiply(&q, &layer.rotation);
+            let theta: Tensor<3> = angles
+                .clone()
+                .select(1, layer.index.clone())
+                .unsqueeze_dim(2)
+                * 0.5;
+            let vel = speeds
+                .clone()
+                .select(1, layer.index.clone())
+                .unsqueeze_dim(2);
+            w = w + rotate(&start, &layer.axis) * vel;
+            q = multiply(
                 &start,
-                &cat(&[&theta.cos()?, &theta.sin()?.broadcast_mul(&l.axis)?])?,
-            )?;
+                &cat(vec![theta.clone().cos(), theta.sin() * layer.axis.clone()]),
+            );
         }
-        cat(&[&pos, &q, &v, &w])
+        cat(vec![pos, q, v, w])
     }
+}
+
+fn unit_root(qpos: &Tensor<2>) -> Tensor<2> {
+    let root = part(qpos, 3, 4);
+    root.clone() / root.square().sum_dim(1).clamp_min(1e-40).sqrt()
 }

@@ -1,68 +1,75 @@
 # surprise-mimic
 
-在 Apple Silicon 上用 Rust 训练 SAIL Lab 的 NablaMimic，让一份策略跟踪 G1 版 LAFAN1 的 40 条动作。首页十段视频使用同一份第 5,356 轮权重，可以直接切换观看。[动作展示](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [上游 NablaMimic](https://github.com/sailab-ai/NablaMimic)
+在 Apple Silicon 上训练 Unitree G1 动作跟踪策略。这个 NablaMimic 的 Rust 移植版用 Burn 训练策略，用 CubeCL 在 Metal 上运行可微仿真。一份策略学习跟踪 40 条重定向到 G1 的 LAFAN1 动作。[项目首页](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [NablaMimic 论文](https://arxiv.org/abs/2610.41654)
 
-## 训练
+## 训练一轮
 
-策略每步读取机器人的历史状态和十帧参考动作。NablaEngine 在 Metal 上求解接触动力学并计算梯度，Rust 版 NablaPO 用这些梯度计算动作目标并更新策略。每轮并行模拟 2,048 个环境，每个环境推进 64 个控制步。完整训练为 24,000 轮。[训练配置](crates/nabla-train/assets/lafan1.toml)
-
-在 Apple Silicon Mac 上安装 Rust stable、Xcode 命令行工具和 curl。在仓库根目录执行以下命令。准备程序会下载 40 条动作并逐一验证 SHA-256。这条命令从头训练，使用与 16 GB Apple M5 实验相同的种子和分块大小。
+在 Apple Silicon Mac 上安装 Rust 稳定版、Xcode 命令行工具和 `curl`。在仓库根目录执行命令。每次训练都需要新的输出目录。
 
 ```sh
-cargo build --locked --release -p nabla-train --features fast-metal
-target/release/nabla prepare --data data
-target/release/nabla train --data data --seed 0 --chunk-rows 4096 --output runs/g1-seed0
+cargo run --release -p nabla-train --bin nabla -- prepare --data data
+cargo run --release -p nabla-train --bin nabla -- train --data data \
+  --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
-每轮记录写入输出目录的 `training.jsonl`，每 250 轮导出一份 `ckpt/actor_NNNNNN.npz`。中断后可选择最新的完整检查点恢复到一个新目录，接着使用保存的优化器、环境和随机数状态。
+`prepare` 下载重定向到 G1 的动作 CSV，并逐一校验 SHA-256。训练一轮后，`runs/g1-smoke` 中会生成 `training.jsonl`、`ckpt/full_000001/` 和 `ckpt/actor_000001.npz`。[动作文件](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [SHA-256 清单](crates/nabla-mimic/assets/lafan1_g1.sha256)
+
+完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步。策略回归每步使用 16,384 条样本。[LAFAN1 配置](crates/nabla-train/assets/lafan1.toml)
+
+## 恢复训练
+
+如果只有策略权重，给 `train` 传入 `--init-policy path/to/actor.npz` 即可开始新一轮训练。训练用的 actor 和 EMA actor 都载入这份权重。critic、优化器和环境重新初始化，更新从第 1 次开始计数。
+
+用 `full_*` 检查点恢复学习器、仿真状态和随机数流。下面的命令沿用保存的训练维度，在第 2 轮结束后保存退出。
 
 ```sh
-latest=$(find runs/g1-seed0/ckpt -type d -name 'full_*' | sort | tail -n 1)
-target/release/nabla train --data data --resume "$latest" --chunk-rows 4096 --output runs/g1-resumed
+cargo run --release -p nabla-train --bin nabla -- train --data data \
+  --resume runs/g1-smoke/ckpt/full_000001 --output runs/g1-resumed --until-update 2
 ```
 
-## 评估
+## 评估策略
 
-全片评估从每条参考动作的第一帧开始，输出各条动作的跟踪时长和归一化回报。
+用 `actor_*.npz` 检查点评估采用指数移动平均的 FP32 策略。评估从每条动作的第一帧开始，将跟踪步数和归一化回报写入 JSON。
 
 ```sh
-target/release/nabla evaluate --physics metal --device metal --data data \
-  --checkpoint runs/g1-seed0/ckpt/actor_002000.npz --output runs/g1-seed0/metal-2000.json
+cargo run --release -p nabla-train --bin nabla -- evaluate --data data \
+  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz --output runs/g1-resumed/scores.json
 ```
 
-首页十段视频使用第 5,356 轮的 FP32 策略，在 MuJoCo Warp CPU 上从各自参考动作的第一帧开始，一直跟到动作结束或首次触发跟踪失败。银色 G1 是策略控制的机器人，半透明蓝色 G1 是同一时刻、同一世界坐标下的参考目标。[十段动作测量](site/media/5356/rollouts.json)
+### 用 MuJoCo Warp 评估
 
-训练在第 5,364 轮停止，16 GB Apple M5 共完成 703,070,208 个环境步。[完整训练曲线](https://xiaopengyoucode.github.io/surprise-mimic/#curves) · [逐轮数据](site/media/training/updates.csv)
+如需用独立的物理引擎评估，请创建 Python 3.13 环境并构建打过补丁的 MuJoCo Warp。固定版本的 NablaPO 脚本会应用并验证补丁。[安装脚本](https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/src/nablapo/cli/setup_warp.py)
 
-工作区由四个 crate 组成。`nabla-engine` 负责物理和梯度，`nabla-mimic` 负责参考动作和跟踪任务，`nabla-po` 实现优化器，`nabla-train` 提供命令行。执行 `cargo test --locked --workspace` 可运行默认测试。Rust 源码采用 Apache-2.0 许可，G1 资产和原始 LAFAN1 动作沿用各自的上游许可。[许可证](LICENSE) · [第三方声明](NOTICE)
+```sh
+python3.13 -m venv upstream/warp-venv
+source upstream/warp-venv/bin/activate
+python -m pip install 'mujoco==3.17.0' 'warp-lang==1.18.0' 'numpy>=2.2'
+git clone https://github.com/sailab-ai/NablaPO upstream/nablapo-oracle
+git -C upstream/nablapo-oracle checkout --detach 55ba53a86121ddcceec908cc233bd3335ce92a48
+python upstream/nablapo-oracle/src/nablapo/cli/setup_warp.py upstream/mujoco-warp-oracle --no-install
+python -m pip install --no-deps ./upstream/mujoco-warp-oracle
 
-## 引用
-
-`surprise-mimic` 是 Rust 移植版。引用原始动作跟踪方法、策略优化器或可微物理引擎时，请使用对应的上游条目。
-
-- NablaMimic 介绍动作跟踪方法。[论文](https://arxiv.org/abs/2610.41654) · [上游引用](https://github.com/sailab-ai/NablaMimic#-citation)
-- NablaPO 介绍策略优化器。[论文](https://arxiv.org/abs/2611.39503) · [上游引用](https://github.com/sailab-ai/NablaPO#-citation)
-- NablaEngine 提供可微物理引擎。[上游软件引用](https://github.com/sailab-ai/NablaEngine#citation)
-
-```bibtex
-@article{lu2026nablamimic,
-  title   = {$\nabla$Mimic: Ultra-Efficient Humanoid Control with Differentiable Simulation},
-  author  = {Lu, Weyl and Chen, Yubei},
-  journal = {arXiv preprint arXiv:2610.41654},
-  year    = {2026}
-}
-
-@article{lu2026nablapo,
-  title   = {$\nabla$PO: Ultra-Efficient Policy Optimization Through Environment Gradients},
-  author  = {Lu, Weyl and Zhu, Gao and Lai, Weijie and Xia, Zaishuo and Chen, Yubei},
-  journal = {arXiv preprint arXiv:2611.39503},
-  year    = {2026}
-}
-
-@software{nablaengine,
-  title  = {NablaEngine: fast and exact differentiable physics simulation for embodied AI},
-  author = {Lu, Weyl and Zhu, Gao and Yao, Shaoxiong and Chen, Yubei and {The NablaEngine contributors}},
-  year   = {2026},
-  url    = {https://github.com/sailab-ai/NablaEngine}
-}
+PYO3_PYTHON="$VIRTUAL_ENV/bin/python" \
+  cargo run --release -p nabla-train --bin nabla --features warp-oracle -- \
+  evaluate --physics warp-cpu --data data \
+  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz \
+  --output runs/g1-resumed/warp-scores.json
 ```
+
+## 工作区
+
+| Crate | 职责 |
+| --- | --- |
+| [`nabla-engine`](crates/nabla-engine) | 用 CubeCL 实现 G1 接触动力学、运动学及其伴随计算 |
+| [`nabla-mimic`](crates/nabla-mimic) | 参考动作、观测、奖励和终止条件 |
+| [`nabla-po`](crates/nabla-po) | Burn 策略与价值网络、动作目标回归和策略导出 |
+| [`nabla-train`](crates/nabla-train) | 数据准备、训练、检查点和评估 |
+
+执行 `cargo test --locked --workspace` 运行工作区测试。Rust 源码采用 Apache-2.0 许可。[许可证](LICENSE) · [第三方声明](NOTICE)
+
+## 来源
+
+- NablaMimic 介绍如何通过仿真器的梯度训练人形机器人策略。[论文](https://arxiv.org/abs/2610.41654) · [上游代码](https://github.com/sailab-ai/NablaMimic)
+- NablaPO 用仿真梯度计算动作目标，再对这些目标做策略回归。[论文](https://arxiv.org/abs/2611.39503) · [上游代码](https://github.com/sailab-ai/NablaPO)
+- NablaEngine 提供本项目移植的 G1 动力学及伴随算法。[上游代码](https://github.com/sailab-ai/NablaEngine)
+- Burn 提供张量运算和自动微分。CubeCL 编译并运行 Rust GPU 内核。[Burn](https://github.com/tracel-ai/burn) · [CubeCL](https://github.com/tracel-ai/cubecl)

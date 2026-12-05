@@ -1,8 +1,12 @@
+//! Deterministic JAX-compatible keys used for policy initialization and sampling.
+
 #[derive(Clone, Copy)]
-pub(crate) struct Key([u32; 2]);
+/// A splittable Threefry random key.
+pub struct Key([u32; 2]);
 
 impl Key {
-    pub(crate) fn seed(seed: u64) -> Self {
+    /// Creates a root key from the training seed.
+    pub fn seed(seed: u64) -> Self {
         let b = seed.to_be_bytes();
         Self([
             u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
@@ -10,7 +14,8 @@ impl Key {
         ])
     }
 
-    pub(crate) fn child(self, index: u32) -> Self {
+    /// Derives the child at this index.
+    pub fn child(self, index: u32) -> Self {
         let [k, l] = self.0;
         let keys = [k, l, 0x1bd11bda ^ k ^ l];
         let (mut a, mut b) = (k, index.wrapping_add(l));
@@ -35,8 +40,9 @@ impl Key {
         a ^ b
     }
 
-    pub(crate) fn truncated_standard_normal(self, index: u32) -> f32 {
-        use candle_core::cpu::erf::erf_inv;
+    /// Samples a standard normal truncated to two standard deviations.
+    pub fn truncated_standard_normal(self, index: u32) -> f32 {
+        use statrs::function::erf::erf_inv;
         const ERF_TWO_SIGMA: f32 = 0.9544997;
         let unit = f32::from_bits(0x3f800000 | (self.bits(index) >> 9)) - 1.;
         let u = unit.mul_add(2. * ERF_TWO_SIGMA, -ERF_TWO_SIGMA);
@@ -58,13 +64,15 @@ impl Key {
         })
     }
 
-    pub(crate) fn regression_indices(self, size: u32, time: u32, worlds: u32) -> Vec<u32> {
+    /// Samples row indices from a time-major window with replacement.
+    pub fn regression_indices(self, size: u32, time: u32, worlds: u32) -> Vec<u32> {
         let frames = self.child(1).randints(size, time);
         let envs = self.child(2).randints(size, worlds);
         frames.zip(envs).map(|(t, n)| t * worlds + n).collect()
     }
 
-    pub(crate) fn permutation(mut self, size: u32) -> Vec<u32> {
+    /// Returns a shuffled sequence of indices.
+    pub fn permutation(mut self, size: u32) -> Vec<u32> {
         let mut ids = (0..size).collect::<Vec<_>>();
         let rounds = (3. * f64::from(size.max(1)).ln() / f64::from(u32::MAX).ln()).ceil() as usize;
         for _ in 0..rounds {

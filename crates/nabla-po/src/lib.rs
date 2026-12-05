@@ -1,14 +1,14 @@
-#[cfg(all(target_os = "macos", feature = "fused-activation"))]
-mod activation;
+//! NablaPO tracking policy, learner, and checkpoint formats.
+
+mod checkpoint;
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+mod cube_activation;
 mod export;
 mod learner;
-mod matmul;
-#[cfg(all(target_os = "macos", feature = "m5-gemm"))]
-mod metal;
 mod network;
 mod npz;
 mod optim;
-mod random;
+pub mod random;
 mod window;
 
 pub use export::export_tracking_policy;
@@ -23,13 +23,24 @@ pub const HORIZON: usize = 64;
 pub const WORLDS: usize = 2048;
 pub const UPDATES: usize = 24000;
 
-pub(crate) fn scoped<T>(f: impl FnOnce() -> T) -> T {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        objc2::rc::autoreleasepool(|_| f())
-    }
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
-    {
-        f()
-    }
+/// An invalid learner input, gradient, or checkpoint.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("no gradient retained for {0}")]
+    MissingGradient(String),
+    #[error("checkpoint format error: {0}")]
+    Format(#[from] safetensors::SafeTensorError),
+    #[error("policy archive error: {0}")]
+    Archive(#[from] zip::result::ZipError),
+    #[error("policy metadata error: {0}")]
+    Metadata(#[from] serde_json::Error),
+    #[error("checkpoint I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("could not read tensor data: {0}")]
+    TensorData(String),
 }
+
+pub type Result<T> = std::result::Result<T, Error>;

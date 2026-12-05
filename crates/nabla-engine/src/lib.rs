@@ -1,10 +1,20 @@
-#[cfg(target_os = "macos")]
-use candle_core::DType;
-use candle_core::{Device, Tensor};
+//! Unitree G1 simulation and adjoints on CubeCL's native Metal runtime.
+use burn::tensor::{Device, Tensor};
 
+#[cfg(target_os = "macos")]
+mod kinematics_dsl;
 #[cfg(target_os = "macos")]
 mod metal;
+#[cfg(target_os = "macos")]
+mod solver_dsl;
+#[cfg(target_os = "macos")]
+mod tracking_dsl;
+#[cfg(feature = "warp-oracle")]
+mod warp;
+#[cfg(feature = "warp-oracle")]
+pub use warp::WarpOracle;
 
+/// Errors configuring or running the G1 solver.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("G1 simulation requires an Apple Metal device")]
@@ -14,41 +24,47 @@ pub enum Error {
     #[cfg(feature = "warp-oracle")]
     #[error("MuJoCo Warp CPU: {0}")]
     Python(#[from] pyo3::PyErr),
-    #[error(transparent)]
-    Tensor(#[from] candle_core::Error),
-    #[cfg(target_os = "macos")]
-    #[error("Metal kernel: {0}")]
-    Kernel(#[from] candle_metal_kernels::MetalKernelError),
+    #[error("CubeCL: {0}")]
+    Kernel(String),
 }
 
+/// A G1 solver result.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Batched generalized positions, velocities, and solver warm-start values.
 #[derive(Clone, Debug)]
 pub struct State {
-    pub qpos: Tensor,
-    pub qvel: Tensor,
-    pub warm: Tensor,
+    pub qpos: Tensor<2>,
+    pub qvel: Tensor<2>,
+    pub warm: Tensor<2>,
 }
 
+/// Per-world friction and center-of-mass offsets.
 #[derive(Clone, Debug)]
 pub struct Domain {
-    pub friction: Tensor,
-    pub com: Tensor,
+    pub friction: Tensor<1>,
+    pub com: Tensor<2>,
 }
 
+/// Batched normalized positions and rigid-body kinematics.
 #[derive(Clone, Debug)]
 pub struct Kinematics {
-    pub qpos: Tensor,
-    pub xpos: Tensor,
-    pub xquat: Tensor,
-    pub cvel: Tensor,
-    pub subtree_com: Tensor,
+    pub qpos: Tensor<2>,
+    pub xpos: Tensor<3>,
+    pub xquat: Tensor<3>,
+    pub cvel: Tensor<3>,
+    pub subtree_com: Tensor<3>,
 }
 
+/// Device-resident solver records for the adjoint of one control step.
 #[derive(Debug)]
 pub struct Tape {
     #[cfg(target_os = "macos")]
-    data: Tensor,
+    worlds: usize,
+    #[cfg(target_os = "macos")]
+    device: Device,
+    #[cfg(target_os = "macos")]
+    data: cubecl::server::Handle,
 }
 
 #[cfg(target_os = "macos")]
@@ -61,22 +77,26 @@ pub struct Engine {
 
 #[cfg(not(target_os = "macos"))]
 impl Engine {
+    pub fn default_device() -> Result<Device> {
+        Err(Error::Unsupported)
+    }
+
     pub fn new(_: &Device) -> Result<Self> {
         Err(Error::Unsupported)
     }
-    pub fn step(&self, _: &State, _: &Tensor, _: &Domain) -> Result<(State, Tape)> {
+    pub fn step(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<(State, Tape)> {
         Err(Error::Unsupported)
     }
-    pub fn forward(&self, _: &State, _: &Tensor, _: &Domain) -> Result<State> {
+    pub fn forward(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<State> {
         Err(Error::Unsupported)
     }
     pub fn vjp(
         &self,
         _: &Tape,
         _: &Domain,
-        _: &Tensor,
-        _: &Tensor,
-    ) -> Result<(Tensor, Tensor, Tensor)> {
+        _: &Tensor<2>,
+        _: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
         Err(Error::Unsupported)
     }
     pub fn kinematics(&self, _: &State, _: &Domain) -> Result<Kinematics> {
@@ -87,25 +107,30 @@ impl Engine {
         _: &State,
         _: &Domain,
         _: &Kinematics,
-    ) -> Result<(Tensor, Tensor)> {
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        Err(Error::Unsupported)
+    }
+    pub fn torso_anchor(&self, _: &Tensor<2>, _: &Tensor<2>, _: [f32; 3]) -> Result<Tensor<2>> {
+        Err(Error::Unsupported)
+    }
+    pub fn torso_anchor_vjp(
+        &self,
+        _: &Tensor<2>,
+        _: &Tensor<2>,
+        _: [f32; 3],
+        _: &Tensor<2>,
+    ) -> Result<Tensor<2>> {
+        Err(Error::Unsupported)
+    }
+    pub fn rotation_error(&self, _: &Tensor<2>, _: &Tensor<2>) -> Result<Tensor<1>> {
+        Err(Error::Unsupported)
+    }
+    pub fn rotation_error_vjp(
+        &self,
+        _: &Tensor<2>,
+        _: &Tensor<2>,
+        _: &Tensor<1>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
         Err(Error::Unsupported)
     }
 }
-
-#[cfg(target_os = "macos")]
-fn checked(t: &Tensor, name: &str, dims: &[usize], device: &Device) -> Result<Tensor> {
-    if t.dims() != dims || t.dtype() != DType::F32 || !device.same_device(t.device()) {
-        return Err(Error::Invalid(format!(
-            "{name} must be a Metal f32 tensor of shape {dims:?}, got {:?} {:?} on {:?}",
-            t.dtype(),
-            t.dims(),
-            t.device(),
-        )));
-    }
-    Ok(t.detach().contiguous()?)
-}
-
-#[cfg(feature = "warp-oracle")]
-mod warp;
-#[cfg(feature = "warp-oracle")]
-pub use warp::WarpOracle;

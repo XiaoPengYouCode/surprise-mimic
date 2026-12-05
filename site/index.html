@@ -3,212 +3,156 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#ffffff">
-  <meta name="description" content="Watch ten Unitree G1 trials from the first frame of each reference motion using NablaMimic checkpoint 5,356.">
-  <meta property="og:title" content="surprise-mimic — Unitree G1 in motion">
-  <meta property="og:description" content="Ten Unitree G1 motion trials from NablaMimic checkpoint 5,356.">
-  <meta property="og:image" content="https://xiaopengyoucode.github.io/surprise-mimic/media/5356/dance.webp?v=5356">
-  <title>surprise-mimic — Unitree G1 in motion</title>
-  <link rel="icon" href="media/favicon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=5356">
-  <script src="main.js?v=5356" defer></script>
+  <meta name="description" content="Train a Unitree G1 motion-tracking policy on Apple Silicon with Burn and CubeCL.">
+  <meta name="theme-color" content="#111612">
+  <link rel="icon" href="./media/favicon.png" type="image/png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./main.js" defer></script>
+  <title>surprise-mimic | G1 motion tracking with Burn and CubeCL</title>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header class="site-header">
-    <nav class="wrap header-inner" aria-label="Project navigation">
-      <a class="brand" href="./">surprise-mimic</a>
-      <div class="header-links">
-        <a href="#motions">Motions</a>
-        <a href="#results">Results</a>
-        <a href="#curves">Curves</a>
-        <a href="https://github.com/XiaoPengYouCode/surprise-mimic">GitHub <span aria-hidden="true">↗</span></a>
-      </div>
-    </nav>
+    <div class="wrap header-inner">
+      <a class="brand" href="./" aria-label="surprise-mimic home">
+        <img src="./media/favicon.png" alt="" width="30" height="30">
+        <span>surprise-mimic</span>
+      </a>
+      <nav aria-label="Project">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#workspace">Workspace</a>
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/blob/main/readme.md.zh" lang="zh">中文</a>
+        <a class="repo-link" href="https://github.com/XiaoPengYouCode/surprise-mimic">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
   </header>
-
-  <main id="main" tabindex="-1">
-    <section class="wrap motion-section" id="motions" aria-labelledby="title">
-      <div class="intro">
-        <h1 id="title">Unitree G1 in motion</h1>
-        <p>Ten motion trials from NablaMimic checkpoint 5,356.</p>
+  <main class="wrap" id="main">
+    <section class="hero" aria-labelledby="title">
+      <div class="hero-copy">
+        <p class="platform"><span aria-hidden="true"></span> Unitree G1 on Apple Metal</p>
+        <h1 id="title">G1 motion<br>tracking</h1>
+        <p class="intro">Train a humanoid motion-tracking policy with Burn. CubeCL runs the G1 simulation and computes the gradients that guide each policy update.</p>
+        <div class="hero-links">
+          <a class="button" href="#quickstart">Run a training update <span aria-hidden="true">↓</span></a>
+          <a class="muted-link" href="https://arxiv.org/abs/2610.41654">NablaMimic paper <span aria-hidden="true">↗</span></a>
+        </div>
       </div>
-
-      <div class="screening screening-ten">
-        <figure class="screen">
-          <div class="player">
-            <div class="stage">
-              <video id="motion-video" controls playsinline preload="none" poster="media/5356/walk.webp"
-                src="media/5356/walk.mp4" aria-label="Walk rollout" aria-describedby="motion-key motion-outcome"></video>
-              <img class="stage-poster" alt="" aria-hidden="true" hidden>
-              <div class="motion-key" id="motion-key">
-                <span class="key-policy">Policy</span>
-                <span class="key-target">Reference target</span>
-              </div>
+      <figure class="pipeline" aria-labelledby="loop-title">
+        <figcaption id="loop-title">Training loop</figcaption>
+        <ol class="loop">
+          <li>
+            <div class="node">
+              <strong>Motion reference</strong>
+              <span>G1-retargeted LAFAN1 clips</span>
             </div>
-            <div class="player-controls" role="group" aria-label="Film controls" hidden>
-              <button id="motion-play" type="button" aria-controls="motion-video" data-action="play">
-                <span class="player-icon" aria-hidden="true"></span><span class="player-action">Play</span>
-              </button>
-              <input id="motion-seek" type="range" min="0" max="0" value="0" step="1" aria-label="Playback position" disabled>
-              <span id="motion-time">0.00 s</span>
-              <button id="motion-fullscreen" type="button" aria-label="Enter full screen" title="Enter full screen" aria-controls="motion-video">
-                <span class="fullscreen-icon" aria-hidden="true"></span>
-              </button>
+            <p class="edge">Reference and robot history</p>
+          </li>
+          <li>
+            <div class="node">
+              <strong>Burn policy</strong>
+              <span>Predict joint actions</span>
             </div>
-            <p class="player-error" role="status" hidden>Playback is unavailable. Try the native video controls or <a href="media/5356/walk.mp4">open the MP4</a>.</p>
-          </div>
-          <figcaption class="film-caption">
-            <span id="motion-caption"><strong id="motion-name">Walk</strong> <span id="motion-reference">walk1_subject1</span></span>
-            <a id="motion-file" href="media/5356/walk.mp4">Open MP4 <span aria-hidden="true">↗</span></a>
-            <span class="film-result">
-              <span id="motion-outcome" role="status">Reference completed at 4:21.28</span>
-              <button id="motion-stop" type="button" aria-controls="motion-video" hidden>View final pose</button>
-            </span>
-          </figcaption>
-        </figure>
-
-        <nav class="motion-nav" aria-label="Play a motion">
-          <a data-motion="walk" href="media/5356/walk.mp4" data-reference="walk1_subject1" aria-current="true">
-            <img src="media/5356/walk.webp" alt="" width="128" height="72"><span>Walk</span>
-          </a>
-          <a data-motion="run" href="media/5356/run.mp4" data-reference="run1_subject2">
-            <img src="media/5356/run.webp" alt="" width="128" height="72"><span>Run</span>
-          </a>
-          <a data-motion="dance" href="media/5356/dance.mp4" data-reference="dance1_subject1">
-            <img src="media/5356/dance.webp" alt="" width="128" height="72"><span>Dance</span>
-          </a>
-          <a data-motion="jump" href="media/5356/jump.mp4" data-reference="jumps1_subject1">
-            <img src="media/5356/jump.webp" alt="" width="128" height="72"><span>Jump</span>
-          </a>
-          <a data-motion="recovery" href="media/5356/recovery.mp4" data-reference="fallAndGetUp1_subject1">
-            <img src="media/5356/recovery.webp" alt="" width="128" height="72"><span>Fall recovery</span>
-          </a>
-          <a data-motion="sprint" href="media/5356/sprint.mp4" data-reference="sprint1_subject4">
-            <img src="media/5356/sprint.webp" alt="" width="128" height="72"><span>Sprint</span>
-          </a>
-          <a data-motion="sparring" href="media/5356/sparring.mp4" data-reference="fight1_subject3">
-            <img src="media/5356/sparring.webp" alt="" width="128" height="72"><span>Sparring</span>
-          </a>
-          <a data-motion="sports" href="media/5356/sports.mp4" data-reference="fightAndSports1_subject4">
-            <img src="media/5356/sports.webp" alt="" width="128" height="72"><span>Mixed sport</span>
-          </a>
-          <a data-motion="dance-two" href="media/5356/dance-two.mp4" data-reference="dance2_subject5">
-            <img src="media/5356/dance-two.webp" alt="" width="128" height="72"><span>Dance II</span>
-          </a>
-          <a data-motion="walk-two" href="media/5356/walk-two.mp4" data-reference="walk2_subject3">
-            <img src="media/5356/walk-two.webp" alt="" width="128" height="72"><span>Walk II</span>
-          </a>
-        </nav>
-      </div>
-
-      <p class="provenance">
-        Each MuJoCo Warp trial starts at frame 0 with the reference pose and velocity. It runs until the first tracking failure or the end of the reference. Silver shows the policy. Translucent blue shows the reference at the same time and world position. <a href="media/5356/rollouts.json?v=5356">Rollout data</a>
-      </p>
+            <p class="edge">Actions</p>
+          </li>
+          <li>
+            <div class="node node-active">
+              <strong>CubeCL simulation</strong>
+              <span>Advance G1 contact dynamics</span>
+            </div>
+          </li>
+        </ol>
+        <p class="loop-return"><span aria-hidden="true">↶</span> Simulator gradients guide action-target regression.</p>
+      </figure>
     </section>
 
-    <div class="details">
-      <section class="wrap detail-section" id="results" aria-labelledby="results-title">
-        <h2 id="results-title">Rollout results</h2>
-        <div class="detail-content">
-          <p>10 of 10 trials reached the final reference frame, covering 37 minutes and 50 seconds of tracking. RMS is the root-mean-square distance between the simulated and reference root positions across the recorded control steps.</p>
-          <div class="result-table">
-            <table>
-              <thead>
-                <tr><th scope="col">Motion</th><th scope="col">Simulated (s)</th><th scope="col">Reference (s)</th><th scope="col">Outcome</th><th scope="col">RMS (cm)</th></tr>
-              </thead>
-              <tbody>
-                <tr data-motion="walk" data-frames="6555" data-fps="25" data-terminal-frame="6532" data-elapsed="261.28" data-stop="Reference completed">
-                  <th scope="row">Walk</th><td>261.28</td><td>261.28</td><td>Completed</td><td>12.9</td>
-                </tr>
-                <tr data-motion="run" data-frames="5968" data-fps="25" data-terminal-frame="5945" data-elapsed="237.78" data-stop="Reference completed">
-                  <th scope="row">Run</th><td>237.78</td><td>237.78</td><td>Completed</td><td>19.2</td>
-                </tr>
-                <tr data-motion="dance" data-frames="3310" data-fps="25" data-terminal-frame="3287" data-elapsed="131.46" data-stop="Reference completed">
-                  <th scope="row">Dance</th><td>131.46</td><td>131.46</td><td>Completed</td><td>13.5</td>
-                </tr>
-                <tr data-motion="jump" data-frames="6134" data-fps="25" data-terminal-frame="6111" data-elapsed="244.42" data-stop="Reference completed">
-                  <th scope="row">Jump</th><td>244.42</td><td>244.42</td><td>Completed</td><td>10.8</td>
-                </tr>
-                <tr data-motion="recovery" data-frames="4228" data-fps="25" data-terminal-frame="4205" data-elapsed="168.18" data-stop="Reference completed">
-                  <th scope="row">Fall recovery</th><td>168.18</td><td>168.18</td><td>Completed</td><td>30.6</td>
-                </tr>
-                <tr data-motion="sprint" data-frames="6850" data-fps="25" data-terminal-frame="6827" data-elapsed="273.08" data-stop="Reference completed">
-                  <th scope="row">Sprint</th><td>273.08</td><td>273.08</td><td>Completed</td><td>19.2</td>
-                </tr>
-                <tr data-motion="sparring" data-frames="6145" data-fps="25" data-terminal-frame="6122" data-elapsed="244.86" data-stop="Reference completed">
-                  <th scope="row">Sparring</th><td>244.86</td><td>244.86</td><td>Completed</td><td>23.8</td>
-                </tr>
-                <tr data-motion="sports" data-frames="6151" data-fps="25" data-terminal-frame="6128" data-elapsed="245.12" data-stop="Reference completed">
-                  <th scope="row">Mixed sport</th><td>245.12</td><td>245.12</td><td>Completed</td><td>66.1</td>
-                </tr>
-                <tr data-motion="dance-two" data-frames="5665" data-fps="25" data-terminal-frame="5642" data-elapsed="225.66" data-stop="Reference completed">
-                  <th scope="row">Dance II</th><td>225.66</td><td>225.66</td><td>Completed</td><td>33.7</td>
-                </tr>
-                <tr data-motion="walk-two" data-frames="5977" data-fps="25" data-terminal-frame="5954" data-elapsed="238.16" data-stop="Reference completed">
-                  <th scope="row">Walk II</th><td>238.16</td><td>238.16</td><td>Completed</td><td>19.4</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="result-note">A trial fails when the root height error exceeds 0.25 m, the local gravity Z-component error exceeds 0.8, or the simulated state becomes nonfinite.</p>
+    <section class="setup" aria-label="Default training setup">
+      <dl class="facts">
+        <div>
+          <dt>Reference clips</dt>
+          <dd>40</dd>
         </div>
-      </section>
+        <div>
+          <dt>Parallel environments</dt>
+          <dd>2,048</dd>
+        </div>
+        <div>
+          <dt>Control steps per window</dt>
+          <dd>64</dd>
+        </div>
+      </dl>
+      <div class="setup-sources">
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/blob/main/crates/nabla-train/assets/lafan1.toml">LAFAN1 configuration <span aria-hidden="true">↗</span></a>
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/blob/main/crates/nabla-mimic/assets/lafan1_g1.sha256">Motion manifest <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
 
-      <section class="wrap curves" id="curves" aria-labelledby="curves-title">
-        <h2 id="curves-title">Training curves</h2>
-        <p>All 5,364 updates from the stopped run. The light line shows each update. The blue line summarizes the last 50. Throughput uses total environment steps divided by training time over that window.</p>
-        <div class="curve-actions"><a href="media/training/overview.png">Full-resolution chart ↗</a><a href="media/training/updates.csv" download>Download CSV ↓</a></div>
-        <div class="curve-grid">
-            <img loading="lazy" width="884" height="510" src="media/training/reward.png" alt="Training reward over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/actor_loss.png" alt="Actor loss over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/critic_loss.png" alt="Critic loss over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/actor_regression_loss.png" alt="Action regression loss over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/rate.png" alt="Training throughput over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/update_s.png" alt="Update time over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/forward_s.png" alt="Forward pass over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/backward_s.png" alt="Backward pass over training updates 1 through 5,364">
-            <img loading="lazy" width="884" height="510" src="media/training/optimizer_s.png" alt="Optimizer over training updates 1 through 5,364">
+    <section class="quickstart" id="quickstart" aria-labelledby="quickstart-title">
+      <div>
+        <h2 id="quickstart-title">Run a training update</h2>
+        <p>Use an Apple Silicon Mac with stable Rust, Xcode Command Line Tools, and <code>curl</code>. Run these commands from the repository root.</p>
+        <p>Prepare verifies the motion files. After one update, the trainer writes an FP32 actor to <code>runs/g1-smoke/ckpt/actor_000001.npz</code>.</p>
+        <a class="muted-link" href="https://github.com/XiaoPengYouCode/surprise-mimic/blob/main/README.md">Resume and evaluate a policy <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="terminal">
+        <div class="terminal-header">
+          <span>Shell</span>
+          <button class="copy" type="button" data-copy="commands" hidden>Copy commands</button>
+          <span class="sr-only" id="copy-status" role="status"></span>
         </div>
-      </section>
+        <pre id="commands" tabindex="0"><code>cargo run --release -p nabla-train \
+  --bin nabla -- prepare --data data
 
-      <section class="wrap detail-section" id="method" aria-labelledby="method-title">
-        <h2 id="method-title">Training on Metal</h2>
-        <div class="detail-content method-content">
-          <article id="nabla">
-            <h3>Rust training loop</h3>
-            <p>NablaEngine runs the G1 contact physics and computes gradients on Metal. NablaPO uses those gradients to update the tracking policy. Each training window covers 64 control steps in 2,048 parallel environments.</p>
-            <div class="method-links">
-              <a class="text-link" href="https://github.com/XiaoPengYouCode/surprise-mimic#nablamimic-on-metal">Training setup <span aria-hidden="true">↗</span></a>
-              <a class="text-link" href="https://github.com/sailab-ai/NablaMimic">Upstream NablaMimic <span aria-hidden="true">↗</span></a>
-            </div>
-          </article>
-          <article id="data">
-            <h3>Motion references</h3>
-            <p>The trainer uses 40 LAFAN1 motion capture clips retargeted to the Unitree G1. The ten trials each start at the first frame of a different reference clip.</p>
-            <a class="text-link" href="https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1">G1 LAFAN1 dataset <span aria-hidden="true">↗</span></a>
-          </article>
-          <article>
-            <h3>Training throughput</h3>
-            <p>Updates 5,265–5,364 on a 16 GB Apple M5.</p>
-            <dl class="timing">
-              <div><dt>Median time per update</dt><dd>20.11 s</dd></div>
-              <div><dt>Aggregate environment steps per second</dt><dd>6,644</dd></div>
-            </dl>
-            <a class="text-link" href="media/training/updates.csv">Timing samples</a>
-          </article>
-        </div>
+cargo run --release -p nabla-train \
+  --bin nabla -- train --data data \
+  --output runs/g1-smoke --worlds 2 \
+  --horizon 2 --regression-rows 4 \
+  --until-update 1</code></pre>
+      </div>
+    </section>
+
+    <section class="workspace" id="workspace" aria-labelledby="workspace-title">
+      <h2 id="workspace-title">Workspace</h2>
+      <div class="modules">
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/tree/main/crates/nabla-engine">
+          <h3>nabla-engine <span aria-hidden="true">↗</span></h3>
+          <p>G1 contact dynamics, kinematics, and adjoints in CubeCL.</p>
+        </a>
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/tree/main/crates/nabla-mimic">
+          <h3>nabla-mimic <span aria-hidden="true">↗</span></h3>
+          <p>Motion references, observations, rewards, and termination.</p>
+        </a>
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/tree/main/crates/nabla-po">
+          <h3>nabla-po <span aria-hidden="true">↗</span></h3>
+          <p>Burn actor and critic, action-target regression, and policy export.</p>
+        </a>
+        <a href="https://github.com/XiaoPengYouCode/surprise-mimic/tree/main/crates/nabla-train">
+          <h3>nabla-train <span aria-hidden="true">↗</span></h3>
+          <p>Data preparation, training, checkpoints, and evaluation.</p>
+        </a>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <section aria-labelledby="upstream-title">
+        <h2 id="upstream-title">Research and data</h2>
+        <ul>
+          <li><a href="https://github.com/sailab-ai/NablaMimic">NablaMimic</a></li>
+          <li><a href="https://arxiv.org/abs/2611.39503">NablaPO</a></li>
+          <li><a href="https://github.com/sailab-ai/NablaEngine">NablaEngine</a></li>
+          <li><a href="https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1">G1 motions</a></li>
+        </ul>
+      </section>
+      <section aria-labelledby="tools-title">
+        <h2 id="tools-title">Tools and license</h2>
+        <ul>
+          <li><a href="https://github.com/tracel-ai/burn">Burn</a></li>
+          <li><a href="https://github.com/tracel-ai/cubecl">CubeCL</a></li>
+          <li><a href="https://github.com/XiaoPengYouCode/surprise-mimic/blob/main/LICENSE">Apache-2.0</a></li>
+          <li><a href="https://github.com/XiaoPengYouCode/surprise-mimic/blob/main/NOTICE">Third-party notices</a></li>
+        </ul>
       </section>
     </div>
-  </main>
-
-  <footer class="wrap footer">
-    <a class="brand" href="./">surprise-mimic</a>
-    <nav aria-label="Project resources">
-      <a href="https://github.com/XiaoPengYouCode/surprise-mimic">Repository</a>
-      <a href="https://github.com/sailab-ai/NablaEngine">NablaEngine</a>
-      <a href="https://github.com/sailab-ai/NablaPO">NablaPO</a>
-    </nav>
   </footer>
 </body>
 </html>

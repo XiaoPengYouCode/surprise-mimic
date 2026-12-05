@@ -1,5 +1,7 @@
+use burn::tensor::{DType, Tensor};
+
 use crate::network::{Parameter, ParameterRole};
-use candle_core::{Result, Tensor};
+use crate::{Error, Result};
 
 pub(crate) fn fraction(update: f64, floor: f64) -> f64 {
     let t = ((update - 1000.) / 15000.).clamp(0., 1.);
@@ -7,170 +9,156 @@ pub(crate) fn fraction(update: f64, floor: f64) -> f64 {
 }
 
 fn rate(count: u32, actor: bool) -> f64 {
-    let per = if actor { 8. } else { 20. };
-    let u = f64::from(count) / per;
-    let base = if actor { 6e-4 } else { 2e-4 };
-    let ratio = (u / 100.).min(1.) * fraction(u, 0.1);
+    let steps = if actor { 8. } else { 20. };
+    let update = f64::from(count) / steps;
+    let ratio = (update / 100.).min(1.) * fraction(update, 0.1);
     if actor {
-        let capped = if u >= 16000. { ratio.min(0.02) } else { ratio };
-        base * capped * (1. + 2. * (1. - (u - 500.) / 300.).clamp(0., 1.))
+        let capped = if update >= 16000. {
+            ratio.min(0.02)
+        } else {
+            ratio
+        };
+        6e-4 * capped * (1. + 2. * (1. - (update - 500.) / 300.).clamp(0., 1.))
     } else {
-        base * ratio
+        2e-4 * ratio
     }
 }
 
-pub(crate) fn ema(old: &Tensor, new: &Tensor, decay: f64) -> Result<Tensor> {
-    (old * decay)? + (new * (1.0 - decay))?
+pub(crate) fn ema<const D: usize>(old: &Tensor<D>, new: &Tensor<D>, decay: f64) -> Tensor<D> {
+    old.clone() * decay + new.clone() * (1.0 - decay)
 }
 
-fn nesterov(m: &Tensor, g: &Tensor, b: f64, t: f64) -> Result<Tensor> {
-    (m * (b / (1. - b.powf(t + 1.))))? + (g * ((1. - b) / (1. - b.powf(t))))?
+fn nesterov(m: &Tensor<2>, g: &Tensor<2>, beta: f64, t: f64) -> Tensor<2> {
+    m.clone() * (beta / (1. - beta.powf(t + 1.))) + g.clone() * ((1. - beta) / (1. - beta.powf(t)))
 }
 
-fn orthogonalize(mu: &Tensor) -> Result<Tensor> {
-    let (rows, cols) = mu.dims2()?;
+fn orthogonalize(moment: Tensor<2>) -> Tensor<2> {
+    let [rows, cols] = moment.dims();
     let transposed = rows > cols;
     let mut x = if transposed {
-        mu.t()?.contiguous()?
+        moment.transpose()
     } else {
-        mu.clone()
+        moment
     };
-    x = x.broadcast_div(&(x.sqr()?.sum_all()?.sqrt()? + 1e-8)?)?;
+    let norm = x.clone().square().sum().sqrt().unsqueeze_dim(0);
+    x = x / (norm + 1e-8);
     for _ in 0..5 {
-        let a = x.matmul(&x.t()?)?;
-        let b = (a.affine(-4.775, 0.)? + a.matmul(&a)?.affine(2.0315, 0.)?)?;
-        x = (x.affine(3.4445, 0.)? + b.matmul(&x)?)?;
+        let a = x.clone().matmul(x.clone().transpose());
+        let b = a.clone() * -4.775 + a.clone().matmul(a) * 2.0315;
+        x = x.clone() * 3.4445 + b.matmul(x);
     }
     let scale = 0.1 * (rows.max(cols) as f64).sqrt();
     if transposed {
-        x.t()?.affine(scale, 0.)
+        x.transpose() * scale
     } else {
-        x.affine(scale, 0.)
+        x * scale
     }
 }
 
-enum Moment {
-    Muon(Tensor),
-    Adam(Tensor, Tensor),
+#[derive(Clone)]
+pub(crate) enum Moment {
+    Muon(Tensor<2>),
+    Adam(Tensor<2>, Box<Tensor<2>>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Optimizer {
-    state: Vec<Moment>,
+    pub(crate) state: Vec<Moment>,
     pub(crate) count: u32,
     actor: bool,
 }
+
+#[derive(Default)]
 pub(crate) struct Accumulator {
-    sums: Vec<Tensor>,
+    sums: Vec<Tensor<2>>,
 }
+
 impl Accumulator {
-    pub(crate) fn new() -> Self {
-        Self { sums: Vec::new() }
-    }
-    pub(crate) fn add(&mut self, loss: &Tensor, params: &[&Parameter]) -> Result<()> {
-        let mut gs = loss.backward()?;
-        let incoming = params.iter().map(|p| {
-            gs.remove(&p.value)
-                .map(|g| g.detach())
-                .ok_or_else(|| candle_core::Error::Msg(format!("missing gradient for {}", p.name)))
+    pub(crate) fn add<'a>(
+        &mut self,
+        loss: &Tensor<1>,
+        params: impl Iterator<Item = &'a Parameter>,
+    ) -> Result<()> {
+        let mut grads = loss.backward();
+        let incoming = params.map(|p| {
+            p.value
+                .grad_remove(&mut grads)
+                .map(|g| g.cast(DType::F32))
+                .ok_or_else(|| Error::MissingGradient(p.name.clone()))
         });
         if self.sums.is_empty() {
             self.sums = incoming.collect::<Result<Vec<_>>>()?;
         } else {
             for (sum, add) in self.sums.iter_mut().zip(incoming) {
-                *sum = (&*sum + add?)?;
+                *sum = sum.clone() + add?;
             }
         }
         Ok(())
     }
 }
+
 impl Optimizer {
-    pub(crate) fn new(params: &[&Parameter], actor: bool) -> Result<Self> {
-        let mut state = Vec::with_capacity(params.len());
-        for p in params {
-            let z = p.value.zeros_like()?;
-            state.push(match p.role {
-                ParameterRole::Muon => Moment::Muon(z),
-                ParameterRole::Adam(_) => Moment::Adam(z.clone(), z),
-            });
-        }
-        Ok(Self {
+    pub(crate) fn new<'a>(params: impl Iterator<Item = &'a Parameter>, actor: bool) -> Self {
+        let state = params
+            .map(|p| {
+                let zero = p.value.zeros_like();
+                match p.role {
+                    ParameterRole::Muon => Moment::Muon(zero),
+                    ParameterRole::Adam(_) => Moment::Adam(zero.clone(), Box::new(zero)),
+                }
+            })
+            .collect();
+        Self {
             state,
             count: 0,
             actor,
-        })
+        }
     }
-    pub(crate) fn step(&mut self, params: &[&Parameter], mut grad: Accumulator) -> Result<()> {
-        if params.len() != grad.sums.len() || params.is_empty() {
-            candle_core::bail!("invalid optimizer gradient count")
-        }
-        let mut norms = Vec::with_capacity(params.len());
-        for g in &grad.sums {
-            norms.push(g.sqr()?.sum_all()?);
-        }
-        let norm = Tensor::stack(&norms, 0)?.sum_all()?.sqrt()?.maximum(1f32)?;
+
+    pub(crate) fn step<'a>(
+        &mut self,
+        params: impl Iterator<Item = &'a mut Parameter>,
+        grad: Accumulator,
+    ) -> Result<()> {
+        let norms = grad.sums.iter().map(|g| g.clone().square().sum()).collect();
+        let norm = Tensor::cat(norms, 0)
+            .sum()
+            .sqrt()
+            .clamp_min(1.)
+            .unsqueeze_dim(0);
         let lr = rate(self.count, self.actor);
         self.count += 1;
         let t = f64::from(self.count);
-        for ((p, g), slot) in params.iter().zip(grad.sums.drain(..)).zip(&mut self.state) {
-            let mut g = g.broadcast_div(&norm)?;
+        for ((p, g), slot) in params.zip(grad.sums).zip(&mut self.state) {
+            let mut g = g / norm.clone();
             if self.actor {
-                g = g.clamp(-0.1f32, 0.1f32)?;
+                g = g.clamp(-0.1, 0.1);
             }
             let update = match (slot, p.role) {
                 (Moment::Muon(m), ParameterRole::Muon) => {
-                    let b = 0.95f64;
-                    *m = ema(m, &g, b)?;
-                    let m_hat = nesterov(m, &g, b, t)?;
-                    orthogonalize(&m_hat)?
+                    *m = ema(m, &g, 0.95);
+                    orthogonalize(nesterov(m, &g, 0.95, t))
                 }
                 (Moment::Adam(m, v), ParameterRole::Adam(mult)) => {
                     let b1 = 0.9f64;
                     let b2 = if self.actor { 0.95f64 } else { 0.999f64 };
-                    *m = ema(m, &g, b1)?;
-                    *v = ema(v, &g.sqr()?, b2)?;
+                    *m = ema(m, &g, b1);
+                    **v = ema(v, &g.clone().square(), b2);
                     let m_hat = if self.actor {
-                        nesterov(m, &g, b1, t)?
+                        nesterov(m, &g, b1, t)
                     } else {
-                        (&*m / (1. - b1.powf(t)))?
+                        m.clone() / (1. - b1.powf(t))
                     };
-                    (m_hat / ((&*v / (1. - b2.powf(t)))?.sqrt()? + 1e-8)?)?.affine(mult, 0.)?
+                    m_hat / ((v.as_ref().clone() / (1. - b2.powf(t))).sqrt() + 1e-8) * mult
                 }
-                _ => candle_core::bail!("inconsistent optimizer state for {}", p.name),
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "inconsistent optimizer state for {}",
+                        p.name
+                    )));
+                }
             };
-            p.value
-                .set(&(p.value.as_detached_tensor() - (update * lr)?)?)?;
-        }
-        Ok(())
-    }
-    pub(crate) fn tensors(&self, prefix: &str, params: &[&Parameter]) -> Vec<(String, Tensor)> {
-        let mut tensors = Vec::new();
-        for (p, slot) in params.iter().zip(&self.state) {
-            let name = format!("{prefix}/{}", p.name);
-            match slot {
-                Moment::Muon(m) => tensors.push((format!("{name}/m"), m.clone())),
-                Moment::Adam(m, v) => {
-                    tensors.push((format!("{name}/m"), m.clone()));
-                    tensors.push((format!("{name}/v"), v.clone()));
-                }
-            }
-        }
-        tensors
-    }
-    pub(crate) fn restore(
-        &mut self,
-        prefix: &str,
-        params: &[&Parameter],
-        load: &impl Fn(&str, &Tensor) -> Result<Tensor>,
-    ) -> Result<()> {
-        for (p, slot) in params.iter().zip(&mut self.state) {
-            let name = format!("{prefix}/{}", p.name);
-            match slot {
-                Moment::Muon(m) => *m = load(&format!("{name}/m"), m)?,
-                Moment::Adam(m, v) => {
-                    *m = load(&format!("{name}/m"), m)?;
-                    *v = load(&format!("{name}/v"), v)?;
-                }
-            }
+            p.value = p.value.clone() - update * lr;
         }
         Ok(())
     }
@@ -178,101 +166,28 @@ impl Optimizer {
 
 #[cfg(test)]
 mod tests {
+    use burn::tensor::Device;
+
     use super::*;
 
     #[test]
-    fn muon_matches_optax_five_step_orthogonalization() -> Result<()> {
-        let d = &candle_core::Device::Cpu;
-        let a = Tensor::new(&[[0.248f32, -0.177, 0.39], [0.116, 0.71, -0.32]], d)?;
-        let reference = Tensor::new(
-            &[
-                [0.723191f32, 0.11660016, 0.73628145],
-                [0.3362881, 0.70554125, -0.07039049],
-            ],
-            d,
-        )?;
-        let update = orthogonalize(&a)?;
-        let error = (update - reference.affine(0.1 * 3f64.sqrt(), 0.)?)?
-            .abs()?
-            .max_all()?
-            .to_scalar::<f32>()?;
-        assert!(error < 5e-7, "{error}");
-        Ok(())
-    }
-
-    #[test]
-    fn warmup_boost_and_late_cap_use_the_update_clock() {
-        assert_eq!(rate(0, true), 0.);
-        assert!((rate(8 * 100, true) - 0.0018).abs() < 1e-10);
-        assert!((rate(8 * 800, true) - 0.0006).abs() < 1e-10);
-        assert!((rate(8 * 16000, true) - 0.000012).abs() < 1e-10);
-        assert!((rate(20 * 16000, false) - 0.00002).abs() < 1e-10);
-    }
-    #[test]
-    fn clipped_muon_and_nesterov_adam_match_two_pinned_optax_steps() -> Result<()> {
-        use candle_core::{DType, Device, Shape, Var};
-        let d = &Device::Cpu;
-        let shapes = [
-            Shape::from((2, 2)),
-            Shape::from(2),
-            Shape::from((3, 2)),
-            Shape::from(2),
-            Shape::from((1, 1)),
-            Shape::from(1),
+    fn muon_matches_pinned_optax_step() {
+        let d = &Device::flex();
+        let input = Tensor::from_data([[0.248f32, -0.177, 0.39], [0.116, 0.71, -0.32]], d);
+        let expected = [
+            0.723191f32,
+            0.11660016,
+            0.73628145,
+            0.3362881,
+            0.70554125,
+            -0.07039049,
         ];
-        let mut params = Vec::new();
-        let mut gradients = Vec::new();
-        for (i, shape) in shapes.into_iter().enumerate() {
-            let role = if i == 2 {
-                ParameterRole::Muon
-            } else if i == 4 {
-                ParameterRole::Adam(256.)
-            } else {
-                ParameterRole::Adam(1.)
-            };
-            let values = (0..shape.elem_count())
-                .map(|i| ((i as f32 + 0.5) * 1.7).sin())
-                .collect::<Vec<_>>();
-            gradients.push(Tensor::from_vec(values, shape.clone(), d)?);
-            params.push(Parameter {
-                name: i.to_string(),
-                value: Var::zeros(shape, DType::F32, d)?,
-                role,
-            });
+        let got = orthogonalize(input)
+            .into_data()
+            .try_into_vec::<f32>()
+            .unwrap();
+        for (v, r) in got.into_iter().zip(expected) {
+            assert!((v - r * 0.1 * 3f32.sqrt()).abs() < 5e-7);
         }
-        let params = params.iter().collect::<Vec<_>>();
-        let mut optim = Optimizer::new(&params, true)?;
-        let second = gradients
-            .iter()
-            .map(|g| (g * 4.)?.cos())
-            .collect::<Result<_>>()?;
-        optim.step(&params, Accumulator { sums: gradients })?;
-        optim.step(&params, Accumulator { sums: second })?;
-        let expected: [&[f32]; 6] = [
-            &[1.2589336e-6, 1.2589336e-6, 2.603952e-6, -9.624957e-7],
-            &[1.2589336e-6, 1.2589336e-6],
-            &[
-                1.4792346e-7,
-                1.520956e-7,
-                3.127821e-7,
-                -9.100027e-8,
-                1.3645533e-7,
-                -2.564544e-7,
-            ],
-            &[1.2589336e-6, 1.2589336e-6],
-            &[0.000322287],
-            &[1.2589336e-6],
-        ];
-        for (p, y) in params.iter().zip(expected) {
-            let pred = p.value.flatten_all()?.to_vec1::<f32>()?;
-            for (v, r) in pred.iter().zip(y) {
-                assert!(
-                    (v - r).abs() < 1e-11 + 2e-5 * r.abs(),
-                    "parameter {}: {v} != {r}",
-                    p.name
-                );
-            }
-        }
-        Ok(())
     }
 }

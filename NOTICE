@@ -1,7 +1,8 @@
 surprise-mimic
 
-This workspace adapts the G1 training configuration from NablaMimic, the policy
-optimizer from NablaPO, and the dynamics and adjoint kernels from NablaEngine.
+This project implements G1 motion tracking in Rust with Burn and CubeCL.
+Its tracking configuration follows NablaMimic, its optimizer follows NablaPO,
+and its dynamics and adjoint kernels adapt NablaEngine.
 The following notices refer to the original upstream distributions. Their file
 paths are relative to those projects.
 
@@ -59,7 +60,6 @@ crates/nabla-mimic/assets/UNITREE-LICENSE.
 The reference motions come from Ubisoft La Forge's LAFAN1 dataset, retargeted
 to G1. The original data is licensed under CC BY-NC-ND 4.0.
 The trainer downloads the CSVs from lvhaidong/LAFAN1_Retargeting_Dataset.
-The films show the simulated policy following selected references.
 https://github.com/ubisoft/ubisoft-laforge-animation-dataset
 https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239
 

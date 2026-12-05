@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use candle_core::{DType, Device, Tensor};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
@@ -94,7 +94,8 @@ impl WarpOracle {
         })
     }
 
-    pub fn forward(&mut self, state: &State, ctrl: &Tensor) -> Result<State> {
+    /// Advance the G1 state by four nominal-domain MuJoCo Warp substeps.
+    pub fn forward(&mut self, state: &State, ctrl: &Tensor<2>) -> Result<State> {
         let n = self.worlds;
         let device = state.qpos.device();
         Python::attach(|py| -> Result<_> {
@@ -111,10 +112,11 @@ impl WarpOracle {
                         "Warp input {field} must be f32 [{n},{width}]"
                     )));
                 }
-                let flat = tensor.flatten_all()?.to_vec1::<f32>()?;
-                let bytes: Vec<u8> = flat.into_iter().flat_map(f32::to_ne_bytes).collect();
+                let host = tensor.clone().try_into_data().map_err(|err| {
+                    Error::Invalid(format!("cannot read Warp input {field}: {err}"))
+                })?;
                 let array = np
-                    .call_method1("frombuffer", (PyBytes::new(py, &bytes), "float32"))?
+                    .call_method1("frombuffer", (PyBytes::new(py, host.as_bytes()), "float32"))?
                     .call_method1("reshape", ((n, width),))?;
                 data.getattr(field)?.call_method1("assign", (array,))?;
             }
@@ -122,15 +124,21 @@ impl WarpOracle {
                 self.step.bind(py).call1((self.model.bind(py), data))?;
             }
             Ok(State {
-                qpos: read(data, "qpos", n, 36, device)?,
-                qvel: read(data, "qvel", n, 35, device)?,
-                warm: read(data, "qacc_warmstart", n, 35, device)?,
+                qpos: read(data, "qpos", n, 36, &device)?,
+                qvel: read(data, "qvel", n, 35, &device)?,
+                warm: read(data, "qacc_warmstart", n, 35, &device)?,
             })
         })
     }
 }
 
-fn read(data: &Bound<'_, PyAny>, name: &str, n: usize, width: usize, d: &Device) -> Result<Tensor> {
+fn read(
+    data: &Bound<'_, PyAny>,
+    name: &str,
+    n: usize,
+    width: usize,
+    d: &Device,
+) -> Result<Tensor<2>> {
     let bytes = data
         .getattr(name)?
         .call_method0("numpy")?
@@ -141,12 +149,12 @@ fn read(data: &Bound<'_, PyAny>, name: &str, n: usize, width: usize, d: &Device)
             "unexpected Warp {name} output size"
         )));
     }
-    let floats = bytes
+    let values = bytes
         .as_chunks::<4>()
         .0
         .iter()
         .copied()
         .map(f32::from_ne_bytes)
         .collect::<Vec<_>>();
-    Ok(Tensor::from_vec(floats, (n, width), d)?)
+    Ok(Tensor::from_data(TensorData::new(values, [n, width]), d))
 }

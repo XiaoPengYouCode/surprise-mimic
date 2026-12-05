@@ -1,93 +1,75 @@
 # surprise-mimic
 
-A Rust implementation of SAIL Lab’s NablaMimic for the Unitree G1. One policy learns to track 40 G1-retargeted LAFAN1 clips. The ten films on the project site show the policy at update 5,356. [Watch the motions](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [Upstream NablaMimic](https://github.com/sailab-ai/NablaMimic)
+Train a Unitree G1 motion-tracking policy on Apple Silicon. This Rust port of NablaMimic uses Burn for policy learning and CubeCL for differentiable simulation on Metal. A single policy trains on 40 LAFAN1 clips retargeted to the G1. [Project site](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [NablaMimic paper](https://arxiv.org/abs/2610.41654)
 
-## NablaMimic on Metal
+## Run a training update
 
-At each control step, the actor reads the robot’s history and a ten-frame motion reference. NablaEngine simulates contact and computes gradients on Metal. The Rust implementation of NablaPO uses those gradients to construct action targets and fit the policy. Each update covers 64 control steps in 2,048 environments. The training schedule runs for 24,000 updates. [Training configuration](crates/nabla-train/assets/lafan1.toml) · [NablaEngine](https://github.com/sailab-ai/NablaEngine/tree/8050a65daa71fbbcfe84b1b74d85443c2db960fa) · [NablaPO](https://github.com/sailab-ai/NablaPO/tree/55ba53a86121ddcceec908cc233bd3335ce92a48)
-
-### Train
-
-Use an Apple Silicon Mac with Rust stable, Xcode Command Line Tools, and curl. From the workspace root, build the trainer and fetch the motion clips. The prepare command checks each CSV against a pinned SHA-256 digest. The example starts a fresh run with the same seed and chunk size as the 16 GB Apple M5 experiment. Choose a new output directory for each run.
+Install stable Rust, the Xcode Command Line Tools, and `curl` on an Apple Silicon Mac. Run the commands from the repository root and use a new output directory for each training run.
 
 ```sh
-cargo build --locked --release -p nabla-train --features fast-metal
-target/release/nabla prepare --data data
-target/release/nabla train --data data --seed 0 --chunk-rows 4096 --output runs/g1-seed0
+cargo run --release -p nabla-train --bin nabla -- prepare --data data
+cargo run --release -p nabla-train --bin nabla -- train --data data \
+  --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
-The trainer writes one record per update to `training.jsonl`. It exports the averaged actor as `ckpt/actor_NNNNNN.npz` every 250 updates. A `ckpt/full_NNNNNN/` checkpoint also holds the optimizer, simulation state and random streams. To continue a stopped run, select its newest full checkpoint.
+`prepare` fetches the G1-retargeted CSVs and checks their SHA-256 hashes. After one update, look for `training.jsonl`, `ckpt/full_000001/`, and `ckpt/actor_000001.npz` in `runs/g1-smoke`. [Motion files](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [SHA-256 manifest](crates/nabla-mimic/assets/lafan1_g1.sha256)
+
+For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. [LAFAN1 configuration](crates/nabla-train/assets/lafan1.toml)
+
+## Resume training
+
+To start a new run from a saved actor, pass `--init-policy path/to/actor.npz` to `train`. Both the live actor and its EMA start with those weights. The critic, optimizers, and environments start fresh, and the first update is numbered 1.
+
+Use a `full_*` checkpoint to restore the learner, simulation state, and random number streams. The run below inherits the original dimensions and stops after update 2.
 
 ```sh
-latest=$(find runs/g1-seed0/ckpt -type d -name 'full_*' | sort | tail -n 1)
-target/release/nabla train --data data --resume "$latest" --chunk-rows 4096 --output runs/g1-resumed
+cargo run --release -p nabla-train --bin nabla -- train --data data \
+  --resume runs/g1-smoke/ckpt/full_000001 --output runs/g1-resumed --until-update 2
 ```
 
-### Evaluate a checkpoint
+## Evaluate a policy
 
-The evaluator starts each of the 40 reference clips at its first frame. It writes per-clip tracking times and normalized returns to JSON.
+Use an `actor_*.npz` checkpoint to evaluate the FP32 exponential-moving-average actor. The evaluator starts each clip at its first frame and writes the tracked step count and normalized return to JSON.
 
 ```sh
-target/release/nabla evaluate --physics metal --device metal --data data \
-  --checkpoint runs/g1-seed0/ckpt/actor_002000.npz --output runs/g1-seed0/metal-2000.json
+cargo run --release -p nabla-train --bin nabla -- evaluate --data data \
+  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz --output runs/g1-resumed/scores.json
 ```
 
-The optional MuJoCo Warp evaluator uses the upstream nominal physics model. On macOS, activate a Python 3.13 virtual environment and keep it active while running the evaluator.
+### Evaluate with MuJoCo Warp
+
+For an independent physics evaluation, create a Python 3.13 environment and build the patched MuJoCo Warp tree. The pinned NablaPO setup script applies and verifies the patches. [Setup script](https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/src/nablapo/cli/setup_warp.py)
 
 ```sh
-git clone --depth 1 --branch v0.1.0 https://github.com/sailab-ai/NablaPO upstream/NablaPO
+python3.13 -m venv upstream/warp-venv
+source upstream/warp-venv/bin/activate
 python -m pip install 'mujoco==3.17.0' 'warp-lang==1.18.0' 'numpy>=2.2'
-python upstream/NablaPO/src/nablapo/cli/setup_warp.py upstream/mujoco_warp --no-install
-python -m pip install --no-deps ./upstream/mujoco_warp
-PYO3_PYTHON="$VIRTUAL_ENV/bin/python" cargo build --release --locked --target-dir target/warp -p nabla-train --features warp-oracle
-target/warp/release/nabla evaluate --physics warp-cpu --device cpu --data data \
-  --checkpoint runs/g1-seed0/ckpt/actor_002000.npz --output runs/g1-seed0/warp-2000.json
+git clone https://github.com/sailab-ai/NablaPO upstream/nablapo-oracle
+git -C upstream/nablapo-oracle checkout --detach 55ba53a86121ddcceec908cc233bd3335ce92a48
+python upstream/nablapo-oracle/src/nablapo/cli/setup_warp.py upstream/mujoco-warp-oracle --no-install
+python -m pip install --no-deps ./upstream/mujoco-warp-oracle
+
+PYO3_PYTHON="$VIRTUAL_ENV/bin/python" \
+  cargo run --release -p nabla-train --bin nabla --features warp-oracle -- \
+  evaluate --physics warp-cpu --data data \
+  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz \
+  --output runs/g1-resumed/warp-scores.json
 ```
-
-## Measurements
-
-Each film shows the FP32 actor from update 5,356 controlling the G1 in MuJoCo Warp on CPU. Each trial starts with the pose and velocity of the first reference frame and ends at the last frame or the first tracking failure. Both robots share the same camera and world coordinates. The silver robot follows the policy and the translucent blue robot shows its synchronized target. [Ten rollout measurements](site/media/5356/rollouts.json)
-
-Training stopped after update 5,364. The complete record covers 703,070,208 environment steps on a 16 GB Apple M5. [Training curves](https://xiaopengyoucode.github.io/surprise-mimic/#curves) · [Per-update data](site/media/training/updates.csv)
 
 ## Workspace
 
 | Crate | Responsibility |
 | --- | --- |
-| [nabla-engine](crates/nabla-engine) | G1 contact dynamics, Metal kernels and adjoints |
-| [nabla-mimic](crates/nabla-mimic) | Motion references, observations, rewards and termination |
-| [nabla-po](crates/nabla-po) | Actor, critic, action targets, optimizers and policy export |
-| [nabla-train](crates/nabla-train) | Data preparation, training, checkpoints and evaluation |
+| [`nabla-engine`](crates/nabla-engine) | G1 contact dynamics, kinematics, and their adjoints in CubeCL |
+| [`nabla-mimic`](crates/nabla-mimic) | Reference motions, observations, rewards, and termination |
+| [`nabla-po`](crates/nabla-po) | Burn actor and critic, action-target regression, and policy export |
+| [`nabla-train`](crates/nabla-train) | Data preparation, training, checkpoints, and evaluation |
 
-Run `cargo test --locked --workspace` for the default test suite. The Rust code uses Apache-2.0. Upstream terms apply to the G1 assets and LAFAN1 source motions. Motion data and training checkpoints live outside Git. [License](LICENSE) · [Third-party notices](NOTICE)
+Run `cargo test --locked --workspace` for the workspace tests. The Rust source is available under Apache-2.0. [License](LICENSE) · [Third-party notices](NOTICE)
 
-## Cite
+## Sources
 
-`surprise-mimic` is the Rust port. Cite the upstream work for the motion-tracking method, policy optimizer, and differentiable simulator.
-
-- NablaMimic describes the motion-tracking method. [Paper](https://arxiv.org/abs/2610.41654) · [Upstream citation](https://github.com/sailab-ai/NablaMimic#-citation)
-- NablaPO describes the policy optimizer. [Paper](https://arxiv.org/abs/2611.39503) · [Upstream citation](https://github.com/sailab-ai/NablaPO#-citation)
-- NablaEngine provides the differentiable physics engine. [Upstream software citation](https://github.com/sailab-ai/NablaEngine#citation)
-
-```bibtex
-@article{lu2026nablamimic,
-  title   = {$\nabla$Mimic: Ultra-Efficient Humanoid Control with Differentiable Simulation},
-  author  = {Lu, Weyl and Chen, Yubei},
-  journal = {arXiv preprint arXiv:2610.41654},
-  year    = {2026}
-}
-
-@article{lu2026nablapo,
-  title   = {$\nabla$PO: Ultra-Efficient Policy Optimization Through Environment Gradients},
-  author  = {Lu, Weyl and Zhu, Gao and Lai, Weijie and Xia, Zaishuo and Chen, Yubei},
-  journal = {arXiv preprint arXiv:2611.39503},
-  year    = {2026}
-}
-
-@software{nablaengine,
-  title  = {NablaEngine: fast and exact differentiable physics simulation for embodied AI},
-  author = {Lu, Weyl and Zhu, Gao and Yao, Shaoxiong and Chen, Yubei and {The NablaEngine contributors}},
-  year   = {2026},
-  url    = {https://github.com/sailab-ai/NablaEngine}
-}
-```
+- NablaMimic describes training a humanoid policy by differentiating through the simulator. [Paper](https://arxiv.org/abs/2610.41654) · [Upstream code](https://github.com/sailab-ai/NablaMimic)
+- NablaPO uses simulator gradients to compute action targets for policy regression. [Paper](https://arxiv.org/abs/2611.39503) · [Upstream code](https://github.com/sailab-ai/NablaPO)
+- NablaEngine provides the G1 dynamics and adjoint algorithms adapted here. [Upstream code](https://github.com/sailab-ai/NablaEngine)
+- Burn provides tensors and autodiff. CubeCL compiles and runs the Rust GPU kernels. [Burn](https://github.com/tracel-ai/burn) · [CubeCL](https://github.com/tracel-ai/cubecl)
