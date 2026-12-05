@@ -12,7 +12,7 @@ cargo run --release -p nabla-train --bin nabla -- train --data data \
   --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
-`prepare` fetches the G1-retargeted CSVs and checks their SHA-256 hashes. After one update, look for `training.jsonl`, `ckpt/full_000001/`, and `ckpt/actor_000001.npz` in `runs/g1-smoke`. [Motion files](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [SHA-256 manifest](crates/nabla-mimic/assets/lafan1_g1.sha256)
+`prepare` downloads any missing G1-retargeted CSVs. After one update, look for `training.jsonl`, `ckpt/full_000001/`, and `ckpt/actor_000001.npz` in `runs/g1-smoke`. [Motion files](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [Motion file list](crates/nabla-mimic/assets/lafan1_g1.txt)
 
 For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. [LAFAN1 configuration](crates/nabla-train/assets/lafan1.toml)
 

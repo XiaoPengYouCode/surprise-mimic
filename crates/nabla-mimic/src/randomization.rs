@@ -1,6 +1,6 @@
 use crate::{Mode, Model};
 use glam::{DQuat, DVec3};
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::SmallRng};
 
 /// Domain parameters sampled alongside each randomized initial pose and velocity.
 pub struct Randomization {

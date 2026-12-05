@@ -11,8 +11,10 @@ metal = ["burn/metal", "burn/extension", "dep:burn-autodiff", "dep:burn-cubecl",
 burn = { workspace = true, features = ["std", "autodiff"] }
 safetensors.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-sha2 = "0.10"
-statrs = { version = "0.18", default-features = false }
+digest-io = "0.1"
+hex = "0.4"
+sha2 = "0.11"
+statrs = { version = "0.19", default-features = false }
 tempfile = "3"
 thiserror = "2"
 zip = { version = "9.9", default-features = false }

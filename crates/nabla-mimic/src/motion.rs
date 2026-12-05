@@ -2,8 +2,7 @@ use crate::model::{Model, quat, wxyz};
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use glam::{DQuat, DVec3};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Debug, Clone)]
 pub struct Clip {
@@ -20,16 +19,11 @@ pub struct MotionLibrary {
     pub goal: Tensor<2>,
     pub(crate) last: Vec<u32>,
 }
-pub const LAFAN1_G1_MANIFEST: &str = include_str!("../assets/lafan1_g1.sha256");
+pub const LAFAN1_G1_MANIFEST: &str = include_str!("../assets/lafan1_g1.txt");
 
 impl MotionLibrary {
-    /// Verify the official clips, resample them, and upload their references to `device`.
+    /// Read the motion clips, resample them, and upload their references to `device`.
     pub fn load(directory: &Path, device: &Device) -> Result<Self> {
-        let manifest: BTreeMap<_, _> = LAFAN1_G1_MANIFEST
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .filter_map(|l| l.split_once("  ").map(|(s, n)| (n, s)))
-            .collect();
         let mut names = Vec::new();
         for item in
             fs::read_dir(directory).with_context(|| format!("read {}", directory.display()))?
@@ -49,7 +43,7 @@ impl MotionLibrary {
             names
                 .iter()
                 .map(String::as_str)
-                .eq(manifest.keys().copied()),
+                .eq(LAFAN1_G1_MANIFEST.lines()),
             "expected the 40 official G1 LAFAN1 CSVs"
         );
         let model = Model::new()?;
@@ -60,12 +54,8 @@ impl MotionLibrary {
         let mut geom = Vec::new();
         let mut goals = Vec::new();
         for name in names {
-            let data = fs::read(directory.join(&name))?;
-            ensure!(
-                format!("{:x}", Sha256::digest(&data)) == manifest[name.as_str()],
-                "wrong G1 LAFAN1 SHA-256 for {name}"
-            );
-            let raw = parse(std::str::from_utf8(&data)?)?;
+            let data = fs::read_to_string(directory.join(&name)).with_context(|| name.clone())?;
+            let raw = parse(&data).with_context(|| name.clone())?;
             let q = resample(&raw, &model)?;
             let start = u32::try_from(last.len())?;
             let frames = u32::try_from(q.len())?;

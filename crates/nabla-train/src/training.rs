@@ -8,7 +8,7 @@ use nabla_train::{
     checkpoint::put_json,
     sampler::{PROBE_STEPS, Sampler, probe_starts},
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;

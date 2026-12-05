@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use nabla_mimic::Clip;
-use rand::{Rng, seq::SliceRandom};
+use rand::{Rng, RngExt, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 
 const BIN: usize = 50;

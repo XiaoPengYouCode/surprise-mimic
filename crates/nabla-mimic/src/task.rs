@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation::relu};
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 #[cfg(feature = "metal")]
 use {

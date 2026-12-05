@@ -12,7 +12,7 @@ cargo run --release -p nabla-train --bin nabla -- train --data data \
   --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
-`prepare` 下载重定向到 G1 的动作 CSV，并逐一校验 SHA-256。训练一轮后，`runs/g1-smoke` 中会生成 `training.jsonl`、`ckpt/full_000001/` 和 `ckpt/actor_000001.npz`。[动作文件](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [SHA-256 清单](crates/nabla-mimic/assets/lafan1_g1.sha256)
+`prepare` 会补齐缺少的 G1 动作 CSV。训练一轮后，`runs/g1-smoke` 中会生成 `training.jsonl`、`ckpt/full_000001/` 和 `ckpt/actor_000001.npz`。[动作文件](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [动作文件清单](crates/nabla-mimic/assets/lafan1_g1.txt)
 
 完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步。策略回归每步使用 16,384 条样本。[LAFAN1 配置](crates/nabla-train/assets/lafan1.toml)
 

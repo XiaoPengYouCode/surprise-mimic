@@ -5,7 +5,7 @@ use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
 use nabla_engine::{Domain, Engine, Kinematics, State as Physics, Tape};
 use nabla_mimic::{Mode, State, TrackingTask};
 use nabla_po::{HISTORY_DIM, Learner, WindowBatch, clip_cotangents};
-use rand::{Rng, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 use std::time::Instant;
