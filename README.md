@@ -1,6 +1,6 @@
 # surprise-mimic
 
-A Rust implementation of SAIL Lab’s NablaMimic for the Unitree G1. One policy learns to track 40 G1-retargeted LAFAN1 clips. The five films on the project site show the policy at update 2,000. [Watch the motions](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [Upstream NablaMimic](https://github.com/sailab-ai/NablaMimic)
+A Rust implementation of SAIL Lab’s NablaMimic for the Unitree G1. One policy learns to track 40 G1-retargeted LAFAN1 clips. The ten films on the project site show the policy at update 5,356. [Watch the motions](https://xiaopengyoucode.github.io/surprise-mimic/) · [中文](readme.md.zh) · [Upstream NablaMimic](https://github.com/sailab-ai/NablaMimic)
 
 ## NablaMimic on Metal
 
@@ -46,9 +46,9 @@ target/warp/release/nabla evaluate --physics warp-cpu --device cpu --data data \
 
 ## Measurements
 
-For each film, the FP32 actor at update 2,000 controls a G1 in MuJoCo Warp on CPU. The trial starts at the first reference pose with its reference velocity. It continues until the reference ends or the evaluator detects tracking failure. The silver robot shows the policy and the translucent blue robot shows the synchronized LAFAN1 target. They share the same world coordinates and camera. The films include the terminal pose before the closing fade. All five trials reached the final reference frame. World-space root position RMS errors ranged from 14.0 cm for running to 42.8 cm for walking. The results give the tracking time, reference duration and stop reason for each motion. [Download the actor](https://github.com/XiaoPengYouCode/surprise-mimic/releases/download/nablamimic-2000/actor_002000.npz) · [Film measurements](site/media/motions/rollouts.json)
+Each film shows the FP32 actor from update 5,356 controlling the G1 in MuJoCo Warp on CPU. Each trial starts with the pose and velocity of the first reference frame and ends at the last frame or the first tracking failure. Both robots share the same camera and world coordinates. The silver robot follows the policy and the translucent blue robot shows its synchronized target. [Ten rollout measurements](site/media/5356/rollouts.json) · [Update 2,000 films](https://xiaopengyoucode.github.io/surprise-mimic/films/2000/)
 
-On the 16 GB M5, training updates 1,981 through 2,000 took a median of 29.80 seconds each. Across the 20 updates the trainer processed 4,895 environment steps per second. [Timing samples](site/media/motions/rollouts.json) · [Earlier NablaMimic experiments](site/nabla-results.json)
+Training stopped after update 5,364. The complete record covers 703,070,208 environment steps on a 16 GB Apple M5. [Training curves](https://xiaopengyoucode.github.io/surprise-mimic/#curves) · [Per-update data](site/media/training/updates.csv)
 
 ## Workspace
 

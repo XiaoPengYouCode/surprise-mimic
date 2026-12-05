@@ -1,6 +1,6 @@
 # surprise-mimic
 
-在 Apple Silicon 上用 Rust 训练 SAIL Lab 的 NablaMimic，让一份策略跟踪 G1 版 LAFAN1 的 40 条动作。首页五段视频使用同一份第 2,000 轮权重，可以直接切换观看。[动作展示](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [上游 NablaMimic](https://github.com/sailab-ai/NablaMimic)
+在 Apple Silicon 上用 Rust 训练 SAIL Lab 的 NablaMimic，让一份策略跟踪 G1 版 LAFAN1 的 40 条动作。首页十段视频使用同一份第 5,356 轮权重，可以直接切换观看。[动作展示](https://xiaopengyoucode.github.io/surprise-mimic/) · [English](README.md) · [上游 NablaMimic](https://github.com/sailab-ai/NablaMimic)
 
 ## 训练
 
@@ -30,9 +30,9 @@ target/release/nabla evaluate --physics metal --device metal --data data \
   --checkpoint runs/g1-seed0/ckpt/actor_002000.npz --output runs/g1-seed0/metal-2000.json
 ```
 
-首页五段视频使用第 2,000 轮的 FP32 策略，在 MuJoCo Warp CPU 上分别跟踪走路、跑步、跳舞、跳跃和倒地起身。每条都从参考动作第一帧的姿态和速度开始，一直运行到参考动作结束或首次触发跟踪失败。银色 G1 是策略控制的机器人，半透明蓝色 G1 是同一时刻、同一世界坐标下的参考目标。片尾保留触发停止时的姿态，再淡出。五条均跟到了参考动作的最后一帧。根节点在世界坐标中的位置均方根误差最小为跑步的 14.0 厘米，最大为步行的 42.8 厘米。结果表列出了跟踪时长、参考动作总长和停止原因。[下载第 2,000 轮权重](https://github.com/XiaoPengYouCode/surprise-mimic/releases/download/nablamimic-2000/actor_002000.npz) · [短片原始测量](site/media/motions/rollouts.json) · [MuJoCo Warp 安装及评估命令](README.md#evaluate-a-checkpoint)
+首页十段视频使用第 5,356 轮的 FP32 策略，在 MuJoCo Warp CPU 上从各自参考动作的第一帧开始，一直跟到动作结束或首次触发跟踪失败。银色 G1 是策略控制的机器人，半透明蓝色 G1 是同一时刻、同一世界坐标下的参考目标。[十段动作测量](site/media/5356/rollouts.json) · [第 2,000 轮视频](https://xiaopengyoucode.github.io/surprise-mimic/films/2000/)
 
-16 GB Apple M5 在第 1,981 至 2,000 轮的耗时中位数为每轮 29.80 秒，按这 20 轮的总耗时计算，吞吐为每秒 4,895 个环境步。[逐轮耗时](site/media/motions/rollouts.json)
+训练在第 5,364 轮停止，16 GB Apple M5 共完成 703,070,208 个环境步。[完整训练曲线](https://xiaopengyoucode.github.io/surprise-mimic/#curves) · [逐轮数据](site/media/training/updates.csv)
 
 工作区由四个 crate 组成。`nabla-engine` 负责物理和梯度，`nabla-mimic` 负责参考动作和跟踪任务，`nabla-po` 实现优化器，`nabla-train` 提供命令行。执行 `cargo test --locked --workspace` 可运行默认测试。Rust 源码采用 Apache-2.0 许可，G1 资产和原始 LAFAN1 动作沿用各自的上游许可。[许可证](LICENSE) · [第三方声明](NOTICE)
 

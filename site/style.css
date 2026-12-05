@@ -356,3 +356,29 @@ th:nth-child(4), td:nth-child(4) { text-align: left }
   .result-table th:not(:first-child), .result-table td { padding-inline-start: 6px }
   .footer { align-items: start; flex-direction: column }
 }
+
+.screening-ten { display: flex; flex-direction: column; align-items: center; gap: 20px; max-width: none }
+.screening-ten .screen { width: min(100%, 880px, calc(50vh * 16 / 9 + 80px)) }
+.screening-ten .motion-nav { width: 100%; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px }
+.screening-ten .motion-nav a { grid-template-columns: 1fr; align-content: start; gap: 6px; padding: 5px 4px 8px; text-align: center; font-size: 13px }
+.screening-ten .motion-nav a::after { display: none }
+.curves { padding-block: clamp(42px, 6vw, 76px); border-top: 1px solid var(--rule) }
+.curves > p { max-width: 750px; color: var(--muted); line-height: 1.5; margin: 16px 0 8px }
+.curve-actions { display: flex; gap: 20px; font-size: 14px; color: var(--blue); padding-block: 4px 20px }
+.curve-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
+.curve-grid img { display: block; width: 100%; height: auto; border-radius: 8px }
+@media (max-width: 900px) {
+  .screening-ten .motion-nav { grid-template-columns: repeat(5, minmax(0, 1fr)) }
+  .curve-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+}
+@media (max-width: 600px) {
+  .screening-ten .screen { width: 100% }
+  .screening-ten .motion-nav a { font-size: 12px }
+  .curve-grid { grid-template-columns: 1fr }
+}
+@media (min-width: 901px) {
+  .motion-section:has(.screening-ten) .intro { padding-block: clamp(24px, 4vh, 40px) 22px }
+  .motion-section:has(.screening-ten) h1 { font-size: clamp(44px, 5vw, 66px) }
+  .motion-section:has(.screening-ten) .intro p { margin-block-start: 9px }
+  .screening-ten .screen { width: min(100%, 820px, 86vh) }
+}
