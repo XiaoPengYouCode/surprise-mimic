@@ -30,3 +30,6 @@ tempfile = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 nabla-mimic = { path = "../nabla-mimic", features = ["metal"] }
 nabla-po = { path = "../nabla-po", features = ["metal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+burn = { workspace = true, features = ["autotune"] }
