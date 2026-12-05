@@ -1,5 +1,5 @@
 use crate::{Mode, Model};
-use glam::{DQuat, DVec3};
+use nalgebra::{UnitQuaternion, Vector3};
 use rand::{Rng, RngExt, SeedableRng, rngs::SmallRng};
 
 /// Domain parameters sampled alongside each randomized initial pose and velocity.
@@ -24,13 +24,12 @@ impl Randomization {
             for (x, l) in q[..3].iter_mut().zip([0.05, 0.05, 0.01]) {
                 *x += rng.random_range(-l..l);
             }
-            let rpy = DVec3::new(
+            let scaled_axis = Vector3::new(
                 rng.random_range(-0.1..0.1),
                 rng.random_range(-0.1..0.1),
                 rng.random_range(-0.2..0.2),
             );
-            let ori = DQuat::from_scaled_axis(rpy)
-                * crate::model::quat(&q[3..7].iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
+            let ori = UnitQuaternion::from_scaled_axis(scaled_axis) * crate::model::quat(&q[3..7]);
             q[3..7].copy_from_slice(&crate::model::wxyz(ori).map(|x| x as f32));
             for (x, lim) in v[..6].iter_mut().zip([0.5, 0.5, 0.2, 0.52, 0.52, 0.78]) {
                 *x += rng.random_range(-lim..lim);

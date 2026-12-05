@@ -1,7 +1,4 @@
-use crate::{
-    Clip, MotionLibrary,
-    model::{self, Model},
-};
+use crate::{Clip, MotionLibrary, model::Model};
 use anyhow::Result;
 use burn::tensor::{Device, Tensor, TensorData};
 
@@ -26,15 +23,7 @@ pub(crate) fn fixture(d: &Device) -> Result<MotionLibrary> {
         vs.extend(v.map(|x| x as f32));
         let bodies = model.bodies(&q, &v);
         for &j in &model.tracked {
-            let b = bodies[j];
-            bs.extend(
-                b.p.to_array()
-                    .into_iter()
-                    .chain(model::wxyz(b.q))
-                    .chain(b.v.to_array())
-                    .chain(b.w.to_array())
-                    .map(|x| x as f32),
-            );
+            bs.extend(bodies[j].components().map(|x| x as f32));
         }
         feature.extend((0..68).map(|channel| i as f32 + channel as f32 / 128.));
     }

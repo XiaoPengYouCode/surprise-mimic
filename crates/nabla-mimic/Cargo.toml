@@ -10,7 +10,7 @@ metal = ["burn/metal", "burn/autodiff", "dep:nabla-engine"]
 [dependencies]
 anyhow.workspace = true
 burn = { workspace = true, features = ["std"] }
-glam = "0.34"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 nabla-engine = { path = "../nabla-engine", optional = true }
 rand.workspace = true
 serde.workspace = true

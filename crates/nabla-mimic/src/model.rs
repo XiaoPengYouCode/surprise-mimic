@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use glam::{DQuat, DVec3};
+use nalgebra::{Quaternion, Unit, UnitQuaternion, Vector3};
 use serde::Deserialize;
 
 pub const JOINTS: usize = 29;
@@ -19,11 +19,16 @@ pub const BODY_NAMES: [&str; 14] = [
     "right_elbow_link",
     "right_wrist_yaw_link",
 ];
-pub(crate) fn quat(v: &[f64]) -> DQuat {
-    DQuat::from_xyzw(v[1], v[2], v[3], v[0]).normalize()
+pub(crate) fn quat<T: Copy + Into<f64>>(v: &[T]) -> UnitQuaternion<f64> {
+    UnitQuaternion::new_normalize(Quaternion::new(
+        v[0].into(),
+        v[1].into(),
+        v[2].into(),
+        v[3].into(),
+    ))
 }
-pub(crate) fn wxyz(q: DQuat) -> [f64; 4] {
-    [q.w, q.x, q.y, q.z]
+pub(crate) fn wxyz(q: UnitQuaternion<f64>) -> [f64; 4] {
+    [q.w, q.i, q.j, q.k]
 }
 
 #[derive(Deserialize)]
@@ -61,11 +66,22 @@ pub struct Model {
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Body {
-    pub p: DVec3,
-    pub q: DQuat,
-    pub v: DVec3,
-    pub w: DVec3,
+    pub p: Vector3<f64>,
+    pub q: UnitQuaternion<f64>,
+    pub v: Vector3<f64>,
+    pub w: Vector3<f64>,
 }
+impl Body {
+    pub(crate) fn components(&self) -> impl Iterator<Item = f64> + '_ {
+        self.p
+            .iter()
+            .copied()
+            .chain(wxyz(self.q))
+            .chain(self.v.iter().copied())
+            .chain(self.w.iter().copied())
+    }
+}
+
 impl Model {
     pub fn new() -> Result<Self> {
         let Geometry { links, feet } = serde_json::from_str(include_str!("../assets/g1.json"))?;
@@ -117,21 +133,22 @@ impl Model {
         let mut out = [Body::default(); 30];
         let q = quat(&qpos[3..7]);
         out[0] = Body {
-            p: DVec3::from_slice(qpos),
+            p: Vector3::from_column_slice(&qpos[..3]),
             q,
-            v: DVec3::from_slice(qvel),
-            w: q * DVec3::from_slice(&qvel[3..]),
+            v: Vector3::from_column_slice(&qvel[..3]),
+            w: q * Vector3::from_column_slice(&qvel[3..6]),
         };
         for (i, j) in self.links.iter().enumerate().skip(1) {
             let p = out[j.parent];
-            let delta = p.q * DVec3::from_array(j.offset);
+            let delta = p.q * Vector3::from(j.offset);
             let target = p.q * quat(&j.rotation);
-            let axis = DVec3::from_array(j.axis);
+            // The embedded G1 model specifies unit joint axes.
+            let axis = Unit::new_unchecked(Vector3::from(j.axis));
             out[i] = Body {
                 p: p.p + delta,
-                q: target * DQuat::from_axis_angle(axis, qpos[i + 6]),
-                v: p.v + p.w.cross(delta),
-                w: p.w + (target * axis) * qvel[i + 5],
+                q: target * UnitQuaternion::from_axis_angle(&axis, qpos[i + 6]),
+                v: p.v + p.w.cross(&delta),
+                w: p.w + (target * axis.into_inner()) * qvel[i + 5],
             };
         }
         out
@@ -143,7 +160,7 @@ impl Model {
             .flat_map(|foot| {
                 foot.points.iter().map(|p| {
                     let b = state[foot.body];
-                    (b.p + b.q * DVec3::from_array(*p)).z - foot.radius
+                    (b.p + b.q * Vector3::from(*p)).z - foot.radius
                 })
             })
             .fold(f64::INFINITY, f64::min)

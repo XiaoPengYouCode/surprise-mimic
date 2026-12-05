@@ -1,7 +1,7 @@
 use crate::model::{Model, quat, wxyz};
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
-use glam::{DQuat, DVec3};
+use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use std::{fs, path::Path};
 
 #[derive(Debug, Clone)]
@@ -71,27 +71,19 @@ impl MotionLibrary {
                 vs.extend(v.map(|x| x as f32));
                 let bodies = model.bodies(p, &v);
                 for &id in &model.tracked {
-                    let b = bodies[id];
-                    for x in
-                        b.p.to_array()
-                            .into_iter()
-                            .chain(wxyz(b.q))
-                            .chain(b.v.to_array())
-                            .chain(b.w.to_array())
-                    {
-                        geom.push(x as f32)
-                    }
+                    geom.extend(bodies[id].components().map(|x| x as f32));
                 }
-                let orientation = quat(&p[3..]);
-                let g = orientation.conjugate() * DVec3::NEG_Z;
-                let yaw = (2. * (orientation.w * orientation.z + orientation.x * orientation.y))
-                    .atan2(1. - 2. * (orientation.y.powi(2) + orientation.z.powi(2)));
-                let heading = DQuat::from_rotation_z(-yaw) * DVec3::from_slice(&v);
+                let orientation = quat(&p[3..7]);
+                let g = orientation.inverse_transform_vector(&-Vector3::z());
+                let [w, x, y, z] = wxyz(orientation);
+                let yaw = (2. * (w * z + x * y)).atan2(1. - 2. * (y * y + z * z));
+                let heading = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), -yaw)
+                    * Vector3::from_column_slice(&v[..3]);
                 goals.extend((0..29).map(|j| (p[7 + j] - model.offset[j]) as f32));
                 goals.extend(v[6..].iter().map(|x| (x * 0.2) as f32));
-                goals.extend(g.to_array().map(|x| x as f32));
+                goals.extend(g.iter().map(|&x| x as f32));
                 goals.extend(v[3..6].iter().map(|x| (x * 0.5) as f32));
-                goals.extend(heading.to_array().map(|x| x as f32));
+                goals.extend(heading.iter().map(|&x| x as f32));
                 goals.push(p[2] as f32);
             }
         }
@@ -164,9 +156,9 @@ fn resample(raw: &[[f64; 36]], m: &Model) -> Result<Vec<[f64; 36]>> {
         let w = x - t as f64;
         let (a, b) = (&raw[t], &raw[t + 1]);
         let mut q = std::array::from_fn(|j| a[j] * (1. - w) + b[j] * w);
-        let qa = DQuat::from_xyzw(a[3], a[4], a[5], a[6]);
-        let mut qb = DQuat::from_xyzw(b[3], b[4], b[5], b[6]);
-        let dot = qa.dot(qb);
+        let qa = Quaternion::new(a[6], a[3], a[4], a[5]);
+        let mut qb = Quaternion::new(b[6], b[3], b[4], b[5]);
+        let dot = qa.coords.dot(&qb.coords);
         if dot < 0. {
             qb = -qb
         };
@@ -176,7 +168,7 @@ fn resample(raw: &[[f64; 36]], m: &Model) -> Result<Vec<[f64; 36]>> {
         } else {
             (qa * ((1. - w) * theta).sin() + qb * (w * theta).sin()) / theta.sin()
         };
-        q[3..7].copy_from_slice(&wxyz(r.normalize()));
+        q[3..7].copy_from_slice(&wxyz(UnitQuaternion::new_normalize(r)));
         lows.push(m.foot_min(&q));
         frames.push(q);
     }
@@ -199,18 +191,8 @@ fn velocity(poses: &[[f64; 36]], i: usize) -> [f64; 35] {
     for i in 0..3 {
         v[i] = (b[i] - a[i]) / dt;
     }
-    let mut delta = quat(&a[3..]).conjugate() * quat(&b[3..]);
-    if delta.w < 0. {
-        delta = -delta
-    }
-    let xyz = DVec3::new(delta.x, delta.y, delta.z);
-    let sin = xyz.length();
-    let factor = if sin > 1e-15 {
-        2. * sin.atan2(delta.w) / sin
-    } else {
-        2.
-    };
-    v[3..6].copy_from_slice(&(xyz * (factor / dt)).to_array());
+    let delta = quat(&a[3..7]).inverse() * quat(&b[3..7]);
+    v[3..6].copy_from_slice((delta.scaled_axis() / dt).as_slice());
     for i in 6..35 {
         v[i] = (b[i + 1] - a[i + 1]) / dt;
     }
