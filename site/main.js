@@ -13,7 +13,6 @@ const motionName = document.querySelector('#motion-name');
 const reference = document.querySelector('#motion-reference');
 const file = document.querySelector('#motion-file');
 const outcome = document.querySelector('#motion-outcome');
-const stopButton = document.querySelector('#motion-stop');
 const results = new Map([...document.querySelectorAll('.result-table tbody tr')].map(row => [
   row.dataset.motion,
   row,
@@ -86,7 +85,6 @@ function showNativeControls() {
   poster.hidden = true;
   video.controls = true;
   error.hidden = false;
-  stopButton.hidden = true;
   if (returnFocus) errorLink.focus({ preventScroll: true });
 }
 
@@ -113,7 +111,6 @@ function selectMotion(motion) {
   reference.textContent = motion.reference;
   file.href = motion.source;
   errorLink.href = motion.source;
-  stopButton.hidden = !motion.result;
   if (motion.result) {
     const { stop, elapsed } = motion.result.dataset;
     const stopTime = Number(elapsed);
@@ -176,11 +173,6 @@ function seekToFrame(frame) {
 }
 
 seek.addEventListener('input', () => seekToFrame(seek.valueAsNumber));
-stopButton.addEventListener('click', () => {
-  ++playRequest;
-  video.pause();
-  seekToFrame(Number(selected.result.dataset.terminalFrame));
-});
 
 playButton.addEventListener('click', togglePlayback);
 video.addEventListener('click', () => {

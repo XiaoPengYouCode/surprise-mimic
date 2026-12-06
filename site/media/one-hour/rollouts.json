@@ -1,0 +1,140 @@
+{
+  "seed": 42,
+  "update": 421,
+  "features": [
+    "half-width",
+    "linear-frames"
+  ],
+  "policy": "FP32 EMA",
+  "simulation": "NablaEngine on Metal",
+  "control_hz": 50,
+  "video_fps": 25,
+  "motions": [
+    {
+      "id": "walk",
+      "title": "Walk",
+      "reference": "walk1_subject1",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 261.28,
+      "reference_s": 261.28,
+      "outcome": "clip_end",
+      "normalized_return": 0.863214145950418,
+      "rms_root_position_error_m": 1.3015994048518853
+    },
+    {
+      "id": "run",
+      "title": "Run",
+      "reference": "run1_subject2",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 237.78,
+      "reference_s": 237.78,
+      "outcome": "clip_end",
+      "normalized_return": 0.824056202025751,
+      "rms_root_position_error_m": 0.9712438269231577
+    },
+    {
+      "id": "dance",
+      "title": "Dance",
+      "reference": "dance1_subject1",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 131.46,
+      "reference_s": 131.46,
+      "outcome": "clip_end",
+      "normalized_return": 0.7759497285000168,
+      "rms_root_position_error_m": 3.030520754744989
+    },
+    {
+      "id": "jump",
+      "title": "Jump",
+      "reference": "jumps1_subject1",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 244.42,
+      "reference_s": 244.42,
+      "outcome": "clip_end",
+      "normalized_return": 0.7905066665481468,
+      "rms_root_position_error_m": 1.5057269477442838
+    },
+    {
+      "id": "recovery",
+      "title": "Fall recovery",
+      "reference": "fallAndGetUp1_subject1",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 168.18,
+      "reference_s": 168.18,
+      "outcome": "clip_end",
+      "normalized_return": 0.7567419155849967,
+      "rms_root_position_error_m": 1.1394152544628782
+    },
+    {
+      "id": "sprint",
+      "title": "Sprint",
+      "reference": "sprint1_subject4",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 273.08,
+      "reference_s": 273.08,
+      "outcome": "clip_end",
+      "normalized_return": 0.8044158288126652,
+      "rms_root_position_error_m": 1.5132254950708726
+    },
+    {
+      "id": "sparring",
+      "title": "Sparring",
+      "reference": "fight1_subject3",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 244.86,
+      "reference_s": 244.86,
+      "outcome": "clip_end",
+      "normalized_return": 0.7891774553991058,
+      "rms_root_position_error_m": 1.9357942536024693
+    },
+    {
+      "id": "sports",
+      "title": "Mixed sport",
+      "reference": "fightAndSports1_subject4",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 245.12,
+      "reference_s": 245.12,
+      "outcome": "clip_end",
+      "normalized_return": 0.7899022567963748,
+      "rms_root_position_error_m": 2.6479907576931945
+    },
+    {
+      "id": "dance-two",
+      "title": "Dance II",
+      "reference": "dance2_subject5",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 225.66,
+      "reference_s": 225.66,
+      "outcome": "clip_end",
+      "normalized_return": 0.8008529334085063,
+      "rms_root_position_error_m": 4.110569942515432
+    },
+    {
+      "id": "walk-two",
+      "title": "Walk II",
+      "reference": "walk2_subject3",
+      "excerpt_start_s": 0,
+      "excerpt_end_s": 20,
+      "tracked_s": 179.5,
+      "reference_s": 238.16,
+      "outcome": "height",
+      "normalized_return": 0.6553280290615997,
+      "rms_root_position_error_m": 0.5022892308096791
+    }
+  ],
+  "video_size": [
+    1920,
+    1080
+  ],
+  "video_seconds": 20,
+  "camera": "Shared world-space view with a centered, 21-frame triangular follow filter at 25 fps."
+}
