@@ -10,7 +10,7 @@
   <meta property="og:image" content="https://xiaopengyoucode.github.io/surprise-mimic/media/one-hour/dance.webp?v=hour421">
   <title>surprise-mimic — Unitree G1 in motion</title>
   <link rel="icon" href="media/favicon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=hour421">
+  <link rel="stylesheet" href="style.css?v=hour421b">
   <script src="main.js?v=hour421" defer></script>
 </head>
 <body>
@@ -21,7 +21,7 @@
       <div class="header-links">
         <a href="#motions">Motions</a>
         <a href="#results">Results</a>
-        <a href="#curves">Curves</a>
+        <a href="#curves">Training</a>
         <a href="https://github.com/XiaoPengYouCode/surprise-mimic">GitHub <span aria-hidden="true">↗</span></a>
       </div>
     </nav>
@@ -30,8 +30,8 @@
   <main id="main" tabindex="-1">
     <section class="wrap motion-section" id="motions" aria-labelledby="title">
       <div class="intro">
-        <h1 id="title">Unitree G1 in motion</h1>
-        <p>One hour of training on a 16 GB M5 MacBook.<br>The simulator, learner and training loop are written in Rust.</p>
+        <h1 id="title">One MacBook. One&nbsp;hour.</h1>
+        <p>Unitree G1 motion tracking on an M5 with 16 GB of unified memory.<br>Simulation and training run entirely in Rust.</p>
       </div>
 
       <div class="screening screening-ten">
@@ -156,7 +156,11 @@
 
       <section class="wrap curves" id="curves" aria-labelledby="curves-title">
         <h2 id="curves-title">Training curves</h2>
-        <p>All 421 updates from the one-hour run. Gray shows individual updates. Blue shows a trailing 10-update window. Throughput counts simulated environment steps per second across all 2,048 environments.</p>
+        <dl class="timing training-summary">
+          <div><dt>Median time per update</dt><dd>8.53 s</dd></div>
+          <div><dt>Environment steps per second</dt><dd>15,326</dd></div>
+        </dl>
+        <p>421 updates on the 16 GB M5 MacBook advanced 55,181,312 environment steps in 3,600.62 seconds, excluding checkpoint writes. Gray shows each update. Blue summarizes the last ten.</p>
         <div class="curve-actions"><a href="media/training/overview.png?v=421">Full-resolution chart ↗</a><a href="media/training/updates.csv?v=421" download>Download CSV ↓</a></div>
         <div class="curve-grid">
             <img loading="lazy" width="884" height="510" src="media/training/reward.png?v=421" alt="Training reward over training updates 1 through 421">
@@ -169,6 +173,7 @@
             <img loading="lazy" width="884" height="510" src="media/training/backward_s.png?v=421" alt="Backward pass over training updates 1 through 421">
             <img loading="lazy" width="884" height="510" src="media/training/optimizer_s.png?v=421" alt="Optimizer over training updates 1 through 421">
         </div>
+        <p class="chart-note"><strong>Reading the throughput curve.</strong> Each update advances 2,048 environments by 64 steps. Gray shows those 131,072 steps divided by the update’s duration. Blue divides ten updates’ total steps by their combined time. At update 301 the sampler ran extra tracking trials. That update took 33.80 seconds and dipped to 3,878 steps/s.</p>
       </section>
 
       <section class="wrap detail-section" id="method" aria-labelledby="method-title">
@@ -186,16 +191,6 @@
             <h3>Motion references</h3>
             <p>The trainer uses 40 LAFAN1 motion capture clips retargeted to the Unitree G1. The ten trials each start at the first frame of a different reference clip.</p>
             <a class="text-link" href="https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1">G1 LAFAN1 dataset <span aria-hidden="true">↗</span></a>
-          </article>
-          <article>
-            <h3>Training throughput</h3>
-            <p>Across all 421 updates, 2,048 environments advanced 64 steps each per update. The run covered 55,181,312 environment steps in 3,600.62 seconds of training time, excluding checkpoint writes.</p>
-            <dl class="timing">
-              <div><dt>Median time per update</dt><dd>8.53 s</dd></div>
-              <div><dt>Aggregate environment steps per second</dt><dd>15,326</dd></div>
-            </dl>
-            <p>On the throughput chart, each gray point is 131,072 environment steps divided by that update’s time. The blue line divides the last ten updates’ total steps by their combined time. At update 301 the sampler ran extra tracking trials to choose future starting frames. That update took 33.80 seconds, so its rate dipped to 3,878 steps/s.</p>
-            <div class="method-links"><a class="text-link" href="#throughput-curve">View throughput curve</a><a class="text-link" href="media/training/updates.csv?v=421">Timing samples</a></div>
           </article>
         </div>
       </section>

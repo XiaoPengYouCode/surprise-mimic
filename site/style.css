@@ -370,3 +370,9 @@ th:nth-child(4), td:nth-child(4) { text-align: left }
   .motion-section:has(.screening-ten) .intro p { margin-block-start: 9px }
   .screening-ten .screen { width: min(100%, 820px, 86vh) }
 }
+
+.curves .training-summary { margin-block: 25px 18px; gap: 16px 48px }
+.training-summary dd { font-size: clamp(28px, 3.1vw, 42px); line-height: 1.15 }
+.training-summary dt { margin-top: 3px; color: var(--muted) }
+.curves .chart-note { margin-top: 22px }
+.chart-note strong { color: var(--ink) }
