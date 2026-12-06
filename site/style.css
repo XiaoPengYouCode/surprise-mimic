@@ -47,7 +47,7 @@ section, article { scroll-margin-block-start: 24px }
 
 .motion-section { padding-block-end: clamp(48px, 8vw, 104px) }
 .intro { padding-block: clamp(48px, 6vw, 80px) clamp(30px, 4vw, 52px); text-align: center }
-h1, h2, h3 { font-weight: 640; line-height: 1.08 }
+h1, h2, h3 { font-weight: 600; line-height: 1.08 }
 h1 { font-size: clamp(42px, 6.25vw, 82px); letter-spacing: -.045em; word-spacing: .02em }
 .intro p {
   max-width: 700px;
@@ -63,7 +63,8 @@ h1 { font-size: clamp(42px, 6.25vw, 82px); letter-spacing: -.045em; word-spacing
 .screen { grid-column: 2; min-width: 0 }
 .player {
   overflow: hidden;
-  border-radius: 16px;
+  border-radius: 18px;
+  box-shadow: 0 0 0 1px rgb(24 35 48 / 9%);
   background: #efeff0;
 }
 
@@ -90,8 +91,7 @@ h1 { font-size: clamp(42px, 6.25vw, 82px); letter-spacing: -.045em; word-spacing
   align-items: center;
   gap: clamp(6px, 1.3vw, 16px);
   padding: 3px clamp(4px, 1.2vw, 11px);
-  border: 1px solid #e9e9ed;
-  border-radius: 0 0 16px 16px;
+  border-top: 1px solid #e5e6e9;
   background: #f9f9fa;
 }
 
@@ -193,7 +193,11 @@ body:has(.player-expanded) { overflow: hidden }
   top: clamp(10px, 2vw, 20px);
   left: clamp(12px, 2vw, 22px);
   display: flex;
-  gap: 14px;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 9px;
+  border-radius: 20px;
+  background: rgb(255 255 255 / 88%);
   color: #393940;
   font-size: clamp(11px, 1.2vw, 14px);
   line-height: 1.2;
@@ -204,29 +208,6 @@ body:has(.player-expanded) { overflow: hidden }
 .motion-key span::before { content: ""; width: .65em; height: .65em; border-radius: 50% }
 .key-policy::before { background: #555861 }
 .key-target::before { background: #91bbec; border: 1px solid #4779b2 }
-
-.film-caption {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 4px 18px;
-  padding: 12px 0 0;
-  font-size: 14px;
-  line-height: 1.4;
-}
-
-#motion-caption { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 11px }
-#motion-reference { color: var(--muted); overflow-wrap: anywhere }
-#motion-file { color: var(--blue) }
-.film-result {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  column-gap: 12px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
 
 .motion-nav {
   grid-area: 1 / 1;
@@ -250,9 +231,9 @@ body:has(.player-expanded) { overflow: hidden }
   line-height: 1.2;
 }
 
-.motion-nav a[aria-current="true"] { background: #f3f3f5; border-color: #e8e8eb }
-.motion-nav a:hover { background: #f3f3f5; text-decoration: none }
-.motion-nav a:hover span { text-decoration: underline; text-underline-offset: .22em }
+.motion-nav a[aria-current="true"] { background: #f0f5fa; border-color: #90a9c4; color: #173f68 }
+.motion-nav a:not([aria-current]):hover { background: #f3f3f5; text-decoration: none }
+
 .motion-nav a::after {
   content: "";
   justify-self: end;
@@ -339,22 +320,21 @@ th:nth-child(4), td:nth-child(4) { text-align: left }
   .player { border-start-start-radius: 11px; border-start-end-radius: 11px }
   .motion-nav a { font-size: 12px }
   .motion-nav a::after { border-block-width: 3px; border-inline-start-width: 5px }
-  .film-caption { font-size: 12px }
   .result-table table, .result-table thead th { font-size: 12px }
   .result-table th:not(:first-child), .result-table td { padding-inline-start: 6px }
   .footer { align-items: start; flex-direction: column }
 }
 
-.screening-ten { display: flex; flex-direction: column; align-items: center; gap: 20px; max-width: none }
+.screening-ten { display: flex; flex-direction: column; align-items: center; gap: clamp(14px, 2vw, 24px); max-width: none }
 .screening-ten .screen { width: min(100%, 880px, calc(50vh * 16 / 9 + 80px)) }
-.screening-ten .motion-nav { width: 100%; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px }
+.screening-ten .motion-nav { width: min(100%, 960px); align-self: center; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px }
 .screening-ten .motion-nav a { grid-template-columns: 1fr; align-content: start; gap: 6px; padding: 5px 4px 8px; text-align: center; font-size: 13px }
 .screening-ten .motion-nav a::after { display: none }
 .curves { padding-block: clamp(42px, 6vw, 76px); border-top: 1px solid var(--rule) }
 .curves > p { max-width: 750px; color: var(--muted); line-height: 1.5; margin: 16px 0 8px }
 .curve-actions { display: flex; gap: 20px; font-size: 14px; color: var(--blue); padding-block: 4px 20px }
 .curve-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
-.curve-grid img { display: block; width: 100%; height: auto; border-radius: 8px }
+.curve-grid img { display: block; width: 100%; height: auto; border-radius: 12px; outline: 1px solid rgb(24 35 48 / 6%); outline-offset: -1px }
 @media (max-width: 900px) {
   .screening-ten .motion-nav { grid-template-columns: repeat(5, minmax(0, 1fr)) }
   .curve-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) }
@@ -365,14 +345,12 @@ th:nth-child(4), td:nth-child(4) { text-align: left }
   .curve-grid { grid-template-columns: 1fr }
 }
 @media (min-width: 901px) {
-  .motion-section:has(.screening-ten) .intro { padding-block: clamp(24px, 4vh, 40px) 22px }
-  .motion-section:has(.screening-ten) h1 { font-size: clamp(44px, 5vw, 66px) }
+  .motion-section:has(.screening-ten) .intro { padding-block: clamp(32px, 5.5vh, 62px) clamp(24px, 3.4vh, 38px) }
+  .motion-section:has(.screening-ten) h1 { font-size: clamp(48px, 5.3vw, 72px) }
   .motion-section:has(.screening-ten) .intro p { margin-block-start: 9px }
-  .screening-ten .screen { width: min(100%, 820px, 86vh) }
+  .screening-ten .screen { width: min(100%, 960px, 93vh) }
 }
 
 .curves .training-summary { margin-block: 25px 18px; gap: 16px 48px }
 .training-summary dd { font-size: clamp(28px, 3.1vw, 42px); line-height: 1.15 }
 .training-summary dt { margin-top: 3px; color: var(--muted) }
-.curves .chart-note { margin-top: 22px }
-.chart-note strong { color: var(--ink) }

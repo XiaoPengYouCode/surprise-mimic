@@ -9,24 +9,13 @@ const time = document.querySelector('#motion-time');
 const fullscreenButton = document.querySelector('#motion-fullscreen');
 const error = document.querySelector('.player-error');
 const errorLink = error.querySelector('a');
-const motionName = document.querySelector('#motion-name');
-const reference = document.querySelector('#motion-reference');
-const file = document.querySelector('#motion-file');
-const outcome = document.querySelector('#motion-outcome');
-const results = new Map([...document.querySelectorAll('.result-table tbody tr')].map(row => [
-  row.dataset.motion,
-  row,
-]));
-
 const motions = new Map([...document.querySelectorAll('.motion-nav a')].map(link => [
   link.dataset.motion,
   {
     link,
     name: link.querySelector('span').textContent,
-    reference: link.dataset.reference,
     source: link.getAttribute('href'),
     poster: link.querySelector('img').getAttribute('src'),
-    result: results.get(link.dataset.motion),
   },
 ]));
 
@@ -43,13 +32,13 @@ function formatTime(seconds, showMinutes = seconds >= 60) {
   return minutes + ':' + remainder;
 }
 
-const framesPerSecond = () => Number(selected.result?.dataset.fps) || 25;
+const framesPerSecond = Number(video.dataset.fps);
 
 function updatePosition(position = video.currentTime) {
-  const fps = framesPerSecond();
+  const fps = framesPerSecond;
   const duration = Number.isFinite(video.duration)
     ? video.duration
-    : Number(selected.result?.dataset.frames) / fps;
+    : Number(video.dataset.previewSeconds);
   const frameCount = Math.round(duration * fps);
   if (!(frameCount > 0)) {
     seek.disabled = true;
@@ -107,18 +96,7 @@ function selectMotion(motion) {
   controls.hidden = false;
   error.hidden = true;
   video.setAttribute('aria-label', motion.name + ' rollout');
-  motionName.textContent = motion.name;
-  reference.textContent = motion.reference;
-  file.href = motion.source;
   errorLink.href = motion.source;
-  if (motion.result) {
-    const { stop, elapsed } = motion.result.dataset;
-    const stopTime = Number(elapsed);
-    outcome.textContent = stop + ' at ' + formatTime(stopTime) + (stopTime < 60 ? ' s' : '');
-  } else {
-    outcome.textContent = '';
-  }
-
   if (video.getAttribute('src') !== motion.source) {
     video.preload = 'none';
     video.src = motion.source;
@@ -166,7 +144,7 @@ window.addEventListener('pointercancel', finishScrub);
 function seekToFrame(frame) {
   video.preload = 'metadata';
   player.dataset.view = 'video';
-  const position = frame / framesPerSecond();
+  const position = frame / framesPerSecond;
   video.currentTime = position;
   updatePosition(position);
   updateAction();

@@ -10,8 +10,8 @@
   <meta property="og:image" content="https://xiaopengyoucode.github.io/surprise-mimic/media/one-hour/dance.webp?v=hour421">
   <title>surprise-mimic — Unitree G1 in motion</title>
   <link rel="icon" href="media/favicon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=hour421b">
-  <script src="main.js?v=hour421" defer></script>
+  <link rel="stylesheet" href="style.css?v=gallery3">
+  <script src="main.js?v=gallery3" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -38,8 +38,8 @@
         <figure class="screen">
           <div class="player">
             <div class="stage">
-              <video id="motion-video" controls playsinline preload="none" poster="media/one-hour/walk.webp"
-                src="media/one-hour/walk.mp4" aria-label="Walk rollout" aria-describedby="motion-key motion-outcome"></video>
+              <video id="motion-video" data-fps="25" data-preview-seconds="20" controls playsinline preload="none" poster="media/one-hour/walk.webp"
+                src="media/one-hour/walk.mp4" aria-label="Walk rollout" aria-describedby="motion-key"></video>
               <img class="stage-poster" alt="" aria-hidden="true" hidden>
               <div class="motion-key" id="motion-key">
                 <span class="key-policy">Policy</span>
@@ -58,44 +58,37 @@
             </div>
             <p class="player-error" role="status" hidden>Playback is unavailable. Try the native video controls or <a href="media/one-hour/walk.mp4">open the MP4</a>.</p>
           </div>
-          <figcaption class="film-caption">
-            <span id="motion-caption"><strong id="motion-name">Walk</strong> <span id="motion-reference">walk1_subject1</span></span>
-            <a id="motion-file" href="media/one-hour/walk.mp4">Open MP4 <span aria-hidden="true">↗</span></a>
-            <span class="film-result">
-              <span id="motion-outcome" role="status">Full trial completed at 4:21.28</span>
-            </span>
-          </figcaption>
         </figure>
 
         <nav class="motion-nav" aria-label="Play a motion">
-          <a data-motion="walk" href="media/one-hour/walk.mp4" data-reference="walk1_subject1" aria-current="true">
+          <a data-motion="walk" href="media/one-hour/walk.mp4" aria-current="true">
             <img src="media/one-hour/walk.webp" alt="" width="128" height="72"><span>Walk</span>
           </a>
-          <a data-motion="run" href="media/one-hour/run.mp4" data-reference="run1_subject2">
+          <a data-motion="run" href="media/one-hour/run.mp4">
             <img src="media/one-hour/run.webp" alt="" width="128" height="72"><span>Run</span>
           </a>
-          <a data-motion="dance" href="media/one-hour/dance.mp4" data-reference="dance1_subject1">
+          <a data-motion="dance" href="media/one-hour/dance.mp4">
             <img src="media/one-hour/dance.webp" alt="" width="128" height="72"><span>Dance</span>
           </a>
-          <a data-motion="jump" href="media/one-hour/jump.mp4" data-reference="jumps1_subject1">
+          <a data-motion="jump" href="media/one-hour/jump.mp4">
             <img src="media/one-hour/jump.webp" alt="" width="128" height="72"><span>Jump</span>
           </a>
-          <a data-motion="recovery" href="media/one-hour/recovery.mp4" data-reference="fallAndGetUp1_subject1">
+          <a data-motion="recovery" href="media/one-hour/recovery.mp4">
             <img src="media/one-hour/recovery.webp" alt="" width="128" height="72"><span>Fall recovery</span>
           </a>
-          <a data-motion="sprint" href="media/one-hour/sprint.mp4" data-reference="sprint1_subject4">
+          <a data-motion="sprint" href="media/one-hour/sprint.mp4">
             <img src="media/one-hour/sprint.webp" alt="" width="128" height="72"><span>Sprint</span>
           </a>
-          <a data-motion="sparring" href="media/one-hour/sparring.mp4" data-reference="fight1_subject3">
+          <a data-motion="sparring" href="media/one-hour/sparring.mp4">
             <img src="media/one-hour/sparring.webp" alt="" width="128" height="72"><span>Sparring</span>
           </a>
-          <a data-motion="sports" href="media/one-hour/sports.mp4" data-reference="fightAndSports1_subject4">
+          <a data-motion="sports" href="media/one-hour/sports.mp4">
             <img src="media/one-hour/sports.webp" alt="" width="128" height="72"><span>Mixed sport</span>
           </a>
-          <a data-motion="dance-two" href="media/one-hour/dance-two.mp4" data-reference="dance2_subject5">
+          <a data-motion="dance-two" href="media/one-hour/dance-two.mp4">
             <img src="media/one-hour/dance-two.webp" alt="" width="128" height="72"><span>Dance II</span>
           </a>
-          <a data-motion="walk-two" href="media/one-hour/walk-two.mp4" data-reference="walk2_subject3">
+          <a data-motion="walk-two" href="media/one-hour/walk-two.mp4">
             <img src="media/one-hour/walk-two.webp" alt="" width="128" height="72"><span>Walk II</span>
           </a>
         </nav>
@@ -117,34 +110,34 @@
                 <tr><th scope="col">Motion</th><th scope="col">Simulated (s)</th><th scope="col">Reference (s)</th><th scope="col">Outcome</th><th scope="col">RMS (cm)</th></tr>
               </thead>
               <tbody>
-                <tr data-motion="walk" data-frames="500" data-fps="25" data-elapsed="261.28" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Walk</th><td>261.28</td><td>261.28</td><td>Completed</td><td>130.2</td>
                 </tr>
-                <tr data-motion="run" data-frames="500" data-fps="25" data-elapsed="237.78" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Run</th><td>237.78</td><td>237.78</td><td>Completed</td><td>97.1</td>
                 </tr>
-                <tr data-motion="dance" data-frames="500" data-fps="25" data-elapsed="131.46" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Dance</th><td>131.46</td><td>131.46</td><td>Completed</td><td>303.1</td>
                 </tr>
-                <tr data-motion="jump" data-frames="500" data-fps="25" data-elapsed="244.42" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Jump</th><td>244.42</td><td>244.42</td><td>Completed</td><td>150.6</td>
                 </tr>
-                <tr data-motion="recovery" data-frames="500" data-fps="25" data-elapsed="168.18" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Fall recovery</th><td>168.18</td><td>168.18</td><td>Completed</td><td>113.9</td>
                 </tr>
-                <tr data-motion="sprint" data-frames="500" data-fps="25" data-elapsed="273.08" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Sprint</th><td>273.08</td><td>273.08</td><td>Completed</td><td>151.3</td>
                 </tr>
-                <tr data-motion="sparring" data-frames="500" data-fps="25" data-elapsed="244.86" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Sparring</th><td>244.86</td><td>244.86</td><td>Completed</td><td>193.6</td>
                 </tr>
-                <tr data-motion="sports" data-frames="500" data-fps="25" data-elapsed="245.12" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Mixed sport</th><td>245.12</td><td>245.12</td><td>Completed</td><td>264.8</td>
                 </tr>
-                <tr data-motion="dance-two" data-frames="500" data-fps="25" data-elapsed="225.66" data-stop="Full trial completed">
+                <tr>
                   <th scope="row">Dance II</th><td>225.66</td><td>225.66</td><td>Completed</td><td>411.1</td>
                 </tr>
-                <tr data-motion="walk-two" data-frames="500" data-fps="25" data-elapsed="179.50" data-stop="Full trial stopped">
+                <tr>
                   <th scope="row">Walk II</th><td>179.50</td><td>238.16</td><td>Height error</td><td>50.2</td>
                 </tr>
               </tbody>
@@ -173,7 +166,6 @@
             <img loading="lazy" width="884" height="510" src="media/training/backward_s.png?v=421" alt="Backward pass over training updates 1 through 421">
             <img loading="lazy" width="884" height="510" src="media/training/optimizer_s.png?v=421" alt="Optimizer over training updates 1 through 421">
         </div>
-        <p class="chart-note"><strong>Reading the throughput curve.</strong> Each update advances 2,048 environments by 64 steps. Gray shows those 131,072 steps divided by the update’s duration. Blue divides ten updates’ total steps by their combined time. At update 301 the sampler ran extra tracking trials. That update took 33.80 seconds and dipped to 3,878 steps/s.</p>
       </section>
 
       <section class="wrap detail-section" id="method" aria-labelledby="method-title">
