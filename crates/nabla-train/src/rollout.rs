@@ -1,11 +1,11 @@
 //! Each control step records the simulator tape. Reverse traversal combines its
 //! explicit adjoint with Burn gradients for reward, feedback and PD control.
+use crate::{Error, Result};
 use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
 use nabla_engine::{Domain, Engine, Kinematics, State as Physics, Tape};
 use nabla_mimic::{Mode, State, TrackingTask};
 use nabla_po::{HISTORY_DIM, Learner, WindowBatch, clip_cotangents};
 use nabla_random::{Key, Keys};
-use nabla_train::{Error, Result};
 use std::time::Instant;
 
 pub(crate) fn physics(s: &State) -> Physics {
@@ -132,7 +132,7 @@ pub struct Window<'a> {
     pub learner: &'a Learner,
 }
 
-fn noise(shape: [usize; 2], d: &Device, key: Key) -> Result<Tensor<2>> {
+pub(crate) fn noise(shape: [usize; 2], d: &Device, key: Key) -> Result<Tensor<2>> {
     Ok(Keys::root(key.child(7), d)
         .normal(shape[0] * shape[1])?
         .reshape(shape)
@@ -142,6 +142,47 @@ fn noise(shape: [usize; 2], d: &Device, key: Key) -> Result<Tensor<2>> {
 fn sanitize(t: Tensor<1>) -> Tensor<1> {
     let invalid = t.clone().is_finite().bool_not();
     t.mask_fill(invalid, 0.)
+}
+
+pub(crate) struct TrackingStep {
+    pub state: State,
+    pub reward: Tensor<1>,
+    pub terminal: Tensor<1, Bool>,
+    pub truncated: Tensor<1, Bool>,
+}
+
+/// Finish a forward simulator step for either a Burn environment or a taped rollout.
+pub(crate) fn tracking_step(
+    task: &TrackingTask,
+    state: &State,
+    action: &Tensor<2>,
+    reached: &Physics,
+) -> Result<TrackingStep> {
+    let next = task.advance(
+        state,
+        action,
+        (
+            reached.qpos.clone(),
+            reached.qvel.clone(),
+            reached.warm.clone(),
+        ),
+        Mode::Train,
+    )?;
+    let reward = sanitize(task.reward(state, &next, action)?.total()? + task.penalty(&next)?);
+    let (terminal, truncated) = task.ends(&next)?;
+    let timeout = Tensor::from_data(
+        TensorData::new(
+            next.steps.iter().map(|s| *s >= 500).collect(),
+            [next.steps.len()],
+        ),
+        &next.qpos.device(),
+    );
+    Ok(TrackingStep {
+        state: next,
+        reward,
+        terminal,
+        truncated: truncated.bool_or(timeout),
+    })
 }
 
 impl Window<'_> {
@@ -191,25 +232,13 @@ impl Window<'_> {
             let ctrl = self.task.control(&state, &actual)?;
             let (reached, physics_tape) =
                 self.engine.step(&physics(&state), &ctrl, &domain(&state))?;
-            let next = self.task.advance(
-                &state,
-                &actual,
-                (
-                    reached.qpos.clone(),
-                    reached.qvel.clone(),
-                    reached.warm.clone(),
-                ),
-                Mode::Train,
-            )?;
-            let reward = sanitize(
-                self.task.reward(&state, &next, &actual)?.total()? + self.task.penalty(&next)?,
-            );
-            let (term, trunc) = self.task.ends(&next)?;
-            let timeout = Tensor::from_data(
-                TensorData::new(next.steps.iter().map(|s| *s >= 500).collect(), [n]),
-                &d,
-            );
-            let done = term.clone().bool_or(trunc).bool_or(timeout);
+            let TrackingStep {
+                state: next,
+                reward,
+                terminal: term,
+                truncated,
+            } = tracking_step(self.task, &state, &actual, &reached)?;
+            let done = term.clone().bool_or(truncated);
             let post = self.task.critic_obs(&next)?;
             let value = sanitize(self.learner.value(&post)?.inner());
             let bootstrap = done.clone().bool_and(term.clone().bool_not());

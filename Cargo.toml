@@ -5,6 +5,7 @@ members = [
     "crates/nabla-po",
     "crates/nabla-random",
     "crates/nabla-train",
+    "xtask",
 ]
 resolver = "3"
 
@@ -16,8 +17,24 @@ repository = "https://github.com/XiaoPengYouCode/surprise-mimic"
 
 [workspace.dependencies]
 burn = { version = "=0.22.1", default-features = false }
+burn-autodiff = { version = "=0.22.1", default-features = false }
+burn-cubecl = { version = "=0.22.1", default-features = false }
+burn-dispatch = { version = "=0.22.1", default-features = false }
+bytemuck = "1"
+cubecl = { version = "=0.11.4", default-features = false }
+digest-io = "0.1"
+hex = "0.4"
+nabla-engine = { path = "crates/nabla-engine" }
+nabla-mimic = { path = "crates/nabla-mimic" }
+nabla-po = { path = "crates/nabla-po", default-features = false }
+nabla-random = { path = "crates/nabla-random" }
+nabla-train = { path = "crates/nabla-train", default-features = false }
+nalgebra = { version = "0.35", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+zip = { version = "9.9", default-features = false }
 
 [patch.crates-io]
 # Metal BF16 inputs with FP32 accumulation: https://github.com/tracel-ai/cubecl/issues/1951

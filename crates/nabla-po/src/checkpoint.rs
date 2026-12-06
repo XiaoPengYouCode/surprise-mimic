@@ -10,7 +10,7 @@ use crate::npz::{self, StoredTensor};
 
 use crate::network::Parameter;
 use crate::optim::{Moment, Optimizer};
-use crate::{Error, Learner, Result};
+use crate::{ActorPolicy, Error, Learner, Result};
 
 fn atomic_write(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let parent = path
@@ -67,8 +67,30 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    fn new(tensors: Vec<PackTensor>) -> Self {
+        Self {
+            scalars: BTreeMap::new(),
+            tensors: tensors.into_iter().map(|t| (t.name.clone(), t)).collect(),
+        }
+    }
+
+    pub fn with_scalar(mut self, key: &str, value: Scalar) -> Self {
+        self.scalars.insert(key.into(), value);
+        self
+    }
+
+    pub fn into_writer(self) -> Writer {
+        self.scalars.into_iter().fold(
+            Writer::new(self.tensors.into_values().collect()).auto_extension(false),
+            |writer, (key, value)| writer.with_scalar(&key, value),
+        )
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let reader = Reader::from_file_exact(path)?;
+        Self::from_reader(Reader::from_file_exact(path)?)
+    }
+
+    pub fn from_reader(reader: Reader) -> Result<Self> {
         let scalars = reader.scalars().clone();
         let tensors = reader
             .into_tensors()?
@@ -139,6 +161,24 @@ fn restore_optimizer<'a>(
     Ok(())
 }
 
+impl ActorPolicy {
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint::new(
+            self.actor
+                .params()
+                .map(|p| bridge::from_tensor(&p.value, format!("actor/{}", p.name), None))
+                .collect(),
+        )
+    }
+
+    pub fn load_checkpoint(mut self, record: &Checkpoint) -> Result<Self> {
+        for p in self.actor.params_mut() {
+            restore_weight(&record.tensors, &format!("actor/{}", p.name), &mut p.value)?;
+        }
+        Ok(self)
+    }
+}
+
 impl Learner {
     /// Saves the EMA policy in the reference NPZ format.
     pub fn save_policy_at(&self, path: impl AsRef<Path>, wall_seconds: f64) -> Result<()> {
@@ -197,7 +237,11 @@ impl Learner {
     }
 
     /// Builds the Burnpack writer so the caller can attach training metadata before publishing.
-    pub fn checkpoint_writer(&self, mut tensors: Vec<PackTensor>) -> Writer {
+    pub fn checkpoint_writer(&self, tensors: Vec<PackTensor>) -> Writer {
+        self.checkpoint(tensors).into_writer()
+    }
+
+    pub fn checkpoint(&self, mut tensors: Vec<PackTensor>) -> Checkpoint {
         for (prefix, param) in self
             .actor
             .params()
@@ -229,8 +273,7 @@ impl Learner {
             &self.critic_opt,
             self.critic.net.params(),
         );
-        Writer::new(tensors)
-            .auto_extension(false)
+        Checkpoint::new(tensors)
             .with_scalar("seed", self.seed.into())
             .with_scalar("env_steps", self.env_steps.into())
             .with_scalar("iteration", self.iteration.into())

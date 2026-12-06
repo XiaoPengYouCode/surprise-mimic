@@ -1,8 +1,8 @@
 //! State needed to continue training from a Burnpack.
 use crate::training::Dimensions;
+use crate::{Error, Result, checkpoint::publish, sampler::Sampler};
 use burn::tensor::Device;
 use nabla_po::{Checkpoint, Learner};
-use nabla_train::{Error, Result, checkpoint::publish, sampler::Sampler};
 use std::path::Path;
 
 const FILE_NAME: &str = "training.bpk";
@@ -15,17 +15,22 @@ pub(crate) struct TrainingRun {
 }
 
 impl TrainingRun {
+    pub fn checkpoint(&self) -> Checkpoint {
+        self.learner
+            .checkpoint(self.sampler.checkpoint_tensors())
+            .with_scalar("training_seconds", self.seconds.into())
+            .with_scalar("worlds", self.dimensions.worlds.into())
+            .with_scalar("horizon", self.dimensions.horizon.into())
+            .with_scalar("regression_rows", self.dimensions.regression_rows.into())
+    }
+
     pub fn save(&self, out: &Path) -> Result<()> {
         publish(
             out,
             usize::try_from(self.learner.iteration())?,
             |stage, name| {
-                self.learner
-                    .checkpoint_writer(self.sampler.checkpoint_tensors())
-                    .with_scalar("training_seconds", self.seconds.into())
-                    .with_scalar("worlds", self.dimensions.worlds.into())
-                    .with_scalar("horizon", self.dimensions.horizon.into())
-                    .with_scalar("regression_rows", self.dimensions.regression_rows.into())
+                self.checkpoint()
+                    .into_writer()
                     .write_to_file(stage.join(FILE_NAME))?;
                 self.learner
                     .save_policy_at(stage.join(name), self.seconds)?;
@@ -41,7 +46,10 @@ impl TrainingRun {
         } else {
             path.to_owned()
         };
-        let checkpoint = Checkpoint::open(file)?;
+        Self::from_checkpoint(&Checkpoint::open(file)?, device)
+    }
+
+    pub fn from_checkpoint(checkpoint: &Checkpoint, device: &Device) -> Result<Self> {
         let seconds: f64 = checkpoint.scalar("training_seconds")?;
         if !seconds.is_finite() || seconds < 0. {
             return Err(Error::Checkpoint(
@@ -56,7 +64,7 @@ impl TrainingRun {
             },
             seconds,
             sampler: Sampler::from_tensors(&checkpoint.tensors)?,
-            learner: Learner::from_checkpoint(&checkpoint, device)?,
+            learner: Learner::from_checkpoint(checkpoint, device)?,
         })
     }
 }

@@ -5,25 +5,26 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["half-width", "linear-frames"]
 half-width = []
 linear-frames = []
 metal = ["nabla-random/metal", "burn/metal", "burn/extension", "dep:burn-autodiff", "dep:burn-cubecl", "dep:burn-dispatch", "dep:cubecl"]
 
 [dependencies]
-nabla-random = { path = "../nabla-random" }
+nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-digest-io = "0.1"
-hex = "0.4"
-sha2 = "0.11"
-tempfile = "3"
-zip = { version = "9.9", default-features = false }
+digest-io.workspace = true
+hex.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-burn-autodiff = { version = "=0.22.1", default-features = false, optional = true }
-burn-cubecl = { version = "=0.22.1", default-features = false, optional = true }
-burn-dispatch = { version = "=0.22.1", default-features = false, optional = true }
-cubecl = { version = "=0.11.4", default-features = false, features = ["metal-native"], optional = true }
+burn-autodiff = { workspace = true, optional = true }
+burn-cubecl = { workspace = true, optional = true }
+burn-dispatch = { workspace = true, optional = true }
+cubecl = { workspace = true, features = ["metal-native"], optional = true }
 
 [dev-dependencies]
 burn = { workspace = true, features = ["flex", "rayon", "simd"] }

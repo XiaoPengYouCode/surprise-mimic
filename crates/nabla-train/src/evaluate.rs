@@ -1,10 +1,9 @@
 use crate::rollout::{domain, flags, physics};
-use burn::tensor::Tensor;
-use nabla_engine::{Engine, State as Physics};
+use crate::{Error, Result};
+use nabla_engine::Engine;
 use nabla_mimic::{Evaluation, Mode, Scores, State, TrackingTask};
 use nabla_po::Learner;
 use nabla_random::Key;
-use nabla_train::{Error, Result};
 use std::path::Path;
 
 /// Tracking duration and reason for termination for the adaptive sampler.
@@ -13,43 +12,19 @@ pub struct Trials {
     pub fell: Vec<bool>,
 }
 
-pub enum Backend<'a> {
-    CubeCl(&'a Engine),
-    #[cfg(feature = "warp-oracle")]
-    WarpCpu(&'a mut nabla_engine::WarpOracle),
-}
-
-impl Backend<'_> {
-    fn forward(&mut self, state: &State, ctrl: &Tensor<2>) -> Result<Physics> {
-        match self {
-            Self::CubeCl(engine) => Ok(engine.forward(&physics(state), ctrl, &domain(state))?),
-            #[cfg(feature = "warp-oracle")]
-            Self::WarpCpu(oracle) => Ok(oracle.forward(&physics(state), ctrl)?),
-        }
-    }
-}
-
 pub fn run(
-    backend: Backend<'_>,
+    engine: &Engine,
     task: &TrackingTask,
     policy: &Learner,
     starts: &[u32],
     horizon: usize,
     scores: Option<&mut Evaluation>,
 ) -> Result<Trials> {
-    run_observed(
-        backend,
-        task,
-        policy,
-        starts,
-        horizon,
-        scores,
-        |_, _| Ok(()),
-    )
+    run_observed(engine, task, policy, starts, horizon, scores, |_, _| Ok(()))
 }
 
 fn run_observed(
-    mut backend: Backend<'_>,
+    engine: &Engine,
     task: &TrackingTask,
     policy: &Learner,
     starts: &[u32],
@@ -77,7 +52,7 @@ fn run_observed(
             policy.ema_act(&history, &goal)?
         };
         let ctrl = task.control(&state, &action)?;
-        let p = backend.forward(&state, &ctrl)?;
+        let p = engine.forward(&physics(&state), &ctrl, &domain(&state))?;
         let next = task.advance(&state, &action, (p.qpos, p.qvel, p.warm), Mode::Eval)?;
         let (term, trunc) = if let Some(ev) = scores.as_deref_mut() {
             let terms = task
@@ -121,7 +96,31 @@ fn run_observed(
     Ok(result)
 }
 
-pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Result<Scores> {
+fn load_policy(
+    data: &Path,
+    checkpoint: &Path,
+) -> Result<(std::sync::Arc<Engine>, TrackingTask, Learner)> {
+    let (device, engine, task) = crate::runtime(data)?;
+    let mut policy = Learner::new(0, &device)?;
+    policy.load_policy(checkpoint)?;
+    Ok((engine, task, policy))
+}
+
+/// Evaluate a saved policy on all motion clips and write its scores to JSON.
+pub fn evaluate(data: &Path, checkpoint: &Path, output: &Path) -> Result<()> {
+    let (engine, task, learner) = load_policy(data, checkpoint)?;
+    let scores = all(&engine, &task, &learner)?;
+    crate::checkpoint::put_json(
+        output,
+        &serde_json::json!({
+            "backend": "NablaEngine G1 CubeCL", "device": "metal",
+            "solver_iterations": 10, "protocol": "lafan1_nominal_origin_metal",
+            "checkpoint": checkpoint.file_name().and_then(|p|p.to_str()), "scores": scores
+        }),
+    )
+}
+
+fn all(engine: &Engine, task: &TrackingTask, policy: &Learner) -> Result<Scores> {
     let clips = &task.library().clips;
     if clips.len() != 40 {
         return Err(Error::Invalid("expected all 40 LAFAN1 clips".into()));
@@ -130,7 +129,7 @@ pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Resul
     let horizon = clips.iter().map(|c| c.frames - 1).max().unwrap_or(0);
     let mut scores = Evaluation::new(clips)?;
     run(
-        backend,
+        engine,
         task,
         policy,
         &starts,
@@ -140,13 +139,9 @@ pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Resul
     Ok(scores.finish()?)
 }
 
-pub fn record(
-    engine: &Engine,
-    task: &TrackingTask,
-    policy: &Learner,
-    names: &str,
-    output: &Path,
-) -> Result<()> {
+/// Record reference and policy poses for the selected clips.
+pub fn record(data: &Path, checkpoint: &Path, names: &str, output: &Path) -> Result<()> {
+    let (engine, task, policy) = load_policy(data, checkpoint)?;
     let mut clips = Vec::new();
     for name in names.split(',').map(str::trim) {
         let clip = task
@@ -172,9 +167,9 @@ pub fn record(
     let mut scores = Evaluation::new(&clips)?;
     let mut poses = vec![Vec::<[f32; 36]>::new(); clips.len()];
     run_observed(
-        Backend::CubeCl(engine),
-        task,
-        policy,
+        &engine,
+        &task,
+        &policy,
         &starts,
         usize::try_from(horizon)?,
         Some(&mut scores),
@@ -209,7 +204,7 @@ pub fn record(
             .map(<[_; 36]>::as_slice)
             .collect();
         let actual: Vec<&[f32]> = actual.iter().map(<[_; 36]>::as_slice).collect();
-        nabla_train::checkpoint::put_json(
+        crate::checkpoint::put_json(
             &output.join(format!("{}.json", clip.name)),
             &serde_json::json!({
                 "hz":50, "score":score, "reference":reference, "actual":actual

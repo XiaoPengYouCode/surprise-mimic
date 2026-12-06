@@ -5,28 +5,23 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "nabla"
-path = "src/main.rs"
-
 [features]
+default = ["half-width", "linear-frames"]
 half-width = ["nabla-po/half-width"]
 linear-frames = ["nabla-po/linear-frames"]
-warp-oracle = ["nabla-engine/warp-oracle", "burn/flex", "burn/rayon", "burn/simd"]
 
 [dependencies]
-nabla-random = { path = "../nabla-random" }
-burn = { workspace = true, features = ["std", "autodiff", "store"] }
-usage-rs = "7"
-nabla-engine = { path = "../nabla-engine" }
-nabla-mimic = { path = "../nabla-mimic" }
-nabla-po = { path = "../nabla-po" }
+nabla-random.workspace = true
+burn = { workspace = true, features = ["std", "autodiff", "store", "train", "rl"] }
+nabla-engine.workspace = true
+nabla-mimic.workspace = true
+nabla-po.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nabla-mimic = { path = "../nabla-mimic", features = ["metal"] }
-nabla-po = { path = "../nabla-po", features = ["metal"] }
+nabla-mimic = { workspace = true, features = ["metal"] }
+nabla-po = { workspace = true, features = ["metal"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 burn = { workspace = true, features = ["autotune"] }

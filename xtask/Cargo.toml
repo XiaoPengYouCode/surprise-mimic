@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["half-width", "linear-frames"]
+half-width = ["nabla-train/half-width"]
+linear-frames = ["nabla-train/linear-frames"]
+
+[dependencies]
+nabla-train.workspace = true

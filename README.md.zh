@@ -7,8 +7,8 @@
 在 Apple Silicon Mac 上安装 Rust 稳定版、Xcode 命令行工具和 `curl`。在仓库根目录执行命令。每次训练都需要新的输出目录。
 
 ```sh
-cargo run --release -p nabla-train --bin nabla -- prepare --data data
-cargo run --release -p nabla-train --bin nabla -- train --data data \
+cargo x prepare --data data
+cargo x train --data data \
   --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
@@ -16,11 +16,10 @@ cargo run --release -p nabla-train --bin nabla -- train --data data \
 
 完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步。策略回归每步使用 16,384 条样本。[LAFAN1 配置](crates/nabla-train/assets/lafan1.toml)
 
-可独立启用两个 Cargo feature。`half-width` 将 actor 的隐藏层宽度减半。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。部署导出仍接受标准十帧观测。
+默认启用 `half-width` 和 `linear-frames`。actor 隐藏层宽度为 [1024, 512, 256, 128]。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。部署导出仍接受标准十帧观测。
 
 ```sh
-cargo run --release -p nabla-train --bin nabla --features half-width,linear-frames -- \
-  train --data data --output runs/g1-hour --seed 42 --checkpoint-seconds 300,600,1200,1800,3600
+cargo x train --data data --output runs/g1-hour --seed 42 --checkpoint-seconds 300,600,1200,1800,3600
 ```
 
 每次完整更新后检查累计训练秒数，达到各时间点就将可恢复的完整检查点保存到 `milestones/<秒数>s/ckpt/`。保存耗时不计入训练时间。达到最后一个时间点后退出。
@@ -32,7 +31,7 @@ cargo run --release -p nabla-train --bin nabla --features half-width,linear-fram
 从 `full_*` 检查点续训时，会恢复策略网络、价值网络、优化器、重置采样器和训练进度。采样器重新抽取起始帧，训练器重置每个环境并生成新的传感器噪声密钥。续训所需的数据都保存在 `training.bpk` 中。种子、训练计数、累计用时和训练维度使用 Burnpack 文件头的原生标量。续训要求检查点包含这些标量。`--resume` 可传这个文件或包含它的 `full_*` 目录。下面的命令沿用保存的训练维度，在第 2 轮结束后保存退出。
 
 ```sh
-cargo run --release -p nabla-train --bin nabla -- train --data data \
+cargo x train --data data \
   --resume runs/g1-smoke/ckpt/full_000001 --output runs/g1-resumed --until-update 2
 ```
 
@@ -41,28 +40,8 @@ cargo run --release -p nabla-train --bin nabla -- train --data data \
 用 `actor_*.npz` 检查点评估采用指数移动平均的 FP32 策略。评估从每条动作的第一帧开始，将跟踪步数和归一化回报写入 JSON。
 
 ```sh
-cargo run --release -p nabla-train --bin nabla -- evaluate --data data \
+cargo x evaluate --data data \
   --checkpoint runs/g1-resumed/ckpt/actor_000002.npz --output runs/g1-resumed/scores.json
-```
-
-### 用 MuJoCo Warp 评估
-
-如需用独立的物理引擎评估，请创建 Python 3.13 环境并构建打过补丁的 MuJoCo Warp。固定版本的 NablaPO 脚本会应用并验证补丁。[安装脚本](https://github.com/sailab-ai/NablaPO/blob/55ba53a86121ddcceec908cc233bd3335ce92a48/src/nablapo/cli/setup_warp.py)
-
-```sh
-python3.13 -m venv upstream/warp-venv
-source upstream/warp-venv/bin/activate
-python -m pip install 'mujoco==3.17.0' 'warp-lang==1.18.0' 'numpy>=2.2'
-git clone https://github.com/sailab-ai/NablaPO upstream/nablapo-oracle
-git -C upstream/nablapo-oracle checkout --detach 55ba53a86121ddcceec908cc233bd3335ce92a48
-python upstream/nablapo-oracle/src/nablapo/cli/setup_warp.py upstream/mujoco-warp-oracle --no-install
-python -m pip install --no-deps ./upstream/mujoco-warp-oracle
-
-PYO3_PYTHON="$VIRTUAL_ENV/bin/python" \
-  cargo run --release -p nabla-train --bin nabla --features warp-oracle -- \
-  evaluate --physics warp-cpu --data data \
-  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz \
-  --output runs/g1-resumed/warp-scores.json
 ```
 
 ## 工作区

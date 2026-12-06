@@ -16,7 +16,7 @@ pub use nabla_random as random;
 mod window;
 
 pub use export::export_tracking_policy;
-pub use learner::{Learner, Update, WindowBatch};
+pub use learner::{ActorPolicy, Learner, Update, WindowBatch};
 pub use network::ACTOR_HIDDEN;
 pub use window::{clip_cotangents, td_lambda};
 

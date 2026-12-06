@@ -4,22 +4,17 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
-[features]
-warp-oracle = ["dep:pyo3"]
-
 [dependencies]
 burn = { workspace = true, features = ["std"] }
-pyo3 = { version = "0.30", features = ["auto-initialize"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 burn = { workspace = true, features = ["autodiff", "extension", "metal"] }
-burn-cubecl = { version = "=0.22.1", default-features = false }
-burn-dispatch = { version = "=0.22.1", default-features = false }
-bytemuck = "1"
-cubecl = { version = "=0.11.4", default-features = false, features = ["std", "metal-native"] }
+burn-cubecl.workspace = true
+burn-dispatch.workspace = true
+bytemuck.workspace = true
+cubecl = { workspace = true, features = ["std", "metal-native"] }
 
 [dev-dependencies]
-burn = { workspace = true, features = ["flex"] }
 serde.workspace = true
 serde_json.workspace = true
 

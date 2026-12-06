@@ -12,10 +12,6 @@ mod metal;
 mod solver_dsl;
 #[cfg(target_os = "macos")]
 mod tracking_dsl;
-#[cfg(feature = "warp-oracle")]
-mod warp;
-#[cfg(feature = "warp-oracle")]
-pub use warp::WarpOracle;
 
 /// Batched generalized positions, velocities, and solver warm-start values.
 #[derive(Clone, Debug)]

@@ -1,19 +1,32 @@
-use crate::{continuation::TrainingRun, evaluate, rollout::Window};
-use burn::tensor::Device;
-use nabla_engine::Engine;
-use nabla_mimic::{Mode, TrackingTask};
-use nabla_po::{HORIZON, Learner, UPDATES, WORLDS};
-use nabla_random::Key;
-use nabla_train::{Error, Result};
-use nabla_train::{
+mod agent;
+mod env;
+mod transition;
+
+use crate::{
+    Error, Result,
     checkpoint::put_json,
     sampler::{PROBE_STEPS, ProbeSchedule, Sampler},
 };
+use crate::{continuation::TrainingRun, evaluate, rollout::Window};
+use agent::{Agent, TrackingPolicy};
+use burn::{
+    data::dataloader::Progress,
+    rl::PolicyLearner,
+    train::{
+        EvaluationItem, EventProcessorTraining, RLComponents, RLComponentsMarker, RLEvent,
+        RLEventProcessorType, RLStrategies, RLStrategy, RLTraining,
+    },
+};
+use env::{TrackingEnv, TrackingWorlds};
+use nabla_mimic::Mode;
+use nabla_po::{HORIZON, Learner, UPDATES, WORLDS};
+use nabla_random::Key;
 use serde_json::json;
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -71,19 +84,15 @@ impl Schedule<'_> {
     }
 }
 
-pub fn run(
-    task: &TrackingTask,
-    engine: &Engine,
-    d: &Device,
-    out: &Path,
-    schedule: Schedule<'_>,
-) -> Result<()> {
+/// Train or resume the tracking policy in a new output directory.
+pub fn train(data: &Path, out: &Path, schedule: Schedule<'_>) -> Result<()> {
+    let (device, engine, task) = crate::runtime(data)?;
     if !(1..=16384).contains(&schedule.chunk_rows) {
         return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
     }
     let valid = task.library().valid_frames();
-    let mut run = if let Some(path) = schedule.resume {
-        let run = TrainingRun::restore(path, d)?;
+    let run = if let Some(path) = schedule.resume {
+        let run = TrainingRun::restore(path, &device)?;
         if schedule.dimensions(run.dimensions)? != run.dimensions {
             return Err(Error::Invalid(
                 "resume requires the checkpoint window and actor regression dimensions".into(),
@@ -92,7 +101,7 @@ pub fn run(
         run
     } else {
         let dimensions = schedule.dimensions(Dimensions::default())?;
-        let mut learner = Learner::new(schedule.seed, d)?;
+        let mut learner = Learner::new(schedule.seed, &device)?;
         if let Some(policy) = schedule.init_policy {
             learner
                 .load_policy(policy)
@@ -127,12 +136,6 @@ pub fn run(
             ));
         }
     }
-    let resumed_seconds = run.seconds;
-    let mut pending = deadlines
-        .iter()
-        .copied()
-        .filter(|&t| f64::from(t) > resumed_seconds)
-        .peekable();
     let until = schedule.until_update.unwrap_or(UPDATES);
     if until <= start_update || until > UPDATES {
         return Err(Error::Invalid(format!(
@@ -145,9 +148,6 @@ pub fn run(
         regression_rows,
     } = run.dimensions;
     let kr = Key::seed(seed).child(0).child(0).child(1);
-    let starts = run.sampler.draw(&valid, worlds, kr.child(0), d)?;
-    let mut state = task.reset(&starts, Mode::Train, kr.child(1))?;
-    state.steps = kr.child(1).randints(u32::try_from(worlds)?, 500).collect();
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -173,103 +173,210 @@ pub fn run(
         "actor_hidden":nabla_po::ACTOR_HIDDEN,"linear_frames":cfg!(feature = "linear-frames"),
         "checkpoint_seconds":deadlines,"init_policy":schedule.init_policy}),
     )?;
-    let mut log = File::create(out.join("training.jsonl"))?;
-    let mut last_save = Instant::now();
-    let gmax = 0.1 * (1. - 0.99f64.powi(500)) / (1. - 0.99);
-    let mut probes = ProbeSchedule::new(&task.library().clips, seed)?;
-    for it in start_update..until {
-        let start = Instant::now();
-        let key = run.learner.actor_step_key();
-        let kr = key.child(0);
-        let frames = run.sampler.draw(&valid, worlds, kr.child(0), d)?;
-        let reset = task.reset(&frames, Mode::Train, kr.child(1))?;
-        let window = Window {
-            engine,
-            task,
-            learner: &run.learner,
-        };
-        let rollout = window.run(state, &reset, horizon, key.child(1))?;
-        let optimizer = Instant::now();
-        let update = run.learner.update_with_regression_rows(
-            &rollout.batch,
-            &task.action_scale(),
-            schedule.chunk_rows,
-            regression_rows,
-        )?;
-        d.sync()?;
-        let optimizer_s = optimizer.elapsed().as_secs_f64();
-        let reward = rollout.batch.reward.clone().mean().into_scalar::<f32>();
-        if [rollout.loss, update.actor_loss, update.critic_loss, reward]
+    let agent = Agent {
+        scale: task.action_scale(),
+        run,
+        chunk_rows: schedule.chunk_rows,
+    };
+    let worlds_init = TrackingWorlds {
+        task: Arc::new(task),
+        engine,
+        seed: kr,
+    };
+    let strategy = WindowStrategy {
+        out: out.into(),
+        deadlines,
+        valid,
+    };
+    let window_steps = worlds * horizon;
+    let num_steps = until
+        .checked_mul(window_steps)
+        .ok_or_else(|| Error::Invalid("environment step limit overflow".into()))?;
+    let result = RLTraining::<Components>::new(out, worlds_init)
+        .with_application_logger(None)
+        .with_inference_device(device)
+        .with_learning_strategy(RLStrategies::Custom(Arc::new(strategy)))
+        .checkpoint(start_update * window_steps)
+        .num_steps(num_steps)
+        .label("NablaPO")
+        .launch(agent);
+    if let Some(e) = result.error {
+        return Err(Error::Invalid(e.to_string()));
+    }
+    if let Some(stop) = result.interrupted {
+        return Err(Error::Invalid(
+            stop.reason.unwrap_or_else(|| "training interrupted".into()),
+        ));
+    }
+    Ok(())
+}
+
+type Components = RLComponentsMarker<TrackingEnv, TrackingWorlds, Agent>;
+
+struct WindowStrategy {
+    out: PathBuf,
+    deadlines: Vec<u32>,
+    valid: Vec<bool>,
+}
+
+impl RLStrategy<Components> for WindowStrategy {
+    fn train_loop(
+        &self,
+        mut components: RLComponents<Components>,
+        agent: &mut Agent,
+        first_step: usize,
+        worlds: TrackingWorlds,
+    ) -> (TrackingPolicy, RLEventProcessorType<Components>) {
+        if let Err(error) = self.train_windows(&mut components, agent, first_step, worlds) {
+            components.interrupter.stop(Some(&error.to_string()));
+        }
+        (agent.policy(), components.event_processor)
+    }
+}
+
+impl WindowStrategy {
+    fn train_windows(
+        &self,
+        components: &mut RLComponents<Components>,
+        agent: &mut Agent,
+        first_step: usize,
+        init: TrackingWorlds,
+    ) -> Result<()> {
+        let out = &self.out;
+        let deadlines = &self.deadlines;
+        let valid = &self.valid;
+        let engine = init.engine.as_ref();
+        let task = init.task.as_ref();
+        let d = &components.inference_device;
+        let kr = init.seed;
+        let Dimensions {
+            worlds, horizon, ..
+        } = agent.run.dimensions;
+        let window_steps = worlds * horizon;
+        let until = components.num_steps / window_steps;
+        let seed = agent.run.learner.seed();
+        let resumed_seconds = agent.run.seconds;
+        let mut pending = deadlines
             .iter()
-            .any(|x| !x.is_finite())
-        {
-            return Err(Error::Invalid(format!("non-finite update {}", it + 1)));
-        }
-        let targets = (update.targets / gmax)
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
-        state = rollout.state;
-        run.sampler.update(&rollout.frames, &targets, &valid)?;
-        drop(rollout.batch);
-        if it >= 300 && (it - 300).is_multiple_of(150) {
-            let probes = probes.draw(worlds);
-            let starts = probes.iter().map(|p| p.0).collect::<Vec<_>>();
-            let trials = evaluate::run(
-                evaluate::Backend::CubeCl(engine),
+            .copied()
+            .filter(|&t| f64::from(t) > resumed_seconds)
+            .peekable();
+        let starts = agent.run.sampler.draw(valid, worlds, kr.child(0), d)?;
+        let mut state = task.reset(&starts, Mode::Train, kr.child(1))?;
+        state.steps = kr.child(1).randints(u32::try_from(worlds)?, 500).collect();
+        let mut log = File::create(out.join("training.jsonl"))?;
+        let mut last_save = Instant::now();
+        let gmax = 0.1 * (1. - 0.99f64.powi(500)) / (1. - 0.99);
+        let mut probes = ProbeSchedule::new(&task.library().clips, seed)?;
+        let completed_updates = (first_step - 1) / window_steps;
+        for it in completed_updates..until {
+            if components.interrupter.should_stop() {
+                return Ok(());
+            }
+            let iteration = it + 1;
+            let start = Instant::now();
+            let key = agent.run.learner.actor_step_key();
+            let kr = key.child(0);
+            let frames = agent.run.sampler.draw(valid, worlds, kr.child(0), d)?;
+            let reset = task.reset(&frames, Mode::Train, kr.child(1))?;
+            let window = Window {
+                engine,
                 task,
-                &run.learner,
-                &starts,
-                PROBE_STEPS,
-                None,
-            )?;
-            run.sampler
-                .record_probes(&probes, &trials.steps, &trials.fell)?;
-        }
-        let seconds = start.elapsed().as_secs_f64();
-        run.seconds += seconds;
-        let iteration = usize::try_from(run.learner.iteration())?;
-        writeln!(
-            log,
-            "{}",
-            json!({"update":iteration,"update_s":seconds,"training_s":run.seconds,
+                learner: &agent.run.learner,
+            };
+            let rollout = window.run(state, &reset, horizon, key.child(1))?;
+            let optimizer = Instant::now();
+            let rewards = rollout.batch.reward.clone();
+            let output = agent.train(transition::transitions(rollout.batch));
+            let update = output
+                .item
+                .0
+                .as_ref()
+                .map_err(|e| Error::Invalid(e.clone()))?;
+            d.sync()?;
+            let optimizer_s = optimizer.elapsed().as_secs_f64();
+            let reward = rewards.mean().into_scalar::<f32>();
+            if [rollout.loss, update.actor_loss, update.critic_loss, reward]
+                .iter()
+                .any(|x| !x.is_finite())
+            {
+                return Err(Error::Invalid(format!("non-finite update {iteration}")));
+            }
+            let targets = (update.targets.clone() / gmax)
+                .try_into_data()?
+                .try_into_vec::<f32>()?;
+            state = rollout.state;
+            agent.run.sampler.update(&rollout.frames, &targets, valid)?;
+
+            if it >= 300 && (it - 300).is_multiple_of(150) {
+                let probes = probes.draw(worlds);
+                let starts = probes.iter().map(|p| p.0).collect::<Vec<_>>();
+                let trials =
+                    evaluate::run(engine, task, &agent.run.learner, &starts, PROBE_STEPS, None)?;
+                agent
+                    .run
+                    .sampler
+                    .record_probes(&probes, &trials.steps, &trials.fell)?;
+            }
+            let seconds = start.elapsed().as_secs_f64();
+            agent.run.seconds += seconds;
+            let progress = Progress::new(iteration * window_steps, components.num_steps, None);
+            components
+                .interrupter
+                .fail_on_error(components.event_processor.process_train(RLEvent::EnvStep(
+                    EvaluationItem::new((), progress.clone(), Some(iteration)),
+                )));
+            components
+                .interrupter
+                .fail_on_error(components.event_processor.process_train(RLEvent::TrainStep(
+                    EvaluationItem::new(output.item.clone(), progress, Some(iteration)),
+                )));
+            writeln!(
+                log,
+                "{}",
+                json!({"update":iteration,"update_s":seconds,"training_s":agent.run.seconds,
             "forward_s":rollout.forward_s,"backward_s":rollout.backward_s,"optimizer_s":optimizer_s,
             "env_steps":iteration as u64 * worlds as u64 * horizon as u64,"actor_loss":rollout.loss,
             "actor_regression_loss":update.actor_loss,"critic_loss":update.critic_loss,"reward":reward})
-        )?;
-        log.flush()?;
-        if !deadlines.is_empty() {
-            while let Some(time) = pending.next_if(|&time| run.seconds >= f64::from(time)) {
-                let milestone = out.join("milestones").join(format!("{time}s"));
-                fs::create_dir_all(milestone.join("ckpt"))?;
-                run.save(&milestone)?;
+            )?;
+            log.flush()?;
+            if !deadlines.is_empty() {
+                while let Some(time) = pending.next_if(|&time| agent.run.seconds >= f64::from(time))
+                {
+                    let milestone = out.join("milestones").join(format!("{time}s"));
+                    fs::create_dir_all(milestone.join("ckpt"))?;
+                    agent.run.save(&milestone)?;
+                }
+                if pending.peek().is_none() {
+                    break;
+                }
+            } else if iteration == 1
+                || iteration.is_multiple_of(1000)
+                || iteration == until
+                || last_save.elapsed() >= Duration::from_secs(900)
+            {
+                agent.run.save(out)?;
+                last_save = Instant::now();
+            } else if iteration.is_multiple_of(250) {
+                agent.run.learner.save_policy_at(
+                    out.join("ckpt").join(format!("actor_{iteration:06}.npz")),
+                    agent.run.seconds,
+                )?;
             }
-            if pending.peek().is_none() {
-                break;
-            }
-        } else if iteration == 1
-            || iteration.is_multiple_of(1000)
-            || iteration == until
-            || last_save.elapsed() >= Duration::from_secs(900)
-        {
-            run.save(out)?;
-            last_save = Instant::now();
-        } else if iteration.is_multiple_of(250) {
-            run.learner
-                .save_policy_at(ckpt.join(format!("actor_{iteration:06}.npz")), run.seconds)?;
         }
+        if pending.peek().is_some() {
+            return Err(Error::Invalid(
+                "update limit reached before final timed checkpoint".into(),
+            ));
+        }
+        if usize::try_from(agent.run.learner.iteration())? == UPDATES || !deadlines.is_empty() {
+            put_json(
+                &out.join("complete.json"),
+                &json!({"updates":agent.run.learner.iteration(),"training_s":agent.run.seconds}),
+            )?;
+        }
+        Ok(())
     }
-    if pending.peek().is_some() {
-        return Err(Error::Invalid(
-            "update limit reached before final timed checkpoint".into(),
-        ));
-    }
-    if usize::try_from(run.learner.iteration())? == UPDATES || !deadlines.is_empty() {
-        put_json(
-            &out.join("complete.json"),
-            &json!({"updates":run.learner.iteration(),"training_s":run.seconds}),
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(all(test, target_os = "macos"))]

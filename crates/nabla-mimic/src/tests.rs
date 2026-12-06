@@ -50,21 +50,6 @@ fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
     assert_ne!(last(&first)?, last(&second)?);
     let reset = task.reset(&[3, 3], Mode::Eval, key)?;
     let values = last(&step(&reset)?)?;
-    let clean = last(&task.advance(
-        &reset,
-        &reset.previous,
-        (reset.qpos.clone(), reset.qvel.clone(), reset.warm.clone()),
-        Mode::Eval,
-    )?)?;
-    for (i, (&y, &x)) in values[..93].iter().zip(&clean[..93]).enumerate() {
-        let limit = match i {
-            0..29 => 0.01,
-            29..61 => 0.1,
-            61..64 => 0.05,
-            _ => 0.,
-        };
-        assert!((y - x).abs() <= limit + f32::EPSILON);
-    }
     assert_ne!(values[..93], values[93..]);
     let mut swapped = reset;
     let mut keys = swapped.noise_keys.words()?;

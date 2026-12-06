@@ -67,10 +67,42 @@ impl WindowBatch {
 }
 
 /// The TD targets and mean losses for a complete window.
+#[derive(Clone)]
 pub struct Update {
     pub targets: Tensor<2>,
     pub actor_loss: f32,
     pub critic_loss: f32,
+}
+
+/// Live inference weights, without the critic, EMA or optimizer moments.
+#[derive(Clone)]
+pub struct ActorPolicy {
+    pub(crate) actor: Actor,
+    precision: DType,
+}
+
+impl ActorPolicy {
+    pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
+        Learner::check_actor_inputs(history, goal)?;
+        Ok(self.actor.apply(history, goal, self.precision))
+    }
+
+    pub fn to_device(mut self, device: &Device) -> Self {
+        let device = device.clone().without_autodiff();
+        for param in self.actor.params_mut() {
+            param.value = param.value.clone().to_device(&device);
+        }
+        self.precision = rollout_precision(&device);
+        self
+    }
+}
+
+fn rollout_precision(device: &Device) -> DType {
+    if device.supports_dtype(DType::BF16) {
+        DType::BF16
+    } else {
+        DType::F32
+    }
 }
 
 /// Owns the live actor, its evaluation EMA, and the critic and optimizer states.
@@ -92,11 +124,7 @@ impl Learner {
     /// Initializes the actor and critic using the reference Threefry initialization.
     pub fn new(seed: u64, device: &Device) -> Result<Self> {
         let device = device.clone().without_autodiff();
-        let precision = if device.supports_dtype(DType::BF16) {
-            DType::BF16
-        } else {
-            DType::F32
-        };
+        let precision = rollout_precision(&device);
         let root = Key::seed(seed);
         let actor = Actor::new(root.child(1), &device)?;
         let critic = Critic::new(root.child(2), &device)?;
@@ -129,6 +157,17 @@ impl Learner {
     /// Returns the number of completed learner updates.
     pub fn iteration(&self) -> u32 {
         self.iteration
+    }
+
+    pub fn actor_policy(&self) -> ActorPolicy {
+        ActorPolicy {
+            actor: self.actor.clone(),
+            precision: self.precision,
+        }
+    }
+
+    pub fn set_actor_policy(&mut self, policy: ActorPolicy) {
+        self.actor = policy.actor;
     }
 
     fn check_actor_inputs(history: &Tensor<2>, goal: &Tensor<2>) -> Result<()> {
@@ -448,8 +487,11 @@ mod tests {
         assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
         assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
         assert_eq!(learner.iteration(), 1);
-        assert_eq!(learner.actor_opt.count, 8);
-        assert_eq!(learner.critic_opt.count, 20);
+        assert_eq!(learner.actor_opt.count, ACTOR_STEPS);
+        assert_eq!(
+            learner.critic_opt.count,
+            CRITIC_EPOCHS * u32::try_from(CRITIC_MINIBATCHES).unwrap()
+        );
         assert_eq!(learner.env_steps, 4);
         let h = batch.history.reshape([4, HISTORY_DIM]);
         let g = batch.goal.reshape([4, GOAL_DIM]);

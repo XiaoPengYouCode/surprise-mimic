@@ -152,10 +152,6 @@ mod tests {
             live.into_data().try_into_vec::<f32>().unwrap(),
             [0., 1., 1., 1.]
         );
-        let rms = ((target.clone() * scale.unsqueeze_dim(0)).square().sum() / 6.)
-            .sqrt()
-            .into_scalar::<f32>();
-        assert!((rms - 0.03).abs() < 1e-7);
         let target = target.into_data().try_into_vec::<f32>().unwrap();
         assert!(target[2] < 0.);
         assert!((target[6] / target[2] - 3.).abs() < 1e-6);

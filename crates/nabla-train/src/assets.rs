@@ -80,13 +80,3 @@ pub fn prepare(folder: &Path, download: bool) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(feature = "warp-oracle")]
-pub fn oracle_model(data: &Path) -> Result<std::path::PathBuf> {
-    let path = data.join("g1_train.mjb");
-    download_missing(
-        &path,
-        "https://raw.githubusercontent.com/sailab-ai/NablaEngine/8050a65daa71fbbcfe84b1b74d85443c2db960fa/fixtures/mjlab/g1_train.mjb",
-    )?;
-    Ok(path)
-}

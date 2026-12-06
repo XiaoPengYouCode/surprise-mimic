@@ -11,6 +11,6 @@ metal = ["burn/metal", "burn/extension", "dep:burn-cubecl", "dep:burn-dispatch",
 burn = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-burn-cubecl = { version = "=0.22.1", default-features = false, optional = true }
-burn-dispatch = { version = "=0.22.1", default-features = false, optional = true }
-cubecl = { version = "=0.11.4", default-features = false, features = ["metal-native"], optional = true }
+burn-cubecl = { workspace = true, optional = true }
+burn-dispatch = { workspace = true, optional = true }
+cubecl = { workspace = true, features = ["metal-native"], optional = true }
