@@ -1,5 +1,8 @@
 //! G1 motion tracking observations, rewards, and evaluation on Burn tensors.
 
+mod error;
+pub use error::{Error, Result};
+
 mod evaluation;
 mod geometry;
 mod model;

@@ -1,6 +1,6 @@
 //! Tracking reset and observation distributions from NablaPO's TrackingEnv.
+use crate::Result;
 use crate::geometry::{cat, multiply, part};
-use anyhow::Result;
 use burn::tensor::{Device, Tensor, TensorData};
 use nabla_random::Keys;
 

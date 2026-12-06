@@ -1,5 +1,8 @@
 //! Deterministic JAX-compatible keys used for policy initialization and sampling.
 
+mod error;
+pub use error::{Error, Result};
+
 mod device;
 mod normal;
 pub use device::Keys;

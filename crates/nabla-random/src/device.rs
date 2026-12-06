@@ -1,6 +1,6 @@
 //! Partitionable Threefry: each row owns a key and each column its uint32 counter.
 use crate::Key;
-use anyhow::{Result, ensure};
+use crate::Result;
 use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -91,10 +91,9 @@ impl Keys {
         let total = rows
             .checked_mul(count)
             .filter(|&n| n > 0 && n <= u32::MAX as usize / 2);
-        ensure!(
-            total.is_some(),
-            "invalid Threefry sample dimensions {rows} by {count}"
-        );
+        if total.is_none() {
+            return Err(crate::Error::InvalidDimensions { rows, count });
+        }
         let width = if pairs { count * 2 } else { count };
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if metal::supported(&self.0) {

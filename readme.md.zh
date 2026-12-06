@@ -29,7 +29,7 @@ cargo run --release -p nabla-train --bin nabla --features half-width,linear-fram
 
 如果只有策略权重，给 `train` 传入 `--init-policy path/to/actor.npz` 即可开始新一轮训练。训练用的 actor 和 EMA actor 都载入这份权重。critic、优化器和环境重新初始化，更新从第 1 次开始计数。
 
-用 `full_*` 检查点恢复学习器、仿真状态和随机数流。新训练使用与 JAX 兼容的 Threefry 密钥，在 Metal 上生成重置、观测和动作噪声。从旧版 ChaCha 检查点续训时会保留已学习的参数和仿真状态，后续抽样切换为 Threefry。下面的命令沿用保存的训练维度，在第 2 轮结束后保存退出。
+从 `full_*` 检查点续训时，会恢复策略网络、价值网络、优化器、重置采样器和训练进度。采样器重新抽取起始帧，训练器重置每个环境并生成新的传感器噪声密钥。续训所需的数据都保存在 `training.bpk` 中。种子、训练计数、累计用时和训练维度使用 Burnpack 文件头的原生标量。续训要求检查点包含这些标量。`--resume` 可传这个文件或包含它的 `full_*` 目录。下面的命令沿用保存的训练维度，在第 2 轮结束后保存退出。
 
 ```sh
 cargo run --release -p nabla-train --bin nabla -- train --data data \

@@ -9,7 +9,6 @@ metal = ["nabla-random/metal", "burn/metal", "burn/autodiff", "dep:nabla-engine"
 
 [dependencies]
 nabla-random = { path = "../nabla-random" }
-anyhow.workspace = true
 burn = { workspace = true, features = ["std"] }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 nabla-engine = { path = "../nabla-engine", optional = true }

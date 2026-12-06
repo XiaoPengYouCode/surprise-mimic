@@ -2,8 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
+use burn::tensor::DType;
 use digest_io::IoWrapper;
-use safetensors::Dtype;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -45,7 +45,7 @@ pub fn export_tracking_policy(
     let encoded = arrays
         .remove("__meta__")
         .ok_or_else(|| Error::Invalid("missing checkpoint metadata".into()))?;
-    if encoded.dtype != Dtype::U8 || encoded.shape.len() != 1 {
+    if encoded.dtype != DType::U8 || encoded.shape.len() != 1 {
         return Err(Error::Invalid("invalid checkpoint metadata tensor".into()));
     }
     let meta: Value = serde_json::from_slice(&encoded.bytes)?;
@@ -73,7 +73,7 @@ pub fn export_tracking_policy(
                     .remove(&key)
                     .ok_or_else(|| Error::Invalid(format!("missing {key}")))?;
                 let expected = if j == 0 { shape } else { &shape[1..] };
-                if value.shape != expected || value.dtype != Dtype::F32 {
+                if value.shape != expected || value.dtype != DType::F32 {
                     return Err(Error::Invalid(format!("invalid policy tensor {key}")));
                 }
                 #[cfg(feature = "linear-frames")]

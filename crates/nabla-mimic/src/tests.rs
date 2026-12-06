@@ -1,10 +1,10 @@
 use crate::{Mode, MotionLibrary, State, TrackingTask, fixture::fixture};
-use anyhow::{Context, Result};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 use burn::tensor::{Device, Tensor, TensorData};
 use nabla_random::{Key, Keys};
 
 fn small_task(device: &Device) -> Result<TrackingTask> {
-    TrackingTask::new(fixture(device)?, device)
+    Ok(TrackingTask::new(fixture(device)?, device)?)
 }
 
 fn floats<const D: usize>(tensor: Tensor<D>) -> Result<Vec<f32>> {
@@ -250,7 +250,7 @@ fn official_gradients(task: TrackingTask, device: &Device) -> Result<()> {
     let grads = value.backward();
     for (var, expected) in [(&q, oracle.dq), (&v, oracle.dv), (&a, oracle.da)] {
         cmp(
-            floats(var.grad(&grads).context("missing tracking gradient")?)?,
+            floats(var.grad(&grads).ok_or("missing tracking gradient")?)?,
             &expected,
             7e-6,
         );
@@ -352,12 +352,12 @@ fn check_gradients(task: TrackingTask, d: &Device) -> Result<()> {
     let grads = objective(qvar.clone(), &avar)?.backward();
     let qgrad = qvar
         .grad(&grads)
-        .context("missing pose gradient")?
+        .ok_or("missing pose gradient")?
         .into_data()
         .try_into_vec::<f32>()?[10];
     let agrad = avar
         .grad(&grads)
-        .context("missing action gradient")?
+        .ok_or("missing action gradient")?
         .into_data()
         .try_into_vec::<f32>()?[12];
     let scalar = |qp, a| -> Result<f32> { Ok(objective(qp, &a)?.into_scalar()) };
@@ -429,26 +429,23 @@ fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
         &domain,
         &Kinematics {
             qpos: k.qpos.zeros_like(),
-            xpos: pos.grad(&grads).context("body positions")?,
-            xquat: rot.grad(&grads).context("body orientations")?,
-            cvel: vel.grad(&grads).context("body velocities")?,
-            subtree_com: com.grad(&grads).context("subtree centers of mass")?,
+            xpos: pos.grad(&grads).ok_or("body positions")?,
+            xquat: rot.grad(&grads).ok_or("body orientations")?,
+            cvel: vel.grad(&grads).ok_or("body velocities")?,
+            subtree_com: com.grad(&grads).ok_or("subtree centers of mass")?,
         },
     )?;
     for (actual, expected) in [
         (
             dq,
-            state
-                .qpos
-                .grad(&reference)
-                .context("generalized positions")?,
+            state.qpos.grad(&reference).ok_or("generalized positions")?,
         ),
         (
             dv,
             state
                 .qvel
                 .grad(&reference)
-                .context("generalized velocities")?,
+                .ok_or("generalized velocities")?,
         ),
     ] {
         let error = (actual - expected).abs().max().into_scalar::<f32>();
@@ -502,7 +499,7 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
         d,
     );
     let baseline = (expected * weights.clone()).sum().backward();
-    let expected = q.grad(&baseline).context("torso anchor gradient")?;
+    let expected = q.grad(&baseline).ok_or("torso anchor gradient")?;
     let actual =
         engine.torso_anchor_vjp(&q.inner(), &reference.inner(), offset, &weights.inner())?;
     assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
@@ -541,7 +538,7 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
     let (dl, dr) =
         engine.rotation_error_vjp(&lhs.clone().inner(), &rhs.clone().inner(), &weights.inner())?;
     for (actual, input) in [(dl, lhs), (dr, rhs)] {
-        let expected = input.grad(&baseline).context("rotation error gradient")?;
+        let expected = input.grad(&baseline).ok_or("rotation error gradient")?;
         assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
     }
     Ok(())

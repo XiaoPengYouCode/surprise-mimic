@@ -1,5 +1,5 @@
+use crate::Result;
 use crate::{Clip, TERM_NAMES};
-use anyhow::{Result, ensure};
 use serde::Serialize;
 
 const N: usize = 8;
@@ -68,10 +68,11 @@ pub struct Scores {
 }
 impl Evaluation {
     pub fn new(clips: &[Clip]) -> Result<Self> {
-        ensure!(
-            !clips.is_empty() && clips.iter().all(|c| c.frames >= 2),
-            "evaluation needs clips with at least two frames"
-        );
+        if clips.is_empty() || clips.iter().any(|c| c.frames < 2) {
+            return Err(crate::Error::Invalid(
+                "evaluation needs clips with at least two frames".into(),
+            ));
+        }
         Ok(Self {
             runs: clips
                 .iter()
@@ -97,12 +98,13 @@ impl Evaluation {
         let s = self
             .runs
             .get_mut(index)
-            .ok_or_else(|| anyhow::anyhow!("unknown evaluation clip {index}"))?;
-        ensure!(
-            s.fall.is_none() && s.all.steps < s.clip.frames - 1,
-            "{} has already finished",
-            s.clip.name
-        );
+            .ok_or_else(|| crate::Error::Invalid(format!("unknown evaluation clip {index}")))?;
+        if s.fall.is_some() || s.all.steps >= s.clip.frames - 1 {
+            return Err(crate::Error::Invalid(format!(
+                "{} has already finished",
+                s.clip.name
+            )));
+        }
         let b = s.all.steps as usize / BIN;
         if b >= self.bins.len() {
             self.bins.resize_with(b + 1, Totals::default);
@@ -125,11 +127,12 @@ impl Evaluation {
         for r in self.runs {
             let n = r.all.steps;
             let denom = r.clip.frames - 1;
-            ensure!(
-                n > 0 && (r.fall.is_some() || n == denom),
-                "incomplete evaluation of {} ({n}/{denom})",
-                r.clip.name
-            );
+            if n == 0 || (r.fall.is_none() && n != denom) {
+                return Err(crate::Error::Invalid(format!(
+                    "incomplete evaluation of {} ({n}/{denom})",
+                    r.clip.name
+                )));
+            }
             let terms = r.all.terms;
             let scaled = std::array::from_fn(|i| terms[i] / f64::from(n) / MAGNITUDE[i]);
             per_clip.push(ClipScore {

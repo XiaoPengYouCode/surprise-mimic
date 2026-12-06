@@ -1,9 +1,30 @@
 //! Atomic publication and retention of training checkpoints.
-use anyhow::{Context, Result};
-use serde::Serialize;
-use std::{fs, io::Write, path::Path};
+use crate::{Error, Result};
+use burn::store::{bridge, burn_pack::Tensor as PackTensor};
+use burn::tensor::{Element, TensorData};
+use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
-pub fn put_json(path: &Path, object: &impl Serialize) -> Result<()> {
+pub fn pack_vector<E: Element>(name: &str, values: Vec<E>) -> PackTensor {
+    let len = values.len();
+    bridge::from_data(TensorData::new(values, [len]), name.into(), None)
+}
+
+pub fn vector_from_tensors<E: Element>(
+    tensors: &BTreeMap<String, PackTensor>,
+    name: &str,
+) -> Result<Vec<E>> {
+    let tensor = tensors
+        .get(name)
+        .ok_or_else(|| Error::Checkpoint(format!("missing checkpoint tensor {name}")))?;
+    if tensor.shape.num_dims() != 1 {
+        return Err(Error::Checkpoint(format!(
+            "invalid checkpoint vector {name}"
+        )));
+    }
+    Ok(bridge::to_data(tensor)?.try_into_vec::<E>()?)
+}
+
+pub fn put_json(path: &Path, object: &serde_json::Value) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -11,7 +32,8 @@ pub fn put_json(path: &Path, object: &impl Serialize) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(tmp.as_file_mut(), object)?;
     writeln!(tmp)?;
-    tmp.persist(path)?;
+    tmp.persist(path)
+        .map_err(|e| Error::file("publishing", path, e.error))?;
     Ok(())
 }
 
@@ -39,8 +61,9 @@ pub fn publish(
         let number: usize = filename
             .to_str()
             .and_then(|s| s.strip_prefix("full_"))
-            .context("invalid full checkpoint name")?
-            .parse()?;
+            .ok_or_else(|| Error::Checkpoint("invalid full checkpoint name".into()))?
+            .parse()
+            .map_err(Error::CheckpointNumber)?;
         if number != 1 && !number.is_multiple_of(250) {
             fs::remove_file(dir.join(format!("actor_{number:06}.npz")))?;
         }

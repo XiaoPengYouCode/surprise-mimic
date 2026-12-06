@@ -1,5 +1,5 @@
+use crate::Result;
 use crate::normal::{ERF_TWO_SIGMA, TRUNCATED_MAX, quantile};
-use anyhow::{Result, anyhow};
 use burn::backend::Wgpu;
 use burn::tensor::{DType, Int, Tensor as BurnTensor};
 use burn_cubecl::{kernel::into_contiguous, tensor::CubeTensor};
@@ -97,7 +97,7 @@ pub(super) fn normal(mantissa: BurnTensor<2, Int>, truncated: bool) -> Result<Bu
     let shape = mantissa.dims();
     let input = mantissa
         .try_into_primitive::<Wgpu>()
-        .map_err(|e| anyhow!("Threefry bits: {e:?}"))?;
+        .map_err(|e| crate::Error::Backend(format!("Threefry bits: {e:?}")))?;
     let count = shape[0] * shape[1];
     let out = CubeTensor::new_contiguous(
         input.client.clone(),
@@ -127,7 +127,7 @@ pub(super) fn generate(
     let input = into_contiguous(
         keys.clone()
             .try_into_primitive::<Wgpu>()
-            .map_err(|e| anyhow!("Threefry keys: {e:?}"))?,
+            .map_err(|e| crate::Error::Backend(format!("Threefry keys: {e:?}")))?,
     );
     let out = CubeTensor::new_contiguous(
         input.client.clone(),

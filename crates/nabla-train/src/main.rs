@@ -3,11 +3,11 @@ mod evaluate;
 mod rollout;
 mod training;
 
-use anyhow::Result;
 use burn::tensor::Device;
 use nabla_engine::Engine;
 use nabla_mimic::{MotionLibrary, TrackingTask};
 use nabla_po::Learner;
+use nabla_train::{Error, Result};
 use nabla_train::{assets, checkpoint::put_json};
 use std::{
     path::{Path, PathBuf},
@@ -114,10 +114,11 @@ enum EvalPhysics {
 }
 
 fn runtime(data: &Path) -> Result<(Device, Arc<Engine>, TrackingTask)> {
-    anyhow::ensure!(
-        cfg!(target_os = "macos"),
-        "G1 physics requires an Apple Metal GPU"
-    );
+    if !cfg!(target_os = "macos") {
+        return Err(Error::Invalid(
+            "G1 physics requires an Apple Metal GPU".into(),
+        ));
+    }
     let device = Engine::default_device()?;
     let engine = Arc::new(Engine::new(&device)?);
     let task = TrackingTask::new(MotionLibrary::load(data, &device)?, &device)?;
@@ -126,7 +127,17 @@ fn runtime(data: &Path) -> Result<(Device, Arc<Engine>, TrackingTask)> {
     Ok((device, engine, task))
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     match Options::parse().command {
         Command::Prepare(Prepare { data }) => {
             assets::prepare(&data, true)?;

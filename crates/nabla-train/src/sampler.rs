@@ -1,14 +1,15 @@
+use crate::checkpoint::{pack_vector, vector_from_tensors};
 use crate::probe_random::ProbeRandom;
-use anyhow::{Result, ensure};
+use crate::{Error, Result};
+use burn::store::burn_pack::Tensor as PackTensor;
 use burn::tensor::Device;
 use nabla_mimic::Clip;
 use nabla_random::{Key, Keys};
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const BIN: usize = 50;
 pub const PROBE_STEPS: usize = 750;
 
-#[derive(Serialize, Deserialize)]
 pub struct Sampler {
     stat: Vec<f32>,
     past: Vec<f32>,
@@ -19,14 +20,36 @@ impl Sampler {
     pub fn new(valid: &[bool]) -> Result<Self> {
         let counts = counts(valid);
         let bins = counts.iter().filter(|&&n| n > 0).count();
-        ensure!(bins > 0, "no valid reset frames");
+        if bins == 0 {
+            return Err(Error::Invalid("no valid reset frames".into()));
+        }
         Ok(Self {
             past: counts
                 .iter()
                 .map(|&n| if n == 0 { 0. } else { 1. / bins as f32 })
                 .collect(),
             stat: vec![1.; counts.len()],
-            failures: vec![0.; counts.len()],
+            failures: Vec::new(),
+        })
+    }
+
+    pub fn checkpoint_tensors(&self) -> Vec<PackTensor> {
+        vec![
+            pack_vector("sampler.stat", self.stat.clone()),
+            pack_vector("sampler.past", self.past.clone()),
+        ]
+    }
+
+    pub fn from_tensors(tensors: &BTreeMap<String, PackTensor>) -> Result<Self> {
+        let stat = vector_from_tensors(tensors, "sampler.stat")?;
+        let past = vector_from_tensors(tensors, "sampler.past")?;
+        if stat.len() != past.len() {
+            return Err(Error::Checkpoint("inconsistent sampler bin counts".into()));
+        }
+        Ok(Self {
+            stat,
+            past,
+            failures: Vec::new(),
         })
     }
 
@@ -63,10 +86,11 @@ impl Sampler {
 
     pub fn draw(&self, valid: &[bool], size: usize, key: Key, device: &Device) -> Result<Vec<u32>> {
         let counts = counts(valid);
-        ensure!(
-            self.stat.len() == counts.len(),
-            "checkpoint sampler and references differ"
-        );
+        if self.stat.len() != counts.len() {
+            return Err(Error::Checkpoint(
+                "checkpoint sampler and references differ".into(),
+            ));
+        }
         let weights = self.weights(&counts);
         let uniform = 1. / counts.iter().filter(|&&n| n > 0).count() as f32;
         let past_sum = self.past.iter().map(|&v| f64::from(v)).sum::<f64>() as f32;
@@ -97,8 +121,12 @@ impl Sampler {
             })
             .collect();
         cumulative_sum(&mut cumulative);
-        let sum = *cumulative.last().context("empty reset distribution")?;
-        ensure!(sum.is_finite() && sum > 0., "invalid reset distribution");
+        let sum = *cumulative
+            .last()
+            .ok_or_else(|| Error::Invalid("empty reset distribution".into()))?;
+        if !sum.is_finite() || sum <= 0. {
+            return Err(Error::Invalid("invalid reset distribution".into()));
+        }
         Keys::root(key, device)
             .uniform(size)?
             .try_into_data()?
@@ -114,18 +142,18 @@ impl Sampler {
     }
 
     pub fn update(&mut self, frames: &[u32], returns: &[f32], valid: &[bool]) -> Result<()> {
-        ensure!(
-            frames.len() == returns.len(),
-            "one return required per visited frame"
-        );
+        if frames.len() != returns.len() {
+            return Err(Error::Invalid(
+                "one return required per visited frame".into(),
+            ));
+        }
         let mut sum = vec![0.; self.stat.len()];
         let mut visits = vec![0_u32; self.stat.len()];
         for (&frame, &r) in frames.iter().zip(returns) {
             let idx = usize::try_from(frame)?;
-            ensure!(
-                idx < valid.len() && r.is_finite(),
-                "invalid sampler observation"
-            );
+            if idx >= valid.len() || !r.is_finite() {
+                return Err(Error::Invalid("invalid sampler observation".into()));
+            }
             sum[idx / BIN] += r;
             visits[idx / BIN] += 1;
         }
@@ -146,10 +174,10 @@ impl Sampler {
         steps: &[u32],
         fell: &[bool],
     ) -> Result<()> {
-        ensure!(
-            probes.len() == steps.len() && steps.len() == fell.len(),
-            "invalid probe report"
-        );
+        if probes.len() != steps.len() || steps.len() != fell.len() {
+            return Err(Error::Invalid("invalid probe report".into()));
+        }
+        self.failures.resize(self.stat.len(), 0.);
         for weight in &mut self.failures {
             *weight *= 0.7;
         }
@@ -157,7 +185,11 @@ impl Sampler {
             if !fall {
                 continue;
             }
-            let end = usize::try_from(start.checked_add(alive).context("probe frame overflow")?)?;
+            let end = usize::try_from(
+                start
+                    .checked_add(alive)
+                    .ok_or_else(|| Error::Invalid("probe frame overflow".into()))?,
+            )?;
             let first = usize::try_from(first)?;
             let mut previous = None;
             for k in 0..10 {
@@ -173,8 +205,6 @@ impl Sampler {
         Ok(())
     }
 }
-
-use anyhow::Context;
 
 fn counts(valid: &[bool]) -> Vec<usize> {
     valid
@@ -223,11 +253,15 @@ impl ProbeSchedule {
                 .start
                 .checked_add(c.frames)
                 .and_then(|end| end.checked_sub(1))
-                .context("invalid clip extent")?;
+                .ok_or_else(|| Error::Invalid("invalid clip extent".into()))?;
             tiles.extend((c.start..last).step_by(300).map(|f| (f, c.start)));
         }
-        ensure!(!tiles.is_empty(), "no probe tiles");
-        ensure!(u32::try_from(tiles.len()).is_ok(), "too many probe tiles");
+        if tiles.is_empty() {
+            return Err(Error::Invalid("no probe tiles".into()));
+        }
+        if u32::try_from(tiles.len()).is_err() {
+            return Err(Error::Invalid("too many probe tiles".into()));
+        }
         let mut rng = ProbeRandom::new(u128::from(seed) + 77);
         rng.shuffle(&mut tiles.clone());
         Ok(Self { tiles, rng })
@@ -242,5 +276,30 @@ impl ProbeSchedule {
             .take(n)
             .map(|&(tile, first)| (tile.saturating_sub(self.rng.lead()).max(first), first))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_restores_sampler_statistics_and_starts_new_probes() -> Result<()> {
+        let valid = [true; BIN * 2];
+        let mut sampler = Sampler::new(&valid)?;
+        sampler.update(&[0], &[0.25], &valid)?;
+        sampler.record_probes(&[(0, 0)], &[1], &[true])?;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("training.bpk");
+        burn::store::burn_pack::Writer::new(sampler.checkpoint_tensors()).write_to_file(&path)?;
+        let checkpoint = nabla_po::Checkpoint::open(path)?;
+        let mut resumed = Sampler::from_tensors(&checkpoint.tensors)?;
+        assert_eq!(resumed.stat, sampler.stat);
+        assert_eq!(resumed.past, sampler.past);
+        assert!(resumed.failures.is_empty());
+        resumed.record_probes(&[(0, 0)], &[1], &[true])?;
+        assert_eq!(resumed.failures, sampler.failures);
+        Ok(())
     }
 }

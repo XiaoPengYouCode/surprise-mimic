@@ -1,11 +1,11 @@
 //! Each control step records the simulator tape. Reverse traversal combines its
 //! explicit adjoint with Burn gradients for reward, feedback and PD control.
-use anyhow::{Result, ensure};
 use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
 use nabla_engine::{Domain, Engine, Kinematics, State as Physics, Tape};
 use nabla_mimic::{Mode, State, TrackingTask};
 use nabla_po::{HISTORY_DIM, Learner, WindowBatch, clip_cotangents};
 use nabla_random::{Key, Keys};
+use nabla_train::{Error, Result};
 use std::time::Instant;
 
 pub(crate) fn physics(s: &State) -> Physics {
@@ -152,7 +152,9 @@ impl Window<'_> {
         horizon: usize,
         window_key: Key,
     ) -> Result<Rollout> {
-        ensure!(horizon > 0, "empty rollout window");
+        if horizon == 0 {
+            return Err(Error::Invalid("empty rollout window".into()));
+        }
         let n = state.frames.len();
         let d = state.qpos.device();
         let storage = if d.supports_dtype(FloatDType::BF16) {
@@ -310,7 +312,7 @@ impl Window<'_> {
         );
         let timeout = next.steps.iter().any(|age| *age >= 500);
         let clip_end = next.frames.iter().try_fold(false, |end, &f| {
-            Ok::<_, anyhow::Error>(end || f == self.task.library().clip_end(f)?)
+            Ok::<_, Error>(end || f == self.task.library().clip_end(f)?)
         })?;
         let last = carry.is_none();
         if last || timeout || clip_end {
@@ -465,16 +467,15 @@ mod tests {
                 .narrow(0, 0, 1)
                 .squeeze_dim(0);
             let analytic = gradient.clone().square().sum().sqrt().into_scalar::<f32>();
-            ensure!(
-                analytic.is_finite() && analytic > 1e-6,
-                "invalid gradient {analytic}"
-            );
+            if !analytic.is_finite() || analytic <= 1e-6 {
+                return Err(Error::Invalid(format!("invalid gradient {analytic}")));
+            }
             let epsilon = 0.005;
             let delta = gradient * (epsilon / f64::from(analytic));
             let plus = perturbed_loss(&window, state.clone(), &reset, delta.clone(), horizon)?;
             let minus = perturbed_loss(&window, state.clone(), &reset, -delta, horizon)?;
             let numerical = (plus - minus) / (2. * epsilon);
-            ensure!(
+            assert!(
                 (f64::from(analytic) - numerical).abs() < f64::from(analytic) * 0.05 + 1e-4,
                 "age {age}, horizon {horizon}, analytic {analytic}, finite difference {numerical}"
             );

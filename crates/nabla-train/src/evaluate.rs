@@ -1,10 +1,10 @@
 use crate::rollout::{domain, flags, physics};
-use anyhow::{Context, Result, ensure};
 use burn::tensor::Tensor;
 use nabla_engine::{Engine, State as Physics};
 use nabla_mimic::{Evaluation, Mode, Scores, State, TrackingTask};
 use nabla_po::Learner;
 use nabla_random::Key;
+use nabla_train::{Error, Result};
 use std::path::Path;
 
 /// Tracking duration and reason for termination for the adaptive sampler.
@@ -58,7 +58,9 @@ fn run_observed(
     mut observe: impl FnMut(&State, &[bool]) -> Result<()>,
 ) -> Result<Trials> {
     let n = starts.len();
-    ensure!(n > 0 && horizon > 0, "no evaluation steps");
+    if n == 0 || horizon == 0 {
+        return Err(Error::Invalid("no evaluation steps".into()));
+    }
     let key = Key::seed(u64::from(scores.is_some())).child(0);
     let mut state = task.reset(starts, Mode::Eval, key)?;
     let mut live = vec![true; n];
@@ -121,7 +123,9 @@ fn run_observed(
 
 pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Result<Scores> {
     let clips = &task.library().clips;
-    ensure!(clips.len() == 40, "expected all 40 LAFAN1 clips");
+    if clips.len() != 40 {
+        return Err(Error::Invalid("expected all 40 LAFAN1 clips".into()));
+    }
     let starts = clips.iter().map(|c| c.start).collect::<Vec<_>>();
     let horizon = clips.iter().map(|c| c.frames - 1).max().unwrap_or(0);
     let mut scores = Evaluation::new(clips)?;
@@ -133,7 +137,7 @@ pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Resul
         usize::try_from(horizon)?,
         Some(&mut scores),
     )?;
-    scores.finish()
+    Ok(scores.finish()?)
 }
 
 pub fn record(
@@ -150,13 +154,13 @@ pub fn record(
             .clips
             .iter()
             .find(|clip| clip.name == name)
-            .with_context(|| format!("unknown clip {name}"))?;
-        ensure!(
-            !clips
-                .iter()
-                .any(|other: &nabla_mimic::Clip| other.name == name),
-            "duplicate clip {name}"
-        );
+            .ok_or_else(|| Error::Invalid(format!("unknown clip {name}")))?;
+        if clips
+            .iter()
+            .any(|other: &nabla_mimic::Clip| other.name == name)
+        {
+            return Err(Error::Invalid(format!("duplicate clip {name}")));
+        }
         clips.push(clip.clone());
     }
     let starts = clips.iter().map(|clip| clip.start).collect::<Vec<_>>();
@@ -164,7 +168,7 @@ pub fn record(
         .iter()
         .map(|clip| clip.frames - 1)
         .max()
-        .context("empty clip list")?;
+        .ok_or_else(|| Error::Invalid("empty clip list".into()))?;
     let mut scores = Evaluation::new(&clips)?;
     let mut poses = vec![Vec::<[f32; 36]>::new(); clips.len()];
     run_observed(
@@ -187,10 +191,9 @@ pub fn record(
     )?;
     std::fs::create_dir_all(output)?;
     for ((clip, actual), score) in clips.iter().zip(poses).zip(scores.finish()?.per_clip) {
-        ensure!(
-            actual.len() == usize::try_from(score.steps)? + 1,
-            "missing recorded pose"
-        );
+        if actual.len() != usize::try_from(score.steps)? + 1 {
+            return Err(Error::Invalid("missing recorded pose".into()));
+        }
         let start = usize::try_from(clip.start)?;
         let reference = task
             .library()

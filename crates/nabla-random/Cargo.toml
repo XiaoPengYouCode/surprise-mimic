@@ -8,7 +8,6 @@ license.workspace = true
 metal = ["burn/metal", "burn/extension", "dep:burn-cubecl", "dep:burn-dispatch", "dep:cubecl"]
 
 [dependencies]
-anyhow.workspace = true
 burn = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use safetensors::{Dtype, tensor::TensorView};
+use burn::tensor::DType;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use crate::{Error, Result};
@@ -14,19 +14,9 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 6] = b"\x93NUMPY";
 
 pub(crate) struct StoredTensor {
-    pub(crate) dtype: Dtype,
+    pub(crate) dtype: DType,
     pub(crate) shape: Vec<usize>,
     pub(crate) bytes: Vec<u8>,
-}
-
-impl StoredTensor {
-    pub(crate) fn view(&self) -> Result<TensorView<'_>> {
-        Ok(TensorView::new(
-            self.dtype,
-            self.shape.clone(),
-            &self.bytes,
-        )?)
-    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<HashMap<String, StoredTensor>> {
@@ -91,7 +81,7 @@ fn read_array(mut file: impl Read, size: u64) -> Result<StoredTensor> {
     let elements = shape
         .iter()
         .try_fold(1usize, |size, &dim| size.checked_mul(dim));
-    let expected = elements.and_then(|count| count.checked_mul(dtype.bitsize() / 8));
+    let expected = elements.and_then(|count| count.checked_mul(dtype.size()));
     if expected != Some(payload_len) {
         return Err(Error::Invalid("NPY shape and payload length differ".into()));
     }
@@ -107,7 +97,7 @@ fn read_array(mut file: impl Read, size: u64) -> Result<StoredTensor> {
     })
 }
 
-fn parse_header(header: &str) -> Result<(Dtype, Vec<usize>)> {
+fn parse_header(header: &str) -> Result<(DType, Vec<usize>)> {
     fn malformed() -> Error {
         Error::Invalid("malformed NPY header".into())
     }
@@ -144,8 +134,8 @@ fn parse_header(header: &str) -> Result<(Dtype, Vec<usize>)> {
                     return Err(Error::Invalid(format!("unsupported NPY dtype {descr}")));
                 }
                 dtype = Some(match descr.trim_start_matches(['<', '=', '|']) {
-                    "f" | "f4" => Dtype::F32,
-                    "B" | "u1" | "?" | "b1" => Dtype::U8,
+                    "f" | "f4" => DType::F32,
+                    "B" | "u1" | "?" | "b1" => DType::U8,
                     _ => return Err(Error::Invalid(format!("unsupported NPY dtype {descr}"))),
                 });
             }
@@ -181,8 +171,8 @@ pub(crate) fn write(arrays: &[(String, StoredTensor)], path: &Path) -> Result<()
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     for (name, tensor) in arrays {
         let dtype = match tensor.dtype {
-            Dtype::F32 => "<f4",
-            Dtype::U8 => "<u1",
+            DType::F32 => "<f4",
+            DType::U8 => "<u1",
             other => {
                 return Err(Error::Invalid(format!(
                     "unsupported policy tensor dtype {other:?}"
@@ -225,7 +215,7 @@ mod tests {
             (
                 "scalar".into(),
                 StoredTensor {
-                    dtype: Dtype::F32,
+                    dtype: DType::F32,
                     shape: vec![],
                     bytes: (-0f32).to_le_bytes().to_vec(),
                 },
@@ -233,7 +223,7 @@ mod tests {
             (
                 "enc/0/w".into(),
                 StoredTensor {
-                    dtype: Dtype::F32,
+                    dtype: DType::F32,
                     shape: vec![2, 2],
                     bytes: [3.7f32, -4.2, -1., f32::INFINITY]
                         .into_iter()
@@ -244,7 +234,7 @@ mod tests {
             (
                 "__meta__".into(),
                 StoredTensor {
-                    dtype: Dtype::U8,
+                    dtype: DType::U8,
                     shape: vec![6],
                     bytes: b"sample".to_vec(),
                 },

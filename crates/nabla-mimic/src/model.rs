@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::Result;
 use nalgebra::{Quaternion, Unit, UnitQuaternion, Vector3};
 use serde::Deserialize;
 
@@ -85,7 +85,9 @@ impl Body {
 impl Model {
     pub fn new() -> Result<Self> {
         let Geometry { links, feet } = serde_json::from_str(include_str!("../assets/g1.json"))?;
-        ensure!(links.len() == 30 && feet.len() == 6, "invalid G1 geometry");
+        if links.len() != 30 || feet.len() != 6 {
+            return Err(crate::Error::Invalid("invalid G1 geometry".into()));
+        }
         let mut offset = [0.; 29];
         let mut scale = [0.; 29];
         let mut control = [[0.; 29]; 2];
@@ -116,7 +118,7 @@ impl Model {
                 links
                     .iter()
                     .position(|j| j.name == *n)
-                    .ok_or_else(|| anyhow::anyhow!("missing {n}"))
+                    .ok_or_else(|| crate::Error::Invalid(format!("missing {n}")))
             })
             .collect::<Result<_>>()?;
         Ok(Self {

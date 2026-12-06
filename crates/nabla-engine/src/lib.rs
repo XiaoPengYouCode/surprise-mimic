@@ -1,5 +1,8 @@
 //! Unitree G1 simulation and adjoints on CubeCL's native Metal runtime.
+
+mod error;
 use burn::tensor::{Device, Tensor};
+pub use error::{Error, Result};
 
 #[cfg(target_os = "macos")]
 mod kinematics_dsl;
@@ -13,23 +16,6 @@ mod tracking_dsl;
 mod warp;
 #[cfg(feature = "warp-oracle")]
 pub use warp::WarpOracle;
-
-/// Errors configuring or running the G1 solver.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("G1 simulation requires an Apple Metal device")]
-    Unsupported,
-    #[error("{0}")]
-    Invalid(String),
-    #[cfg(feature = "warp-oracle")]
-    #[error("MuJoCo Warp CPU: {0}")]
-    Python(#[from] pyo3::PyErr),
-    #[error("CubeCL: {0}")]
-    Kernel(String),
-}
-
-/// A G1 solver result.
-pub type Result<T> = std::result::Result<T, Error>;
 
 /// Batched generalized positions, velocities, and solver warm-start values.
 #[derive(Clone, Debug)]

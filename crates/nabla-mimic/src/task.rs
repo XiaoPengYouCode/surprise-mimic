@@ -1,3 +1,4 @@
+use crate::Result;
 use crate::{
     Fall, Model, MotionLibrary,
     geometry::{
@@ -6,7 +7,6 @@ use crate::{
     },
     randomization::{Randomization, sensor_noise},
 };
-use anyhow::{Result, ensure};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation::relu};
 use nabla_random::{Key, Keys};
 
@@ -161,10 +161,11 @@ impl TrackingTask {
     }
 
     pub fn reset(&self, frames: &[u32], mode: Mode, key: Key) -> Result<State> {
-        ensure!(
-            !frames.is_empty(),
-            "an environment batch must contain a reference frame"
-        );
+        if frames.is_empty() {
+            return Err(crate::Error::Invalid(
+                "an environment batch must contain a reference frame".into(),
+            ));
+        }
         for &frame in frames {
             self.library.clip_end(frame)?;
         }

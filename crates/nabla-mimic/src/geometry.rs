@@ -1,5 +1,5 @@
 use crate::Model;
-use anyhow::Result;
+use crate::Result;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 pub fn part<const D: usize>(x: &Tensor<D>, start: usize, count: usize) -> Tensor<D> {

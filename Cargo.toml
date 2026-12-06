@@ -15,9 +15,7 @@ license = "Apache-2.0"
 repository = "https://github.com/XiaoPengYouCode/surprise-mimic"
 
 [workspace.dependencies]
-anyhow = "1"
 burn = { version = "=0.22.1", default-features = false }
-safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

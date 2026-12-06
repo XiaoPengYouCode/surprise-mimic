@@ -113,8 +113,10 @@ fn truncated_matrix(
     let scale = (variance / input as f32).sqrt() / 0.8796257;
     let weights = Keys::root(key, device)
         .truncated_normal(input * output)
-        .map_err(|e| {
-            crate::Error::Invalid(format!("initializing {input}x{output} weights: {e}"))
+        .map_err(|source| crate::Error::Initialization {
+            input,
+            output,
+            source,
         })?;
     Ok(weights.reshape(shape) * f64::from(scale))
 }

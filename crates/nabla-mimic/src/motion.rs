@@ -1,5 +1,5 @@
+use crate::Result;
 use crate::model::{Model, quat, wxyz};
-use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use std::{fs, path::Path};
@@ -25,27 +25,30 @@ impl MotionLibrary {
     /// Read the motion clips, resample them, and upload their references to `device`.
     pub fn load(directory: &Path, device: &Device) -> Result<Self> {
         let mut names = Vec::new();
-        for item in
-            fs::read_dir(directory).with_context(|| format!("read {}", directory.display()))?
-        {
+        for item in fs::read_dir(directory).map_err(|source| crate::Error::MotionFile {
+            path: directory.to_owned(),
+            source: Box::new(source),
+        })? {
             let path = item?.path();
             if path.extension().is_some_and(|v| v == "csv") {
                 names.push(
                     path.file_name()
                         .and_then(|x| x.to_str())
-                        .context("invalid clip name")?
+                        .ok_or_else(|| crate::Error::Invalid("invalid clip name".into()))?
                         .to_owned(),
                 );
             }
         }
         names.sort();
-        ensure!(
-            names
-                .iter()
-                .map(String::as_str)
-                .eq(LAFAN1_G1_MANIFEST.lines()),
-            "expected the 40 official G1 LAFAN1 CSVs"
-        );
+        if names
+            .iter()
+            .map(String::as_str)
+            .ne(LAFAN1_G1_MANIFEST.lines())
+        {
+            return Err(crate::Error::Invalid(
+                "expected the 40 official G1 LAFAN1 CSVs".into(),
+            ));
+        }
         let model = Model::new()?;
         let mut clips = Vec::new();
         let mut last = Vec::new();
@@ -54,9 +57,17 @@ impl MotionLibrary {
         let mut geom = Vec::new();
         let mut goals = Vec::new();
         for name in names {
-            let data = fs::read_to_string(directory.join(&name)).with_context(|| name.clone())?;
-            let raw = parse(&data).with_context(|| name.clone())?;
-            let q = resample(&raw, &model)?;
+            let path = directory.join(&name);
+            let data = fs::read_to_string(&path).map_err(|source| crate::Error::MotionFile {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
+            let q = parse(&data)
+                .and_then(|raw| resample(&raw, &model))
+                .map_err(|source| crate::Error::MotionFile {
+                    path,
+                    source: Box::new(source),
+                })?;
             let start = u32::try_from(last.len())?;
             let frames = u32::try_from(q.len())?;
             last.resize(last.len() + q.len(), start + frames - 1);
@@ -115,10 +126,9 @@ impl MotionLibrary {
             .collect()
     }
     pub fn clip_end(&self, frame: u32) -> Result<u32> {
-        self.last
-            .get(frame as usize)
-            .copied()
-            .context("reference frame outside G1 LAFAN1 library")
+        self.last.get(frame as usize).copied().ok_or_else(|| {
+            crate::Error::Invalid("reference frame outside G1 LAFAN1 library".into())
+        })
     }
 }
 fn parse(csv: &str) -> Result<Vec<[f64; 36]>> {
@@ -131,22 +141,22 @@ fn parse(csv: &str) -> Result<Vec<[f64; 36]>> {
             for v in &mut row {
                 *v = values
                     .next()
-                    .context("missing CSV column")?
+                    .ok_or_else(|| crate::Error::Invalid("missing CSV column".into()))?
                     .trim()
                     .parse::<f64>()
-                    .with_context(|| format!("CSV row {}", i + 1))?;
+                    .map_err(|source| crate::Error::CsvNumber { row: i + 1, source })?;
             }
-            ensure!(
-                values.next().is_none() && row.iter().all(|v| v.is_finite()),
-                "invalid CSV row {}",
-                i + 1
-            );
+            if values.next().is_some() || row.iter().any(|v| !v.is_finite()) {
+                return Err(crate::Error::Invalid(format!("invalid CSV row {}", i + 1)));
+            }
             Ok(row)
         })
         .collect()
 }
 fn resample(raw: &[[f64; 36]], m: &Model) -> Result<Vec<[f64; 36]>> {
-    ensure!(raw.len() >= 2, "clip needs two source frames");
+    if raw.len() < 2 {
+        return Err(crate::Error::Invalid("clip needs two source frames".into()));
+    }
     let n = (((raw.len() - 1) as f64 / 30.) / 0.02).ceil() as usize;
     let mut frames = Vec::with_capacity(n);
     let mut lows = Vec::with_capacity(n);

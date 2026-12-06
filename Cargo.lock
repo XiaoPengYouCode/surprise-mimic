@@ -3991,14 +3991,12 @@ dependencies = [
  "pyo3",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "nabla-mimic"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "burn",
  "nabla-engine",
  "nabla-random",
@@ -4019,11 +4017,9 @@ dependencies = [
  "digest-io",
  "hex",
  "nabla-random",
- "safetensors 0.8.0",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
  "zip 9.9.0",
 ]
 
@@ -4031,7 +4027,6 @@ dependencies = [
 name = "nabla-random"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "burn",
  "burn-cubecl",
  "burn-dispatch",
@@ -4042,14 +4037,11 @@ dependencies = [
 name = "nabla-train"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "burn",
  "nabla-engine",
  "nabla-mimic",
  "nabla-po",
  "nabla-random",
- "safetensors 0.8.0",
- "serde",
  "serde_json",
  "tempfile",
  "usage-rs",

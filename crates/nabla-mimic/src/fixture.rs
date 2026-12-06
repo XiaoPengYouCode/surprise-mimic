@@ -1,5 +1,5 @@
+use crate::Result;
 use crate::{Clip, MotionLibrary, model::Model};
-use anyhow::Result;
 use burn::tensor::{Device, Tensor, TensorData};
 
 /// Synthetic motion library covering every tracked body and observation channel.

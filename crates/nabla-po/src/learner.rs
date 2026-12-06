@@ -122,6 +122,10 @@ impl Learner {
         self.key.child(1)
     }
 
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
     /// Returns the number of completed learner updates.
     pub fn iteration(&self) -> u32 {
         self.iteration

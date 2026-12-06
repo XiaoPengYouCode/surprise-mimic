@@ -1,7 +1,10 @@
-use std::{fs, path::Path};
+use burn::store::{
+    bridge,
+    burn_pack::{Reader, Scalar, Tensor as PackTensor, Writer},
+};
+use std::{collections::BTreeMap, path::Path};
 
 use burn::tensor::{DType, Device, Tensor, TensorData};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
 use crate::npz::{self, StoredTensor};
 
@@ -28,31 +31,10 @@ fn to_file<const D: usize>(tensor: &Tensor<D>, shape: &[usize]) -> Result<Stored
         .try_into_vec::<f32>()
         .map_err(|error| Error::TensorData(error.to_string()))?;
     Ok(StoredTensor {
-        dtype: Dtype::F32,
+        dtype: DType::F32,
         shape: shape.to_vec(),
         bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
     })
-}
-
-fn from_file<'data, const D: usize>(
-    get: &impl Fn(&str) -> Result<TensorView<'data>>,
-    name: &str,
-    shape: &[usize],
-    like: &Tensor<D>,
-) -> Result<Tensor<D>> {
-    let file = get(name)?;
-    if file.shape() != shape || file.dtype() != Dtype::F32 {
-        return Err(Error::Invalid(format!("invalid checkpoint tensor {name}")));
-    }
-    let (words, remainder) = file.data().as_chunks::<4>();
-    if !remainder.is_empty() {
-        return Err(Error::Invalid(format!("unaligned FP32 tensor {name}")));
-    }
-    let data = words.iter().copied().map(f32::from_le_bytes).collect();
-    Ok(Tensor::from_data(
-        TensorData::new(data, like.dims()),
-        (&like.device(), DType::F32),
-    ))
 }
 
 fn param_shape<'a>(param: &Parameter, dims: &'a [usize; 2]) -> &'a [usize] {
@@ -72,57 +54,87 @@ fn store_params<'a>(
     Ok(())
 }
 
-fn load_params<'a, 'data>(
-    get: &impl Fn(&str) -> Result<TensorView<'data>>,
-    prefix: &str,
-    params: impl Iterator<Item = &'a mut Parameter>,
-) -> Result<()> {
-    for param in params {
-        let name = format!("{prefix}/{}", param.name);
-        let dims = param.value.dims();
-        param.value = from_file(get, &name, param_shape(param, &dims), &param.value)?;
+fn entry<'a>(files: &'a BTreeMap<String, PackTensor>, name: &str) -> Result<&'a PackTensor> {
+    files
+        .get(name)
+        .ok_or_else(|| Error::Invalid(format!("missing checkpoint tensor {name}")))
+}
+
+/// A Burnpack's header fields and lazily read, named tensors.
+pub struct Checkpoint {
+    scalars: BTreeMap<String, Scalar>,
+    pub tensors: BTreeMap<String, PackTensor>,
+}
+
+impl Checkpoint {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let reader = Reader::from_file_exact(path)?;
+        let scalars = reader.scalars().clone();
+        let tensors = reader
+            .into_tensors()?
+            .into_iter()
+            .map(|t| (t.name.clone(), t))
+            .collect();
+        Ok(Self { scalars, tensors })
     }
+
+    pub fn scalar<T: TryFrom<Scalar>>(&self, name: &str) -> Result<T> {
+        let value = self
+            .scalars
+            .get(name)
+            .ok_or_else(|| Error::Invalid(format!("missing checkpoint scalar {name}")))?;
+        T::try_from(*value).map_err(|_| Error::Invalid(format!("invalid checkpoint scalar {name}")))
+    }
+}
+
+fn restore_weight<const D: usize>(
+    files: &BTreeMap<String, PackTensor>,
+    name: &str,
+    target: &mut Tensor<D>,
+) -> Result<()> {
+    let tensor = entry(files, name)?;
+    if tensor.dtype != target.dtype() || tensor.shape != target.shape() {
+        return Err(Error::Invalid(format!("invalid shape or dtype for {name}")));
+    }
+    *target = Tensor::from_data(bridge::to_data(tensor)?, (&target.device(), tensor.dtype));
     Ok(())
 }
 
-fn store_optimizer<'a>(
-    files: &mut Vec<(String, StoredTensor)>,
+fn pack_optimizer<'a>(
+    files: &mut Vec<PackTensor>,
     prefix: &str,
-    optimizer: &Optimizer,
+    opt: &Optimizer,
     params: impl Iterator<Item = &'a Parameter>,
-) -> Result<()> {
-    for (param, moment) in params.zip(&optimizer.state) {
+) {
+    for (param, moment) in params.zip(&opt.state) {
         let name = format!("{prefix}/{}", param.name);
-        let dims = param.value.dims();
-        let shape = param_shape(param, &dims);
-        match moment {
-            Moment::Muon(m) => files.push((format!("{name}/m"), to_file(m, shape)?)),
+        let m = match moment {
+            Moment::Muon(m) => m,
             Moment::Adam(m, v) => {
-                files.push((format!("{name}/m"), to_file(m, shape)?));
-                files.push((format!("{name}/v"), to_file(v, shape)?));
+                files.push(bridge::from_tensor(v, format!("{name}/v"), None));
+                m
             }
-        }
+        };
+        files.push(bridge::from_tensor(m, format!("{name}/m"), None));
     }
-    Ok(())
 }
 
-fn load_optimizer<'a, 'data>(
-    get: &impl Fn(&str) -> Result<TensorView<'data>>,
+fn restore_optimizer<'a>(
+    files: &BTreeMap<String, PackTensor>,
     prefix: &str,
-    optimizer: &mut Optimizer,
+    opt: &mut Optimizer,
     params: impl Iterator<Item = &'a Parameter>,
 ) -> Result<()> {
-    for (param, moment) in params.zip(&mut optimizer.state) {
+    for (param, moment) in params.zip(&mut opt.state) {
         let name = format!("{prefix}/{}", param.name);
-        let dims = param.value.dims();
-        let shape = param_shape(param, &dims);
-        match moment {
-            Moment::Muon(m) => *m = from_file(get, &format!("{name}/m"), shape, m)?,
+        let m = match moment {
+            Moment::Muon(m) => m,
             Moment::Adam(m, v) => {
-                *m = from_file(get, &format!("{name}/m"), shape, m)?;
-                **v = from_file(get, &format!("{name}/v"), shape, v)?;
+                restore_weight(files, &format!("{name}/v"), v)?;
+                m
             }
-        }
+        };
+        restore_weight(files, &format!("{name}/m"), m)?;
     }
     Ok(())
 }
@@ -140,7 +152,7 @@ impl Learner {
         files.push((
             "__meta__".into(),
             StoredTensor {
-                dtype: Dtype::U8,
+                dtype: DType::U8,
                 shape: vec![meta.len()],
                 bytes: meta,
             },
@@ -151,151 +163,115 @@ impl Learner {
     /// Loads live and EMA actor weights from a reference NPZ policy.
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let files = npz::read(path.as_ref())?;
-        let get = |name: &str| {
-            files
-                .get(name)
-                .ok_or_else(|| Error::Invalid(format!("missing checkpoint tensor {name}")))?
-                .view()
-        };
         let mut actor = self.actor.clone();
-        load_params(&get, "actor", actor.params_mut())?;
+        for param in actor.params_mut() {
+            let name = format!("actor/{}", param.name);
+            let tensor = files
+                .get(&name)
+                .ok_or_else(|| Error::Invalid(format!("missing checkpoint tensor {name}")))?;
+            let dims = param.value.dims();
+            if tensor.dtype != DType::F32 || tensor.shape != param_shape(param, &dims) {
+                return Err(Error::Invalid(format!("invalid policy tensor {name}")));
+            }
+            let values = tensor
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
+            param.value = Tensor::from_data(
+                TensorData::new(values, dims),
+                (&param.value.device(), DType::F32),
+            );
+        }
         self.ema = actor.clone();
         self.actor = actor;
         Ok(())
     }
 
-    /// Saves a full, resumable learner checkpoint in the reference SafeTensors format.
+    /// Saves the learner and optimizer state in a Burnpack file.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let mut files = Vec::new();
-        store_params(&mut files, "actor", self.actor.params())?;
-        store_params(&mut files, "ema", self.ema.params())?;
-        store_params(&mut files, "critic", self.critic.net.params())?;
+        Ok(self.checkpoint_writer(Vec::new()).write_to_file(path)?)
+    }
+
+    /// Builds the Burnpack writer so the caller can attach training metadata before publishing.
+    pub fn checkpoint_writer(&self, mut tensors: Vec<PackTensor>) -> Writer {
+        for (prefix, param) in self
+            .actor
+            .params()
+            .map(|p| ("actor", p))
+            .chain(self.ema.params().map(|p| ("ema", p)))
+            .chain(self.critic.net.params().map(|p| ("critic", p)))
+        {
+            tensors.push(bridge::from_tensor(
+                &param.value,
+                format!("{prefix}/{}", param.name),
+                None,
+            ));
+        }
         for (name, tensor) in [
             ("critic.mean", &self.critic.mean),
             ("critic.var", &self.critic.var),
         ] {
-            files.push((name.into(), to_file(tensor, &tensor.dims())?));
+            tensors.push(bridge::from_tensor(tensor, name.into(), None));
         }
-        store_optimizer(
-            &mut files,
+        pack_optimizer(
+            &mut tensors,
             "actor_opt",
             &self.actor_opt,
             self.actor.params(),
-        )?;
-        store_optimizer(
-            &mut files,
+        );
+        pack_optimizer(
+            &mut tensors,
             "critic_opt",
             &self.critic_opt,
             self.critic.net.params(),
-        )?;
-        files.extend([
-            (
-                "seed".into(),
-                StoredTensor {
-                    dtype: Dtype::U8,
-                    shape: vec![8],
-                    bytes: self.seed.to_le_bytes().to_vec(),
-                },
-            ),
-            (
-                "env_steps".into(),
-                StoredTensor {
-                    dtype: Dtype::U8,
-                    shape: vec![8],
-                    bytes: self.env_steps.to_le_bytes().to_vec(),
-                },
-            ),
-            (
-                "iteration".into(),
-                StoredTensor {
-                    dtype: Dtype::U32,
-                    shape: vec![],
-                    bytes: self.iteration.to_le_bytes().to_vec(),
-                },
-            ),
-        ]);
-        let views = files
-            .iter()
-            .map(|(name, array)| Ok((name, array.view()?)))
-            .collect::<Result<Vec<_>>>()?;
-        let path = path.as_ref();
-        // SafeTensors atomically writes beside its destination. A bare filename
-        // needs an explicit current directory for its temporary file.
-        if path.parent().is_some_and(|p| p.as_os_str().is_empty()) {
-            return Ok(safetensors::serialize_to_file(
-                views,
-                None,
-                &Path::new(".").join(path),
-            )?);
-        }
-        Ok(safetensors::serialize_to_file(views, None, path)?)
+        );
+        Writer::new(tensors)
+            .auto_extension(false)
+            .with_scalar("seed", self.seed.into())
+            .with_scalar("env_steps", self.env_steps.into())
+            .with_scalar("iteration", self.iteration.into())
+            .with_scalar("actor_opt.count", self.actor_opt.count.into())
+            .with_scalar("critic_opt.count", self.critic_opt.count.into())
     }
 
-    /// Restores the model, optimizer, and sampling state from a full learner checkpoint.
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        let files = SafeTensors::deserialize(&bytes)?;
-        let get = |name: &str| Ok(files.tensor(name)?);
-        let read_counter = |name| {
-            let tensor = get(name)?;
-            if tensor.dtype() != Dtype::U8 || tensor.shape() != [8] {
-                return Err(Error::Invalid(format!("invalid checkpoint counter {name}")));
-            }
-            let bytes = tensor
-                .data()
-                .try_into()
-                .map_err(|_| Error::Invalid(format!("invalid checkpoint counter {name}")))?;
-            Ok(u64::from_le_bytes(bytes))
-        };
-        let iteration = get("iteration")?;
-        if iteration.dtype() != Dtype::U32 || !iteration.shape().is_empty() {
-            return Err(Error::Invalid("invalid checkpoint iteration".into()));
+        Self::from_checkpoint(&Checkpoint::open(path)?, device)
+    }
+
+    pub fn from_checkpoint(checkpoint: &Checkpoint, device: &Device) -> Result<Self> {
+        let files = &checkpoint.tensors;
+        let mut learner = Self::new(checkpoint.scalar("seed")?, device)?;
+        learner.iteration = checkpoint.scalar("iteration")?;
+        learner.env_steps = checkpoint.scalar("env_steps")?;
+        learner.actor_opt.count = checkpoint.scalar("actor_opt.count")?;
+        learner.critic_opt.count = checkpoint.scalar("critic_opt.count")?;
+        for (prefix, param) in learner
+            .actor
+            .params_mut()
+            .map(|p| ("actor", p))
+            .chain(learner.ema.params_mut().map(|p| ("ema", p)))
+            .chain(learner.critic.net.params_mut().map(|p| ("critic", p)))
+        {
+            restore_weight(files, &format!("{prefix}/{}", param.name), &mut param.value)?;
         }
-        let iteration = u32::from_le_bytes(
-            iteration
-                .data()
-                .try_into()
-                .map_err(|_| Error::Invalid("invalid checkpoint iteration".into()))?,
-        );
-        let mut learner = Self::new(read_counter("seed")?, device)?;
-        learner.actor_opt.count = iteration
-            .checked_mul(8)
-            .ok_or_else(|| Error::Invalid("invalid actor step count".into()))?;
-        learner.critic_opt.count = iteration
-            .checked_mul(20)
-            .ok_or_else(|| Error::Invalid("invalid critic step count".into()))?;
-        learner.iteration = iteration;
-        learner.env_steps = read_counter("env_steps")?;
-        load_params(&get, "actor", learner.actor.params_mut())?;
-        load_params(&get, "ema", learner.ema.params_mut())?;
-        load_params(&get, "critic", learner.critic.net.params_mut())?;
-        learner.critic.mean = from_file(
-            &get,
-            "critic.mean",
-            &learner.critic.mean.dims(),
-            &learner.critic.mean,
-        )?;
-        learner.critic.var = from_file(
-            &get,
-            "critic.var",
-            &learner.critic.var.dims(),
-            &learner.critic.var,
-        )?;
-        load_optimizer(
-            &get,
+        restore_weight(files, "critic.mean", &mut learner.critic.mean)?;
+        restore_weight(files, "critic.var", &mut learner.critic.var)?;
+        restore_optimizer(
+            files,
             "actor_opt",
             &mut learner.actor_opt,
             learner.actor.params(),
         )?;
-        load_optimizer(
-            &get,
+        restore_optimizer(
+            files,
             "critic_opt",
             &mut learner.critic_opt,
             learner.critic.net.params(),
         )?;
-        for _ in 0..iteration {
-            learner.key = learner.key.child(0);
-        }
         Ok(learner)
     }
 }
@@ -304,17 +280,21 @@ impl Learner {
 mod tests {
     use super::*;
     use crate::{GOAL_DIM, HISTORY_DIM};
+    use std::fs;
 
     #[test]
     fn checkpoint_round_trip_and_policy_archive() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let full = dir.path().join("learner.safetensors");
+        let full = dir.path().join("learner.bpk");
         let policy = dir.path().join("actor.npz");
         let restored_policy = dir.path().join("restored.npz");
         let device = &Device::flex();
         let mut before = Learner::new(42, device)?;
+        let initial_key = before.actor_step_key();
         before.iteration = 3;
         before.env_steps = 17;
+        before.actor_opt.count = 7;
+        before.critic_opt.count = 13;
         let output = before
             .ema
             .params_mut()
@@ -329,10 +309,11 @@ mod tests {
         before.save(&full)?;
         before.save_policy_at(&policy, 12.5)?;
         let mut after = Learner::load(&full, device)?;
+        assert_eq!(after.actor_step_key(), initial_key);
         assert_eq!(after.iteration(), before.iteration());
         assert_eq!(after.env_steps, before.env_steps);
-        assert_eq!(after.actor_opt.count, 24);
-        assert_eq!(after.critic_opt.count, 60);
+        assert_eq!(after.actor_opt.count, before.actor_opt.count);
+        assert_eq!(after.critic_opt.count, before.critic_opt.count);
         after.save_policy_at(&restored_policy, 12.5)?;
         assert_eq!(fs::read(&policy)?, fs::read(&restored_policy)?);
         crate::export_tracking_policy(&policy, dir.path().join("deployment"))?;
