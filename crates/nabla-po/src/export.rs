@@ -8,10 +8,33 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::network::{DECODER_DIMS, ENCODER_DIMS};
+use crate::network::{ACTOR_HIDDEN, DECODER_DIMS, ENCODER_DIMS};
 use crate::{Error, Result, npz};
 
 const SPEC: &str = include_str!("../assets/g1-policy.json");
+
+/// Keep the standard ten-frame deployment interface by placing the learned
+/// knot rows at frames 0, 3, 6, 9. The middle frames have zero coefficients.
+#[cfg(feature = "linear-frames")]
+fn deployment_weight(
+    mut weight: npz::StoredTensor,
+    prefix: usize,
+    channels: usize,
+    suffix: usize,
+) -> npz::StoredTensor {
+    let stride = weight.shape[1] * size_of::<f32>();
+    let rows = prefix + 10 * channels + suffix;
+    let mut bytes = vec![0; rows * stride];
+    let mut src = weight.bytes.chunks_exact(stride);
+    for (row, dest) in bytes.chunks_exact_mut(stride).enumerate() {
+        if row < prefix || row >= rows - suffix || ((row - prefix) / channels).is_multiple_of(3) {
+            dest.copy_from_slice(src.next().expect("validated compact first layer shape"));
+        }
+    }
+    weight.shape[0] = rows;
+    weight.bytes = bytes;
+    weight
+}
 
 /// Exports the policy weights and deployment specification from a light checkpoint.
 pub fn export_tracking_policy(
@@ -53,6 +76,14 @@ pub fn export_tracking_policy(
                 if value.shape != expected || value.dtype != Dtype::F32 {
                     return Err(Error::Invalid(format!("invalid policy tensor {key}")));
                 }
+                #[cfg(feature = "linear-frames")]
+                let value = match (part, i, j) {
+                    ("enc", 0, 0) => deployment_weight(value, 0, 68, 0),
+                    ("dec", 0, 0) => {
+                        deployment_weight(value, crate::network::LATENT, 93, crate::network::TAIL)
+                    }
+                    _ => value,
+                };
                 flat.push((format!("{part}/{i}/{name}"), value));
             }
         }
@@ -70,6 +101,7 @@ pub fn export_tracking_policy(
     let mut hash = IoWrapper(Sha256::new());
     io::copy(&mut File::open(weights.path())?, &mut hash)?;
     let mut spec: Value = serde_json::from_str(SPEC)?;
+    spec["network"]["hidden"] = json!(ACTOR_HIDDEN);
     let provenance = &mut spec["provenance"];
     provenance["weights_sha256"] = json!(hex::encode(hash.0.finalize()));
     provenance["update"] = json!(update);

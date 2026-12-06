@@ -16,6 +16,15 @@ cargo run --release -p nabla-train --bin nabla -- train --data data \
 
 完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步。策略回归每步使用 16,384 条样本。[LAFAN1 配置](crates/nabla-train/assets/lafan1.toml)
 
+可独立启用两个 Cargo feature。`half-width` 将 actor 的隐藏层宽度减半。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。部署导出仍接受标准十帧观测。
+
+```sh
+cargo run --release -p nabla-train --bin nabla --features half-width,linear-frames -- \
+  train --data data --output runs/g1-hour --seed 42 --checkpoint-seconds 300,600,1200,1800,3600
+```
+
+每次完整更新后检查累计训练秒数，达到各时间点就将可恢复的完整检查点保存到 `milestones/<秒数>s/ckpt/`。保存耗时不计入训练时间。达到最后一个时间点后退出。
+
 ## 恢复训练
 
 如果只有策略权重，给 `train` 传入 `--init-policy path/to/actor.npz` 即可开始新一轮训练。训练用的 actor 和 EMA actor 都载入这份权重。critic、优化器和环境重新初始化，更新从第 1 次开始计数。

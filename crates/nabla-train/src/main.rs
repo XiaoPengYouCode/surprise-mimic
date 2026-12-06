@@ -35,6 +35,8 @@ enum Command {
     Train(Train),
     /// Evaluate an exported FP32 EMA actor from the start of every clip.
     Evaluate(Evaluate),
+    /// Record nominal reference and EMA-policy poses through the first fall or clip end.
+    Record(Record),
 }
 
 #[derive(Args)]
@@ -63,6 +65,9 @@ struct Train {
     /// Save and exit after this absolute update number.
     #[usage(long)]
     until_update: Option<usize>,
+    /// Save full checkpoints at these cumulative training seconds, then stop at the last one.
+    #[usage(long, conflicts = "--until-update")]
+    checkpoint_seconds: Option<String>,
     /// Parallel environments (2048 for a fresh run).
     #[usage(long)]
     worlds: Option<usize>,
@@ -83,6 +88,20 @@ struct Evaluate {
     checkpoint: PathBuf,
     #[usage(long, value_enum, default = "cubecl")]
     physics: EvalPhysics,
+    #[usage(long)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+struct Record {
+    #[usage(long, default = "data")]
+    data: PathBuf,
+    #[usage(long)]
+    checkpoint: PathBuf,
+    /// Comma-separated names from the motion manifest.
+    #[usage(long)]
+    clips: String,
     #[usage(long)]
     output: PathBuf,
 }
@@ -121,6 +140,7 @@ fn main() -> Result<()> {
             resume,
             init_policy,
             until_update,
+            checkpoint_seconds,
             worlds,
             horizon,
             regression_rows,
@@ -137,11 +157,23 @@ fn main() -> Result<()> {
                     resume: resume.as_deref(),
                     init_policy: init_policy.as_deref(),
                     until_update,
+                    checkpoint_seconds: checkpoint_seconds.as_deref(),
                     worlds,
                     horizon,
                     regression_rows,
                 },
             )?;
+        }
+        Command::Record(Record {
+            data,
+            checkpoint,
+            clips,
+            output,
+        }) => {
+            let (device, engine, task) = runtime(&data)?;
+            let mut learner = Learner::new(0, &device)?;
+            learner.load_policy(&checkpoint)?;
+            evaluate::record(&engine, &task, &learner, &clips, &output)?;
         }
         Command::Evaluate(Evaluate {
             data,

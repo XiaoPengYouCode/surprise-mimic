@@ -16,6 +16,15 @@ cargo run --release -p nabla-train --bin nabla -- train --data data \
 
 For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. [LAFAN1 configuration](crates/nabla-train/assets/lafan1.toml)
 
+The optional `half-width` feature halves the actor hidden widths. Independently, `linear-frames` uses frames 0, 3, 6 and 9 of the ten-frame reference and sensor histories. It folds piecewise-linear interpolation into the first-layer weights and trains the four-knot matrices directly. Use the same features to resume, evaluate or record a training checkpoint. Deployment exports accept standard ten-frame inputs.
+
+```sh
+cargo run --release -p nabla-train --bin nabla --features half-width,linear-frames -- \
+  train --data data --output runs/g1-hour --seed 42 --checkpoint-seconds 300,600,1200,1800,3600
+```
+
+The command saves a full checkpoint under `milestones/<seconds>s/ckpt/` after the first completed update at or beyond each deadline. Timing covers cumulative training updates and excludes saving. Training stops at the final deadline.
+
 ## Resume training
 
 To start a new run from a saved actor, pass `--init-policy path/to/actor.npz` to `train`. Both the live actor and its EMA start with those weights. The critic, optimizers, and environments start fresh, and the first update is numbered 1.

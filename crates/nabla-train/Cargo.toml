@@ -10,6 +10,8 @@ name = "nabla"
 path = "src/main.rs"
 
 [features]
+half-width = ["nabla-po/half-width"]
+linear-frames = ["nabla-po/linear-frames"]
 warp-oracle = ["nabla-engine/warp-oracle", "burn/flex", "burn/rayon", "burn/simd"]
 
 [dependencies]

@@ -13,6 +13,7 @@ mod window;
 
 pub use export::export_tracking_policy;
 pub use learner::{Learner, Update, WindowBatch};
+pub use network::ACTOR_HIDDEN;
 pub use window::{clip_cotangents, td_lambda};
 
 pub const HISTORY_DIM: usize = 930;

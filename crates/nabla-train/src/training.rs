@@ -54,6 +54,7 @@ pub struct Schedule<'a> {
     pub resume: Option<&'a Path>,
     pub init_policy: Option<&'a Path>,
     pub until_update: Option<usize>,
+    pub checkpoint_seconds: Option<&'a str>,
     pub worlds: Option<usize>,
     pub horizon: Option<usize>,
     pub regression_rows: Option<u32>,
@@ -130,6 +131,32 @@ pub fn run(
         }
         (learner, state, cursor)
     };
+    let mut deadlines = Vec::new();
+    if let Some(times) = schedule.checkpoint_seconds {
+        for time in times.split(',') {
+            let time: u32 = time
+                .trim()
+                .parse()
+                .context("expected integer checkpoint seconds")?;
+            ensure!(
+                time > deadlines.last().copied().unwrap_or(0),
+                "checkpoint seconds must be positive and increasing"
+            );
+            deadlines.push(time);
+        }
+        ensure!(
+            deadlines
+                .last()
+                .is_some_and(|&t| f64::from(t) > cursor.seconds),
+            "all checkpoint deadlines have passed"
+        );
+    }
+    let resumed_seconds = cursor.seconds;
+    let mut pending = deadlines
+        .iter()
+        .copied()
+        .filter(|&t| f64::from(t) > resumed_seconds)
+        .peekable();
     let until = schedule.until_update.unwrap_or(UPDATES);
     ensure!(
         until > cursor.update && until <= UPDATES,
@@ -148,6 +175,10 @@ pub fn run(
         regression_rows,
     } = cursor.dimensions;
     let config = include_str!("../assets/lafan1.toml")
+        .replace(
+            "hidden = [2048, 1024, 512, 256]",
+            &format!("hidden = {:?}", nabla_po::ACTOR_HIDDEN),
+        )
         .replace("seed = 0\n", &format!("seed = {}\n", cursor.seed))
         .replace("num_envs = 2048\n", &format!("num_envs = {worlds}\n"))
         .replace("horizon = 64\n", &format!("horizon = {horizon}\n"))
@@ -158,7 +189,8 @@ pub fn run(
         &json!({"seed":cursor.seed,"training_physics":"NablaEngine G1 CubeCL Metal",
         "learner":"Burn", "updates":UPDATES,"worlds":worlds,"horizon":horizon,"regression_rows":regression_rows,
         "chunk_rows":schedule.chunk_rows,"reference_frame_hz":50,"resume_at_update":cursor.update,
-        "init_policy":schedule.init_policy}),
+        "actor_hidden":nabla_po::ACTOR_HIDDEN,"linear_frames":cfg!(feature = "linear-frames"),
+        "checkpoint_seconds":deadlines,"init_policy":schedule.init_policy}),
     )?;
     let mut log = File::create(out.join("training.jsonl"))?;
     let mut last_save = Instant::now();
@@ -223,7 +255,16 @@ pub fn run(
             "actor_regression_loss":update.actor_loss,"critic_loss":update.critic_loss,"reward":reward})
         )?;
         log.flush()?;
-        if cursor.update == 1
+        if !deadlines.is_empty() {
+            while let Some(time) = pending.next_if(|&time| cursor.seconds >= f64::from(time)) {
+                let milestone = out.join("milestones").join(format!("{time}s"));
+                fs::create_dir_all(milestone.join("ckpt"))?;
+                continuation::save(&milestone, &learner, &state, &cursor)?;
+            }
+            if pending.peek().is_none() {
+                break;
+            }
+        } else if cursor.update == 1
             || cursor.update.is_multiple_of(1000)
             || cursor.update == until
             || last_save.elapsed() >= Duration::from_secs(900)
@@ -237,7 +278,11 @@ pub fn run(
             )?;
         }
     }
-    if cursor.update == UPDATES {
+    ensure!(
+        pending.peek().is_none(),
+        "update limit reached before final timed checkpoint"
+    );
+    if cursor.update == UPDATES || !deadlines.is_empty() {
         put_json(
             &out.join("complete.json"),
             &json!({"updates":cursor.update,"training_s":cursor.seconds}),

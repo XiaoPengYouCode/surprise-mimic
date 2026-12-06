@@ -1,11 +1,12 @@
 use crate::rollout::{domain, flags, physics};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use burn::tensor::Tensor;
 use nabla_engine::{Engine, State as Physics};
 use nabla_mimic::{Evaluation, Mode, Scores, State, TrackingTask};
 use nabla_po::Learner;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+use std::path::Path;
 
 /// Tracking duration and reason for termination for the adaptive sampler.
 pub struct Trials {
@@ -30,12 +31,32 @@ impl Backend<'_> {
 }
 
 pub fn run(
+    backend: Backend<'_>,
+    task: &TrackingTask,
+    policy: &Learner,
+    starts: &[u32],
+    horizon: usize,
+    scores: Option<&mut Evaluation>,
+) -> Result<Trials> {
+    run_observed(
+        backend,
+        task,
+        policy,
+        starts,
+        horizon,
+        scores,
+        |_, _| Ok(()),
+    )
+}
+
+fn run_observed(
     mut backend: Backend<'_>,
     task: &TrackingTask,
     policy: &Learner,
     starts: &[u32],
     horizon: usize,
     mut scores: Option<&mut Evaluation>,
+    mut observe: impl FnMut(&State, &[bool]) -> Result<()>,
 ) -> Result<Trials> {
     let n = starts.len();
     ensure!(n > 0 && horizon > 0, "no evaluation steps");
@@ -46,6 +67,7 @@ pub fn run(
         steps: vec![0; n],
         fell: vec![false; n],
     };
+    observe(&state, &live)?;
     for _ in 0..horizon {
         let (history, goal) = task.eval_actor_inputs(&state)?;
         let action = if scores.is_some() {
@@ -84,6 +106,7 @@ pub fn run(
             let (term, trunc) = task.ends(&next)?;
             (flags(&term)?, flags(&trunc)?)
         };
+        observe(&next, &live)?;
         for (i, active) in live.iter_mut().enumerate().filter(|(_, active)| **active) {
             result.steps[i] += 1;
             result.fell[i] = term[i];
@@ -112,4 +135,84 @@ pub fn all(backend: Backend<'_>, task: &TrackingTask, policy: &Learner) -> Resul
         Some(&mut scores),
     )?;
     scores.finish()
+}
+
+pub fn record(
+    engine: &Engine,
+    task: &TrackingTask,
+    policy: &Learner,
+    names: &str,
+    output: &Path,
+) -> Result<()> {
+    let mut clips = Vec::new();
+    for name in names.split(',').map(str::trim) {
+        let clip = task
+            .library()
+            .clips
+            .iter()
+            .find(|clip| clip.name == name)
+            .with_context(|| format!("unknown clip {name}"))?;
+        ensure!(
+            !clips
+                .iter()
+                .any(|other: &nabla_mimic::Clip| other.name == name),
+            "duplicate clip {name}"
+        );
+        clips.push(clip.clone());
+    }
+    let starts = clips.iter().map(|clip| clip.start).collect::<Vec<_>>();
+    let horizon = clips
+        .iter()
+        .map(|clip| clip.frames - 1)
+        .max()
+        .context("empty clip list")?;
+    let mut scores = Evaluation::new(&clips)?;
+    let mut poses = vec![Vec::<[f32; 36]>::new(); clips.len()];
+    run_observed(
+        Backend::CubeCl(engine),
+        task,
+        policy,
+        &starts,
+        usize::try_from(horizon)?,
+        Some(&mut scores),
+        |state, live| {
+            let rows = state.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
+            for ((active, output), row) in live.iter().zip(&mut poses).zip(rows.as_chunks::<36>().0)
+            {
+                if *active {
+                    output.push(*row);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    std::fs::create_dir_all(output)?;
+    for ((clip, actual), score) in clips.iter().zip(poses).zip(scores.finish()?.per_clip) {
+        ensure!(
+            actual.len() == usize::try_from(score.steps)? + 1,
+            "missing recorded pose"
+        );
+        let start = usize::try_from(clip.start)?;
+        let reference = task
+            .library()
+            .qpos
+            .clone()
+            .slice_dim(0, start..start + actual.len())
+            .try_into_data()?
+            .try_into_vec::<f32>()?;
+        let reference: Vec<&[f32]> = reference
+            .as_chunks::<36>()
+            .0
+            .iter()
+            .map(<[_; 36]>::as_slice)
+            .collect();
+        let actual: Vec<&[f32]> = actual.iter().map(<[_; 36]>::as_slice).collect();
+        nabla_train::checkpoint::put_json(
+            &output.join(format!("{}.json", clip.name)),
+            &serde_json::json!({
+                "hz":50, "score":score, "reference":reference, "actual":actual
+            }),
+        )?;
+    }
+    Ok(())
 }

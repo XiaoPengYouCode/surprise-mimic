@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+half-width = []
+linear-frames = []
 metal = ["burn/metal", "burn/extension", "dep:burn-autodiff", "dep:burn-cubecl", "dep:burn-dispatch", "dep:cubecl"]
 
 [dependencies]

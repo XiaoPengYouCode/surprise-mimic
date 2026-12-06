@@ -5,9 +5,72 @@ use crate::{CRITIC_DIM, GOAL_DIM, HISTORY_DIM, JOINTS};
 
 pub(crate) const LATENT: usize = 32;
 pub(crate) const TAIL: usize = 6;
-pub(crate) const ENCODER_DIMS: [usize; 6] = [GOAL_DIM - TAIL, 2048, 1024, 512, 256, LATENT];
+/// Hidden widths shared by the reference encoder and action decoder.
+pub const ACTOR_HIDDEN: [usize; 4] = if cfg!(feature = "half-width") {
+    [1024, 512, 256, 128]
+} else {
+    [2048, 1024, 512, 256]
+};
+const FRAMES: usize = if cfg!(feature = "linear-frames") {
+    4
+} else {
+    10
+};
+const REF_CHANNELS: usize = (GOAL_DIM - TAIL) / 10;
+const HIST_CHANNELS: usize = HISTORY_DIM / 10;
+
+const fn actor_dims(input: usize, output: usize) -> [usize; 6] {
+    let [a, b, c, d] = ACTOR_HIDDEN;
+    [input, a, b, c, d, output]
+}
+pub(crate) const ENCODER_DIMS: [usize; 6] = actor_dims(FRAMES * REF_CHANNELS, LATENT);
 pub(crate) const DECODER_DIMS: [usize; 6] =
-    [LATENT + HISTORY_DIM + TAIL, 2048, 1024, 512, 256, JOINTS];
+    actor_dims(LATENT + FRAMES * HIST_CHANNELS + TAIL, JOINTS);
+
+const KNOTS: [usize; 4] = [0, 3, 6, 9];
+
+fn policy_frames(input: &Tensor<2>, channels: usize) -> Tensor<2> {
+    if cfg!(feature = "linear-frames") {
+        Tensor::cat(
+            KNOTS
+                .iter()
+                .map(|&t| input.clone().narrow(1, t * channels, channels))
+                .collect(),
+            1,
+        )
+    } else {
+        input.clone()
+    }
+}
+
+/// For the ten-frame interpolant P x, (P x) W = x (Pᵀ W). Fold the initial
+/// weights once; all later forwards, input gradients and updates use four knots.
+#[cfg(feature = "linear-frames")]
+fn fold_interpolation(w: &Tensor<2>, prefix: usize, channels: usize, suffix: usize) -> Tensor<2> {
+    let mut parts = Vec::new();
+    if prefix > 0 {
+        parts.push(w.clone().narrow(0, 0, prefix));
+    }
+    let frame = |t| w.clone().narrow(0, prefix + t * channels, channels);
+    for t in KNOTS {
+        let mut knot = frame(t);
+        for other in t.saturating_sub(2)..=(t + 2).min(9) {
+            if other != t {
+                let coefficient = if t.abs_diff(other) == 1 {
+                    2. / 3.
+                } else {
+                    1. / 3.
+                };
+                knot = knot + frame(other) * coefficient;
+            }
+        }
+        parts.push(knot);
+    }
+    if suffix > 0 {
+        parts.push(w.clone().narrow(0, prefix + 10 * channels, suffix));
+    }
+    Tensor::cat(parts, 0)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ParameterRole {
@@ -187,10 +250,24 @@ pub(crate) struct Actor {
 
 impl Actor {
     pub(crate) fn new(key: Key, device: &Device) -> Self {
-        Self {
-            encoder: Mlp::new("['enc']", &ENCODER_DIMS, 1., true, key.child(0), device),
-            decoder: Mlp::new("['dec']", &DECODER_DIMS, 0., true, key.child(1), device),
-        }
+        let mut enc_dims = ENCODER_DIMS;
+        let mut dec_dims = DECODER_DIMS;
+        enc_dims[0] = GOAL_DIM - TAIL;
+        dec_dims[0] = LATENT + HISTORY_DIM + TAIL;
+        let actor = Self {
+            encoder: Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device),
+            decoder: Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device),
+        };
+        #[cfg(feature = "linear-frames")]
+        let actor = {
+            let mut actor = actor;
+            let w = &mut actor.encoder.0[0].weight.value;
+            *w = fold_interpolation(w, 0, REF_CHANNELS, 0);
+            let w = &mut actor.decoder.0[0].weight.value;
+            *w = fold_interpolation(w, LATENT, HIST_CHANNELS, TAIL);
+            actor
+        };
+        actor
     }
 
     pub(crate) fn params(&self) -> impl Iterator<Item = &Parameter> {
@@ -209,7 +286,9 @@ impl Actor {
     }
 
     pub(crate) fn encode(&self, goal: &Tensor<2>, precision: DType) -> Tensor<2> {
-        self.encoder.apply(goal, precision).tanh()
+        self.encoder
+            .apply(&policy_frames(goal, REF_CHANNELS), precision)
+            .tanh()
     }
 
     pub(crate) fn decode(
@@ -220,7 +299,14 @@ impl Actor {
         precision: DType,
     ) -> Tensor<2> {
         self.decoder.apply(
-            &Tensor::cat(vec![latent.clone(), history.clone(), tail.clone()], 1),
+            &Tensor::cat(
+                vec![
+                    latent.clone(),
+                    policy_frames(history, HIST_CHANNELS),
+                    tail.clone(),
+                ],
+                1,
+            ),
             precision,
         )
     }
@@ -280,7 +366,7 @@ impl Actor {
         Self {
             encoder: Mlp::new(
                 "['enc']",
-                &[GOAL_DIM - TAIL, 8, 8, LATENT],
+                &[ENCODER_DIMS[0], 8, 8, LATENT],
                 1.,
                 true,
                 key.child(0),
@@ -288,12 +374,57 @@ impl Actor {
             ),
             decoder: Mlp::new(
                 "['dec']",
-                &[LATENT + HISTORY_DIM + TAIL, 8, 8, JOINTS],
+                &[DECODER_DIMS[0], 8, 8, JOINTS],
                 0.,
                 true,
                 key.child(1),
                 device,
             ),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "linear-frames"))]
+mod temporal_tests {
+    use super::*;
+
+    #[test]
+    fn four_knots_match_explicit_interpolation_before_the_first_layer() {
+        let device = Device::flex();
+        let frames = [1.0f32, -8., 3., -2., 13., -4., 5., 0., -9., 3.];
+        let x = Tensor::from_data([frames], &device);
+        let w = Tensor::from_data(
+            TensorData::new((0..24).map(|i| i as f32 / 7.).collect(), [12, 2]),
+            &device,
+        );
+        let compact_input = Tensor::cat(
+            vec![
+                Tensor::from_data([[2.]], &device),
+                policy_frames(&x, 1),
+                Tensor::from_data([[-3.]], &device),
+            ],
+            1,
+        );
+        let actual = compact_input
+            .matmul(fold_interpolation(&w, 1, 1, 1))
+            .into_data();
+        let mut full = vec![2.];
+        for t in 0..10 {
+            let left = t / 3 * 3;
+            let mix = (t % 3) as f32 / 3.;
+            full.push(frames[left] * (1. - mix) + frames[(left + 3).min(9)] * mix);
+        }
+        full.push(-3.);
+        let expected = Tensor::<2>::from_data(TensorData::new(full, [1, 12]), &device)
+            .matmul(w)
+            .into_data();
+        for (x, y) in actual
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .zip(expected.as_slice::<f32>().unwrap())
+        {
+            assert!((x - y).abs() < 1e-5);
         }
     }
 }
