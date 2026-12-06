@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use nabla_mimic::State;
 use nabla_po::Learner;
+use nabla_random::Keys;
 use nabla_train::checkpoint::{publish, put_json};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use std::{fs, fs::File, path::Path};
@@ -62,7 +63,7 @@ pub fn save(out: &Path, learner: &Learner, state: &State, cursor: &Cursor) -> Re
             .collect::<Result<Vec<_>>>()?;
         safetensors::serialize_to_file(views, None, &stage.join("continuation.safetensors"))?;
         put_json(&stage.join("cursor.json"), cursor)?;
-        put_json(&stage.join("sensor-seeds.json"), &state.noise_keys)?;
+        put_json(&stage.join("sensor-seeds.json"), &state.noise_keys.words()?)?;
         learner.save_policy_at(stage.join(name), cursor.seconds)?;
         nabla_po::export_tracking_policy(stage.join(name), stage.join("deployment"))?;
         Ok(())
@@ -104,6 +105,20 @@ pub fn restore(path: &Path, d: &Device) -> Result<(Learner, State, Cursor)> {
             .map(u32::from_le_bytes)
             .collect())
     };
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum SensorKeys {
+        Threefry(Vec<[u32; 2]>),
+        Legacy(Vec<u64>),
+    }
+    let seeds = match serde_json::from_reader(File::open(path.join("sensor-seeds.json"))?)? {
+        SensorKeys::Threefry(keys) => keys,
+        SensorKeys::Legacy(seeds) => seeds
+            .into_iter()
+            .map(|s| [(s >> 32) as u32, s as u32])
+            .collect(),
+    };
+    ensure!(seeds.len() == n, "invalid sensor seed count");
     let state = State {
         qpos: Tensor::from_data(floats("qpos", &[n, 36])?, d),
         qvel: Tensor::from_data(floats("qvel", &[n, 35])?, d),
@@ -115,8 +130,7 @@ pub fn restore(path: &Path, d: &Device) -> Result<(Learner, State, Cursor)> {
         bias: Tensor::from_data(floats("bias", &[n, 29])?, d),
         frames: indices("frames")?,
         steps: indices("steps")?,
-        noise_keys: serde_json::from_reader(File::open(path.join("sensor-seeds.json"))?)?,
+        noise_keys: Keys::from_words(&seeds, d),
     };
-    ensure!(state.noise_keys.len() == n, "invalid sensor seed count");
     Ok((learner, state, cursor))
 }

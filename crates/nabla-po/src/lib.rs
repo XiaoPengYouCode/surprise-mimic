@@ -8,7 +8,7 @@ mod learner;
 mod network;
 mod npz;
 mod optim;
-pub mod random;
+pub use nabla_random as random;
 mod window;
 
 pub use export::export_tracking_policy;

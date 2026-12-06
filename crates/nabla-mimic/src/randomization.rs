@@ -1,70 +1,72 @@
-use crate::{Mode, Model};
-use nalgebra::{UnitQuaternion, Vector3};
-use rand::{Rng, RngExt, SeedableRng, rngs::SmallRng};
+//! Tracking reset and observation distributions from NablaPO's TrackingEnv.
+use crate::geometry::{cat, multiply, part};
+use anyhow::Result;
+use burn::tensor::{Device, Tensor, TensorData};
+use nabla_random::Keys;
 
-/// Domain parameters sampled alongside each randomized initial pose and velocity.
-pub struct Randomization {
-    pub friction: Vec<f32>,
-    pub com: Vec<f32>,
-    pub bias: Vec<f32>,
+fn limits<const N: usize>(values: [f32; N], device: &Device) -> Tensor<2> {
+    Tensor::from_data(TensorData::new(values.to_vec(), [1, N]), device)
+}
+
+// The reset helper draws uniform(-limits, limits) directly. The sensor and
+// goal helpers instead scale a draw from uniform(-1, 1), as in TrackingEnv.
+fn perturb(keys: &Keys, limits: Tensor<2>) -> Result<Tensor<2>> {
+    Ok(keys.uniform(limits.dims()[1])? * (limits.clone() * 2.) - limits)
+}
+
+pub(crate) struct Randomization {
+    pub qpos: Tensor<2>,
+    pub qvel: Tensor<2>,
+    pub friction: Tensor<1>,
+    pub com: Tensor<2>,
+    pub bias: Tensor<2>,
 }
 
 impl Randomization {
-    pub fn sample<Q: AsMut<[f32]>, V: AsMut<[f32]>>(
-        qpos: &mut [Q],
-        qvel: &mut [V],
-        model: &Model,
-        rng: &mut impl Rng,
-    ) -> Self {
-        let mut fr = Vec::with_capacity(qpos.len());
-        let mut co = Vec::with_capacity(3 * qpos.len());
-        let mut bi = Vec::with_capacity(29 * qpos.len());
-        for (q, v) in qpos.iter_mut().zip(qvel) {
-            let (q, v) = (q.as_mut(), v.as_mut());
-            for (x, l) in q[..3].iter_mut().zip([0.05, 0.05, 0.01]) {
-                *x += rng.random_range(-l..l);
-            }
-            let scaled_axis = Vector3::new(
-                rng.random_range(-0.1..0.1),
-                rng.random_range(-0.1..0.1),
-                rng.random_range(-0.2..0.2),
-            );
-            let ori = UnitQuaternion::from_scaled_axis(scaled_axis) * crate::model::quat(&q[3..7]);
-            q[3..7].copy_from_slice(&crate::model::wxyz(ori).map(|x| x as f32));
-            for (x, lim) in v[..6].iter_mut().zip([0.5, 0.5, 0.2, 0.52, 0.52, 0.78]) {
-                *x += rng.random_range(-lim..lim);
-            }
-            for (i, x) in q[7..].iter_mut().enumerate() {
-                *x = (*x + rng.random_range(-0.1..0.1))
-                    .clamp(model.soft[0][i] as f32, model.soft[1][i] as f32);
-            }
-            fr.push(rng.random_range(0.3f32..1.2));
-            co.extend([0.025f32, 0.05, 0.05].map(|l| rng.random_range(-l..l)));
-            bi.extend((0..29).map(|_| rng.random_range(-0.01f32..0.01)));
-        }
-        Self {
-            friction: fr,
-            com: co,
-            bias: bi,
-        }
+    pub fn sample(
+        keys: &Keys,
+        q: Tensor<2>,
+        v: Tensor<2>,
+        lo: &Tensor<2>,
+        hi: &Tensor<2>,
+    ) -> Result<Self> {
+        let d = q.device();
+        let pose = keys.child(0)?;
+        let position = part(&q, 0, 3) + perturb(&pose.child(0)?, limits([0.05, 0.05, 0.01], &d))?;
+        let axis = perturb(&pose.child(1)?, limits([0.1, 0.1, 0.2], &d))?;
+        let length = axis.clone().square().sum_dim(1).sqrt();
+        let half = length.clone() * 0.5;
+        let rotation = cat(vec![
+            half.clone().cos(),
+            axis / (length + 1e-9) * half.sin(),
+        ]);
+        let quat = multiply(&rotation, &part(&q, 3, 4));
+        let joints = (part(&q, 7, 29) + (keys.child(2)?.uniform(29)? * 0.2 - 0.1))
+            .max_pair(lo.clone())
+            .min_pair(hi.clone());
+        let root_vel = part(&v, 0, 6)
+            + perturb(
+                &keys.child(1)?,
+                limits([0.5, 0.5, 0.2, 0.52, 0.52, 0.78], &d),
+            )?;
+        let domain = keys.child(3)?;
+        Ok(Self {
+            qpos: cat(vec![position, quat, joints]),
+            qvel: cat(vec![root_vel, part(&v, 6, 29)]),
+            friction: (domain.child(0)?.uniform(1)? * f64::from(1.2f32 - 0.3f32) + 0.3)
+                .squeeze_dim(1),
+            bias: domain.child(1)?.uniform(29)? * 0.02 - 0.01,
+            com: perturb(&domain.child(2)?, limits([0.025, 0.05, 0.05], &d))?,
+        })
     }
 }
 
-/// Advance the per-world random streams and sample training observation noise.
-pub fn sensor_noise(keys: &mut [u64], mode: Mode) -> Vec<f32> {
-    let mut samples = Vec::new();
-    if mode == Mode::Train {
-        samples.reserve_exact(keys.len() * 93);
-    }
-    for key in keys {
-        let mut rng = SmallRng::seed_from_u64(*key);
-        *key = rng.random();
-        if mode == Mode::Train {
-            for (count, lim) in [(29, 0.01f32), (29, 0.1), (3, 0.1), (3, 0.05)] {
-                samples.extend((0..count).map(|_| rng.random_range(-lim..lim)));
-            }
-            samples.resize(samples.len() + 29, 0.);
-        }
-    }
-    samples
+pub(crate) fn sensor_noise(keys: &Keys) -> Result<Tensor<2>> {
+    let u = keys.uniform(93)? * 2. - 1.;
+    Ok(cat(vec![
+        part(&u, 0, 29) * 0.01,
+        part(&u, 29, 32) * 0.1,
+        part(&u, 61, 3) * 0.05,
+        part(&u, 64, 29) * 0.,
+    ]))
 }

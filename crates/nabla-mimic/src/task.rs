@@ -1,14 +1,14 @@
 use crate::{
-    Fall, Model, MotionLibrary, Randomization,
+    Fall, Model, MotionLibrary,
     geometry::{
         Kinematics, angle_squared, cat, columns, conjugate, cross, gravity, multiply, part, rotate,
         yaw,
     },
-    sensor_noise,
+    randomization::{Randomization, sensor_noise},
 };
 use anyhow::{Result, ensure};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation::relu};
-use rand::{Rng, RngExt};
+use nabla_random::{Key, Keys};
 
 #[cfg(feature = "metal")]
 use {
@@ -35,7 +35,7 @@ pub struct State {
     pub bias: Tensor<2>,
     pub frames: Vec<u32>,
     pub steps: Vec<u32>,
-    pub noise_keys: Vec<u64>,
+    pub noise_keys: Keys,
 }
 
 /// Actor and critic inputs for the current tracking frame.
@@ -160,15 +160,7 @@ impl TrackingTask {
         ])
     }
 
-    fn sensor_reading(&self, proprio: Tensor<2>, keys: &mut [u64], mode: Mode) -> Tensor<2> {
-        let samples = sensor_noise(keys, mode);
-        match mode {
-            Mode::Train => proprio + data(samples, [keys.len(), 93], &self.device),
-            Mode::Eval => proprio,
-        }
-    }
-
-    pub fn reset(&self, frames: &[u32], mode: Mode, rng: &mut impl Rng) -> Result<State> {
+    pub fn reset(&self, frames: &[u32], mode: Mode, key: Key) -> Result<State> {
         ensure!(
             !frames.is_empty(),
             "an environment batch must contain a reference frame"
@@ -179,36 +171,28 @@ impl TrackingTask {
         let n = frames.len();
         let d = &self.device;
         let ids = self.ids(frames);
-        let mut qpos = self.library.qpos.clone().select(0, ids.clone());
-        let mut qvel = self.library.qvel.clone().select(0, ids);
-        let (friction, com, bias) = match mode {
+        let qpos = self.library.qpos.clone().select(0, ids.clone());
+        let qvel = self.library.qvel.clone().select(0, ids);
+        let keys = Keys::root(key, d).split(n)?;
+        let (qpos, qvel, friction, com, bias) = match mode {
             Mode::Train => {
-                let mut qs = qpos.try_into_data()?.try_into_vec::<f32>()?;
-                let mut vs = qvel.try_into_data()?.try_into_vec::<f32>()?;
-                let nq = qs.as_chunks_mut::<36>().0;
-                let nv = vs.as_chunks_mut::<35>().0;
-                let random = Randomization::sample(nq, nv, &self.model, rng);
-                qpos = data(qs, [n, 36], d);
-                qvel = data(vs, [n, 35], d);
-                (
-                    data(random.friction, [n], d),
-                    data(random.com, [n, 3], d),
-                    data(random.bias, [n, 29], d),
-                )
+                let r = Randomization::sample(&keys, qpos, qvel, &self.soft_lo, &self.soft_hi)?;
+                (r.qpos, r.qvel, r.friction, r.com, r.bias)
             }
             Mode::Eval => (
+                qpos,
+                qvel,
                 Tensor::ones([n], d),
                 Tensor::zeros([n, 3], d),
                 Tensor::zeros([n, 29], d),
             ),
         };
         let previous = Tensor::zeros([n, 29], d);
-        let mut noise_keys = (0..n).map(|_| rng.random()).collect::<Vec<_>>();
-        let reading = self.sensor_reading(
-            self.proprio(&qpos, &qvel, &bias, &previous),
-            &mut noise_keys,
-            mode,
-        );
+        let mut reading = self.proprio(&qpos, &qvel, &bias, &previous);
+        if mode == Mode::Train {
+            reading = reading + sensor_noise(&keys.child(4)?)?;
+        }
+        let noise_keys = keys.child(5)?;
         Ok(State {
             qpos,
             qvel,
@@ -275,16 +259,12 @@ impl TrackingTask {
                 29,
             ),
         );
-        let mut noise_keys = state.noise_keys.clone();
-        ensure!(
-            noise_keys.len() == qpos.dims()[0],
-            "expected one sensor noise key per world"
-        );
-        let reading = self.sensor_reading(
-            self.proprio(&qpos, &qvel, &state.bias, &applied),
-            &mut noise_keys,
-            mode,
-        );
+        let reading = self.proprio(&qpos, &qvel, &state.bias, &applied);
+        let reading = match mode {
+            Mode::Train => reading + sensor_noise(&state.noise_keys.child(1)?)?,
+            Mode::Eval => reading,
+        };
+        let noise_keys = state.noise_keys.child(0)?;
         let history = Tensor::cat(
             vec![
                 state.history.clone().slice_dim(1, 1..10),
@@ -418,31 +398,16 @@ impl TrackingTask {
         self.critic(state, &anchor, goal)
     }
 
-    fn orientation_noise(
-        &self,
-        orientation: Tensor<2>,
-        mode: Mode,
-        rng: &mut impl Rng,
-    ) -> Tensor<2> {
-        match mode {
-            Mode::Eval => orientation,
-            Mode::Train => {
-                let [n, _] = orientation.dims();
-                let noise = (0..6 * n)
-                    .map(|_| rng.random_range(-0.05f32..0.05))
-                    .collect();
-                orientation + data(noise, [n, 6], &self.device)
-            }
+    fn orientation_noise(&self, orientation: Tensor<2>, mode: Mode, key: Key) -> Result<Tensor<2>> {
+        if mode == Mode::Eval {
+            return Ok(orientation);
         }
+        let keys = Keys::root(key, &self.device).split(orientation.dims()[0])?;
+        Ok(orientation + (keys.uniform(6)? * 2. - 1.) * 0.05)
     }
 
-    pub fn actor_orientation(
-        &self,
-        state: &State,
-        mode: Mode,
-        rng: &mut impl Rng,
-    ) -> Result<Tensor<2>> {
-        Ok(self.orientation_noise(part(&self.anchor(state)?, 3, 6), mode, rng))
+    pub fn actor_orientation(&self, state: &State, mode: Mode, key: Key) -> Result<Tensor<2>> {
+        self.orientation_noise(part(&self.anchor(state)?, 3, 6), mode, key)
     }
 
     pub fn eval_actor_inputs(&self, state: &State) -> Result<(Tensor<2>, Tensor<2>)> {
@@ -454,7 +419,7 @@ impl TrackingTask {
         ))
     }
 
-    pub fn observe(&self, state: &State, mode: Mode, rng: &mut impl Rng) -> Result<Observation> {
+    pub fn observe(&self, state: &State, mode: Mode, key: Key) -> Result<Observation> {
         let anchor = self.anchor(state)?;
         let reference = self.static_actor_goal(&state.frames)?;
         let orientation = part(&anchor, 3, 6);
@@ -463,7 +428,7 @@ impl TrackingTask {
             &anchor,
             cat(vec![reference.clone(), orientation.clone()]),
         )?;
-        let orientation = self.orientation_noise(orientation, mode, rng);
+        let orientation = self.orientation_noise(orientation, mode, key)?;
         Ok(Observation {
             history: state.history.clone().reshape([state.frames.len(), 930]),
             goal: cat(vec![reference, orientation]),

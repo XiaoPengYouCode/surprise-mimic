@@ -1,17 +1,18 @@
 //! Deterministic JAX-compatible keys used for policy initialization and sampling.
 
-#[derive(Clone, Copy)]
+mod device;
+mod normal;
+pub use device::Keys;
+
 /// A splittable Threefry random key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key([u32; 2]);
 
 impl Key {
     /// Creates a root key from the training seed.
     pub fn seed(seed: u64) -> Self {
-        let b = seed.to_be_bytes();
-        Self([
-            u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
-            u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
-        ])
+        // Upstream runs JAX with x64 disabled, so Python integer seeds enter as u32.
+        Self([0, seed as u32])
     }
 
     /// Derives the child at this index.
@@ -42,15 +43,10 @@ impl Key {
 
     /// Samples a standard normal truncated to two standard deviations.
     pub fn truncated_standard_normal(self, index: u32) -> f32 {
-        use statrs::function::erf::erf_inv;
-        const ERF_TWO_SIGMA: f32 = 0.9544997;
-        let unit = f32::from_bits(0x3f800000 | (self.bits(index) >> 9)) - 1.;
-        let u = unit.mul_add(2. * ERF_TWO_SIGMA, -ERF_TWO_SIGMA);
-        let x = std::f32::consts::SQRT_2 * erf_inv(f64::from(u)) as f32;
-        x.clamp((-2f32).next_up(), 2f32.next_down())
+        normal::from_mantissa(self.bits(index) >> 9, true)
     }
 
-    fn randints(self, size: u32, span: u32) -> impl Iterator<Item = u32> {
+    pub fn randints(self, size: u32, span: u32) -> impl Iterator<Item = u32> {
         let hi = self.child(0);
         let lo = self.child(1);
         let factor = (65536 % span).wrapping_mul(65536 % span) % span;

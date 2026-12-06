@@ -5,9 +5,7 @@ use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
 use nabla_engine::{Domain, Engine, Kinematics, State as Physics, Tape};
 use nabla_mimic::{Mode, State, TrackingTask};
 use nabla_po::{HISTORY_DIM, Learner, WindowBatch, clip_cotangents};
-use rand::{Rng, RngExt, SeedableRng};
-use rand_chacha::ChaCha8Rng;
-use rand_distr::{Distribution, StandardNormal};
+use nabla_random::{Key, Keys};
 use std::time::Instant;
 
 pub(crate) fn physics(s: &State) -> Physics {
@@ -40,8 +38,8 @@ fn splice(done: &Tensor<1, Bool>, reset: &State, mut next: State) -> Result<Stat
     for (i, _) in ended.into_iter().enumerate().filter(|(_, done)| *done) {
         next.frames[i] = reset.frames[i];
         next.steps[i] = reset.steps[i];
-        next.noise_keys[i] = reset.noise_keys[i];
     }
+    next.noise_keys = next.noise_keys.replace(done.clone(), &reset.noise_keys);
     let rows = done.clone().unsqueeze_dim::<2>(1);
     let choose = |no: Tensor<2>, yes: &Tensor<2>| no.mask_where(rows.clone(), yes.clone());
     next.qpos = choose(next.qpos, &reset.qpos);
@@ -116,7 +114,7 @@ struct Step {
     discount: Tensor<1>,
     term: Tensor<1, Bool>,
     done: Tensor<1, Bool>,
-    seed: u64,
+    key: Key,
 }
 
 pub struct Rollout {
@@ -134,14 +132,11 @@ pub struct Window<'a> {
     pub learner: &'a Learner,
 }
 
-fn noise(shape: [usize; 2], d: &Device, rng: &mut impl Rng) -> Tensor<2> {
-    let values = (0..shape.iter().product::<usize>())
-        .map(|_| {
-            let x: f32 = StandardNormal.sample(rng);
-            x * 0.1
-        })
-        .collect();
-    Tensor::from_data(TensorData::new(values, shape), d)
+fn noise(shape: [usize; 2], d: &Device, key: Key) -> Result<Tensor<2>> {
+    Ok(Keys::root(key.child(7), d)
+        .normal(shape[0] * shape[1])?
+        .reshape(shape)
+        * 0.1)
 }
 
 fn sanitize(t: Tensor<1>) -> Tensor<1> {
@@ -155,7 +150,7 @@ impl Window<'_> {
         mut state: State,
         reset: &State,
         horizon: usize,
-        rng: &mut impl Rng,
+        window_key: Key,
     ) -> Result<Rollout> {
         ensure!(horizon > 0, "empty rollout window");
         let n = state.frames.len();
@@ -179,10 +174,9 @@ impl Window<'_> {
         let mut dones = Vec::with_capacity(horizon);
         let mut next_values = Vec::with_capacity(horizon);
         let timer = Instant::now();
-        for _ in 0..horizon {
-            let seed = rng.random();
-            let mut step_rng = ChaCha8Rng::seed_from_u64(seed);
-            let obs = self.task.observe(&state, Mode::Train, &mut step_rng)?;
+        for t in 0..horizon {
+            let key = window_key.child(u32::try_from(t)?);
+            let obs = self.task.observe(&state, Mode::Train, key)?;
             let latent = self
                 .learner
                 .encode(&obs.goal.clone().narrow(1, 0, 680))?
@@ -191,7 +185,7 @@ impl Window<'_> {
                 .learner
                 .decode(&latent, &obs.history, &obs.goal.clone().narrow(1, 680, 6))?
                 .inner();
-            let actual = action.clone() + noise(action.dims(), &d, &mut step_rng);
+            let actual = action.clone() + noise(action.dims(), &d, key)?;
             let ctrl = self.task.control(&state, &actual)?;
             let (reached, physics_tape) =
                 self.engine.step(&physics(&state), &ctrl, &domain(&state))?;
@@ -240,7 +234,7 @@ impl Window<'_> {
                 discount,
                 term,
                 done,
-                seed,
+                key,
             });
             state = next;
             discount = new_discount;
@@ -356,8 +350,7 @@ impl Window<'_> {
             // The window objective needs the first action gradient, but no initial-state gradient.
             return Ok((None, ga));
         }
-        let mut rng = ChaCha8Rng::seed_from_u64(row.seed);
-        let orient = self.task.actor_orientation(&s, Mode::Train, &mut rng)?;
+        let orient = self.task.actor_orientation(&s, Mode::Train, row.key)?;
         let history = s.history.clone().reshape([s.frames.len(), HISTORY_DIM]);
         let policy = self.learner.decode(&row.latent, &history, &orient)?;
         let feedback = dot(policy, clip_cotangents(&ga)?.inner()).backward();
@@ -395,14 +388,14 @@ mod tests {
         perturbation: Tensor<2>,
         horizon: usize,
     ) -> Result<f64> {
-        let mut rng = ChaCha8Rng::seed_from_u64(19);
+        let window_key = Key::seed(19);
         let mut cost = 0.;
         let mut discount = 1.;
         for t in 0..horizon {
-            let mut step_rng = ChaCha8Rng::seed_from_u64(rng.random());
-            let obs = window.task.observe(&state, Mode::Train, &mut step_rng)?;
+            let key = window_key.child(u32::try_from(t)?);
+            let obs = window.task.observe(&state, Mode::Train, key)?;
             let policy = window.learner.act(&obs.history, &obs.goal)?;
-            let mut a = policy.clone() + noise(policy.dims(), &policy.device(), &mut step_rng);
+            let mut a = policy.clone() + noise(policy.dims(), &policy.device(), key)?;
             if t == 0 {
                 a = a + perturbation.clone();
             }
@@ -457,20 +450,15 @@ mod tests {
             task: &task,
             learner: &learner,
         };
-        let mut rng = ChaCha8Rng::seed_from_u64(7);
-        let mut state = task.reset(&[123], Mode::Eval, &mut rng)?;
+        let key = Key::seed(7);
+        let mut state = task.reset(&[123], Mode::Eval, key)?;
         let mut q = state.qpos.try_into_data()?.try_into_vec::<f32>()?;
         q[2] += 0.12;
         state.qpos = Tensor::from_data(TensorData::new(q, [1, 36]), &d);
-        let reset = task.reset(&[250], Mode::Eval, &mut rng)?;
+        let reset = task.reset(&[250], Mode::Eval, key)?;
         for (age, horizon) in [(0, 1), (0, 3), (499, 3)] {
             state.steps[0] = age;
-            let rollout = window.run(
-                state.clone(),
-                &reset,
-                horizon,
-                &mut ChaCha8Rng::seed_from_u64(19),
-            )?;
+            let rollout = window.run(state.clone(), &reset, horizon, Key::seed(19))?;
             let gradient: Tensor<2> = rollout
                 .batch
                 .raw_loss_action_grad

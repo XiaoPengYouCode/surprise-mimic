@@ -29,7 +29,7 @@ The command saves a full checkpoint under `milestones/<seconds>s/ckpt/` after th
 
 To start a new run from a saved actor, pass `--init-policy path/to/actor.npz` to `train`. Both the live actor and its EMA start with those weights. The critic, optimizers, and environments start fresh, and the first update is numbered 1.
 
-Use a `full_*` checkpoint to restore the learner, simulation state, and random number streams. The run below inherits the original dimensions and stops after update 2.
+Use a `full_*` checkpoint to restore the learner, simulation state, and random number streams. New runs use JAX-compatible Threefry keys for reset, observation, and action noise on Metal. Resuming an older ChaCha checkpoint preserves its learned parameters and simulation state and switches subsequent draws to Threefry. The run below inherits the original dimensions and stops after update 2.
 
 ```sh
 cargo run --release -p nabla-train --bin nabla -- train --data data \

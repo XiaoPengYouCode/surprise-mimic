@@ -4001,8 +4001,8 @@ dependencies = [
  "anyhow",
  "burn",
  "nabla-engine",
+ "nabla-random",
  "nalgebra",
- "rand 0.10.4",
  "serde",
  "serde_json",
 ]
@@ -4018,13 +4018,24 @@ dependencies = [
  "cubecl",
  "digest-io",
  "hex",
+ "nabla-random",
  "safetensors 0.8.0",
  "serde_json",
  "sha2 0.11.3",
- "statrs",
  "tempfile",
  "thiserror 2.0.21",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "nabla-random"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "burn-cubecl",
+ "burn-dispatch",
+ "cubecl",
 ]
 
 [[package]]
@@ -4036,9 +4047,7 @@ dependencies = [
  "nabla-engine",
  "nabla-mimic",
  "nabla-po",
- "rand 0.10.4",
- "rand_chacha 0.10.0",
- "rand_distr",
+ "nabla-random",
  "safetensors 0.8.0",
  "serde",
  "serde_json",
@@ -5012,17 +5021,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_chacha"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e6af7f3e25ded52c41df4e0b1af2d047e45896c2f3281792ed68a1c243daedb"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.10.1",
- "serde",
-]
-
-[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5728,17 +5726,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "statrs"
-version = "0.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1837f9a1bd13dabbdbb04489c39451482d3cdd35a6e1a0d0f3570dea2b8c8be"
-dependencies = [
- "approx",
- "num-traits",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "strsim"

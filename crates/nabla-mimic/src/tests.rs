@@ -1,7 +1,7 @@
 use crate::{Mode, MotionLibrary, State, TrackingTask, fixture::fixture};
 use anyhow::{Context, Result};
 use burn::tensor::{Device, Tensor, TensorData};
-use rand::{SeedableRng, rngs::StdRng};
+use nabla_random::{Key, Keys};
 
 fn small_task(device: &Device) -> Result<TrackingTask> {
     TrackingTask::new(fixture(device)?, device)
@@ -31,8 +31,8 @@ fn static_actor_goal_keeps_channel_frame_and_batch_order() -> Result<()> {
 #[test]
 fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
     let task = small_task(&Device::flex())?;
-    let mut rng = StdRng::seed_from_u64(45);
-    let reset = task.reset(&[3, 3], Mode::Train, &mut rng)?;
+    let key = Key::seed(45);
+    let reset = task.reset(&[3, 3], Mode::Train, key)?;
     let step = |s: &State| {
         task.advance(
             s,
@@ -45,10 +45,10 @@ fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
     let first = step(&reset)?;
     let second = step(&first)?;
     let replay = step(&step(&reset)?)?;
-    assert_eq!(second.noise_keys, replay.noise_keys);
+    assert_eq!(second.noise_keys.words()?, replay.noise_keys.words()?);
     assert_eq!(last(&second)?, last(&replay)?);
     assert_ne!(last(&first)?, last(&second)?);
-    let reset = task.reset(&[3, 3], Mode::Eval, &mut rng)?;
+    let reset = task.reset(&[3, 3], Mode::Eval, key)?;
     let values = last(&step(&reset)?)?;
     let clean = last(&task.advance(
         &reset,
@@ -67,7 +67,9 @@ fn sensor_noise_replays_from_reset_and_follows_each_world() -> Result<()> {
     }
     assert_ne!(values[..93], values[93..]);
     let mut swapped = reset;
-    swapped.noise_keys.swap(0, 1);
+    let mut keys = swapped.noise_keys.words()?;
+    keys.swap(0, 1);
+    swapped.noise_keys = Keys::from_words(&keys, &swapped.qpos.device());
     let swapped = last(&step(&swapped)?)?;
     assert_eq!(values[..93], swapped[93..]);
     assert_eq!(values[93..], swapped[..93]);
@@ -81,16 +83,16 @@ fn tracking_observations_and_rewards() -> Result<()> {
 }
 
 fn check_tracking(task: TrackingTask, device: &Device) -> Result<()> {
-    let mut rng = StdRng::seed_from_u64(239);
-    let state = task.reset(&[0, 13], Mode::Eval, &mut rng)?;
-    let obs = task.observe(&state, Mode::Eval, &mut rng)?;
+    let key = Key::seed(239);
+    let state = task.reset(&[0, 13], Mode::Eval, key)?;
+    let obs = task.observe(&state, Mode::Eval, key)?;
     assert_eq!(obs.history.dims(), [2, 930]);
     assert_eq!(obs.goal.dims(), [2, 686]);
     assert_eq!(obs.critic.dims(), [2, 825]);
     let goal = floats(obs.goal)?;
     assert_eq!(goal[612], 9.);
     assert_eq!(goal[686 + 612], 15.);
-    let reference = task.reset(&[1, 14], Mode::Eval, &mut rng)?;
+    let reference = task.reset(&[1, 14], Mode::Eval, key)?;
     let action = Tensor::zeros([2, 29], device);
     let next = task.advance(
         &state,
@@ -112,12 +114,8 @@ fn check_tracking(task: TrackingTask, device: &Device) -> Result<()> {
         .max()
         .into_scalar::<f32>();
     assert!(error < 2e-6, "body error {error}");
-    let noise = || -> Result<Vec<f32>> {
-        floats(
-            task.observe(&state, Mode::Train, &mut StdRng::seed_from_u64(599))?
-                .goal,
-        )
-    };
+    let noise =
+        || -> Result<Vec<f32>> { floats(task.observe(&state, Mode::Train, Key::seed(599))?.goal) };
     assert_eq!(noise()?, noise()?);
     let (terminated, truncated) = task.ends(&next)?;
     assert_eq!(
@@ -212,8 +210,8 @@ fn official_gradients(task: TrackingTask, device: &Device) -> Result<()> {
             .fold(0f32, f32::max);
         assert!(error < tol, "maximum error {error}, expected {tol}");
     };
-    let mut rng = StdRng::seed_from_u64(7);
-    let state = task.reset(&[4], Mode::Eval, &mut rng)?;
+    let key = Key::seed(7);
+    let state = task.reset(&[4], Mode::Eval, key)?;
     let mut qp = floats(task.library().qpos.clone().slice_dim(0, 5..6))?;
     for (i, x) in [(0, 0.13), (2, 0.11), (10, 0.27), (24, -0.09)] {
         qp[i] += x;
@@ -236,7 +234,7 @@ fn official_gradients(task: TrackingTask, device: &Device) -> Result<()> {
     cmp(floats(terms.values.clone())?, &oracle.terms, 1e-6);
     let penalty = task.penalty(&next)?;
     assert!((f64::from(penalty.clone().into_scalar::<f32>()) - oracle.penalty).abs() < 1e-6);
-    let obs = task.observe(&next, Mode::Eval, &mut rng)?;
+    let obs = task.observe(&next, Mode::Eval, key)?;
     cmp(
         floats(obs.goal.slice_dim(1, 680..686))?,
         &oracle.anchor,
@@ -277,10 +275,10 @@ fn official_mjx_tracking_vjp_metal() -> Result<()> {
 fn scored_evaluation_reuses_actor_inputs_and_fall_flags() -> Result<()> {
     let device = &Device::flex();
     let task = small_task(device)?;
-    let mut rng = StdRng::seed_from_u64(19);
+    let key = Key::seed(19);
     let frames = (0..40).map(|i| (i * 7) % 16).collect::<Vec<u32>>();
-    let mut state = task.reset(&frames, Mode::Eval, &mut rng)?;
-    let obs = task.observe(&state, Mode::Eval, &mut rng)?;
+    let mut state = task.reset(&frames, Mode::Eval, key)?;
+    let obs = task.observe(&state, Mode::Eval, key)?;
     let (history, goal) = task.eval_actor_inputs(&state)?;
     assert_eq!(floats(history)?, floats(obs.history)?);
     assert_eq!(floats(goal)?, floats(obs.goal)?);
@@ -326,8 +324,8 @@ fn task_state_and_action_gradients_match_finite_difference() -> Result<()> {
 }
 
 fn check_gradients(task: TrackingTask, d: &Device) -> Result<()> {
-    let mut rng = StdRng::seed_from_u64(29);
-    let state = task.reset(&[2], Mode::Eval, &mut rng)?;
+    let key = Key::seed(29);
+    let state = task.reset(&[2], Mode::Eval, key)?;
     let objective = |qpos: Tensor<2>, action: &Tensor<2>| -> Result<Tensor<1>> {
         let next = task.advance(
             &state,
@@ -403,7 +401,7 @@ fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
     let device = Engine::default_device()?;
     let engine = Engine::new(&device)?;
     let task = small_task(&device)?;
-    let mut state = task.reset(&[2, 9], Mode::Train, &mut StdRng::seed_from_u64(31))?;
+    let mut state = task.reset(&[2, 9], Mode::Train, Key::seed(31))?;
     let physical = State {
         qpos: state.qpos.clone(),
         qvel: state.qvel.clone(),
@@ -474,7 +472,7 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
     let task = small_task(d)?;
     let frames = [4, 6, 11];
     let q = task
-        .reset(&frames, Mode::Train, &mut StdRng::seed_from_u64(124))?
+        .reset(&frames, Mode::Train, Key::seed(124))?
         .qpos
         .require_grad();
     let reference = task
@@ -546,5 +544,110 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
         let expected = input.grad(&baseline).context("rotation error gradient")?;
         assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
     }
+    Ok(())
+}
+
+// Reference samples from JAX partitionable Threefry with the upstream key tree.
+// World 17 and step 12 exercise both the world-major and flat action counters.
+#[cfg(feature = "metal")]
+#[test]
+fn metal_tracking_noise_matches_jax() -> Result<()> {
+    let d = nabla_engine::Engine::default_device()?;
+    let task = small_task(&d)?;
+    let kr = Key::seed(42).child(0).child(0).child(1);
+    let key = Key::seed(42)
+        .child(0)
+        .child(0)
+        .child(0)
+        .child(1)
+        .child(1)
+        .child(12);
+    let frames = [0; 18];
+    let state = task.reset(&frames, Mode::Train, kr.child(1))?;
+    let clean = task.reset(&frames, Mode::Eval, kr.child(1))?;
+    let near = |got: &[f32], expected: &[f32]| {
+        assert_eq!(got.len(), expected.len());
+        for (&a, &b) in got.iter().zip(expected) {
+            assert!((a - b).abs() < 2e-6, "{a} vs {b}");
+        }
+    };
+    let dq = floats(state.qpos.clone() - clean.qpos.clone())?;
+    near(
+        &dq[17 * 36..17 * 36 + 3],
+        &[-0.01303583, -0.03114141, 0.0052464],
+    );
+    let dv = floats(state.qvel.clone() - clean.qvel.clone())?;
+    near(
+        &dv[17 * 35..17 * 35 + 6],
+        &[
+            -0.07460845,
+            -0.2034111,
+            0.11133609,
+            -0.24019964,
+            0.09190836,
+            -0.43195942,
+        ],
+    );
+    near(&floats(state.friction.clone())?[17..], &[0.9430646]);
+    near(
+        &floats(state.com.clone())?[17 * 3..],
+        &[-0.00555486, -0.00539262, -0.02103402],
+    );
+    let bias = floats(state.bias.clone())?;
+    near(
+        &[bias[17 * 29], bias[17 * 29 + 14], bias[17 * 29 + 28]],
+        &[-0.00695347, -0.00148238, 0.0021126],
+    );
+    assert_eq!(state.noise_keys.words()?[17], [1442348146, 262038237]);
+    let held = || (state.qpos.clone(), state.qvel.clone(), state.warm.clone());
+    let noiseless = task.advance(&state, &state.previous, held(), Mode::Eval)?;
+    let next = task.advance(&state, &state.previous, held(), Mode::Train)?;
+    let last = |s: &State| s.history.clone().slice_dim(1, 9..10);
+    let readings = |s: &State| -> Result<Vec<f32>> {
+        let delta = floats(last(s) - last(&noiseless))?;
+        Ok([0, 29, 61, 92].map(|i| delta[17 * 93 + i]).to_vec())
+    };
+    near(
+        &readings(&state)?,
+        &[-0.00156993, -0.00743847, -0.04607251, 0.],
+    );
+    near(
+        &readings(&next)?,
+        &[-0.00907363, 0.08091249, -0.01068416, 0.],
+    );
+    let orient = floats(
+        task.actor_orientation(&state, Mode::Train, key)?
+            - task.actor_orientation(&state, Mode::Eval, key)?,
+    )?;
+    near(
+        &orient[17 * 6..],
+        &[
+            0.01560591,
+            0.03162303,
+            0.04267285,
+            0.02273699,
+            0.02458824,
+            -0.02471191,
+        ],
+    );
+    let actions = floats(Keys::root(key.child(7), &d).normal(2048 * 29)?)?;
+    near(
+        &[0, 1, 28, 29, 59391].map(|i| actions[i]),
+        &[2.2839322, -0.69453204, -1.0170974, -0.64346075, 0.24881126],
+    );
+    // XLA and Metal round the inverse-erf tail differently.
+    for (i, expected) in [(18202, -4.218282), (580, 4.797158), (34973, -3.7464755)] {
+        assert!((actions[i] - expected).abs() <= 6e-6 * expected.abs());
+    }
+    let obs_keys = Keys::root(kr.child(1), &d).split(2048)?.child(4)?;
+    let uniforms = floats(obs_keys.uniform(93)?)?;
+    let digest = uniforms
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .fold(0xcbf29ce484222325u64, |acc, b| {
+            (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    assert_eq!(digest, 0xf2317ac5e4ed070e);
+    assert_eq!(kr.child(1).randints(18, 500).last(), Some(382));
     Ok(())
 }

@@ -5,14 +5,14 @@ version.workspace = true
 license.workspace = true
 
 [features]
-metal = ["burn/metal", "burn/autodiff", "dep:nabla-engine"]
+metal = ["nabla-random/metal", "burn/metal", "burn/autodiff", "dep:nabla-engine"]
 
 [dependencies]
+nabla-random = { path = "../nabla-random" }
 anyhow.workspace = true
 burn = { workspace = true, features = ["std"] }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 nabla-engine = { path = "../nabla-engine", optional = true }
-rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

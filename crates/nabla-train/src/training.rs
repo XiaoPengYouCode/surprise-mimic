@@ -4,12 +4,11 @@ use burn::tensor::Device;
 use nabla_engine::Engine;
 use nabla_mimic::{Mode, TrackingTask};
 use nabla_po::{HORIZON, Learner, UPDATES, WORLDS};
+use nabla_random::Key;
 use nabla_train::{
     checkpoint::put_json,
-    sampler::{PROBE_STEPS, Sampler, probe_starts},
+    sampler::{PROBE_STEPS, ProbeSchedule, Sampler},
 };
-use rand::{RngExt, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -42,8 +41,6 @@ pub struct Cursor {
     pub update: usize,
     pub seconds: f64,
     sampler: Sampler,
-    rng: ChaCha8Rng,
-    probe_rng: ChaCha8Rng,
     #[serde(default)]
     pub dimensions: Dimensions,
 }
@@ -107,21 +104,20 @@ pub fn run(
         (learner, state, cursor)
     } else {
         let dimensions = schedule.dimensions(Dimensions::default())?;
-        let mut rng = ChaCha8Rng::seed_from_u64(schedule.seed);
+        let kr = Key::seed(schedule.seed).child(0).child(0).child(1);
         let sampler = Sampler::new(&valid)?;
-        let starts = sampler.draw(&valid, dimensions.worlds, &mut rng)?;
-        let mut state = task.reset(&starts, Mode::Train, &mut rng)?;
-        for age in &mut state.steps {
-            *age = rng.random_range(0..500);
-        }
+        let starts = sampler.draw(&valid, dimensions.worlds, kr.child(0), d)?;
+        let mut state = task.reset(&starts, Mode::Train, kr.child(1))?;
+        state.steps = kr
+            .child(1)
+            .randints(u32::try_from(dimensions.worlds)?, 500)
+            .collect();
         let cursor = Cursor {
             seed: schedule.seed,
             update: 0,
             seconds: 0.,
             sampler,
-            rng,
             dimensions,
-            probe_rng: ChaCha8Rng::seed_from_u64(schedule.seed.wrapping_add(77)),
         };
         let mut learner = Learner::new(schedule.seed, d)?;
         if let Some(policy) = schedule.init_policy {
@@ -195,16 +191,23 @@ pub fn run(
     let mut log = File::create(out.join("training.jsonl"))?;
     let mut last_save = Instant::now();
     let gmax = 0.1 * (1. - 0.99f64.powi(500)) / (1. - 0.99);
+    let mut probes = ProbeSchedule::new(&task.library().clips, cursor.seed)?;
+    // Reconstruct the upstream probe stream at full-checkpoint restart.
+    for _ in (300..cursor.update).step_by(150) {
+        probes.draw(worlds);
+    }
     for it in cursor.update..until {
         let start = Instant::now();
-        let frames = cursor.sampler.draw(&valid, worlds, &mut cursor.rng)?;
-        let reset = task.reset(&frames, Mode::Train, &mut cursor.rng)?;
+        let key = learner.actor_step_key();
+        let kr = key.child(0);
+        let frames = cursor.sampler.draw(&valid, worlds, kr.child(0), d)?;
+        let reset = task.reset(&frames, Mode::Train, kr.child(1))?;
         let window = Window {
             engine,
             task,
             learner: &learner,
         };
-        let rollout = window.run(state, &reset, horizon, &mut cursor.rng)?;
+        let rollout = window.run(state, &reset, horizon, key.child(1))?;
         let optimizer = Instant::now();
         let update = learner.update_with_regression_rows(
             &rollout.batch,
@@ -229,7 +232,7 @@ pub fn run(
         cursor.sampler.update(&rollout.frames, &targets, &valid)?;
         drop(rollout.batch);
         if it >= 300 && (it - 300).is_multiple_of(150) {
-            let probes = probe_starts(&task.library().clips, worlds, &mut cursor.probe_rng)?;
+            let probes = probes.draw(worlds);
             let starts = probes.iter().map(|p| p.0).collect::<Vec<_>>();
             let trials = evaluate::run(
                 evaluate::Backend::CubeCl(engine),
@@ -289,4 +292,28 @@ pub fn run(
         )?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::runtime;
+
+    #[test]
+    #[ignore = "requires the 40 G1 LAFAN1 clips and an Apple Metal GPU"]
+    fn initial_frames_match_upstream_jit_choice() -> Result<()> {
+        let (d, _, task) = runtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))?;
+        let valid = task.library().valid_frames();
+        let kr = Key::seed(42).child(0).child(0).child(1);
+        let frames = Sampler::new(&valid)?.draw(&valid, 2048, kr.child(0), &d)?;
+        // FNV-1a of little-endian indices from jitted BinResetSampler.probs and jax.random.choice.
+        let digest = frames
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .fold(0xcbf29ce484222325u64, |acc, b| {
+                (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(digest, 0x38f495fad84ed59e);
+        Ok(())
+    }
 }

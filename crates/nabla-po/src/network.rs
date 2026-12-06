@@ -1,5 +1,8 @@
-use crate::random::Key;
-use burn::tensor::{DType, Device, Tensor, TensorData, activation};
+use crate::{
+    Result,
+    random::{Key, Keys},
+};
+use burn::tensor::{DType, Device, Tensor, activation};
 
 use crate::{CRITIC_DIM, GOAL_DIM, HISTORY_DIM, JOINTS};
 
@@ -102,17 +105,18 @@ fn truncated_matrix(
     variance: f32,
     key: Key,
     device: &Device,
-) -> Tensor<2> {
+) -> Result<Tensor<2>> {
     let shape = [input, output];
     if variance == 0. {
-        return Tensor::zeros(shape, (device, DType::F32));
+        return Ok(Tensor::zeros(shape, (device, DType::F32)));
     }
-    let count = u32::try_from(input * output).expect("fixed policy layers fit in u32");
     let scale = (variance / input as f32).sqrt() / 0.8796257;
-    let data = (0..count)
-        .map(|index| key.truncated_standard_normal(index) * scale)
-        .collect();
-    Tensor::from_data(TensorData::new(data, shape), (device, DType::F32))
+    let weights = Keys::root(key, device)
+        .truncated_normal(input * output)
+        .map_err(|e| {
+            crate::Error::Invalid(format!("initializing {input}x{output} weights: {e}"))
+        })?;
+    Ok(weights.reshape(shape) * f64::from(scale))
 }
 
 impl Mlp {
@@ -123,7 +127,7 @@ impl Mlp {
         actor: bool,
         key: Key,
         device: &Device,
-    ) -> Self {
+    ) -> Result<Self> {
         let layers = dims
             .windows(2)
             .enumerate()
@@ -151,10 +155,10 @@ impl Mlp {
                 };
                 let index = u32::try_from(index).expect("fixed policy depth fits in u32");
                 let bias_role = ParameterRole::Adam(1.);
-                Layer {
+                Ok(Layer {
                     weight: param(
                         0,
-                        truncated_matrix(input, output, variance, key.child(index), device),
+                        truncated_matrix(input, output, variance, key.child(index), device)?,
                         weight_role,
                     ),
                     bias: param(
@@ -176,10 +180,10 @@ impl Mlp {
                             ),
                         )
                     }),
-                }
+                })
             })
-            .collect();
-        Self(layers)
+            .collect::<Result<_>>()?;
+        Ok(Self(layers))
     }
 
     pub(crate) fn params(&self) -> impl Iterator<Item = &Parameter> {
@@ -249,14 +253,14 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
-    pub(crate) fn new(key: Key, device: &Device) -> Self {
+    pub(crate) fn new(key: Key, device: &Device) -> Result<Self> {
         let mut enc_dims = ENCODER_DIMS;
         let mut dec_dims = DECODER_DIMS;
         enc_dims[0] = GOAL_DIM - TAIL;
         dec_dims[0] = LATENT + HISTORY_DIM + TAIL;
         let actor = Self {
-            encoder: Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device),
-            decoder: Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device),
+            encoder: Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?,
+            decoder: Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device)?,
         };
         #[cfg(feature = "linear-frames")]
         let actor = {
@@ -267,7 +271,7 @@ impl Actor {
             *w = fold_interpolation(w, LATENT, HIST_CHANNELS, TAIL);
             actor
         };
-        actor
+        Ok(actor)
     }
 
     pub(crate) fn params(&self) -> impl Iterator<Item = &Parameter> {
@@ -335,12 +339,12 @@ pub(crate) struct Critic {
 }
 
 impl Critic {
-    pub(crate) fn new(key: Key, device: &Device) -> Self {
-        Self {
-            net: Mlp::new("", &[CRITIC_DIM, 256, 128, 1], 0., false, key, device),
+    pub(crate) fn new(key: Key, device: &Device) -> Result<Self> {
+        Ok(Self {
+            net: Mlp::new("", &[CRITIC_DIM, 256, 128, 1], 0., false, key, device)?,
             mean: Tensor::zeros([CRITIC_DIM], (device, DType::F32)),
             var: Tensor::ones([CRITIC_DIM], (device, DType::F32)),
-        }
+        })
     }
 
     pub(crate) fn trainable(&self, precision: DType) -> Self {
@@ -362,8 +366,8 @@ impl Critic {
 
 #[cfg(test)]
 impl Actor {
-    pub(crate) fn small_for_test(key: Key, device: &Device) -> Self {
-        Self {
+    pub(crate) fn small_for_test(key: Key, device: &Device) -> Result<Self> {
+        Ok(Self {
             encoder: Mlp::new(
                 "['enc']",
                 &[ENCODER_DIMS[0], 8, 8, LATENT],
@@ -371,7 +375,7 @@ impl Actor {
                 true,
                 key.child(0),
                 device,
-            ),
+            )?,
             decoder: Mlp::new(
                 "['dec']",
                 &[DECODER_DIMS[0], 8, 8, JOINTS],
@@ -379,14 +383,15 @@ impl Actor {
                 true,
                 key.child(1),
                 device,
-            ),
-        }
+            )?,
+        })
     }
 }
 
 #[cfg(all(test, feature = "linear-frames"))]
 mod temporal_tests {
     use super::*;
+    use burn::tensor::TensorData;
 
     #[test]
     fn four_knots_match_explicit_interpolation_before_the_first_layer() {
@@ -426,5 +431,70 @@ mod temporal_tests {
         {
             assert!((x - y).abs() < 1e-5);
         }
+    }
+}
+
+#[cfg(test)]
+mod initialization_tests {
+    use super::*;
+
+    // NablaPO mlp_init, seed 42 and the actor encoder's split key.
+    fn check_jax_weights(device: &Device) -> Result<()> {
+        let key = Key::seed(42).child(1).child(0);
+        let net = Mlp::new("", &[7, 37, 11, 5], 1., true, key, device)?;
+        let expected = [
+            [
+                -0.83140606,
+                -0.013340324,
+                -0.9150525,
+                0.9939998,
+                1.0720563,
+                -0.033630468,
+            ],
+            [
+                0.08794004,
+                0.0035682616,
+                0.08730898,
+                -0.10445519,
+                -0.0011496603,
+                -0.023889262,
+            ],
+            [
+                -0.16905063,
+                -0.54364985,
+                -0.121291965,
+                0.26764056,
+                -0.12328269,
+                0.079278104,
+            ],
+        ];
+        for (layer, expected) in net.0.iter().zip(expected) {
+            let weights = &layer.weight.value;
+            let [rows, cols] = weights.dims();
+            let data = weights.clone().into_data();
+            let values = data.as_slice::<f32>().unwrap();
+            for (i, y) in [0, 1, cols - 1, cols, rows * cols / 2, rows * cols - 1]
+                .into_iter()
+                .zip(expected)
+            {
+                assert!(
+                    (values[i] - y).abs() < 5e-7,
+                    "weight {i}: {} vs {y}",
+                    values[i]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mup_weights_match_jax_on_cpu() -> Result<()> {
+        check_jax_weights(&Device::flex())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[test]
+    fn mup_weights_match_jax_on_metal() -> Result<()> {
+        check_jax_weights(&Device::metal(Default::default()))
     }
 }

@@ -98,8 +98,8 @@ impl Learner {
             DType::F32
         };
         let root = Key::seed(seed);
-        let actor = Actor::new(root.child(1), &device);
-        let critic = Critic::new(root.child(2), &device);
+        let actor = Actor::new(root.child(1), &device)?;
+        let critic = Critic::new(root.child(2), &device)?;
         let ema = actor.clone();
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
@@ -115,6 +115,11 @@ impl Learner {
             env_steps: 0,
             precision,
         })
+    }
+
+    /// Key passed to the upstream actor step for the upcoming update.
+    pub fn actor_step_key(&self) -> Key {
+        self.key.child(1)
     }
 
     /// Returns the number of completed learner updates.
@@ -405,9 +410,9 @@ mod tests {
 
     fn exercise_update(d: &Device) -> Result<()> {
         let root = Key::seed(1);
-        let actor = Actor::small_for_test(root.child(1), d);
+        let actor = Actor::small_for_test(root.child(1), d)?;
         let ema = actor.clone();
-        let critic = Critic::new(root.child(2), d);
+        let critic = Critic::new(root.child(2), d)?;
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
         let mut learner = Learner {

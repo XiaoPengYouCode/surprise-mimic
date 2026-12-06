@@ -4,8 +4,7 @@ use burn::tensor::Tensor;
 use nabla_engine::{Engine, State as Physics};
 use nabla_mimic::{Evaluation, Mode, Scores, State, TrackingTask};
 use nabla_po::Learner;
-use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
+use nabla_random::Key;
 use std::path::Path;
 
 /// Tracking duration and reason for termination for the adaptive sampler.
@@ -60,8 +59,8 @@ fn run_observed(
 ) -> Result<Trials> {
     let n = starts.len();
     ensure!(n > 0 && horizon > 0, "no evaluation steps");
-    let mut rng = ChaCha8Rng::seed_from_u64(1);
-    let mut state = task.reset(starts, Mode::Eval, &mut rng)?;
+    let key = Key::seed(u64::from(scores.is_some())).child(0);
+    let mut state = task.reset(starts, Mode::Eval, key)?;
     let mut live = vec![true; n];
     let mut result = Trials {
         steps: vec![0; n],
