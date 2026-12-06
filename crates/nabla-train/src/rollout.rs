@@ -255,8 +255,8 @@ impl Window<'_> {
         let mut raw = Vec::with_capacity(horizon);
         let mut carry = None;
         for (t, row) in tape.into_iter().enumerate().rev() {
-            let (prev, ga) = self.backward(row, carry.as_ref(), t + 1 == horizon)?;
-            carry = Some(prev);
+            let (prev, ga) = self.backward(row, carry.as_ref(), t)?;
+            carry = prev;
             raw.push(ga);
         }
         raw.reverse();
@@ -287,8 +287,8 @@ impl Window<'_> {
         &self,
         row: Step,
         carry: Option<&Cotangent>,
-        last: bool,
-    ) -> Result<(Cotangent, Tensor<2>)> {
+        t: usize,
+    ) -> Result<(Option<Cotangent>, Tensor<2>)> {
         let s = Cotangent::leaves(&row.state);
         let a = leaf(&row.actual);
         let q = leaf(&row.reached.qpos);
@@ -318,6 +318,7 @@ impl Window<'_> {
         let clip_end = next.frames.iter().try_fold(false, |end, &f| {
             Ok::<_, anyhow::Error>(end || f == self.task.library().clip_end(f)?)
         })?;
+        let last = carry.is_none();
         if last || timeout || clip_end {
             let skip = if last {
                 row.term.clone()
@@ -351,6 +352,10 @@ impl Window<'_> {
         )?;
         let control = dot(self.task.control(&s, &a)?, du.inner()).backward();
         let ga = gradient(&a, &direct) + gradient(&a, &control);
+        if t == 0 {
+            // The window objective needs the first action gradient, but no initial-state gradient.
+            return Ok((None, ga));
+        }
         let mut rng = ChaCha8Rng::seed_from_u64(row.seed);
         let orient = self.task.actor_orientation(&s, Mode::Train, &mut rng)?;
         let history = s.history.clone().reshape([s.frames.len(), HISTORY_DIM]);
@@ -365,12 +370,12 @@ impl Window<'_> {
             gradient(x, a) + gradient(x, b) + gradient(x, c)
         }
         Ok((
-            Cotangent {
+            Some(Cotangent {
                 qpos: sum(&s.qpos, &direct, &control, &feedback) + dq,
                 qvel: sum(&s.qvel, &direct, &control, &feedback) + dv,
                 history: sum(&s.history, &direct, &control, &feedback),
                 previous: sum(&s.previous, &direct, &control, &feedback),
-            },
+            }),
             ga,
         ))
     }
@@ -388,11 +393,12 @@ mod tests {
         mut state: State,
         reset: &State,
         perturbation: Tensor<2>,
+        horizon: usize,
     ) -> Result<f64> {
         let mut rng = ChaCha8Rng::seed_from_u64(19);
         let mut cost = 0.;
         let mut discount = 1.;
-        for t in 0..3 {
+        for t in 0..horizon {
             let mut step_rng = ChaCha8Rng::seed_from_u64(rng.random());
             let obs = window.task.observe(&state, Mode::Train, &mut step_rng)?;
             let policy = window.learner.act(&obs.history, &obs.goal)?;
@@ -457,10 +463,14 @@ mod tests {
         q[2] += 0.12;
         state.qpos = Tensor::from_data(TensorData::new(q, [1, 36]), &d);
         let reset = task.reset(&[250], Mode::Eval, &mut rng)?;
-        for age in [0, 499] {
+        for (age, horizon) in [(0, 1), (0, 3), (499, 3)] {
             state.steps[0] = age;
-            let rollout =
-                window.run(state.clone(), &reset, 3, &mut ChaCha8Rng::seed_from_u64(19))?;
+            let rollout = window.run(
+                state.clone(),
+                &reset,
+                horizon,
+                &mut ChaCha8Rng::seed_from_u64(19),
+            )?;
             let gradient: Tensor<2> = rollout
                 .batch
                 .raw_loss_action_grad
@@ -473,12 +483,12 @@ mod tests {
             );
             let epsilon = 0.005;
             let delta = gradient * (epsilon / f64::from(analytic));
-            let plus = perturbed_loss(&window, state.clone(), &reset, delta.clone())?;
-            let minus = perturbed_loss(&window, state.clone(), &reset, -delta)?;
+            let plus = perturbed_loss(&window, state.clone(), &reset, delta.clone(), horizon)?;
+            let minus = perturbed_loss(&window, state.clone(), &reset, -delta, horizon)?;
             let numerical = (plus - minus) / (2. * epsilon);
             ensure!(
                 (f64::from(analytic) - numerical).abs() < f64::from(analytic) * 0.05 + 1e-4,
-                "age {age}, analytic {analytic}, finite difference {numerical}"
+                "age {age}, horizon {horizon}, analytic {analytic}, finite difference {numerical}"
             );
         }
         Ok(())
