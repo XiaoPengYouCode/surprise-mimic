@@ -7,15 +7,12 @@ mod checkpoint;
 pub use checkpoint::Checkpoint;
 #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
 mod cube_activation;
-mod export;
 mod learner;
 mod network;
-mod npz;
 mod optim;
 pub use nabla_random as random;
 mod window;
 
-pub use export::export_tracking_policy;
 pub use learner::{ActorPolicy, Learner, Update, WindowBatch};
 pub use network::ACTOR_HIDDEN;
 pub use window::{clip_cotangents, td_lambda};

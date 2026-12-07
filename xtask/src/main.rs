@@ -24,14 +24,14 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR]"
         }
         "train" => {
-            "Usage: cargo x train --output DIR [--data DIR]
-  [--seed N] [--chunk-rows N] [--resume PATH | --init-policy FILE]
-  [--until-update N | --checkpoint-seconds S[,S...]]
+            "Usage: cargo x train [--output DIR] [--data DIR]
+  [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
+  [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
 
-Defaults: data directory data, seed 0, chunk rows 1024.
+Defaults: data directory data, output root logs, seed 0, chunk rows 1024.
 Fresh runs use 2048 worlds, horizon 64 and 16384 regression rows.
---until-update is an absolute update number. Checkpoint seconds are cumulative."
+--until-update is an absolute update number."
         }
         _ => return None,
     })
@@ -116,7 +116,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         resume: None,
         init_policy: None,
         until_update: None,
-        checkpoint_seconds: None,
         worlds: None,
         horizon: None,
         regression_rows: None,
@@ -154,13 +153,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             ("train", "--resume") => schedule.resume = Some(Path::new(value)),
             ("train", "--init-policy") => schedule.init_policy = Some(Path::new(value)),
             ("train", "--until-update") => schedule.until_update = Some(number(key, value)?),
-            ("train", "--checkpoint-seconds") => {
-                schedule.checkpoint_seconds = Some(
-                    value
-                        .to_str()
-                        .ok_or("--checkpoint-seconds requires UTF-8 text")?,
-                )
-            }
             ("train", "--worlds") => schedule.worlds = Some(number(key, value)?),
             ("train", "--horizon") => schedule.horizon = Some(number(key, value)?),
             ("train", "--regression-rows") => schedule.regression_rows = Some(number(key, value)?),
@@ -184,12 +176,9 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             if schedule.resume.is_some() && schedule.init_policy.is_some() {
                 return Err("--resume conflicts with --init-policy".into());
             }
-            if schedule.until_update.is_some() && schedule.checkpoint_seconds.is_some() {
-                return Err("--until-update conflicts with --checkpoint-seconds".into());
-            }
             Ok(Task::Train {
                 data,
-                output: output.ok_or("missing --output")?,
+                output: output.unwrap_or(Path::new("logs")),
                 schedule,
             })
         }
@@ -262,16 +251,7 @@ mod tests {
             "--resume",
             "full",
             "--init-policy",
-            "actor.npz"
-        ]));
-        assert!(!valid(&[
-            "train",
-            "--output",
-            "a",
-            "--until-update",
-            "1",
-            "--checkpoint-seconds",
-            "60"
+            "model_0.bpk"
         ]));
     }
 }

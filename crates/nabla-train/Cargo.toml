@@ -11,6 +11,7 @@ half-width = ["nabla-po/half-width"]
 linear-frames = ["nabla-po/linear-frames"]
 
 [dependencies]
+chrono.workspace = true
 nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store", "train", "rl"] }
 nabla-engine.workspace = true

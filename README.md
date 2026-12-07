@@ -4,44 +4,41 @@ Train a Unitree G1 motion-tracking policy on Apple Silicon. This Rust port of Na
 
 ## Run a training update
 
-Install stable Rust, the Xcode Command Line Tools, and `curl` on an Apple Silicon Mac. Run the commands from the repository root and use a new output directory for each training run.
+Install stable Rust, the Xcode Command Line Tools, and `curl` on an Apple Silicon Mac. Run the commands from the repository root. Training prints the directory for each run.
 
 ```sh
 cargo x prepare --data data
 cargo x train --data data \
-  --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
+  --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
-`prepare` downloads any missing G1-retargeted CSVs. After one update, look for `training.jsonl`, `ckpt/full_000001/`, and `ckpt/actor_000001.npz` in `runs/g1-smoke`. [Motion files](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [Motion file list](crates/nabla-mimic/assets/lafan1_g1.txt)
+`prepare` downloads any missing G1-retargeted CSVs. After one update, look for `training.jsonl` and `model_0.bpk` in `logs/ckpt/YYYYMMDD_HHMMSS/`. The timestamp is the local time at training startup. Set `--output DIR` to use a root other than `logs`. [Motion files](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [Motion file list](crates/nabla-mimic/assets/lafan1_g1.txt)
 
 For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. [LAFAN1 configuration](crates/nabla-train/assets/lafan1.toml)
 
-Both `half-width` and `linear-frames` are enabled by default. The actor hidden widths are [1024, 512, 256, 128]. The policy uses frames 0, 3, 6 and 9 of the ten-frame reference and sensor histories. It folds piecewise-linear interpolation into the first-layer weights and trains the four-knot matrices directly. Use the same features to resume, evaluate or record a training checkpoint. Deployment exports accept standard ten-frame inputs.
+Both `half-width` and `linear-frames` are enabled by default. The actor hidden widths are [1024, 512, 256, 128]. The policy uses frames 0, 3, 6 and 9 of the ten-frame reference and sensor histories. It folds piecewise-linear interpolation into the first-layer weights and trains the four-knot matrices directly. Use the same features to resume, evaluate or record a training checkpoint.
 
-```sh
-cargo x train --data data --output runs/g1-hour --seed 42 --checkpoint-seconds 300,600,1200,1800,3600
-```
-
-The command saves a full checkpoint under `milestones/<seconds>s/ckpt/` after the first completed update at or beyond each deadline. Timing covers cumulative training updates and excludes saving. Training stops at the final deadline.
+Training saves a full checkpoint every 500 iterations and at the last iteration on normal completion. Filenames use zero-based iteration indices. A 1,533-update run writes `model_0.bpk`, `model_500.bpk`, `model_1000.bpk`, `model_1500.bpk`, and `model_1532.bpk` in the run directory.
 
 ## Resume training
 
-To start a new run from a saved actor, pass `--init-policy path/to/actor.npz` to `train`. Both the live actor and its EMA start with those weights. The critic, optimizers, and environments start fresh, and the first update is numbered 1.
-
-A `full_*` checkpoint restores the policy and value networks, optimizers, reset sampler, and training progress. On resume, the sampler draws new starting frames and the trainer resets every environment, including its sensor noise key. All data needed to resume is in `training.bpk`. The Burnpack header stores the seed, training counters, elapsed time, and training dimensions as typed scalars. Resuming requires this scalar format. Pass the file or its containing `full_*` directory to `--resume`. The command below uses the saved training dimensions and stops after update 2.
+Pass any `model_*.bpk` to `--resume` to restore the live and EMA actors, critic, optimizers, reset sampler, seed, training dimensions, elapsed time, and completed update count. The trainer resets the environments and draws fresh starting frames. This command resumes after the first update and stops after the second.
 
 ```sh
-cargo x train --data data \
-  --resume runs/g1-smoke/ckpt/full_000001 --output runs/g1-resumed --until-update 2
+# Replace the timestamp with the one printed at training startup.
+run=logs/ckpt/20261208_093000
+cargo x train --data data --resume "$run/model_0.bpk" --until-update 2
 ```
+
+To start a new run from the saved EMA weights, pass the same file to `--init-policy`.
 
 ## Evaluate a policy
 
-Use an `actor_*.npz` checkpoint to evaluate the FP32 exponential-moving-average actor. The evaluator starts each clip at its first frame and writes the tracked step count and normalized return to JSON.
+Pass a model checkpoint to `evaluate` or `record` to run the FP32 EMA policy. The evaluator starts each clip at its first frame and writes the tracked step count and normalized return to JSON.
 
 ```sh
 cargo x evaluate --data data \
-  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz --output runs/g1-resumed/scores.json
+  --checkpoint "$run/model_0.bpk" --output "$run/scores.json"
 ```
 
 ## Workspace
@@ -50,7 +47,7 @@ cargo x evaluate --data data \
 | --- | --- |
 | [`nabla-engine`](crates/nabla-engine) | G1 contact dynamics, kinematics, and their adjoints in CubeCL |
 | [`nabla-mimic`](crates/nabla-mimic) | Reference motions, observations, rewards, and termination |
-| [`nabla-po`](crates/nabla-po) | Burn actor and critic, action-target regression, and policy export |
+| [`nabla-po`](crates/nabla-po) | Burn actor and critic, action-target regression, and Burnpack weights |
 | [`nabla-train`](crates/nabla-train) | Data preparation, training, checkpoints, and evaluation |
 
 Run `cargo test --locked --workspace` for the workspace tests. The Rust source is available under Apache-2.0. [License](LICENSE) · [Third-party notices](NOTICE)

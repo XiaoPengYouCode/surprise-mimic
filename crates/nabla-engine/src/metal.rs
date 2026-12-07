@@ -5,7 +5,7 @@ use burn_dispatch::DispatchDevice;
 use cubecl::Device as CubeDevice;
 use cubecl::client::Client;
 use cubecl::device::MetalDevice;
-use cubecl::prelude::{BufferArg, CubeCount, CubeDim};
+use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
 use cubecl::server::Handle;
 
 use crate::{Domain, Error, Kinematics, Result, State, Tape, solver_dsl, tracking_dsl};
@@ -41,7 +41,7 @@ impl Engine {
             device: device.clone().without_autodiff(),
             cube_device: cube_device.clone(),
             kinematics_model: crate::kinematics_dsl::allocate_model(&client),
-            solver_model: client.create_from_slice(bytemuck::cast_slice(solver_dsl::MODEL_WORDS)),
+            solver_model: client.create_from_slice(u32::as_bytes(solver_dsl::MODEL_WORDS)),
             client,
         })
     }

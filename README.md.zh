@@ -4,44 +4,41 @@
 
 ## 训练一轮
 
-在 Apple Silicon Mac 上安装 Rust 稳定版、Xcode 命令行工具和 `curl`。在仓库根目录执行命令。每次训练都需要新的输出目录。
+在 Apple Silicon Mac 上安装 Rust 稳定版、Xcode 命令行工具和 `curl`。在仓库根目录执行命令。训练启动时会打印本次运行的目录。
 
 ```sh
 cargo x prepare --data data
 cargo x train --data data \
-  --output runs/g1-smoke --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
+  --worlds 2 --horizon 2 --regression-rows 4 --until-update 1
 ```
 
-`prepare` 会补齐缺少的 G1 动作 CSV。训练一轮后，`runs/g1-smoke` 中会生成 `training.jsonl`、`ckpt/full_000001/` 和 `ckpt/actor_000001.npz`。[动作文件](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [动作文件清单](crates/nabla-mimic/assets/lafan1_g1.txt)
+`prepare` 会补齐缺少的 G1 动作 CSV。训练一轮后，`logs/ckpt/YYYYMMDD_HHMMSS/` 中会生成 `training.jsonl` 和 `model_0.bpk`。目录名取自本次训练启动时的本地时间；可用 `--output DIR` 将根目录从 `logs` 改为 `DIR`。[动作文件](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239/g1) · [动作文件清单](crates/nabla-mimic/assets/lafan1_g1.txt)
 
 完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步。策略回归每步使用 16,384 条样本。[LAFAN1 配置](crates/nabla-train/assets/lafan1.toml)
 
-默认启用 `half-width` 和 `linear-frames`。actor 隐藏层宽度为 [1024, 512, 256, 128]。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。部署导出仍接受标准十帧观测。
+默认启用 `half-width` 和 `linear-frames`。actor 隐藏层宽度为 [1024, 512, 256, 128]。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。
 
-```sh
-cargo x train --data data --output runs/g1-hour --seed 42 --checkpoint-seconds 300,600,1200,1800,3600
-```
-
-每次完整更新后检查累计训练秒数，达到各时间点就将可恢复的完整检查点保存到 `milestones/<秒数>s/ckpt/`。保存耗时不计入训练时间。达到最后一个时间点后退出。
+默认每 500 轮保存一个完整检查点，正常结束时也保存最后一轮。文件名从 0 编号，例如训练 1533 轮会在本次运行的目录下得到 `model_0.bpk`、`model_500.bpk`、`model_1000.bpk`、`model_1500.bpk` 和 `model_1532.bpk`。
 
 ## 恢复训练
 
-如果只有策略权重，给 `train` 传入 `--init-policy path/to/actor.npz` 即可开始新一轮训练。训练用的 actor 和 EMA actor 都载入这份权重。critic、优化器和环境重新初始化，更新从第 1 次开始计数。
-
-从 `full_*` 检查点续训时，会恢复策略网络、价值网络、优化器、重置采样器和训练进度。采样器重新抽取起始帧，训练器重置每个环境并生成新的传感器噪声密钥。续训所需的数据都保存在 `training.bpk` 中。种子、训练计数、累计用时和训练维度使用 Burnpack 文件头的原生标量。续训要求检查点包含这些标量。`--resume` 可传这个文件或包含它的 `full_*` 目录。下面的命令沿用保存的训练维度，在第 2 轮结束后保存退出。
+任意 `model_*.bpk` 都能续训。检查点保存训练用的 actor、EMA actor、critic、优化器、重置采样器、种子、训练维度、累计用时和已完成的更新数。续训会重置环境并重新抽取起始帧。以下命令从第一次更新后保存的文件继续，完成第二次更新后退出。
 
 ```sh
-cargo x train --data data \
-  --resume runs/g1-smoke/ckpt/full_000001 --output runs/g1-resumed --until-update 2
+# 将下面的时间戳替换为训练启动时打印的值。
+run=logs/ckpt/20261208_093000
+cargo x train --data data --resume "$run/model_0.bpk" --until-update 2
 ```
+
+如果要用保存的 EMA 权重开始新训练，给 `--init-policy` 传入同一个文件即可。
 
 ## 评估策略
 
-用 `actor_*.npz` 检查点评估采用指数移动平均的 FP32 策略。评估从每条动作的第一帧开始，将跟踪步数和归一化回报写入 JSON。
+`evaluate` 和 `record` 从同一个检查点读取 EMA 权重，并以 FP32 运行策略。评估从每条动作的第一帧开始，将跟踪步数和归一化回报写入 JSON。
 
 ```sh
 cargo x evaluate --data data \
-  --checkpoint runs/g1-resumed/ckpt/actor_000002.npz --output runs/g1-resumed/scores.json
+  --checkpoint "$run/model_0.bpk" --output "$run/scores.json"
 ```
 
 ## 工作区
@@ -50,7 +47,7 @@ cargo x evaluate --data data \
 | --- | --- |
 | [`nabla-engine`](crates/nabla-engine) | 用 CubeCL 实现 G1 接触动力学、运动学及其伴随计算 |
 | [`nabla-mimic`](crates/nabla-mimic) | 参考动作、观测、奖励和终止条件 |
-| [`nabla-po`](crates/nabla-po) | Burn 策略与价值网络、动作目标回归和策略导出 |
+| [`nabla-po`](crates/nabla-po) | Burn 策略与价值网络、动作目标回归和 Burnpack 权重 |
 | [`nabla-train`](crates/nabla-train) | 数据准备、训练、检查点和评估 |
 
 执行 `cargo test --locked --workspace` 运行工作区测试。Rust 源码采用 Apache-2.0 许可。[许可证](LICENSE) · [第三方声明](NOTICE)

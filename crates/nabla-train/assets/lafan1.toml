@@ -182,5 +182,4 @@ updates = 24000
 hours = 0.0
 out = ""
 log_every = 10
-ckpt_every = 250
-full_ckpt_every = 1000
+full_ckpt_every = 500

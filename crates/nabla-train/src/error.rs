@@ -12,8 +12,6 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     StartDownload(std::io::Error),
-    CheckpointSeconds(std::num::ParseIntError),
-    CheckpointNumber(std::num::ParseIntError),
     TensorRead(burn::tensor::TensorReadError),
     RowShape(std::array::TryFromSliceError),
     Integer(std::num::TryFromIntError),
@@ -37,10 +35,6 @@ impl fmt::Display for Error {
                 source,
             } => write!(f, "{operation} {}: {source}", path.display()),
             Self::StartDownload(source) => write!(f, "starting curl: {source}"),
-            Self::CheckpointSeconds(source) => {
-                write!(f, "expected integer checkpoint seconds: {source}")
-            }
-            Self::CheckpointNumber(source) => write!(f, "invalid full checkpoint number: {source}"),
             Self::TensorRead(e) => write!(f, "tensor read: {e}"),
             Self::RowShape(e) => write!(f, "invalid evaluation row: {e}"),
             Self::Integer(e) => write!(f, "integer out of range: {e}"),
@@ -60,8 +54,6 @@ impl std::error::Error for Error {
         match self {
             Self::File { source, .. } => Some(source.as_ref()),
             Self::StartDownload(source) => Some(source),
-            Self::CheckpointSeconds(source) => Some(source),
-            Self::CheckpointNumber(source) => Some(source),
             Self::TensorRead(e) => Some(e),
             Self::RowShape(e) => Some(e),
             Self::Integer(e) => Some(e),

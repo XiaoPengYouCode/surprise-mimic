@@ -13,9 +13,6 @@ metal = ["nabla-random/metal", "burn/metal", "burn/extension", "dep:burn-autodif
 [dependencies]
 nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store"] }
-serde_json = { workspace = true, features = ["float_roundtrip"] }
-tempfile.workspace = true
-zip.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 burn-autodiff = { workspace = true, optional = true }
@@ -24,4 +21,5 @@ burn-dispatch = { workspace = true, optional = true }
 cubecl = { workspace = true, features = ["metal-native"], optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 burn = { workspace = true, features = ["flex", "rayon", "simd"] }

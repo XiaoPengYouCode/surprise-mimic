@@ -1,11 +1,9 @@
 //! State needed to continue training from a Burnpack.
 use crate::training::Dimensions;
-use crate::{Error, Result, checkpoint::publish, sampler::Sampler};
+use crate::{Error, Result, sampler::Sampler};
 use burn::tensor::Device;
 use nabla_po::{Checkpoint, Learner};
 use std::path::Path;
-
-const FILE_NAME: &str = "training.bpk";
 
 pub(crate) struct TrainingRun {
     pub learner: Learner,
@@ -24,29 +22,8 @@ impl TrainingRun {
             .with_scalar("regression_rows", self.dimensions.regression_rows.into())
     }
 
-    pub fn save(&self, out: &Path) -> Result<()> {
-        publish(
-            out,
-            usize::try_from(self.learner.iteration())?,
-            |stage, name| {
-                self.checkpoint()
-                    .into_writer()
-                    .write_to_file(stage.join(FILE_NAME))?;
-                self.learner
-                    .save_policy_at(stage.join(name), self.seconds)?;
-                nabla_po::export_tracking_policy(stage.join(name), stage.join("deployment"))?;
-                Ok(())
-            },
-        )
-    }
-
     pub fn restore(path: &Path, device: &Device) -> Result<Self> {
-        let file = if path.is_dir() {
-            path.join(FILE_NAME)
-        } else {
-            path.to_owned()
-        };
-        Self::from_checkpoint(&Checkpoint::open(file)?, device)
+        Self::from_checkpoint(&Checkpoint::open(path)?, device)
     }
 
     pub fn from_checkpoint(checkpoint: &Checkpoint, device: &Device) -> Result<Self> {

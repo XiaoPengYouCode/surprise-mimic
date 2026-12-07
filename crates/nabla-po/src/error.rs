@@ -13,9 +13,6 @@ pub enum Error {
         source: nabla_random::Error,
     },
     Format(burn::store::burn_pack::Error),
-    Archive(zip::result::ZipError),
-    Metadata(serde_json::Error),
-    Io(std::io::Error),
 }
 
 impl fmt::Display for Error {
@@ -30,9 +27,6 @@ impl fmt::Display for Error {
                 source,
             } => write!(f, "initializing {input}x{output} weights: {source}"),
             Self::Format(e) => write!(f, "checkpoint format error: {e}"),
-            Self::Archive(e) => write!(f, "policy archive error: {e}"),
-            Self::Metadata(e) => write!(f, "policy metadata error: {e}"),
-            Self::Io(e) => write!(f, "checkpoint I/O error: {e}"),
         }
     }
 }
@@ -42,9 +36,6 @@ impl std::error::Error for Error {
         match self {
             Self::Initialization { source, .. } => Some(source),
             Self::Format(e) => Some(e),
-            Self::Archive(e) => Some(e),
-            Self::Metadata(e) => Some(e),
-            Self::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -53,24 +44,6 @@ impl std::error::Error for Error {
 impl From<burn::store::burn_pack::Error> for Error {
     fn from(source: burn::store::burn_pack::Error) -> Self {
         Self::Format(source)
-    }
-}
-
-impl From<zip::result::ZipError> for Error {
-    fn from(source: zip::result::ZipError) -> Self {
-        Self::Archive(source)
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(source: serde_json::Error) -> Self {
-        Self::Metadata(source)
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(source: std::io::Error) -> Self {
-        Self::Io(source)
     }
 }
 

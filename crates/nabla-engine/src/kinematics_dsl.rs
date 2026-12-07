@@ -372,7 +372,7 @@ fn k_kin_vjp(
 }
 
 pub(crate) fn allocate_model(client: &Client) -> Handle {
-    client.create_from_slice(bytemuck::cast_slice(&TABLE))
+    client.create_from_slice(f32::as_bytes(&TABLE))
 }
 
 fn buffer(handle: &Handle, len: usize) -> BufferArg {

@@ -4,55 +4,11 @@ use burn::store::{
 };
 use std::{collections::BTreeMap, path::Path};
 
-use burn::tensor::{DType, Device, Tensor, TensorData};
-
-use crate::npz::{self, StoredTensor};
+use burn::tensor::{Device, Tensor};
 
 use crate::network::Parameter;
 use crate::optim::{Moment, Optimizer};
 use crate::{ActorPolicy, Error, Learner, Result};
-
-fn atomic_write(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let file = tempfile::NamedTempFile::new_in(parent)?;
-    write(file.path())?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
-fn to_file<const D: usize>(tensor: &Tensor<D>, shape: &[usize]) -> Result<StoredTensor> {
-    let data = tensor
-        .clone()
-        .try_into_data()
-        .map_err(|error| Error::TensorData(error.to_string()))?
-        .try_into_vec::<f32>()
-        .map_err(|error| Error::TensorData(error.to_string()))?;
-    Ok(StoredTensor {
-        dtype: DType::F32,
-        shape: shape.to_vec(),
-        bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
-    })
-}
-
-fn param_shape<'a>(param: &Parameter, dims: &'a [usize; 2]) -> &'a [usize] {
-    if param.is_matrix { dims } else { &dims[1..] }
-}
-
-fn store_params<'a>(
-    files: &mut Vec<(String, StoredTensor)>,
-    prefix: &str,
-    params: impl Iterator<Item = &'a Parameter>,
-) -> Result<()> {
-    for param in params {
-        let name = format!("{prefix}/{}", param.name);
-        let dims = param.value.dims();
-        files.push((name, to_file(&param.value, param_shape(param, &dims))?));
-    }
-    Ok(())
-}
 
 fn entry<'a>(files: &'a BTreeMap<String, PackTensor>, name: &str) -> Result<&'a PackTensor> {
     files
@@ -180,51 +136,16 @@ impl ActorPolicy {
 }
 
 impl Learner {
-    /// Saves the EMA policy in the reference NPZ format.
-    pub fn save_policy_at(&self, path: impl AsRef<Path>, wall_seconds: f64) -> Result<()> {
-        if !wall_seconds.is_finite() || wall_seconds < 0. {
-            return Err(Error::Invalid("invalid training duration".into()));
-        }
-        let mut files = Vec::new();
-        store_params(&mut files, "actor", self.ema.params())?;
-        let meta = serde_json::json!({"format":"nablapo.ckpt/1","update":self.iteration,"actor":"ema","wall_s":wall_seconds,"env_steps":self.env_steps});
-        let meta = meta.to_string().into_bytes();
-        files.push((
-            "__meta__".into(),
-            StoredTensor {
-                dtype: DType::U8,
-                shape: vec![meta.len()],
-                bytes: meta,
-            },
-        ));
-        atomic_write(path.as_ref(), |path| npz::write(&files, path))
-    }
-
-    /// Loads live and EMA actor weights from a reference NPZ policy.
+    /// Initializes both actors from the EMA in a training checkpoint.
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let files = npz::read(path.as_ref())?;
+        let checkpoint = Checkpoint::open(path)?;
         let mut actor = self.actor.clone();
         for param in actor.params_mut() {
-            let name = format!("actor/{}", param.name);
-            let tensor = files
-                .get(&name)
-                .ok_or_else(|| Error::Invalid(format!("missing checkpoint tensor {name}")))?;
-            let dims = param.value.dims();
-            if tensor.dtype != DType::F32 || tensor.shape != param_shape(param, &dims) {
-                return Err(Error::Invalid(format!("invalid policy tensor {name}")));
-            }
-            let values = tensor
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect();
-            param.value = Tensor::from_data(
-                TensorData::new(values, dims),
-                (&param.value.device(), DType::F32),
-            );
+            restore_weight(
+                &checkpoint.tensors,
+                &format!("ema/{}", param.name),
+                &mut param.value,
+            )?;
         }
         self.ema = actor.clone();
         self.actor = actor;
@@ -323,14 +244,12 @@ impl Learner {
 mod tests {
     use super::*;
     use crate::{GOAL_DIM, HISTORY_DIM};
-    use std::fs;
+    use burn::tensor::{DType, TensorData};
 
     #[test]
-    fn checkpoint_round_trip_and_policy_archive() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn checkpoint_round_trip_and_ema_policy() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let full = dir.path().join("learner.bpk");
-        let policy = dir.path().join("actor.npz");
-        let restored_policy = dir.path().join("restored.npz");
         let device = &Device::flex();
         let mut before = Learner::new(42, device)?;
         let initial_key = before.actor_step_key();
@@ -350,17 +269,12 @@ mod tests {
         output.value = Tensor::from_data(TensorData::new(data, shape), device);
 
         before.save(&full)?;
-        before.save_policy_at(&policy, 12.5)?;
-        let mut after = Learner::load(&full, device)?;
+        let after = Learner::load(&full, device)?;
         assert_eq!(after.actor_step_key(), initial_key);
         assert_eq!(after.iteration(), before.iteration());
         assert_eq!(after.env_steps, before.env_steps);
         assert_eq!(after.actor_opt.count, before.actor_opt.count);
         assert_eq!(after.critic_opt.count, before.critic_opt.count);
-        after.save_policy_at(&restored_policy, 12.5)?;
-        assert_eq!(fs::read(&policy)?, fs::read(&restored_policy)?);
-        crate::export_tracking_policy(&policy, dir.path().join("deployment"))?;
-
         let history = Tensor::from_data(
             TensorData::new(
                 (0..HISTORY_DIM).map(|i| (i as f32 * 0.023).sin()).collect(),
@@ -376,8 +290,6 @@ mod tests {
             device,
         );
         let expected = before.ema.apply(&history, &goal, DType::F32).into_data();
-        after.load_policy(&policy)?;
-        let actual = after.eval_act(&history, &goal)?.into_data();
         assert!(
             expected
                 .as_slice::<f32>()
@@ -385,7 +297,14 @@ mod tests {
                 .iter()
                 .any(|value| value.abs() > 1e-3)
         );
-        assert_eq!(actual, expected);
+        assert_eq!(after.eval_act(&history, &goal)?.into_data(), expected);
+        let mut fresh = Learner::new(1, device)?;
+        fresh.load_policy(&full)?;
+        assert_eq!(fresh.eval_act(&history, &goal)?.into_data(), expected);
+        assert_eq!(
+            fresh.actor.apply(&history, &goal, DType::F32).into_data(),
+            expected
+        );
         Ok(())
     }
 }

@@ -27,7 +27,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,6 @@ pub struct Schedule<'a> {
     pub resume: Option<&'a Path>,
     pub init_policy: Option<&'a Path>,
     pub until_update: Option<usize>,
-    pub checkpoint_seconds: Option<&'a str>,
     pub worlds: Option<usize>,
     pub horizon: Option<usize>,
     pub regression_rows: Option<u32>,
@@ -85,7 +84,8 @@ impl Schedule<'_> {
 }
 
 /// Train or resume the tracking policy in a new output directory.
-pub fn train(data: &Path, out: &Path, schedule: Schedule<'_>) -> Result<()> {
+pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<()> {
+    let started = chrono::Local::now();
     let (device, engine, task) = crate::runtime(data)?;
     if !(1..=16384).contains(&schedule.chunk_rows) {
         return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
@@ -116,26 +116,6 @@ pub fn train(data: &Path, out: &Path, schedule: Schedule<'_>) -> Result<()> {
     };
     let seed = run.learner.seed();
     let start_update = usize::try_from(run.learner.iteration())?;
-    let mut deadlines = Vec::new();
-    if let Some(times) = schedule.checkpoint_seconds {
-        for time in times.split(',') {
-            let time: u32 = time.trim().parse().map_err(Error::CheckpointSeconds)?;
-            if time <= deadlines.last().copied().unwrap_or(0) {
-                return Err(Error::Invalid(
-                    "checkpoint seconds must be positive and increasing".into(),
-                ));
-            }
-            deadlines.push(time);
-        }
-        if !deadlines
-            .last()
-            .is_some_and(|&t| f64::from(t) > run.seconds)
-        {
-            return Err(Error::Invalid(
-                "all checkpoint deadlines have passed".into(),
-            ));
-        }
-    }
     let until = schedule.until_update.unwrap_or(UPDATES);
     if until <= start_update || until > UPDATES {
         return Err(Error::Invalid(format!(
@@ -148,13 +128,11 @@ pub fn train(data: &Path, out: &Path, schedule: Schedule<'_>) -> Result<()> {
         regression_rows,
     } = run.dimensions;
     let kr = Key::seed(seed).child(0).child(0).child(1);
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    fs::create_dir(out)
-        .map_err(|source| Error::file("training needs a new output directory at", out, source))?;
-    let ckpt = out.join("ckpt");
-    fs::create_dir(&ckpt)?;
+    let checkpoints = output_root.join("ckpt");
+    fs::create_dir_all(&checkpoints)?;
+    let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
+    fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
+    eprintln!("Training run: {}", out.display());
     let config = include_str!("../assets/lafan1.toml")
         .replace(
             "hidden = [2048, 1024, 512, 256]",
@@ -171,7 +149,7 @@ pub fn train(data: &Path, out: &Path, schedule: Schedule<'_>) -> Result<()> {
         "learner":"Burn", "updates":UPDATES,"worlds":worlds,"horizon":horizon,"regression_rows":regression_rows,
         "chunk_rows":schedule.chunk_rows,"reference_frame_hz":50,"resume_at_update":start_update,
         "actor_hidden":nabla_po::ACTOR_HIDDEN,"linear_frames":cfg!(feature = "linear-frames"),
-        "checkpoint_seconds":deadlines,"init_policy":schedule.init_policy}),
+        "init_policy":schedule.init_policy}),
     )?;
     let agent = Agent {
         scale: task.action_scale(),
@@ -184,15 +162,14 @@ pub fn train(data: &Path, out: &Path, schedule: Schedule<'_>) -> Result<()> {
         seed: kr,
     };
     let strategy = WindowStrategy {
-        out: out.into(),
-        deadlines,
+        out: out.clone(),
         valid,
     };
     let window_steps = worlds * horizon;
     let num_steps = until
         .checked_mul(window_steps)
         .ok_or_else(|| Error::Invalid("environment step limit overflow".into()))?;
-    let result = RLTraining::<Components>::new(out, worlds_init)
+    let result = RLTraining::<Components>::new(&out, worlds_init)
         .with_application_logger(None)
         .with_inference_device(device)
         .with_learning_strategy(RLStrategies::Custom(Arc::new(strategy)))
@@ -215,7 +192,6 @@ type Components = RLComponentsMarker<TrackingEnv, TrackingWorlds, Agent>;
 
 struct WindowStrategy {
     out: PathBuf,
-    deadlines: Vec<u32>,
     valid: Vec<bool>,
 }
 
@@ -243,7 +219,6 @@ impl WindowStrategy {
         init: TrackingWorlds,
     ) -> Result<()> {
         let out = &self.out;
-        let deadlines = &self.deadlines;
         let valid = &self.valid;
         let engine = init.engine.as_ref();
         let task = init.task.as_ref();
@@ -255,17 +230,10 @@ impl WindowStrategy {
         let window_steps = worlds * horizon;
         let until = components.num_steps / window_steps;
         let seed = agent.run.learner.seed();
-        let resumed_seconds = agent.run.seconds;
-        let mut pending = deadlines
-            .iter()
-            .copied()
-            .filter(|&t| f64::from(t) > resumed_seconds)
-            .peekable();
         let starts = agent.run.sampler.draw(valid, worlds, kr.child(0), d)?;
         let mut state = task.reset(&starts, Mode::Train, kr.child(1))?;
         state.steps = kr.child(1).randints(u32::try_from(worlds)?, 500).collect();
         let mut log = File::create(out.join("training.jsonl"))?;
-        let mut last_save = Instant::now();
         let gmax = 0.1 * (1. - 0.99f64.powi(500)) / (1. - 0.99);
         let mut probes = ProbeSchedule::new(&task.library().clips, seed)?;
         let completed_updates = (first_step - 1) / window_steps;
@@ -340,36 +308,15 @@ impl WindowStrategy {
             "actor_regression_loss":update.actor_loss,"critic_loss":update.critic_loss,"reward":reward})
             )?;
             log.flush()?;
-            if !deadlines.is_empty() {
-                while let Some(time) = pending.next_if(|&time| agent.run.seconds >= f64::from(time))
-                {
-                    let milestone = out.join("milestones").join(format!("{time}s"));
-                    fs::create_dir_all(milestone.join("ckpt"))?;
-                    agent.run.save(&milestone)?;
-                }
-                if pending.peek().is_none() {
-                    break;
-                }
-            } else if iteration == 1
-                || iteration.is_multiple_of(1000)
-                || iteration == until
-                || last_save.elapsed() >= Duration::from_secs(900)
-            {
-                agent.run.save(out)?;
-                last_save = Instant::now();
-            } else if iteration.is_multiple_of(250) {
-                agent.run.learner.save_policy_at(
-                    out.join("ckpt").join(format!("actor_{iteration:06}.npz")),
-                    agent.run.seconds,
-                )?;
+            if it.is_multiple_of(500) || iteration == until {
+                agent
+                    .run
+                    .checkpoint()
+                    .into_writer()
+                    .write_to_file(out.join(format!("model_{it}.bpk")))?;
             }
         }
-        if pending.peek().is_some() {
-            return Err(Error::Invalid(
-                "update limit reached before final timed checkpoint".into(),
-            ));
-        }
-        if usize::try_from(agent.run.learner.iteration())? == UPDATES || !deadlines.is_empty() {
+        if usize::try_from(agent.run.learner.iteration())? == UPDATES {
             put_json(
                 &out.join("complete.json"),
                 &json!({"updates":agent.run.learner.iteration(),"training_s":agent.run.seconds}),
