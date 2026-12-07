@@ -1,11 +1,9 @@
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use burn::tensor::DType;
-use digest_io::IoWrapper;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::network::{ACTOR_HIDDEN, DECODER_DIMS, ENCODER_DIMS};
@@ -98,12 +96,9 @@ pub fn export_tracking_policy(
     fs::create_dir_all(dir)?;
     let weights = NamedTempFile::new_in(dir)?;
     npz::write(&flat, weights.path())?;
-    let mut hash = IoWrapper(Sha256::new());
-    io::copy(&mut File::open(weights.path())?, &mut hash)?;
     let mut spec: Value = serde_json::from_str(SPEC)?;
     spec["network"]["hidden"] = json!(ACTOR_HIDDEN);
     let provenance = &mut spec["provenance"];
-    provenance["weights_sha256"] = json!(hex::encode(hash.0.finalize()));
     provenance["update"] = json!(update);
     provenance["actor"] = json!(actor);
     provenance["exporter"] = json!(concat!("nabla-po/", env!("CARGO_PKG_VERSION"), " (Rust)"));

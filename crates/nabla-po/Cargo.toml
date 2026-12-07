@@ -14,9 +14,6 @@ metal = ["nabla-random/metal", "burn/metal", "burn/extension", "dep:burn-autodif
 nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-digest-io.workspace = true
-hex.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 zip.workspace = true
 
