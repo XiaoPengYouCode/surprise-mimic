@@ -137,6 +137,107 @@ pub struct Actuator {
     pub ctrllimited: bool,
     pub forcerange: [f64; 2],
     pub forcelimited: bool,
+    /// Optional activation/dynamics parameters (e.g. Hill-type muscle `[tau_act, tau_deact]`).
+    #[serde(default)]
+    pub dynprm: Vec<f64>,
+    /// Optional actuator length range `[lmin, lmax]` for Hill-type muscles.
+    #[serde(default)]
+    pub lengthrange: [f64; 2],
+    /// Optional target tendon index when `trntype == 3` (tendon transmission).
+    #[serde(default)]
+    pub tendon_target: Option<usize>,
+}
+
+/// Convex collision mesh asset (vertices and optional faces in mesh-local frame).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshData {
+    pub name: String,
+    pub vert: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub face: Vec<[usize; 3]>,
+}
+
+/// Terrain heightfield grid (`nrow × ncol` normalized elevations in `[0, 1]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HFieldData {
+    pub name: String,
+    pub nrow: usize,
+    pub ncol: usize,
+    /// MuJoCo `hfield_size = [radius_x, radius_y, elevation_z, base_z]`.
+    pub size: [f64; 4],
+    pub data: Vec<f64>,
+}
+
+/// Equality constraint classes supported by `forest_engine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EqualityType {
+    Connect,
+    Weld,
+    Joint,
+}
+
+/// Bilateral equality constraint (`Connect`, `Weld`, or polynomial `Joint` coupling).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Equality {
+    pub name: String,
+    pub kind: EqualityType,
+    pub active: bool,
+    /// Primary object index (body ID for `Connect`/`Weld`, joint ID for `Joint`).
+    pub obj1: usize,
+    /// Secondary object index (body ID for `Connect`/`Weld`, joint ID or `usize::MAX` for `Joint`).
+    pub obj2: usize,
+    /// MuJoCo `eq_data` payload (anchor/relpose for Connect/Weld; 5-term polycoef for Joint).
+    pub data: [f64; 11],
+    pub solref: [f64; 2],
+    pub solimp: [f64; 5],
+}
+
+/// Tendon transmission type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TendonType {
+    Fixed,
+    Spatial,
+}
+
+/// Fixed (linear joint combination) or spatial (body-attached polyline) tendon.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tendon {
+    pub name: String,
+    pub kind: TendonType,
+    /// For `Fixed` tendons: `(joint_index, coefficient)` pairs.
+    #[serde(default)]
+    pub joints: Vec<(usize, f64)>,
+    /// For `Spatial` tendons: ordered `(body_index, local_anchor_xyz)` waypoints.
+    #[serde(default)]
+    pub sites: Vec<(usize, [f64; 3])>,
+    #[serde(default)]
+    pub stiffness: f64,
+    #[serde(default)]
+    pub damping: f64,
+    #[serde(default)]
+    pub lengthspring: f64,
+    #[serde(default)]
+    pub limited: bool,
+    #[serde(default)]
+    pub range: [f64; 2],
+    #[serde(default)]
+    pub margin: f64,
+    #[serde(default = "default_solref")]
+    pub solref_lim: [f64; 2],
+    #[serde(default = "default_solimp")]
+    pub solimp_lim: [f64; 5],
+}
+
+fn default_solref() -> [f64; 2] {
+    [0.02, 1.0]
+}
+
+fn default_solimp() -> [f64; 5] {
+    [0.9, 0.95, 0.001, 0.5, 2.0]
+}
+
+fn default_noslip_tol() -> f64 {
+    1e-6
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +255,11 @@ pub struct Options {
     pub ccd_iterations: i32,
     pub disableflags: i32,
     pub enableflags: i32,
+    /// MuJoCo noslip post-processing iterations (`0` disables noslip).
+    #[serde(default)]
+    pub noslip_iterations: i32,
+    #[serde(default = "default_noslip_tol")]
+    pub noslip_tolerance: f64,
 }
 
 /// A compiled model in the shape the engine consumes.
@@ -178,6 +284,14 @@ pub struct EngineModel {
     pub com_body: String,
     pub substeps_per_control_step: usize,
     pub mujoco_version: String,
+    #[serde(default)]
+    pub meshes: Vec<MeshData>,
+    #[serde(default)]
+    pub hfields: Vec<HFieldData>,
+    #[serde(default)]
+    pub equalities: Vec<Equality>,
+    #[serde(default)]
+    pub tendons: Vec<Tendon>,
 }
 
 impl EngineModel {

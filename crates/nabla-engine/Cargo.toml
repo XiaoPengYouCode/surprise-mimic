@@ -6,9 +6,16 @@ license.workspace = true
 
 [dependencies]
 burn = { workspace = true, features = ["std"] }
+nabla-codegen = { path = "../nabla-codegen" }
 nabla-layout = { path = "../nabla-layout" }
 nabla-model = { path = "../nabla-model" }
 nabla-sim = { path = "../nabla-sim" }
+
+[build-dependencies]
+nabla-codegen = { path = "../nabla-codegen" }
+nabla-layout = { path = "../nabla-layout" }
+nabla-model = { path = "../nabla-model" }
+serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 burn = { workspace = true, features = ["autodiff", "extension", "metal"] }

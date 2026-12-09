@@ -188,7 +188,12 @@ impl ForestEngine {
     ) -> Result<State> {
         let d = self.packed.dims;
         let [q0, v0, w0] = self.state_handles(state, n)?;
-        let ctrl_h = checked(ctrl, "ctrl", &[n, d.nu], &self.device)?;
+        let ctrl_h = if d.nu == 0 {
+            let _ = checked(ctrl, "ctrl", &[n, 0], &self.device)?;
+            self.allocate_zeros([1])?
+        } else {
+            checked(ctrl, "ctrl", &[n, d.nu], &self.device)?
+        };
         let [fric_h, com_h] = self.domain_handles(domain, n)?;
 
         // Ping-pong buffers so k-th substep reads previous output cleanly without aliasing.
@@ -199,6 +204,7 @@ impl ForestEngine {
         let v_b = self.allocate([n, d.nv])?;
         let w_b = self.allocate([n, d.nv])?;
         let work = self.allocate([n, d.work_stride])?;
+        let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
         let empty_tape = self.allocate([1])?;
         let tape_handle = tape.map_or(&empty_tape, |t| &t.data);
         let record = tape.is_some();
@@ -221,6 +227,7 @@ impl ForestEngine {
                 &fric_h,
                 &com_h,
                 &work,
+                &mat_fb,
                 qo,
                 vo,
                 wo,
@@ -269,8 +276,13 @@ impl ForestEngine {
         let dv_a = self.allocate([n, d.nv])?;
         let dq_b = self.allocate([n, d.nq])?;
         let dv_b = self.allocate([n, d.nv])?;
-        let du = self.allocate_zeros([n, d.nu])?;
+        let du_handle = if d.nu == 0 {
+            self.allocate_zeros([1])?
+        } else {
+            self.allocate_zeros([n, d.nu])?
+        };
         let work = self.allocate([n, d.work_stride])?;
+        let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
 
         for step_rev in 0..d.substeps {
             let k = d.substeps - 1 - step_rev;
@@ -290,9 +302,10 @@ impl ForestEngine {
                 bq_out,
                 bv_out,
                 &work,
+                &mat_fb,
                 bq_in,
                 bv_in,
-                &du,
+                &du_handle,
                 n,
                 k,
             )?;
@@ -303,10 +316,15 @@ impl ForestEngine {
         } else {
             (dq_b, dv_b)
         };
+        let du_tensor = if d.nu == 0 {
+            Tensor::zeros([n, 0], &self.device)
+        } else {
+            self.tensor(du_handle, [n, d.nu])
+        };
         Ok((
             self.tensor(dqf, [n, d.nq]),
             self.tensor(dvf, [n, d.nv]),
-            self.tensor(du, [n, d.nu]),
+            du_tensor,
         ))
     }
 

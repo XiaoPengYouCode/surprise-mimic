@@ -153,7 +153,7 @@ impl Layout {
             }
             qadr[body] = joint.qposadr as u32;
             dadr[body] = joint.dofadr as u32;
-            axis[body] = if joint.kind == JointType::Free {
+            axis[body] = if matches!(joint.kind, JointType::Free | JointType::Ball) {
                 [0.0; 3]
             } else {
                 joint.axis.map(|x| x as f32)
@@ -162,19 +162,20 @@ impl Layout {
                 JointType::Free => 0,
                 JointType::Hinge => 1,
                 JointType::Slide => 2,
-                JointType::Ball => {
-                    return Err(LayoutError::Topology(TopologyError::Shape));
-                }
+                JointType::Ball => 3,
             };
-            let dof_width = if joint.kind == JointType::Free { 6 } else { 1 };
+            let dof_width = match joint.kind {
+                JointType::Free => 6,
+                JointType::Ball => 3,
+                JointType::Hinge | JointType::Slide => 1,
+            };
             for k in 0..dof_width {
                 let d = joint.dofadr + k;
                 if d < nv {
                     body_dofs[body].push(d);
-                    dqadr[d] = if joint.kind == JointType::Free {
-                        (joint.qposadr + k) as u32
-                    } else {
-                        joint.qposadr as u32
+                    dqadr[d] = match joint.kind {
+                        JointType::Free | JointType::Ball => (joint.qposadr + k) as u32,
+                        JointType::Hinge | JointType::Slide => joint.qposadr as u32,
                     };
                 }
             }
@@ -639,7 +640,14 @@ mod tests {
                 ctrllimited: true,
                 forcerange: [-40.0, 40.0],
                 forcelimited: true,
+                dynprm: vec![1.0],
+                lengthrange: [0.0, 0.0],
+                tendon_target: None,
             }],
+            meshes: Vec::new(),
+            hfields: Vec::new(),
+            equalities: Vec::new(),
+            tendons: Vec::new(),
             options: Options {
                 timestep: 0.004,
                 gravity: [0.0, 0.0, -9.81],
@@ -652,6 +660,8 @@ mod tests {
                 ls_tolerance: 0.01,
                 impratio: 1.0,
                 ccd_iterations: 0,
+                noslip_iterations: 0,
+                noslip_tolerance: 1e-6,
                 disableflags: 0,
                 enableflags: 0,
             },

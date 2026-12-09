@@ -139,6 +139,29 @@ pub fn export_robots(robot: &str, assets_root: &Path, output_dir: &Path) -> Resu
     Ok(exported)
 }
 
+/// Generate a standalone compilable per-model Rust/CubeCL solver module (`*.rs`).
+pub fn codegen_solver(robot: RobotConfig<'_>, output: &Path) -> Result<String> {
+    let model = load_engine_model(robot)?;
+    let com_body = default_com_body(&model)?;
+    let layout = Layout::from_model(&model, com_body)?;
+    let src = nabla_codegen::emit_cubecl_solver_module(&model, &layout);
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(output, &src)
+        .map_err(|source| Error::file("writing generated CubeCL solver", output, source))?;
+    Ok(format!(
+        "{} (nb={}, nv={}, nnz={}, bytes={})",
+        model.robot,
+        layout.topology.body_count(),
+        layout.nv,
+        layout.sparse_pattern().nnz(),
+        src.len()
+    ))
+}
+
 fn default_com_body(model: &EngineModel) -> Result<&str> {
     let preferred = [
         "torso_link",

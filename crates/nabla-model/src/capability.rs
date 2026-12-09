@@ -144,19 +144,37 @@ fn pair_supported(a: GeomType, b: GeomType) -> bool {
         (a, b),
         (GeomType::Plane, GeomType::Sphere)
             | (GeomType::Plane, GeomType::Capsule)
+            | (GeomType::Plane, GeomType::Ellipsoid)
             | (GeomType::Plane, GeomType::Box)
             | (GeomType::Plane, GeomType::Cylinder)
             | (GeomType::Plane, GeomType::Mesh)
+            | (GeomType::Hfield, GeomType::Sphere)
+            | (GeomType::Hfield, GeomType::Capsule)
+            | (GeomType::Hfield, GeomType::Ellipsoid)
+            | (GeomType::Hfield, GeomType::Cylinder)
+            | (GeomType::Hfield, GeomType::Box)
+            | (GeomType::Hfield, GeomType::Mesh)
             | (GeomType::Sphere, GeomType::Sphere)
             | (GeomType::Sphere, GeomType::Capsule)
-            | (GeomType::Sphere, GeomType::Box)
+            | (GeomType::Sphere, GeomType::Ellipsoid)
             | (GeomType::Sphere, GeomType::Cylinder)
+            | (GeomType::Sphere, GeomType::Box)
+            | (GeomType::Sphere, GeomType::Mesh)
             | (GeomType::Capsule, GeomType::Capsule)
-            | (GeomType::Capsule, GeomType::Box)
+            | (GeomType::Capsule, GeomType::Ellipsoid)
             | (GeomType::Capsule, GeomType::Cylinder)
-            | (GeomType::Box, GeomType::Box)
-            | (GeomType::Box, GeomType::Cylinder)
+            | (GeomType::Capsule, GeomType::Box)
+            | (GeomType::Capsule, GeomType::Mesh)
+            | (GeomType::Ellipsoid, GeomType::Ellipsoid)
+            | (GeomType::Ellipsoid, GeomType::Cylinder)
+            | (GeomType::Ellipsoid, GeomType::Box)
+            | (GeomType::Ellipsoid, GeomType::Mesh)
             | (GeomType::Cylinder, GeomType::Cylinder)
+            | (GeomType::Cylinder, GeomType::Box)
+            | (GeomType::Cylinder, GeomType::Mesh)
+            | (GeomType::Box, GeomType::Box)
+            | (GeomType::Box, GeomType::Mesh)
+            | (GeomType::Mesh, GeomType::Mesh)
     )
 }
 
@@ -255,7 +273,7 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                 if body.parent == 0
                     && matches!(
                         j.kind,
-                        JointType::Free | JointType::Hinge | JointType::Slide
+                        JointType::Free | JointType::Ball | JointType::Hinge | JointType::Slide
                     ) =>
             {
                 if j.kind != JointType::Free {
@@ -263,19 +281,23 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                         Finding::new(
                             "H7",
                             Status::Warn,
-                            "fixed-base root joint (hinge/slide on world child)",
+                            "fixed-base root joint (ball/hinge/slide on world child)",
                         )
                         .with_value(format!("body {i}: {:?}", j.kind)),
                     );
                 }
             }
             Some(j)
-                if body.parent != 0 && matches!(j.kind, JointType::Hinge | JointType::Slide) => {}
+                if body.parent != 0
+                    && matches!(
+                        j.kind,
+                        JointType::Ball | JointType::Hinge | JointType::Slide
+                    ) => {}
             Some(j) => findings.push(
                 Finding::new(
                     "H7",
                     Status::Error,
-                    "only free root and hinge/slide child joints are supported",
+                    "only free root and ball/hinge/slide joints are supported",
                 )
                 .with_value(format!("body {i}: {:?}", j.kind)),
             ),
@@ -284,7 +306,9 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
             ),
         }
         if let Some(j) = model.joints.get(body.jntadr) {
-            if j.kind != JointType::Free && j.pos.iter().any(|&v| v.abs() > 1e-9) {
+            if !matches!(j.kind, JointType::Free | JointType::Ball)
+                && j.pos.iter().any(|&v| v.abs() > 1e-9)
+            {
                 findings.push(
                     Finding::new(
                         "H8",
@@ -294,7 +318,7 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                     .with_value(format!("joint {} pos={:?}", j.name, j.pos)),
                 );
             }
-            if j.kind != JointType::Free {
+            if matches!(j.kind, JointType::Hinge | JointType::Slide) {
                 let axis_norm =
                     (j.axis[0] * j.axis[0] + j.axis[1] * j.axis[1] + j.axis[2] * j.axis[2]).sqrt();
                 if (axis_norm - 1.0).abs() > 1e-4 {
@@ -324,8 +348,10 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
         let supported = matches!(
             geom.kind,
             GeomType::Plane
+                | GeomType::Hfield
                 | GeomType::Sphere
                 | GeomType::Capsule
+                | GeomType::Ellipsoid
                 | GeomType::Box
                 | GeomType::Cylinder
                 | GeomType::Mesh
@@ -414,43 +440,60 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
     // H11a, H11b, H11c, H11d: actuator checks.
     let mut seen_targets = HashSet::new();
     for (i, act) in model.actuators.iter().enumerate() {
-        if act.trntype != 0 {
+        let is_tendon = act.trntype == 3;
+        if act.trntype != 0 && !(is_tendon && matches!(scope, Scope::Forest | Scope::Forward)) {
             findings.push(
                 Finding::new(
                     "H11a",
                     Status::Error,
-                    "only joint transmissions are supported",
+                    "only joint (and tendon in forest scope) transmissions are supported",
                 )
                 .with_value(format!("actuator {i}: trntype {}", act.trntype)),
             );
         }
-        match act.target {
-            None => {
-                findings.push(
-                    Finding::new("H11a", Status::Error, "actuator target joint is missing")
+        if is_tendon {
+            match act.tendon_target {
+                Some(t) if t < model.tendons.len() => {}
+                _ => findings.push(
+                    Finding::new("H11a", Status::Error, "actuator target tendon out of range")
                         .with_value(i),
-                );
+                ),
             }
-            Some(target) => {
-                if target >= model.joints.len() {
+        } else {
+            match act.target {
+                None => {
                     findings.push(
-                        Finding::new("H11a", Status::Error, "actuator target joint out of range")
+                        Finding::new("H11a", Status::Error, "actuator target joint is missing")
+                            .with_value(i),
+                    );
+                }
+                Some(target) => {
+                    if target >= model.joints.len() {
+                        findings.push(
+                            Finding::new(
+                                "H11a",
+                                Status::Error,
+                                "actuator target joint out of range",
+                            )
                             .with_value(format!("actuator {i}: joint {target}")),
-                    );
-                } else if !seen_targets.insert(target) {
-                    findings.push(
-                        Finding::new(
-                            "H11d",
-                            Status::Error,
-                            "multiple actuators target the same joint",
-                        )
-                        .with_value(format!("actuator {i}: joint {target}")),
-                    );
+                        );
+                    } else if !seen_targets.insert(target) {
+                        findings.push(
+                            Finding::new(
+                                "H11d",
+                                Status::Error,
+                                "multiple actuators target the same joint",
+                            )
+                            .with_value(format!("actuator {i}: joint {target}")),
+                        );
+                    }
                 }
             }
         }
-        // H11b: dyntype (0 = none).
-        if act.dyntype != 0 {
+        // H11b: dyntype (0 = none, 4 = muscle in forest scope).
+        if act.dyntype != 0
+            && !(act.dyntype == 4 && matches!(scope, Scope::Forest | Scope::Forward))
+        {
             findings.push(
                 Finding::new(
                     "H11b",
@@ -460,23 +503,27 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                 .with_value(format!("actuator {i}: dyntype={}", act.dyntype)),
             );
         }
-        // H11c: gaintype (0 = fixed, 1 = affine) and biastype (0 = none, 1 = affine).
-        if !matches!(act.gaintype, 0 | 1) {
+        // H11c: gaintype (0 = fixed, 1 = affine, 2 = muscle) and biastype (0 = none, 1 = affine, 2 = muscle).
+        let gain_ok = matches!(act.gaintype, 0 | 1)
+            || (act.gaintype == 2 && matches!(scope, Scope::Forest | Scope::Forward));
+        if !gain_ok {
             findings.push(
                 Finding::new(
                     "H11c",
                     Status::Error,
-                    "unsupported actuator gaintype (only fixed/affine supported)",
+                    "unsupported actuator gaintype (only fixed/affine/muscle supported)",
                 )
                 .with_value(format!("actuator {i}: gaintype={}", act.gaintype)),
             );
         }
-        if !matches!(act.biastype, 0 | 1) {
+        let bias_ok = matches!(act.biastype, 0 | 1)
+            || (act.biastype == 2 && matches!(scope, Scope::Forest | Scope::Forward));
+        if !bias_ok {
             findings.push(
                 Finding::new(
                     "H11c",
                     Status::Error,
-                    "unsupported actuator biastype (only none/affine supported)",
+                    "unsupported actuator biastype (only none/affine/muscle supported)",
                 )
                 .with_value(format!("actuator {i}: biastype={}", act.biastype)),
             );
@@ -725,6 +772,8 @@ mod tests {
                 ccd_iterations: 0,
                 disableflags: 0,
                 enableflags: 0,
+                noslip_iterations: 0,
+                noslip_tolerance: 1e-6,
             },
             init_qpos: Vec::new(),
             foot_pairs: Vec::new(),
@@ -732,6 +781,10 @@ mod tests {
             com_body: String::new(),
             substeps_per_control_step: 1,
             mujoco_version: String::new(),
+            meshes: Vec::new(),
+            hfields: Vec::new(),
+            equalities: Vec::new(),
+            tendons: Vec::new(),
         }
     }
 
@@ -914,6 +967,9 @@ mod tests {
             ctrllimited: true,
             forcerange: [-50.0, 50.0],
             forcelimited: true,
+            dynprm: Vec::new(),
+            lengthrange: [0.0, 0.0],
+            tendon_target: None,
         }];
         m.init_qpos = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
         m.com_body = "torso".into();

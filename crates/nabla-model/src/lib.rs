@@ -16,6 +16,7 @@ pub use export::{
     mix_contact_params, preprocess_mjcf_strip_visual_meshes, preprocess_urdf_for_mujoco,
 };
 pub use model::{
-    Actuator, Body, ContactPair, Dof, EngineModel, Geom, GeomType, Joint, JointType, Options,
+    Actuator, Body, ContactPair, Dof, EngineModel, Equality, EqualityType, Geom, GeomType,
+    HFieldData, Joint, JointType, MeshData, Options, Tendon, TendonType,
 };
 pub use robots::{KNOWN_ROBOTS, RobotPreset, export_known_robot, preset};

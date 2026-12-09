@@ -49,18 +49,31 @@ Branch: `feature/rust-native-multi-robot` (based on `8a483fe`)
 | AgiBot A3 T2.5 | 31 | `nb=33, npair=26, foot=26` | `<1e-6` / `<5e-5` | air `q=5.78e-8, du=9.02e-6` \| contact `q=2.88e-6, du=4.01e-5, dq=6.23e-2` | **Done (256w)** |
 | EngineAI PM01 | 24 | `nb=26, npair=6, foot=6` (URDF -> MJCF) | `<1e-6` / `<5e-5` | air `q=3.61e-8, du=2.61e-6` \| contact `q=6.84e-8, du=3.98e-5, dq=1.95e-2` | **Done (256w)** |
 
+## Upstream `forest_engine` alignment (Phases 1–4)
+
+| Phase | Scope | Key files | Verification |
+| --- | --- | --- | --- |
+| **Phase 1** (Export boundary) | Removed silent `integrator`/`solver`/`iterations` mutations from `EngineModel::apply_locomotion()` so `export.rs` strictly matches upstream `export_robot.py`; moved vendor overrides to explicit opt-in `ExportOptions` fields used only by `robots.rs` presets | `crates/nabla-model/src/export.rs`, `crates/nabla-model/src/robots.rs` | `cargo test -p nabla-model --features mujoco` (all 7 robots + G1 export exact parity) |
+| **Phase 2** (32-lane warp + `SharedMemory` + tree-sparse Cholesky) | Switched `ForestEngine` to 1 32-lane cooperative threadgroup per world (`CubeDim::new_1d(32)`) with on-chip `Shared<[f32]>` (`nv <= 48`, automatic device fallback for 64+ DoF) and zero-fill-in leaves-first tree `L^T D L` (`mj_factorM`/`mj_solveM`) wired directly from `nabla-layout::SparsePattern` | `crates/nabla-engine/src/forest_solver.rs`, `crates/nabla-engine/src/forest.rs` | `cargo test -p nabla-engine --test forest_metal` (all 7 robots air + contact fwd & VJP); 2048w G1 benchmark (`bench_forest_vs_legacy_g1_2048_worlds_metal`): `legacy 42.92 ms/step` vs `forest_32lane_sparse 203.84 ms/step` (`fwd 100.68 ms`, `vjp 103.16 ms`) |
+| **Phase 3** (Per-model CubeCL solver codegen) | Added `ModelFeatureFlags` / `deduce_feature_flags` static DCE and `emit_cubecl_solver_module` emitting standalone compilable Rust/CubeCL solver modules with literal CSR tree `L^T D L` kernels; exposed `cargo x codegen --robot <id> --output <file.rs>` and wired static `#[comptime]` feature flags into `ForestDims` | `crates/nabla-codegen/src/solver_gen.rs`, `crates/nabla-engine/build.rs`, `crates/nabla-engine/tests/generated_solver.rs`, `xtask/src/main.rs` | `cargo test -p nabla-engine --test generated_solver`: build-time generated G1 `k_generated_tree_solve` compiled and executed on Apple Metal GPU (Skeel backward error `< 5e-6`, `max_rel_err < 1e-3` vs f64 CRBA); `cargo x codegen --robot g1` verified |
+| **Phase 4a** (Collision, Elliptic cone & Noslip) | Added MuJoCo mesh/hfield/equality/tendon import (`export.rs`), `Ellipsoid` (`Plane-Ellipsoid` + convex GJK/EPA & GPU MPR), `Convex Mesh` (`Plane-Mesh` + GJK/EPA & GPU MPR), `HField` terrain (exact MuJoCo two-triangle cell interpolation), exact 3-zone `Elliptic` friction cone (`options.cone == 1`, sticking + sliding + VJP), and `noslip` post-processing (`options.noslip_iterations > 0`) on CPU f64 and Apple Metal GPU | `crates/nabla-sim/src/{collision.rs, solver.rs, adjoint.rs}`, `crates/nabla-engine/src/forest_solver.rs`, `crates/nabla-sim/tests/phase4a_physics.rs`, `crates/nabla-engine/tests/forest_phase4_metal.rs` | CPU vs MuJoCo 3.17 `< 1e-10` (sticking & sliding elliptic cone + ellipsoid); Metal GPU vs CPU `< 1e-4` / `< 1e-3` across all Phase 4a tests |
+| **Phase 4b** (`Ball` joint, `Equality`, `Tendon`, `Muscle`) | Added `JointType::Ball` (`nabla-layout`, `nabla-sim`, Metal GPU FK/dynamics/exp-map/quaternion VJP), bilateral `Equality` (`Connect`, `Weld`, `Joint` polynomial coupling + VJP), `Tendon` (`Fixed` + `Spatial`, spring-damper, tree-sparse `implicitfast` damping, limits, tendon actuators), and Hill-type `Muscle` actuators (`gaintype == 2 || biastype == 2`, FLV + passive FP + VJP) | `crates/nabla-model/src/{model.rs, capability.rs, export.rs}`, `crates/nabla-layout/src/layout.rs`, `crates/nabla-sim/src/{kinematics.rs, dynamics.rs, solver.rs, adjoint.rs}`, `crates/nabla-engine/src/forest_solver.rs`, `crates/nabla-sim/tests/phase4b_physics.rs`, `crates/nabla-engine/tests/forest_phase4_metal.rs` | CPU vs MuJoCo 3.17 `< 1e-10` (ball pendulum) & `< 1e-6` (joint equality + fixed tendon); Metal GPU fwd & VJP vs CPU `< 5e-4` (ball, equality, fixed/spatial tendon, Hill muscle) |
+
 ## Native CLI usage
 
 ```bash
 # 1. Export all 7 known robots to runs/models/<id>.{json,xml} (requires --features mujoco + MuJoCo 3.17 dylib)
 cargo x --features mujoco export --robot all
 
-# 2. Retarget LAFAN1 clips onto any robot (exact 3D oblique hip-chain matching for RPO/PM01 included)
-cargo x retarget --robot rpo --input data --output runs/data_rpo
+# 2. Emit a standalone per-model CubeCL solver module (.rs)
+cargo x codegen --robot g1 --output runs/g1_solver.rs
 
-# 3. Train & record natively with zero --model flags
-cargo x train --robot rpo --data runs/data_rpo --out runs/rpo_run --until-update 50
-cargo x record --robot rpo --checkpoint runs/rpo_run/ckpt/<ts> --data runs/data_rpo --clip walk1_subject1 --out runs/rpo_run/eval.mp4
+# 3. Retarget LAFAN1 clips onto any robot (exact 3D oblique hip-chain matching for RPO/PM01 included)
+cargo x retarget --model runs/models/rpo.json --data data --output runs/data_rpo
+
+# 4. Train & record natively with zero --model flags
+cargo x train --robot rpo --data runs/data_rpo --output runs/rpo_run --until-update 50
+cargo x record --robot rpo --checkpoint runs/rpo_run/ckpt/<ts> --data runs/data_rpo --clips walk1_subject1 --output runs/rpo_run/eval
 ```
 
 ## License & working-tree notes

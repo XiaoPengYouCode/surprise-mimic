@@ -4038,6 +4038,7 @@ dependencies = [
  "burn-cubecl",
  "burn-dispatch",
  "cubecl",
+ "nabla-codegen",
  "nabla-layout",
  "nabla-model",
  "nabla-sim",
@@ -4121,6 +4122,7 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "chrono",
+ "nabla-codegen",
  "nabla-engine",
  "nabla-layout",
  "nabla-mimic",

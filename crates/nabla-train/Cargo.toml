@@ -15,6 +15,7 @@ mujoco = ["nabla-model/mujoco"]
 chrono.workspace = true
 nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store", "train", "rl"] }
+nabla-codegen.workspace = true
 nabla-engine.workspace = true
 nabla-layout.workspace = true
 nabla-mimic.workspace = true

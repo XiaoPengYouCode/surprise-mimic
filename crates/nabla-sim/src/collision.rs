@@ -4,7 +4,7 @@
 //! - `frame[0]` is the contact normal pointing from `geom1` toward `geom2`;
 //! - `frame[1]` and `frame[2]` form a right-handed orthonormal tangent basis.
 
-use nabla_model::{EngineModel, Geom, GeomType};
+use nabla_model::{EngineModel, Geom, GeomType, HFieldData};
 use nalgebra::{Matrix3, Vector3};
 
 use crate::kinematics::{Kinematics, rows_to_mat3, vec3};
@@ -73,7 +73,7 @@ pub fn detect_contacts(model: &EngineModel, kin: &Kinematics, friction_scale: f6
         let margin = pair.margin;
 
         let mut raw = Vec::with_capacity(4);
-        collide_pair(g1, p1, r1, g2, p2, r2, margin, &mut raw);
+        collide_pair(model, g1, p1, r1, g2, p2, r2, margin, &mut raw);
 
         let mut friction = pair.friction;
         if friction_scale != 1.0 {
@@ -108,6 +108,7 @@ pub fn detect_contacts(model: &EngineModel, kin: &Kinematics, friction_scale: f6
 
 #[allow(clippy::too_many_arguments)]
 fn collide_pair(
+    model: &EngineModel,
     g1: &Geom,
     p1: Vector3<f64>,
     r1: Matrix3<f64>,
@@ -120,7 +121,7 @@ fn collide_pair(
     // Normalize symmetric order so higher-enum geom is second; flip normal if swapped.
     if (g1.kind as u8) > (g2.kind as u8) {
         let start = out.len();
-        collide_pair(g2, p2, r2, g1, p1, r1, margin, out);
+        collide_pair(model, g2, p2, r2, g1, p1, r1, margin, out);
         for c in &mut out[start..] {
             c.normal = -c.normal;
         }
@@ -134,11 +135,20 @@ fn collide_pair(
         (GeomType::Plane, GeomType::Capsule) => {
             plane_capsule(p1, r1, p2, r2, g2.size[0], g2.size[1], margin, out);
         }
+        (GeomType::Plane, GeomType::Ellipsoid) => {
+            plane_ellipsoid(p1, r1, p2, r2, g2.size, margin, out);
+        }
         (GeomType::Plane, GeomType::Box) => {
             plane_box(p1, r1, p2, r2, g2.size, margin, out);
         }
         (GeomType::Plane, GeomType::Cylinder) => {
             plane_cylinder(p1, r1, p2, r2, g2.size[0], g2.size[1], margin, out);
+        }
+        (GeomType::Plane, GeomType::Mesh) => {
+            plane_mesh(model, p1, r1, g2, p2, r2, margin, out);
+        }
+        (GeomType::Hfield, _) if g2.kind != GeomType::Plane && g2.kind != GeomType::Hfield => {
+            hfield_geom(model, g1, p1, r1, g2, p2, r2, margin, out);
         }
         (GeomType::Sphere, GeomType::Sphere) => {
             sphere_sphere(p1, g1.size[0], p2, g2.size[0], margin, out);
@@ -161,13 +171,23 @@ fn collide_pair(
             capsule_box(p1, r1, g1.size[0], g1.size[1], p2, r2, g2.size, margin, out);
         }
         (GeomType::Capsule, GeomType::Cylinder) => {
-            // Treat cylinder endpoints as capsule-segment approximation with cap radius.
             capsule_capsule(
                 p1, r1, g1.size[0], g1.size[1], p2, r2, g2.size[0], g2.size[1], margin, out,
             );
         }
         (GeomType::Box, GeomType::Box) => {
             box_box(p1, r1, g1.size, p2, r2, g2.size, margin, out);
+        }
+        (
+            GeomType::Sphere
+            | GeomType::Capsule
+            | GeomType::Ellipsoid
+            | GeomType::Cylinder
+            | GeomType::Box
+            | GeomType::Mesh,
+            GeomType::Ellipsoid | GeomType::Cylinder | GeomType::Box | GeomType::Mesh,
+        ) => {
+            convex_convex(model, g1, p1, r1, g2, p2, r2, margin, out);
         }
         _ => {}
     }
@@ -548,4 +568,719 @@ fn box_box(
         normal: best_normal,
         dist: best_pen,
     });
+}
+
+fn plane_ellipsoid(
+    p_plane: Vector3<f64>,
+    r_plane: Matrix3<f64>,
+    p_ell: Vector3<f64>,
+    r_ell: Matrix3<f64>,
+    radii: [f64; 3],
+    margin: f64,
+    out: &mut Vec<RawContact>,
+) {
+    let n = r_plane.column(2).into_owned();
+    let n_loc = r_ell.transpose() * n;
+    let sx = radii[0].max(1e-12);
+    let sy = radii[1].max(1e-12);
+    let sz = radii[2].max(1e-12);
+    let denom = ((sx * n_loc.x).powi(2) + (sy * n_loc.y).powi(2) + (sz * n_loc.z).powi(2))
+        .sqrt()
+        .max(1e-12);
+    let q_loc = Vector3::new(
+        -(sx * sx) * n_loc.x / denom,
+        -(sy * sy) * n_loc.y / denom,
+        -(sz * sz) * n_loc.z / denom,
+    );
+    let q_world = p_ell + r_ell * q_loc;
+    let dist = (q_world - p_plane).dot(&n);
+    if dist < margin {
+        out.push(RawContact {
+            pos: q_world - n * (0.5 * dist),
+            normal: n,
+            dist,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plane_mesh(
+    model: &EngineModel,
+    p_plane: Vector3<f64>,
+    r_plane: Matrix3<f64>,
+    g_mesh: &Geom,
+    p_mesh: Vector3<f64>,
+    r_mesh: Matrix3<f64>,
+    margin: f64,
+    out: &mut Vec<RawContact>,
+) {
+    let Ok(mid) = usize::try_from(g_mesh.dataid) else {
+        return;
+    };
+    let Some(mesh) = model.meshes.get(mid) else {
+        return;
+    };
+    let n = r_plane.column(2).into_owned();
+    let mut best: Vec<(f64, Vector3<f64>)> = Vec::with_capacity(8);
+    for &v in &mesh.vert {
+        let world = p_mesh + r_mesh * Vector3::new(v[0], v[1], v[2]);
+        let dist = (world - p_plane).dot(&n);
+        if dist < margin {
+            best.push((dist, world));
+        }
+    }
+    best.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut emitted: Vec<Vector3<f64>> = Vec::with_capacity(4);
+    for (dist, world) in best {
+        if emitted.len() >= 4 {
+            break;
+        }
+        if emitted.iter().any(|e| (e - world).norm_squared() < 1e-10) {
+            continue;
+        }
+        emitted.push(world);
+        out.push(RawContact {
+            pos: world - n * (0.5 * dist),
+            normal: n,
+            dist,
+        });
+    }
+}
+
+/// Sample a MuJoCo heightfield in its local frame, returning `(z_surface, unit_normal_local)`.
+fn sample_hfield(hf: &HFieldData, lx: f64, ly: f64) -> Option<(f64, Vector3<f64>)> {
+    if hf.nrow < 2 || hf.ncol < 2 || hf.data.len() < hf.nrow * hf.ncol {
+        return None;
+    }
+    let rx = hf.size[0].max(1e-12);
+    let ry = hf.size[1].max(1e-12);
+    let elev_z = hf.size[2];
+    if lx < -rx || lx > rx || ly < -ry || ly > ry {
+        return None;
+    }
+    let dx = (2.0 * rx) / (hf.ncol - 1) as f64;
+    let dy = (2.0 * ry) / (hf.nrow - 1) as f64;
+    let fx = ((lx + rx) / dx).clamp(0.0, (hf.ncol - 1) as f64 - 1e-12);
+    let fy = ((ly + ry) / dy).clamp(0.0, (hf.nrow - 1) as f64 - 1e-12);
+    let c = (fx.floor() as usize).min(hf.ncol - 2);
+    let r = (fy.floor() as usize).min(hf.nrow - 2);
+    let u = fx - c as f64;
+    let v = fy - r as f64;
+
+    let z00 = hf.data[r * hf.ncol + c] * elev_z;
+    let z10 = hf.data[r * hf.ncol + (c + 1)] * elev_z;
+    let z01 = hf.data[(r + 1) * hf.ncol + c] * elev_z;
+    let z11 = hf.data[(r + 1) * hf.ncol + (c + 1)] * elev_z;
+
+    let (z, dz_dx, dz_dy) = if u >= v {
+        (
+            z00 + u * (z10 - z00) + v * (z11 - z10),
+            (z10 - z00) / dx,
+            (z11 - z10) / dy,
+        )
+    } else {
+        (
+            z00 + u * (z11 - z01) + v * (z01 - z00),
+            (z11 - z01) / dx,
+            (z01 - z00) / dy,
+        )
+    };
+    let n_local = Vector3::new(-dz_dx, -dz_dy, 1.0).normalize();
+    Some((z, n_local))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hfield_geom(
+    model: &EngineModel,
+    g_hf: &Geom,
+    p_hf: Vector3<f64>,
+    r_hf: Matrix3<f64>,
+    g2: &Geom,
+    p2: Vector3<f64>,
+    r2: Matrix3<f64>,
+    margin: f64,
+    out: &mut Vec<RawContact>,
+) {
+    let Ok(hf_id) = usize::try_from(g_hf.dataid) else {
+        return;
+    };
+    let Some(hf) = model.hfields.get(hf_id) else {
+        return;
+    };
+    let r_hf_t = r_hf.transpose();
+
+    let eval_point = |world_pt: Vector3<f64>, radius: f64| -> Option<RawContact> {
+        let loc = r_hf_t * (world_pt - p_hf);
+        let (z_surf, n_loc) = sample_hfield(hf, loc.x, loc.y)?;
+        let base_z = -hf.size[3];
+        if loc.z + radius < base_z {
+            return None;
+        }
+        // Signed distance along local surface normal from surface plane through (lx, ly, z_surf).
+        let dist = (loc.z - z_surf) * n_loc.z - radius;
+        if dist < margin {
+            let n_world = r_hf * n_loc;
+            let pos = world_pt - n_world * (radius + 0.5 * dist);
+            Some(RawContact {
+                pos,
+                normal: n_world,
+                dist,
+            })
+        } else {
+            None
+        }
+    };
+
+    let mut candidates: Vec<RawContact> = Vec::with_capacity(8);
+    match g2.kind {
+        GeomType::Sphere => {
+            if let Some(c) = eval_point(p2, g2.size[0]) {
+                candidates.push(c);
+            }
+        }
+        GeomType::Capsule => {
+            let axis = r2.column(2).into_owned();
+            let r = g2.size[0];
+            let h = g2.size[1];
+            for s in [-h, 0.0, h] {
+                if let Some(c) = eval_point(p2 + axis * s, r) {
+                    candidates.push(c);
+                }
+            }
+        }
+        GeomType::Ellipsoid => {
+            let loc_c = r_hf_t * (p2 - p_hf);
+            if let Some((_, n_loc)) = sample_hfield(hf, loc_c.x, loc_c.y) {
+                let n_world = r_hf * n_loc;
+                let sup = support_world(model, g2, p2, r2, -n_world);
+                if let Some(c) = eval_point(sup, 0.0) {
+                    candidates.push(c);
+                }
+            }
+        }
+        GeomType::Box => {
+            for sx in [-1.0, 1.0] {
+                for sy in [-1.0, 1.0] {
+                    for sz in [-1.0, 1.0] {
+                        let pt = p2
+                            + r2 * Vector3::new(sx * g2.size[0], sy * g2.size[1], sz * g2.size[2]);
+                        if let Some(c) = eval_point(pt, 0.0) {
+                            candidates.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        GeomType::Cylinder => {
+            let r = g2.size[0];
+            let h = g2.size[1];
+            for &sz in &[-h, h] {
+                for &(cx, cy) in &[(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
+                    let pt = p2 + r2 * Vector3::new(cx, cy, sz);
+                    if let Some(c) = eval_point(pt, 0.0) {
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+        GeomType::Mesh => {
+            if let Ok(mid) = usize::try_from(g2.dataid)
+                && let Some(mesh) = model.meshes.get(mid)
+            {
+                for &v in &mesh.vert {
+                    let pt = p2 + r2 * Vector3::new(v[0], v[1], v[2]);
+                    if let Some(c) = eval_point(pt, 0.0) {
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    candidates.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    let mut emitted: Vec<Vector3<f64>> = Vec::with_capacity(4);
+    for c in candidates {
+        if emitted.len() >= 4 {
+            break;
+        }
+        if emitted.iter().any(|e| (e - c.pos).norm_squared() < 1e-10) {
+            continue;
+        }
+        emitted.push(c.pos);
+        out.push(c);
+    }
+}
+
+/// World-space convex support mapping `argmax_{x in geom} x · dir`.
+fn support_world(
+    model: &EngineModel,
+    geom: &Geom,
+    pos: Vector3<f64>,
+    rot: Matrix3<f64>,
+    dir: Vector3<f64>,
+) -> Vector3<f64> {
+    let nrm = dir.norm();
+    let d_hat = if nrm > 1e-15 { dir / nrm } else { Vector3::x() };
+    let d_loc = rot.transpose() * d_hat;
+    match geom.kind {
+        GeomType::Sphere => pos + d_hat * geom.size[0],
+        GeomType::Capsule => {
+            let axis = rot.column(2).into_owned();
+            let s = if d_hat.dot(&axis) >= 0.0 {
+                geom.size[1]
+            } else {
+                -geom.size[1]
+            };
+            pos + axis * s + d_hat * geom.size[0]
+        }
+        GeomType::Ellipsoid => {
+            let sx = geom.size[0].max(1e-12);
+            let sy = geom.size[1].max(1e-12);
+            let sz = geom.size[2].max(1e-12);
+            let denom = ((sx * d_loc.x).powi(2) + (sy * d_loc.y).powi(2) + (sz * d_loc.z).powi(2))
+                .sqrt()
+                .max(1e-12);
+            let q = Vector3::new(
+                sx * sx * d_loc.x / denom,
+                sy * sy * d_loc.y / denom,
+                sz * sz * d_loc.z / denom,
+            );
+            pos + rot * q
+        }
+        GeomType::Box => {
+            let q = Vector3::new(
+                if d_loc.x >= 0.0 {
+                    geom.size[0]
+                } else {
+                    -geom.size[0]
+                },
+                if d_loc.y >= 0.0 {
+                    geom.size[1]
+                } else {
+                    -geom.size[1]
+                },
+                if d_loc.z >= 0.0 {
+                    geom.size[2]
+                } else {
+                    -geom.size[2]
+                },
+            );
+            pos + rot * q
+        }
+        GeomType::Cylinder => {
+            let r_xy = (d_loc.x * d_loc.x + d_loc.y * d_loc.y).sqrt();
+            let (cx, cy) = if r_xy > 1e-12 {
+                (geom.size[0] * d_loc.x / r_xy, geom.size[0] * d_loc.y / r_xy)
+            } else {
+                (geom.size[0], 0.0)
+            };
+            let cz = if d_loc.z >= 0.0 {
+                geom.size[1]
+            } else {
+                -geom.size[1]
+            };
+            pos + rot * Vector3::new(cx, cy, cz)
+        }
+        GeomType::Mesh => {
+            if let Ok(mid) = usize::try_from(geom.dataid)
+                && let Some(mesh) = model.meshes.get(mid)
+                && !mesh.vert.is_empty()
+            {
+                let mut best_dot = f64::NEG_INFINITY;
+                let mut best_v = Vector3::zeros();
+                for &v in &mesh.vert {
+                    let vv = Vector3::new(v[0], v[1], v[2]);
+                    let dot = vv.dot(&d_loc);
+                    if dot > best_dot {
+                        best_dot = dot;
+                        best_v = vv;
+                    }
+                }
+                return pos + rot * best_v;
+            }
+            pos
+        }
+        _ => pos,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SupportVert {
+    w: Vector3<f64>,
+    a: Vector3<f64>,
+    b: Vector3<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn minkowski_support(
+    model: &EngineModel,
+    g1: &Geom,
+    p1: Vector3<f64>,
+    r1: Matrix3<f64>,
+    g2: &Geom,
+    p2: Vector3<f64>,
+    r2: Matrix3<f64>,
+    dir: Vector3<f64>,
+) -> SupportVert {
+    let a = support_world(model, g1, p1, r1, dir);
+    let b = support_world(model, g2, p2, r2, -dir);
+    SupportVert { w: a - b, a, b }
+}
+
+/// Closest point to origin on segment AB, returning `(closest, t)` with `closest = (1-t)A + tB`.
+fn closest_on_segment(a: Vector3<f64>, b: Vector3<f64>) -> (Vector3<f64>, f64) {
+    let ab = b - a;
+    let denom = ab.norm_squared();
+    if denom <= 1e-18 {
+        return (a, 0.0);
+    }
+    let t = (-a.dot(&ab) / denom).clamp(0.0, 1.0);
+    (a + ab * t, t)
+}
+
+/// Barycentric closest point to origin on triangle ABC, returning `(closest, u, v, w)`.
+fn closest_on_triangle(
+    a: Vector3<f64>,
+    b: Vector3<f64>,
+    c: Vector3<f64>,
+) -> (Vector3<f64>, f64, f64, f64) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = -a;
+    let d1 = ab.dot(&ap);
+    let d2 = ac.dot(&ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, 1.0, 0.0, 0.0);
+    }
+    let bp = -b;
+    let d3 = ab.dot(&bp);
+    let d4 = ac.dot(&bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, 0.0, 1.0, 0.0);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-18);
+        return (a + ab * v, 1.0 - v, v, 0.0);
+    }
+    let cp = -c;
+    let d5 = ab.dot(&cp);
+    let d6 = ac.dot(&cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, 0.0, 0.0, 1.0);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-18);
+        return (a + ac * w, 1.0 - w, 0.0, w);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-18);
+        return (b + (c - b) * w, 0.0, 1.0 - w, w);
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-18);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    (a * u + b * v + c * w, u, v, w)
+}
+
+/// General 3D convex-convex GJK (distance) + EPA (penetration) contact solver.
+#[allow(clippy::too_many_arguments)]
+fn convex_convex(
+    model: &EngineModel,
+    g1: &Geom,
+    p1: Vector3<f64>,
+    r1: Matrix3<f64>,
+    g2: &Geom,
+    p2: Vector3<f64>,
+    r2: Matrix3<f64>,
+    margin: f64,
+    out: &mut Vec<RawContact>,
+) {
+    let mut dir = p2 - p1;
+    if dir.norm_squared() < 1e-12 {
+        dir = Vector3::z();
+    }
+    let mut simplex: Vec<SupportVert> = Vec::with_capacity(4);
+    let s0 = minkowski_support(model, g1, p1, r1, g2, p2, r2, dir);
+    simplex.push(s0);
+    dir = -s0.w;
+
+    let mut penetrating = false;
+    for _ in 0..32 {
+        if dir.norm_squared() < 1e-18 {
+            penetrating = true;
+            break;
+        }
+        let s = minkowski_support(model, g1, p1, r1, g2, p2, r2, dir);
+        if s.w.dot(&dir) <= 1e-12 * dir.norm() {
+            // Check separation vs close contact within `margin`.
+            break;
+        }
+        // Duplicate vertex guard.
+        if simplex.iter().any(|v| (v.w - s.w).norm_squared() < 1e-14) {
+            break;
+        }
+        simplex.push(s);
+        if update_simplex(&mut simplex, &mut dir) {
+            penetrating = true;
+            break;
+        }
+    }
+
+    if !penetrating {
+        // Compute closest point on final simplex (1..=3 vertices) to origin.
+        let (pa, pb) = match simplex.len() {
+            1 => (simplex[0].a, simplex[0].b),
+            2 => {
+                let (_, t) = closest_on_segment(simplex[0].w, simplex[1].w);
+                (
+                    simplex[0].a * (1.0 - t) + simplex[1].a * t,
+                    simplex[0].b * (1.0 - t) + simplex[1].b * t,
+                )
+            }
+            _ => {
+                let (_, u, v, w) = closest_on_triangle(simplex[0].w, simplex[1].w, simplex[2].w);
+                (
+                    simplex[0].a * u + simplex[1].a * v + simplex[2].a * w,
+                    simplex[0].b * u + simplex[1].b * v + simplex[2].b * w,
+                )
+            }
+        };
+        let diff = pb - pa;
+        let dist = diff.norm();
+        if dist < margin {
+            let normal = if dist > 1e-12 {
+                diff / dist
+            } else {
+                let c = p2 - p1;
+                if c.norm() > 1e-12 {
+                    c.normalize()
+                } else {
+                    Vector3::z()
+                }
+            };
+            out.push(RawContact {
+                pos: 0.5 * (pa + pb),
+                normal,
+                dist,
+            });
+        }
+        return;
+    }
+
+    // Ensure we have a 4-vertex tetrahedron enclosing the origin before EPA.
+    let probe_dirs = [
+        Vector3::x(),
+        -Vector3::x(),
+        Vector3::y(),
+        -Vector3::y(),
+        Vector3::z(),
+        -Vector3::z(),
+    ];
+    for pd in probe_dirs {
+        if simplex.len() >= 4 {
+            break;
+        }
+        let sv = minkowski_support(model, g1, p1, r1, g2, p2, r2, pd);
+        if simplex.iter().all(|v| (v.w - sv.w).norm_squared() > 1e-10) {
+            simplex.push(sv);
+        }
+    }
+    if simplex.len() < 4 {
+        return;
+    }
+
+    // Run EPA on the enclosing polytope.
+    let mut verts = simplex;
+    let mut faces: Vec<[usize; 3]> = vec![[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]];
+    let centroid = 0.25 * (verts[0].w + verts[1].w + verts[2].w + verts[3].w);
+    // Orient all faces outward from centroid.
+    for f in &mut faces {
+        let a = verts[f[0]].w;
+        let b = verts[f[1]].w;
+        let c = verts[f[2]].w;
+        let n = (b - a).cross(&(c - a));
+        if n.dot(&(a - centroid)) < 0.0 {
+            f.swap(1, 2);
+        }
+    }
+
+    let mut best_face = [0usize; 3];
+    let mut best_normal = Vector3::z();
+    let mut best_dist = f64::INFINITY;
+
+    for _ in 0..32 {
+        best_dist = f64::INFINITY;
+        for &f in &faces {
+            let a = verts[f[0]].w;
+            let b = verts[f[1]].w;
+            let c = verts[f[2]].w;
+            let n = (b - a).cross(&(c - a));
+            let nn = n.norm();
+            if nn < 1e-14 {
+                continue;
+            }
+            let n_hat = n / nn;
+            let d = n_hat.dot(&a);
+            if d >= -1e-9 && d < best_dist {
+                best_dist = d;
+                best_normal = n_hat;
+                best_face = f;
+            }
+        }
+        if !best_dist.is_finite() {
+            return;
+        }
+        let s = minkowski_support(model, g1, p1, r1, g2, p2, r2, best_normal);
+        let s_dist = s.w.dot(&best_normal);
+        if s_dist - best_dist < 1e-6 {
+            break;
+        }
+        let new_idx = verts.len();
+        verts.push(s);
+
+        // Remove faces visible from `s` and collect horizon edges.
+        let mut remaining = Vec::with_capacity(faces.len());
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for f in faces {
+            let a = verts[f[0]].w;
+            let b = verts[f[1]].w;
+            let c = verts[f[2]].w;
+            let n = (b - a).cross(&(c - a));
+            if n.dot(&(s.w - a)) > 1e-12 {
+                for &(u, v) in &[(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+                    if let Some(pos) = edges.iter().position(|&(eu, ev)| eu == v && ev == u) {
+                        edges.swap_remove(pos);
+                    } else {
+                        edges.push((u, v));
+                    }
+                }
+            } else {
+                remaining.push(f);
+            }
+        }
+        for (u, v) in edges {
+            remaining.push([u, v, new_idx]);
+        }
+        faces = remaining;
+        if faces.is_empty() || verts.len() > 64 {
+            break;
+        }
+    }
+
+    if !best_dist.is_finite() {
+        return;
+    }
+    let v0 = verts[best_face[0]];
+    let v1 = verts[best_face[1]];
+    let v2 = verts[best_face[2]];
+    let (_, u, v, w) = closest_on_triangle(v0.w, v1.w, v2.w);
+    let pa = v0.a * u + v1.a * v + v2.a * w;
+    let pb = v0.b * u + v1.b * v + v2.b * w;
+    out.push(RawContact {
+        pos: 0.5 * (pa + pb),
+        normal: best_normal,
+        dist: -best_dist.max(0.0),
+    });
+}
+
+fn update_simplex(simplex: &mut Vec<SupportVert>, dir: &mut Vector3<f64>) -> bool {
+    match simplex.len() {
+        2 => {
+            let a = simplex[1].w;
+            let b = simplex[0].w;
+            let ab = b - a;
+            let ao = -a;
+            if ab.dot(&ao) > 0.0 {
+                *dir = ab.cross(&ao).cross(&ab);
+            } else {
+                simplex.remove(0);
+                *dir = ao;
+            }
+            false
+        }
+        3 => {
+            let a = simplex[2].w;
+            let b = simplex[1].w;
+            let c = simplex[0].w;
+            let ab = b - a;
+            let ac = c - a;
+            let ao = -a;
+            let abc = ab.cross(&ac);
+            if abc.cross(&ac).dot(&ao) > 0.0 {
+                if ac.dot(&ao) > 0.0 {
+                    simplex.remove(1);
+                    *dir = ac.cross(&ao).cross(&ac);
+                } else if ab.dot(&ao) > 0.0 {
+                    simplex.remove(0);
+                    *dir = ab.cross(&ao).cross(&ab);
+                } else {
+                    let keep = simplex[2];
+                    simplex.clear();
+                    simplex.push(keep);
+                    *dir = ao;
+                }
+            } else if ab.cross(&abc).dot(&ao) > 0.0 {
+                if ab.dot(&ao) > 0.0 {
+                    simplex.remove(0);
+                    *dir = ab.cross(&ao).cross(&ab);
+                } else {
+                    let keep = simplex[2];
+                    simplex.clear();
+                    simplex.push(keep);
+                    *dir = ao;
+                }
+            } else if abc.dot(&ao) > 0.0 {
+                *dir = abc;
+            } else {
+                simplex.swap(0, 1);
+                *dir = -abc;
+            }
+            false
+        }
+        4 => {
+            let a = simplex[3].w;
+            let b = simplex[2].w;
+            let c = simplex[1].w;
+            let d = simplex[0].w;
+            let ab = b - a;
+            let ac = c - a;
+            let ad = d - a;
+            let ao = -a;
+
+            let mut abc = ab.cross(&ac);
+            if abc.dot(&ad) > 0.0 {
+                abc = -abc;
+            }
+            if abc.dot(&ao) > 0.0 {
+                simplex.remove(0);
+                *dir = abc;
+                return false;
+            }
+            let mut acd = ac.cross(&ad);
+            if acd.dot(&ab) > 0.0 {
+                acd = -acd;
+            }
+            if acd.dot(&ao) > 0.0 {
+                simplex.remove(2);
+                *dir = acd;
+                return false;
+            }
+            let mut adb = ad.cross(&ab);
+            if adb.dot(&ac) > 0.0 {
+                adb = -adb;
+            }
+            if adb.dot(&ao) > 0.0 {
+                simplex.remove(1);
+                *dir = adb;
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
 }

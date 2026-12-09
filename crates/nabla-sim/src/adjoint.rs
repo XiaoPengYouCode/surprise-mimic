@@ -10,9 +10,12 @@ use nabla_model::{EngineModel, JointType};
 use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector3};
 
 use crate::collision::{Contact, detect_contacts};
-use crate::dynamics::{actuator_and_passive_forces, cholesky_factor, cholesky_solve, dynamics};
+use crate::dynamics::{
+    actuator_and_passive_forces_full, cholesky_factor, cholesky_solve, dynamics,
+    eval_actuator_gain_bias, eval_tendon,
+};
 use crate::kinematics::{quat, vec3};
-use crate::solver::{DomainParams, SubstepTape, build_constraints};
+use crate::solver::{DomainParams, SubstepTape, build_constraint_set, eval_elliptic};
 
 /// Reverse-mode gradients for one or more physics steps.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,7 +44,8 @@ fn ift_residual_scalar(
 ) -> f64 {
     let nv = model.dofs.len();
     let dyn_state = dynamics(model, layout, qpos, qvel);
-    let (qfrc_act, qfrc_passive) = actuator_and_passive_forces(model, qpos, qvel, ctrl);
+    let (qfrc_act, qfrc_passive) =
+        actuator_and_passive_forces_full(model, Some(layout), Some(&dyn_state), qpos, qvel, ctrl);
 
     // Stage 2 term: -lam2^T M(q) (qacc - qacc_con).
     let mut val = 0.0;
@@ -63,20 +67,50 @@ fn ift_residual_scalar(
         val -= lam1[i] * g_smooth;
     }
 
-    // Stage 1 active constraint term: -Σ_{k active} D_k (J_k qacc_con - aref_k) (J_k lam1).
+    // Stage 1 active constraint term: unilateral/bilateral rows + elliptic friction cones.
     let contacts = detect_contacts(model, &dyn_state.kin, domain.friction_scale);
-    let rows = build_constraints(model, layout, &dyn_state, body_invw, qpos, qvel, &contacts);
-    for (idx, row) in rows.iter().enumerate() {
-        let active = active_contacts_mask.get(idx).copied().unwrap_or_else(|| {
-            let r: f64 = row.j.iter().zip(qacc_con).map(|(a, b)| a * b).sum::<f64>() - row.aref;
-            r < 0.0
-        });
+    let cset = build_constraint_set(model, layout, &dyn_state, body_invw, qpos, qvel, &contacts);
+    for (idx, row) in cset.rows.iter().enumerate() {
+        let active = row.bilateral
+            || active_contacts_mask.get(idx).copied().unwrap_or_else(|| {
+                let r: f64 = row.j.iter().zip(qacc_con).map(|(a, b)| a * b).sum::<f64>() - row.aref;
+                r < 0.0
+            });
         if !active {
             continue;
         }
         let r: f64 = row.j.iter().zip(qacc_con).map(|(a, b)| a * b).sum::<f64>() - row.aref;
         let j_lam: f64 = row.j.iter().zip(lam1).map(|(a, b)| a * b).sum();
         val -= row.d_weight * r * j_lam;
+    }
+    for ec in &cset.elliptic {
+        let r = [
+            ec.j[0]
+                .iter()
+                .zip(qacc_con)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                - ec.aref[0],
+            ec.j[1]
+                .iter()
+                .zip(qacc_con)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                - ec.aref[1],
+            ec.j[2]
+                .iter()
+                .zip(qacc_con)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                - ec.aref[2],
+        ];
+        let (_, f, _) = eval_elliptic(r, ec.d0, ec.mu, ec.impratio);
+        let j_lam = [
+            ec.j[0].iter().zip(lam1).map(|(a, b)| a * b).sum::<f64>(),
+            ec.j[1].iter().zip(lam1).map(|(a, b)| a * b).sum::<f64>(),
+            ec.j[2].iter().zip(lam1).map(|(a, b)| a * b).sum::<f64>(),
+        ];
+        val += f[0] * j_lam[0] + f[1] * j_lam[1] + f[2] * j_lam[2];
     }
 
     val
@@ -318,12 +352,6 @@ pub fn step_substep_vjp(
     let clampctrl_disabled = (eff_model.options.disableflags & (1 << 7)) != 0;
     if !actuation_disabled {
         for (a, act) in eff_model.actuators.iter().enumerate() {
-            let Some(target) = act.target else { continue };
-            let Some(joint) = eff_model.joints.get(target) else {
-                continue;
-            };
-            let d = joint.dofadr;
-            let q = joint.qposadr;
             let raw_u = tape.ctrl.get(a).copied().unwrap_or(0.0);
             let mut u = raw_u;
             if act.ctrllimited && !clampctrl_disabled {
@@ -332,18 +360,50 @@ pub fn step_substep_vjp(
                 }
                 u = raw_u.clamp(act.ctrlrange[0], act.ctrlrange[1]);
             }
+            if act.gaintype == 2 {
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                u = u.clamp(0.0, 1.0);
+            }
             let gear = act.gear[0];
+
+            if act.trntype == 3 {
+                let Some(t_idx) = act.tendon_target else {
+                    continue;
+                };
+                let Some(tendon) = eff_model.tendons.get(t_idx) else {
+                    continue;
+                };
+                let (t_len, t_vel, j_row) = eval_tendon(
+                    eff_model,
+                    layout,
+                    &dyn_in,
+                    &tape.qpos_in,
+                    &tape.qvel_in,
+                    tendon,
+                );
+                let (gain, bias) = eval_actuator_gain_bias(act, gear * t_len, gear * t_vel);
+                let raw_force = gain * u + bias;
+                if act.forcelimited
+                    && (raw_force < act.forcerange[0] || raw_force > act.forcerange[1])
+                {
+                    continue;
+                }
+                let j_lam: f64 = j_row.iter().zip(&lam1).map(|(x, y)| x * y).sum();
+                dctrl[a] += gear * gain * j_lam;
+                continue;
+            }
+
+            let Some(target) = act.target else { continue };
+            let Some(joint) = eff_model.joints.get(target) else {
+                continue;
+            };
+            let d = joint.dofadr;
+            let q = joint.qposadr;
             let length = gear * tape.qpos_in[q];
             let velocity = gear * tape.qvel_in[d];
-            let gain = act.gainprm.first().copied().unwrap_or(1.0);
-            let bias = if act.biastype == 1 {
-                let b0 = act.biasprm.first().copied().unwrap_or(0.0);
-                let b1 = act.biasprm.get(1).copied().unwrap_or(0.0);
-                let b2 = act.biasprm.get(2).copied().unwrap_or(0.0);
-                b0 + b1 * length + b2 * velocity
-            } else {
-                0.0
-            };
+            let (gain, bias) = eval_actuator_gain_bias(act, length, velocity);
             let raw_force = gain * u + bias;
             if act.forcelimited && (raw_force < act.forcerange[0] || raw_force > act.forcerange[1])
             {
@@ -361,7 +421,7 @@ pub fn step_substep_vjp(
 
     // 5. Compute active constraint mask at `(qpos_in, qvel_in)` and differentiate
     //    the fixed-set IFT scalar residual w.r.t. `(qpos_in, qvel_in)` (no Newton or Cholesky).
-    let rows_base = build_constraints(
+    let cset_base = build_constraint_set(
         eff_model,
         layout,
         &dyn_in,
@@ -370,11 +430,12 @@ pub fn step_substep_vjp(
         &tape.qvel_in,
         &tape.contacts,
     );
-    let active_mask: Vec<bool> = rows_base
+    let active_mask: Vec<bool> = cset_base
+        .rows
         .iter()
         .map(|row| {
-            let r: f64 = row.j.iter().zip(&qacc_con).map(|(a, b)| a * b).sum::<f64>() - row.aref;
-            r < 0.0
+            row.bilateral
+                || (row.j.iter().zip(&qacc_con).map(|(a, b)| a * b).sum::<f64>() - row.aref) < 0.0
         })
         .collect();
 

@@ -8,9 +8,10 @@ use std::{
     str::FromStr,
 };
 
-const HELP: &str = "Usage: cargo x <prepare|export|retarget|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <prepare|export|codegen|retarget|train|evaluate|record>
   prepare   Download missing G1 motion files
   export    Export known humanoid robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|all)
+  codegen   Emit a standalone per-model CubeCL solver module (.rs)
   retarget  Retarget G1 LAFAN1 CSV clips onto another exported robot model
   train     Train or resume a tracking policy
   evaluate  Score a saved policy on all motion clips
@@ -24,6 +25,7 @@ fn usage(task: &str) -> Option<&'static str> {
         "export" => {
             "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
         }
+        "codegen" => "Usage: cargo x codegen [--robot ID] [--model JSON] --output FILE.rs",
         "retarget" => {
             "Usage: cargo x retarget --model JSON --output DIR [--data DIR] [--max-clips N]"
         }
@@ -66,6 +68,10 @@ enum Task<'a> {
     Export {
         robot: &'a str,
         assets: &'a Path,
+        output: &'a Path,
+    },
+    Codegen {
+        robot: RobotConfig<'a>,
         output: &'a Path,
     },
     Retarget {
@@ -181,13 +187,13 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         match (command, key) {
             (_, "--data") => data = Path::new(value),
             ("export", "--assets") => assets = Path::new(value),
-            ("export" | "retarget" | "train" | "evaluate" | "record", "--output") => {
+            ("export" | "codegen" | "retarget" | "train" | "evaluate" | "record", "--output") => {
                 output = Some(Path::new(value))
             }
-            ("export" | "train" | "evaluate" | "record", "--robot") => {
+            ("export" | "codegen" | "train" | "evaluate" | "record", "--robot") => {
                 robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
             }
-            ("retarget" | "train" | "evaluate" | "record", "--model") => {
+            ("codegen" | "retarget" | "train" | "evaluate" | "record", "--model") => {
                 robot.model_json = Some(Path::new(value));
             }
             ("retarget", "--max-clips") => max_clips = Some(number(key, value)?),
@@ -217,6 +223,10 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             robot: robot.robot.unwrap_or("all"),
             assets,
             output: output.unwrap_or(Path::new("runs/models")),
+        }),
+        "codegen" => Ok(Task::Codegen {
+            robot,
+            output: output.ok_or("missing --output")?,
         }),
         "retarget" => Ok(Task::Retarget {
             model: robot.model_json.ok_or("missing --model")?,
@@ -270,6 +280,10 @@ impl Task<'_> {
                 for line in exported {
                     println!("Exported {line} -> {}", output.display());
                 }
+            }
+            Self::Codegen { robot, output } => {
+                let summary = nabla_train::codegen_solver(robot, output)?;
+                println!("Generated {summary} -> {}", output.display());
             }
             Self::Retarget {
                 model,
@@ -364,6 +378,13 @@ mod tests {
             "assets/robots",
             "--output",
             "runs/models"
+        ]));
+        assert!(valid(&[
+            "codegen",
+            "--robot",
+            "g1",
+            "--output",
+            "g1_solver.rs"
         ]));
     }
 }

@@ -5,7 +5,7 @@
 //! - Actuator + passive forces and unconstrained forward acceleration `qacc`.
 
 use nabla_layout::Layout;
-use nabla_model::{EngineModel, JointType};
+use nabla_model::{Actuator, EngineModel, JointType, Tendon, TendonType};
 use nalgebra::{Matrix3, Matrix6, Vector3, Vector6};
 
 use crate::kinematics::{Kinematics, quat, rows_to_mat3, vec3};
@@ -303,10 +303,221 @@ pub fn cholesky_solve(chol_l: &[f64], b: &[f64]) -> Vec<f64> {
     x
 }
 
-/// Compute generalized actuator forces `qfrc_actuator` and passive damping forces
-/// `qfrc_passive` at `(qpos, qvel, ctrl)`.
-pub fn actuator_and_passive_forces(
+/// Compute the 3×`nv` world-frame translational velocity Jacobian of `world_pt`
+/// attached to `body` (at `subtree_com` origin matching MuJoCo `mj_jac`).
+pub(crate) fn body_point_jacobian(
     model: &EngineModel,
+    layout: &Layout,
+    dyn_state: &Dynamics,
+    body: usize,
+    world_pt: Vector3<f64>,
+) -> [Vec<f64>; 3] {
+    let nv = model.dofs.len();
+    let mut j = [vec![0.0; nv], vec![0.0; nv], vec![0.0; nv]];
+    if body == 0 {
+        return j;
+    }
+    let root = layout.topology.root_of()[body];
+    let origin = vec3(dyn_state.kin.subtree_com[root]);
+    let offset = world_pt - origin;
+    let mut cur = body;
+    while cur > 0 {
+        let info = &model.bodies[cur];
+        if let Some(joint) = model.joints.get(info.jntadr) {
+            let width = match joint.kind {
+                JointType::Free => 6,
+                JointType::Ball => 3,
+                JointType::Hinge | JointType::Slide => 1,
+            };
+            for k in 0..width {
+                let d = joint.dofadr + k;
+                let c = dyn_state.cdof[d];
+                let w = Vector3::new(c[0], c[1], c[2]);
+                let v = Vector3::new(c[3], c[4], c[5]);
+                let col = v + w.cross(&offset);
+                j[0][d] += col.x;
+                j[1][d] += col.y;
+                j[2][d] += col.z;
+            }
+        }
+        cur = layout.topology.parents()[cur];
+    }
+    j
+}
+
+/// Evaluate a [`Tendon`] (`Fixed` linear joint combination or `Spatial` polyline),
+/// returning `(length, velocity, j_row)`.
+pub fn eval_tendon(
+    model: &EngineModel,
+    layout: &Layout,
+    dyn_state: &Dynamics,
+    qpos: &[f64],
+    qvel: &[f64],
+    tendon: &Tendon,
+) -> (f64, f64, Vec<f64>) {
+    let nv = model.dofs.len();
+    let mut j_row = vec![0.0; nv];
+    let mut length = 0.0;
+
+    match tendon.kind {
+        TendonType::Fixed => {
+            for &(j_idx, coef) in &tendon.joints {
+                if let Some(joint) = model.joints.get(j_idx) {
+                    length += coef * qpos[joint.qposadr];
+                    j_row[joint.dofadr] += coef;
+                }
+            }
+        }
+        TendonType::Spatial => {
+            let world_pts: Vec<(usize, Vector3<f64>)> = tendon
+                .sites
+                .iter()
+                .map(|&(body, local)| {
+                    let xb = vec3(dyn_state.kin.xpos[body]);
+                    let qb = quat(dyn_state.kin.xquat[body]);
+                    (body, xb + qb * vec3(local))
+                })
+                .collect();
+            for pair in world_pts.windows(2) {
+                let (b0, p0) = pair[0];
+                let (b1, p1) = pair[1];
+                let seg = p1 - p0;
+                let seg_len = seg.norm();
+                length += seg_len;
+                if seg_len > 1e-12 {
+                    let dir = seg / seg_len;
+                    let j0 = body_point_jacobian(model, layout, dyn_state, b0, p0);
+                    let j1 = body_point_jacobian(model, layout, dyn_state, b1, p1);
+                    for d in 0..nv {
+                        let dvx = j1[0][d] - j0[0][d];
+                        let dvy = j1[1][d] - j0[1][d];
+                        let dvz = j1[2][d] - j0[2][d];
+                        j_row[d] += dir.x * dvx + dir.y * dvy + dir.z * dvz;
+                    }
+                }
+            }
+        }
+    }
+
+    let vel: f64 = j_row.iter().zip(qvel).map(|(a, b)| a * b).sum();
+    (length, vel, j_row)
+}
+
+/// MuJoCo piecewise-quadratic Hill-type bump function (`mju_muscleGain` helper).
+fn muscle_bump(l: f64, a: f64, mid: f64, b: f64) -> f64 {
+    let left = 0.5 * (a + mid);
+    let right = 0.5 * (mid + b);
+    if l <= a || l >= b {
+        0.0
+    } else if l < left {
+        let x = (l - a) / (left - a).max(1e-12);
+        0.5 * x * x
+    } else if l < mid {
+        let x = (mid - l) / (mid - left).max(1e-12);
+        1.0 - 0.5 * x * x
+    } else if l < right {
+        let x = (l - mid) / (right - mid).max(1e-12);
+        1.0 - 0.5 * x * x
+    } else {
+        let x = (b - l) / (b - right).max(1e-12);
+        0.5 * x * x
+    }
+}
+
+/// Normalize muscle `(length, velocity)` into `(L_norm, V_norm, F0, lmin, lmax, fpmax, fvmax)`
+/// following MuJoCo `mju_muscleGain` / `mju_muscleBias`.
+fn muscle_params(
+    act: &Actuator,
+    prm: &[f64],
+    length: f64,
+    velocity: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64) {
+    let r0 = prm.first().copied().filter(|&v| v > 0.0).unwrap_or(0.75);
+    let r1 = prm.get(1).copied().filter(|&v| v > r0).unwrap_or(1.05);
+    let force_prm = prm.get(2).copied().unwrap_or(-1.0);
+    let scale = prm.get(3).copied().filter(|&v| v > 0.0).unwrap_or(200.0);
+    let f0 = if force_prm > 0.0 { force_prm } else { scale };
+    let lmin = prm.get(4).copied().filter(|&v| v > 0.0).unwrap_or(0.5);
+    let lmax = prm.get(5).copied().filter(|&v| v > 1.0).unwrap_or(1.6);
+    let vmax = prm.get(6).copied().filter(|&v| v > 0.0).unwrap_or(1.5);
+    let fpmax = prm.get(7).copied().filter(|&v| v >= 0.0).unwrap_or(1.3);
+    let fvmax = prm.get(8).copied().filter(|&v| v > 1.0).unwrap_or(1.2);
+
+    let (lr0, lr1) = (act.lengthrange[0], act.lengthrange[1]);
+    let (l_norm, v_norm) = if lr1 > lr0 + 1e-12 {
+        let l0 = (lr1 - lr0) / (r1 - r0);
+        (r0 + (length - lr0) / l0, velocity / (l0 * vmax))
+    } else {
+        (1.0 + length, velocity / vmax)
+    };
+    (l_norm, v_norm, f0, lmin, lmax, fpmax, fvmax)
+}
+
+/// MuJoCo Hill-type active muscle gain `-F0 * FL(L) * FV(V)`.
+pub fn muscle_gain(act: &Actuator, length: f64, velocity: f64) -> f64 {
+    let (l, v, f0, lmin, lmax, _, fvmax) = muscle_params(act, &act.gainprm, length, velocity);
+    let fl =
+        muscle_bump(l, lmin, 1.0, lmax) + 0.15 * muscle_bump(l, lmin, 0.5 * (lmin + 0.95), 0.95);
+    let y = (fvmax - 1.0).max(1e-12);
+    let fv = if v <= -1.0 {
+        0.0
+    } else if v <= 0.0 {
+        (v + 1.0) * (v + 1.0)
+    } else if v <= y {
+        fvmax - (y - v) * (y - v) / y
+    } else {
+        fvmax
+    };
+    -f0 * fl * fv
+}
+
+/// MuJoCo Hill-type passive muscle bias `-F0 * FP(L)`.
+pub fn muscle_bias(act: &Actuator, length: f64, velocity: f64) -> f64 {
+    let (l, _, f0, _, lmax, fpmax, _) = muscle_params(act, &act.biasprm, length, velocity);
+    let b = 0.5 * (lmax + 1.0);
+    let fp = if l <= 1.0 {
+        0.0
+    } else if l <= b {
+        let x = (l - 1.0) / (b - 1.0).max(1e-12);
+        0.25 * fpmax * x * x * x
+    } else {
+        let x = (l - b) / (b - 1.0).max(1e-12);
+        0.25 * fpmax * (1.0 + 3.0 * x)
+    };
+    -f0 * fp
+}
+
+/// Evaluate one actuator's scalar `(gain, bias)` given its transmission `(length, velocity)`.
+pub(crate) fn eval_actuator_gain_bias(act: &Actuator, length: f64, velocity: f64) -> (f64, f64) {
+    let gain = match act.gaintype {
+        1 => {
+            let g0 = act.gainprm.first().copied().unwrap_or(0.0);
+            let g1 = act.gainprm.get(1).copied().unwrap_or(0.0);
+            let g2 = act.gainprm.get(2).copied().unwrap_or(0.0);
+            g0 + g1 * length + g2 * velocity
+        }
+        2 => muscle_gain(act, length, velocity),
+        _ => act.gainprm.first().copied().unwrap_or(1.0),
+    };
+    let bias = match act.biastype {
+        1 => {
+            let b0 = act.biasprm.first().copied().unwrap_or(0.0);
+            let b1 = act.biasprm.get(1).copied().unwrap_or(0.0);
+            let b2 = act.biasprm.get(2).copied().unwrap_or(0.0);
+            b0 + b1 * length + b2 * velocity
+        }
+        2 => muscle_bias(act, length, velocity),
+        _ => 0.0,
+    };
+    (gain, bias)
+}
+
+/// Compute generalized actuator forces `qfrc_actuator` and passive damping/tendon forces
+/// `qfrc_passive` at `(qpos, qvel, ctrl)` with full tendon and muscle support.
+pub fn actuator_and_passive_forces_full(
+    model: &EngineModel,
+    layout: Option<&Layout>,
+    dyn_state: Option<&Dynamics>,
     qpos: &[f64],
     qvel: &[f64],
     ctrl: &[f64],
@@ -320,34 +531,70 @@ pub fn actuator_and_passive_forces(
         for (i, dof) in model.dofs.iter().enumerate() {
             qfrc_passive[i] = -dof.damping * qvel[i];
         }
+        // Passive tendon spring-damper forces.
+        if let (Some(lay), Some(ds)) = (layout, dyn_state) {
+            for tendon in &model.tendons {
+                if tendon.stiffness == 0.0 && tendon.damping == 0.0 {
+                    continue;
+                }
+                let (t_len, t_vel, j_row) = eval_tendon(model, lay, ds, qpos, qvel, tendon);
+                let f_pass =
+                    -tendon.stiffness * (t_len - tendon.lengthspring) - tendon.damping * t_vel;
+                for d in 0..nv {
+                    qfrc_passive[d] += f_pass * j_row[d];
+                }
+            }
+        }
     }
 
     let actuation_disabled = (model.options.disableflags & (1 << 10)) != 0;
     let clampctrl_disabled = (model.options.disableflags & (1 << 7)) != 0;
     if !actuation_disabled {
         for (a, act) in model.actuators.iter().enumerate() {
+            let mut u = ctrl.get(a).copied().unwrap_or(0.0);
+            if act.ctrllimited && !clampctrl_disabled {
+                u = u.clamp(act.ctrlrange[0], act.ctrlrange[1]);
+            }
+            if act.gaintype == 2 {
+                // Muscle activation is in [0, 1].
+                u = u.clamp(0.0, 1.0);
+            }
+            let gear = act.gear[0];
+
+            if act.trntype == 3 {
+                // Tendon transmission.
+                let Some(t_idx) = act.tendon_target else {
+                    continue;
+                };
+                let (Some(tendon), Some(lay), Some(ds)) =
+                    (model.tendons.get(t_idx), layout, dyn_state)
+                else {
+                    continue;
+                };
+                let (t_len, t_vel, j_row) = eval_tendon(model, lay, ds, qpos, qvel, tendon);
+                let length = gear * t_len;
+                let velocity = gear * t_vel;
+                let (gain, bias) = eval_actuator_gain_bias(act, length, velocity);
+                let mut force = gain * u + bias;
+                if act.forcelimited {
+                    force = force.clamp(act.forcerange[0], act.forcerange[1]);
+                }
+                let tau = gear * force;
+                for d in 0..nv {
+                    qfrc_act[d] += tau * j_row[d];
+                }
+                continue;
+            }
+
             let Some(target) = act.target else { continue };
             let Some(joint) = model.joints.get(target) else {
                 continue;
             };
             let d = joint.dofadr;
             let q = joint.qposadr;
-            let mut u = ctrl.get(a).copied().unwrap_or(0.0);
-            if act.ctrllimited && !clampctrl_disabled {
-                u = u.clamp(act.ctrlrange[0], act.ctrlrange[1]);
-            }
-            let gear = act.gear[0];
             let length = gear * qpos[q];
             let velocity = gear * qvel[d];
-            let gain = act.gainprm.first().copied().unwrap_or(1.0);
-            let bias = if act.biastype == 1 {
-                let b0 = act.biasprm.first().copied().unwrap_or(0.0);
-                let b1 = act.biasprm.get(1).copied().unwrap_or(0.0);
-                let b2 = act.biasprm.get(2).copied().unwrap_or(0.0);
-                b0 + b1 * length + b2 * velocity
-            } else {
-                0.0
-            };
+            let (gain, bias) = eval_actuator_gain_bias(act, length, velocity);
             let mut force = gain * u + bias;
             if act.forcelimited {
                 force = force.clamp(act.forcerange[0], act.forcerange[1]);
@@ -361,6 +608,17 @@ pub fn actuator_and_passive_forces(
     }
 
     (qfrc_act, qfrc_passive)
+}
+
+/// Compute generalized actuator forces `qfrc_actuator` and passive damping forces
+/// `qfrc_passive` at `(qpos, qvel, ctrl)` (joint-only compatibility wrapper).
+pub fn actuator_and_passive_forces(
+    model: &EngineModel,
+    qpos: &[f64],
+    qvel: &[f64],
+    ctrl: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    actuator_and_passive_forces_full(model, None, None, qpos, qvel, ctrl)
 }
 
 /// Compute unconstrained generalized acceleration `qacc = M_eff⁻¹ (qfrc_act + qfrc_passive - qfrc_bias)`

@@ -3,12 +3,13 @@
 //! semi-implicit Euler integration, and step tape for adjoints.
 
 use nabla_layout::Layout;
-use nabla_model::{EngineModel, JointType};
+use nabla_model::{EngineModel, EqualityType, JointType};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 
 use crate::collision::{Contact, detect_contacts};
 use crate::dynamics::{
-    Dynamics, actuator_and_passive_forces, cholesky_factor, cholesky_solve, dynamics,
+    Dynamics, actuator_and_passive_forces_full, body_point_jacobian, cholesky_factor,
+    cholesky_solve, dynamics, eval_tendon,
 };
 use crate::kinematics::{quat, vec3, wxyz};
 
@@ -36,13 +37,88 @@ impl Default for DomainParams {
     }
 }
 
-/// One unilateral constraint row `J_row · qacc >= aref` with quadratic penalty
-/// weight `D = 1 / R` when violated (`J_row · qacc - aref < 0`).
+/// One constraint row `J_row · qacc - aref`.
+/// - When `bilateral == false`: unilateral (`>= 0`), quadratic penalty `0.5 * D * r^2` when `r < 0`.
+/// - When `bilateral == true`: equality (`== 0`), quadratic penalty `0.5 * D * r^2` always active.
 #[derive(Clone, Debug)]
 pub struct ConstraintRow {
     pub j: Vec<f64>,
     pub aref: f64,
     pub d_weight: f64,
+    pub bilateral: bool,
+}
+
+/// One 3D elliptic friction-cone contact (`options.cone == 1`, `condim >= 3`).
+#[derive(Clone, Debug)]
+pub struct EllipticContact {
+    pub j: [Vec<f64>; 3],
+    pub aref: [f64; 3],
+    pub d0: f64,
+    pub mu: [f64; 2],
+    pub impratio: f64,
+}
+
+/// Combined constraint set for primal Newton + IFT adjoint.
+#[derive(Clone, Debug, Default)]
+pub struct ConstraintSet {
+    pub rows: Vec<ConstraintRow>,
+    pub elliptic: Vec<EllipticContact>,
+}
+
+/// Evaluate MuJoCo's exact 3-zone primal elliptic cone penalty, force `f = -∇_r Φ(r)`,
+/// and symmetric positive semi-definite 3×3 Hessian `H_c = ∇²_r Φ(r)`.
+pub fn eval_elliptic(
+    r: [f64; 3],
+    d0: f64,
+    mu: [f64; 2],
+    impratio: f64,
+) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+    let gamma = impratio.max(1e-12);
+    let mu1 = mu[0].max(1e-6);
+    let mu2 = mu[1].max(1e-6);
+    // MuJoCo elliptic cone metric: R_1 = R_0 / impratio, R_2 = R_1 * (mu1/mu2)^2,
+    // so effective cone ratio in scaled (f0, f1/mu1, f2/mu2) space is gamma_eff = impratio / mu1^2.
+    let gamma_eff = gamma / (mu1 * mu1);
+    let n = r[0];
+    let t1 = mu1 * r[1];
+    let t2 = mu2 * r[2];
+    let t = (t1 * t1 + t2 * t2).sqrt();
+
+    // Zone 1: Detached (in dual cone: N >= T).
+    if n >= t {
+        return (0.0, [0.0; 3], [[0.0; 3]; 3]);
+    }
+
+    // Zone 2: Sticking (quadratic: N + gamma_eff * T <= 0).
+    if n + gamma_eff * t <= 0.0 {
+        let d1 = d0 * gamma;
+        let d2 = d0 * gamma * (mu2 / mu1) * (mu2 / mu1);
+        let cost = 0.5 * (d0 * r[0] * r[0] + d1 * r[1] * r[1] + d2 * r[2] * r[2]);
+        let force = [-d0 * r[0], -d1 * r[1], -d2 * r[2]];
+        let hess = [[d0, 0.0, 0.0], [0.0, d1, 0.0], [0.0, 0.0, d2]];
+        return (cost, force, hess);
+    }
+
+    // Zone 3: Sliding (exact cone boundary projection).
+    let dm = d0 * gamma_eff / (gamma_eff + 1.0);
+    let diff = t - n; // strictly positive in Zone 3
+    let cost = 0.5 * dm * diff * diff;
+    let t_safe = t.max(1e-15);
+    let u1 = t1 / t_safe;
+    let u2 = t2 / t_safe;
+    let s = dm * diff;
+    let force = [s, -s * mu1 * u1, -s * mu2 * u2];
+
+    let c_curv = dm * diff / t_safe;
+    // In (N, T1, T2) coords: dm * v v^T + c_curv * (I_t - u u^T), v = [1, -u1, -u2].
+    let h00 = dm;
+    let h01 = -dm * u1 * mu1;
+    let h02 = -dm * u2 * mu2;
+    let h11 = (dm * u1 * u1 + c_curv * (1.0 - u1 * u1)) * mu1 * mu1;
+    let h12 = (dm - c_curv) * u1 * u2 * mu1 * mu2;
+    let h22 = (dm * u2 * u2 + c_curv * (1.0 - u2 * u2)) * mu2 * mu2;
+    let hess = [[h00, h01, h02], [h01, h11, h12], [h02, h12, h22]];
+    (cost, force, hess)
 }
 
 /// Recorded substep data used by the reverse-mode adjoint pass.
@@ -232,8 +308,42 @@ fn contact_jacobian(
     j
 }
 
-/// Assemble all active unilateral constraint rows (joint limits + pyramidal contacts).
-pub fn build_constraints(
+/// Compute the 3×`nv` world-frame angular velocity Jacobian of `body`.
+fn body_rot_jacobian(
+    model: &EngineModel,
+    layout: &Layout,
+    dyn_state: &Dynamics,
+    body: usize,
+) -> [Vec<f64>; 3] {
+    let nv = model.dofs.len();
+    let mut j = [vec![0.0; nv], vec![0.0; nv], vec![0.0; nv]];
+    if body == 0 {
+        return j;
+    }
+    let mut cur = body;
+    while cur > 0 {
+        let info = &model.bodies[cur];
+        if let Some(joint) = model.joints.get(info.jntadr) {
+            let width = match joint.kind {
+                JointType::Free => 6,
+                JointType::Ball => 3,
+                JointType::Hinge | JointType::Slide => 1,
+            };
+            for k in 0..width {
+                let d = joint.dofadr + k;
+                let c = dyn_state.cdof[d];
+                j[0][d] += c[0];
+                j[1][d] += c[1];
+                j[2][d] += c[2];
+            }
+        }
+        cur = layout.topology.parents()[cur];
+    }
+    j
+}
+
+/// Assemble all active constraint rows (equalities, joint/tendon limits, pyramidal/elliptic contacts).
+pub fn build_constraint_set(
     model: &EngineModel,
     layout: &Layout,
     dyn_state: &Dynamics,
@@ -241,13 +351,171 @@ pub fn build_constraints(
     qpos: &[f64],
     qvel: &[f64],
     contacts: &[Contact],
-) -> Vec<ConstraintRow> {
+) -> ConstraintSet {
     let nv = model.dofs.len();
     let dt = model.options.timestep;
     let refsafe = (model.options.disableflags & (1 << 11)) == 0;
+    let equality_disabled = (model.options.disableflags & (1 << 1)) != 0;
     let limits_disabled = (model.options.disableflags & (1 << 3)) != 0;
     let impratio = model.options.impratio.max(1e-12);
+    let elliptic_mode = model.options.cone == 1;
     let mut rows = Vec::new();
+    let mut elliptic = Vec::new();
+
+    // 0. Bilateral equality constraints (Connect, Weld, Joint).
+    if !equality_disabled {
+        for eq in &model.equalities {
+            if !eq.active {
+                continue;
+            }
+            match eq.kind {
+                EqualityType::Connect => {
+                    let b1 = eq.obj1;
+                    let b2 = eq.obj2;
+                    if b1 >= model.bodies.len() || b2 >= model.bodies.len() {
+                        continue;
+                    }
+                    let q1 = quat(dyn_state.kin.xquat[b1]);
+                    let q2 = quat(dyn_state.kin.xquat[b2]);
+                    let p1 = vec3(dyn_state.kin.xpos[b1])
+                        + q1 * Vector3::new(eq.data[0], eq.data[1], eq.data[2]);
+                    let p2 = vec3(dyn_state.kin.xpos[b2])
+                        + q2 * Vector3::new(eq.data[3], eq.data[4], eq.data[5]);
+                    let err = p1 - p2;
+                    let j1 = body_point_jacobian(model, layout, dyn_state, b1, p1);
+                    let j2 = body_point_jacobian(model, layout, dyn_state, b2, p2);
+                    let (k, b, imp) = eval_kbimp(eq.solref, eq.solimp, err.norm(), dt, refsafe);
+                    let iw = (body_invw[b1] + body_invw[b2]).max(1e-12);
+                    let r = (iw * (1.0 - imp) / imp).max(1e-15);
+                    for axis in 0..3 {
+                        let mut j_row = vec![0.0; nv];
+                        for d in 0..nv {
+                            j_row[d] = j1[axis][d] - j2[axis][d];
+                        }
+                        let vel = dot_slice(&j_row, qvel);
+                        rows.push(ConstraintRow {
+                            j: j_row,
+                            aref: -b * vel - k * imp * err[axis],
+                            d_weight: 1.0 / r,
+                            bilateral: true,
+                        });
+                    }
+                }
+                EqualityType::Weld => {
+                    let b1 = eq.obj1;
+                    let b2 = eq.obj2;
+                    if b1 >= model.bodies.len() || b2 >= model.bodies.len() {
+                        continue;
+                    }
+                    let q1 = quat(dyn_state.kin.xquat[b1]);
+                    let q2 = quat(dyn_state.kin.xquat[b2]);
+                    let p1 = vec3(dyn_state.kin.xpos[b1])
+                        + q1 * Vector3::new(eq.data[0], eq.data[1], eq.data[2]);
+                    let p2 = vec3(dyn_state.kin.xpos[b2])
+                        + q2 * Vector3::new(eq.data[3], eq.data[4], eq.data[5]);
+                    let err_p = p1 - p2;
+                    let rel_raw = [eq.data[6], eq.data[7], eq.data[8], eq.data[9]];
+                    let rel_norm = rel_raw.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let rel = if rel_norm > 1e-12 {
+                        quat(rel_raw)
+                    } else {
+                        UnitQuaternion::identity()
+                    };
+                    let torquescale = if eq.data[10] > 0.0 { eq.data[10] } else { 1.0 };
+                    // Rotational error in world frame matching MuJoCo mju_subQuat(q1 * rel, q2):
+                    let q_target = q1 * rel;
+                    let q_diff = q2.inverse() * q_target;
+                    let qd_inner = if q_diff.w < 0.0 {
+                        -q_diff.into_inner()
+                    } else {
+                        q_diff.into_inner()
+                    };
+                    let vec_part = Vector3::new(qd_inner.i, qd_inner.j, qd_inner.k);
+                    let vn = vec_part.norm();
+                    let err_r_local = if vn > 1e-12 {
+                        let angle = 2.0 * vn.atan2(qd_inner.w);
+                        vec_part * (angle / vn)
+                    } else {
+                        vec_part * 2.0
+                    };
+                    let err_r = (q2 * err_r_local) * torquescale;
+
+                    let pos_imp = (err_p.norm_squared() + err_r.norm_squared()).sqrt();
+                    let (k, b, imp) = eval_kbimp(eq.solref, eq.solimp, pos_imp, dt, refsafe);
+                    let j1 = body_point_jacobian(model, layout, dyn_state, b1, p1);
+                    let j2 = body_point_jacobian(model, layout, dyn_state, b2, p2);
+                    let iw_p = (body_invw[b1] + body_invw[b2]).max(1e-12);
+                    let r_p = (iw_p * (1.0 - imp) / imp).max(1e-15);
+                    for axis in 0..3 {
+                        let mut j_row = vec![0.0; nv];
+                        for d in 0..nv {
+                            j_row[d] = j1[axis][d] - j2[axis][d];
+                        }
+                        let vel = dot_slice(&j_row, qvel);
+                        rows.push(ConstraintRow {
+                            j: j_row,
+                            aref: -b * vel - k * imp * err_p[axis],
+                            d_weight: 1.0 / r_p,
+                            bilateral: true,
+                        });
+                    }
+                    let jr1 = body_rot_jacobian(model, layout, dyn_state, b1);
+                    let jr2 = body_rot_jacobian(model, layout, dyn_state, b2);
+                    for axis in 0..3 {
+                        let mut j_row = vec![0.0; nv];
+                        for d in 0..nv {
+                            j_row[d] = (jr1[axis][d] - jr2[axis][d]) * torquescale;
+                        }
+                        let minv_j = cholesky_solve(&dyn_state.chol_l, &j_row);
+                        let iw_r = dot_slice(&j_row, &minv_j).max(1e-12);
+                        let r_r = (iw_r * (1.0 - imp) / imp).max(1e-15);
+                        let vel = dot_slice(&j_row, qvel);
+                        rows.push(ConstraintRow {
+                            j: j_row,
+                            aref: -b * vel - k * imp * err_r[axis],
+                            d_weight: 1.0 / r_r,
+                            bilateral: true,
+                        });
+                    }
+                }
+                EqualityType::Joint => {
+                    let Some(j1) = model.joints.get(eq.obj1) else {
+                        continue;
+                    };
+                    let c = &eq.data[0..5];
+                    let (pos, mut j_row, iw) = if eq.obj2 == usize::MAX {
+                        let mut j = vec![0.0; nv];
+                        j[j1.dofadr] = 1.0;
+                        let iw = model.dofs[j1.dofadr].invweight0[0].max(1e-12);
+                        (qpos[j1.qposadr] - c[0], j, iw)
+                    } else if let Some(j2) = model.joints.get(eq.obj2) {
+                        let y = qpos[j2.qposadr];
+                        let poly = c[0] + y * (c[1] + y * (c[2] + y * (c[3] + y * c[4])));
+                        let dpoly = c[1] + y * (2.0 * c[2] + y * (3.0 * c[3] + y * 4.0 * c[4]));
+                        let mut j = vec![0.0; nv];
+                        j[j1.dofadr] = 1.0;
+                        j[j2.dofadr] = -dpoly;
+                        let iw = (model.dofs[j1.dofadr].invweight0[0]
+                            + model.dofs[j2.dofadr].invweight0[0])
+                            .max(1e-12);
+                        (qpos[j1.qposadr] - poly, j, iw)
+                    } else {
+                        continue;
+                    };
+                    let _ = &mut j_row;
+                    let vel = dot_slice(&j_row, qvel);
+                    let (k, b, imp) = eval_kbimp(eq.solref, eq.solimp, pos.abs(), dt, refsafe);
+                    let r = (iw * (1.0 - imp) / imp).max(1e-15);
+                    rows.push(ConstraintRow {
+                        j: j_row,
+                        aref: -b * vel - k * imp * pos,
+                        d_weight: 1.0 / r,
+                        bilateral: true,
+                    });
+                }
+            }
+        }
+    }
 
     // 1. Joint limits.
     if !limits_disabled {
@@ -275,11 +543,39 @@ pub fn build_constraints(
                 j,
                 aref: -b * vel - k * imp * pos,
                 d_weight: 1.0 / r,
+                bilateral: false,
+            });
+        }
+        // 1b. Tendon limits.
+        for tendon in &model.tendons {
+            if !tendon.limited {
+                continue;
+            }
+            let (t_len, t_vel, j_base) = eval_tendon(model, layout, dyn_state, qpos, qvel, tendon);
+            let (dist, sign) = if t_len - tendon.range[0] < tendon.margin {
+                (t_len - tendon.range[0], 1.0)
+            } else if tendon.range[1] - t_len < tendon.margin {
+                (tendon.range[1] - t_len, -1.0)
+            } else {
+                continue;
+            };
+            let pos = dist - tendon.margin;
+            let vel = sign * t_vel;
+            let (k, b, imp) = eval_kbimp(tendon.solref_lim, tendon.solimp_lim, pos, dt, refsafe);
+            let minv_j = cholesky_solve(&dyn_state.chol_l, &j_base);
+            let iw = dot_slice(&j_base, &minv_j).max(1e-12);
+            let r = (iw * (1.0 - imp) / imp).max(1e-15);
+            let j: Vec<f64> = j_base.into_iter().map(|v| sign * v).collect();
+            rows.push(ConstraintRow {
+                j,
+                aref: -b * vel - k * imp * pos,
+                d_weight: 1.0 / r,
+                bilateral: false,
             });
         }
     }
 
-    // 2. Contacts (condim=1 frictionless normal, condim>=3 pyramidal 4-facet cone).
+    // 2. Contacts (condim=1 frictionless normal, condim>=3 pyramidal or elliptic cone).
     for c in contacts {
         let pos = c.dist - (c.margin - c.gap);
         if pos >= 0.0 {
@@ -296,6 +592,19 @@ pub fn build_constraints(
                 j: j_frame[0].clone(),
                 aref: -b * vel - k * imp * pos,
                 d_weight: 1.0 / r,
+                bilateral: false,
+            });
+        } else if elliptic_mode {
+            let vn: f64 = j_frame[0].iter().zip(qvel).map(|(a, b)| a * b).sum();
+            let vt1: f64 = j_frame[1].iter().zip(qvel).map(|(a, b)| a * b).sum();
+            let vt2: f64 = j_frame[2].iter().zip(qvel).map(|(a, b)| a * b).sum();
+            let r0 = (iw_base * (1.0 - imp) / imp).max(1e-15);
+            elliptic.push(EllipticContact {
+                j: j_frame,
+                aref: [-b * vn - k * imp * pos, -b * vt1, -b * vt2],
+                d0: 1.0 / r0,
+                mu: [c.friction[0].max(1e-5), c.friction[1].max(1e-5)],
+                impratio,
             });
         } else {
             let mu1 = c.friction[0];
@@ -318,21 +627,34 @@ pub fn build_constraints(
                     j: j_row,
                     aref: -b * vel - k * imp * pos,
                     d_weight: 1.0 / r,
+                    bilateral: false,
                 });
             }
         }
     }
 
-    rows
+    ConstraintSet { rows, elliptic }
 }
 
-/// Evaluate MuJoCo's primal Newton objective `0.5 (a - a0)^T M (a - a0) + 0.5 Σ_{r_i < 0} D_i r_i^2`.
-fn primal_cost(
-    m_eff: &[Vec<f64>],
-    qacc: &[f64],
-    qacc_smooth: &[f64],
-    rows: &[ConstraintRow],
-) -> f64 {
+/// Assemble scalar constraint rows (compatibility helper for pyramidal-only callers).
+pub fn build_constraints(
+    model: &EngineModel,
+    layout: &Layout,
+    dyn_state: &Dynamics,
+    body_invw: &[f64],
+    qpos: &[f64],
+    qvel: &[f64],
+    contacts: &[Contact],
+) -> Vec<ConstraintRow> {
+    build_constraint_set(model, layout, dyn_state, body_invw, qpos, qvel, contacts).rows
+}
+
+fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Evaluate MuJoCo's primal Newton objective over unilateral/bilateral rows and elliptic cones.
+fn primal_cost(m_eff: &[Vec<f64>], qacc: &[f64], qacc_smooth: &[f64], cset: &ConstraintSet) -> f64 {
     let nv = qacc.len();
     let mut diff = vec![0.0; nv];
     for i in 0..nv {
@@ -346,28 +668,34 @@ fn primal_cost(
         }
         cost += 0.5 * diff[i] * md;
     }
-    for row in rows {
-        let ja: f64 = row.j.iter().zip(qacc).map(|(a, b)| a * b).sum();
-        let r = ja - row.aref;
-        if r < 0.0 {
+    for row in &cset.rows {
+        let r = dot_slice(&row.j, qacc) - row.aref;
+        if row.bilateral || r < 0.0 {
             cost += 0.5 * row.d_weight * r * r;
         }
+    }
+    for ec in &cset.elliptic {
+        let r = [
+            dot_slice(&ec.j[0], qacc) - ec.aref[0],
+            dot_slice(&ec.j[1], qacc) - ec.aref[1],
+            dot_slice(&ec.j[2], qacc) - ec.aref[2],
+        ];
+        let (c, _, _) = eval_elliptic(r, ec.d0, ec.mu, ec.impratio);
+        cost += c;
     }
     cost
 }
 
-/// Exact 1D Newton line search for the piecewise-quadratic primal objective along `qacc + alpha * dir`.
+/// Exact 1D Newton line search along `qacc + alpha * dir` for scalar rows + elliptic cones.
 fn primal_linesearch(
     m_eff: &[Vec<f64>],
     qacc: &[f64],
     qacc_smooth: &[f64],
     dir: &[f64],
-    rows: &[ConstraintRow],
+    cset: &ConstraintSet,
     ls_iters: usize,
 ) -> f64 {
     let nv = qacc.len();
-    // Gauss quadratic terms: 0.5 (a + alpha d - a0)^T M (a + alpha d - a0)
-    // d/d(alpha) = d^T M (a - a0) + alpha * (d^T M d)
     let mut md = vec![0.0; nv];
     for i in 0..nv {
         let mut s = 0.0;
@@ -381,25 +709,61 @@ fn primal_linesearch(
         .enumerate()
         .map(|(i, &mdi)| mdi * (qacc[i] - qacc_smooth[i]))
         .sum();
-    let h0: f64 = dir.iter().zip(&md).map(|(a, b)| a * b).sum();
+    let h0 = dot_slice(dir, &md);
 
-    let ja_base: Vec<f64> = rows
+    let ja_base: Vec<f64> = cset
+        .rows
         .iter()
-        .map(|row| row.j.iter().zip(qacc).map(|(a, b)| a * b).sum::<f64>() - row.aref)
+        .map(|row| dot_slice(&row.j, qacc) - row.aref)
         .collect();
-    let jd_dir: Vec<f64> = rows
+    let jd_dir: Vec<f64> = cset.rows.iter().map(|row| dot_slice(&row.j, dir)).collect();
+
+    let ec_base: Vec<[f64; 3]> = cset
+        .elliptic
         .iter()
-        .map(|row| row.j.iter().zip(dir).map(|(a, b)| a * b).sum::<f64>())
+        .map(|ec| {
+            [
+                dot_slice(&ec.j[0], qacc) - ec.aref[0],
+                dot_slice(&ec.j[1], qacc) - ec.aref[1],
+                dot_slice(&ec.j[2], qacc) - ec.aref[2],
+            ]
+        })
+        .collect();
+    let ec_dir: Vec<[f64; 3]> = cset
+        .elliptic
+        .iter()
+        .map(|ec| {
+            [
+                dot_slice(&ec.j[0], dir),
+                dot_slice(&ec.j[1], dir),
+                dot_slice(&ec.j[2], dir),
+            ]
+        })
         .collect();
 
     let eval_d1_d2 = |alpha: f64| -> (f64, f64) {
         let mut d1 = g0 + alpha * h0;
         let mut d2 = h0;
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in cset.rows.iter().enumerate() {
             let r = ja_base[i] + alpha * jd_dir[i];
-            if r < 0.0 {
+            if row.bilateral || r < 0.0 {
                 d1 += row.d_weight * r * jd_dir[i];
                 d2 += row.d_weight * jd_dir[i] * jd_dir[i];
+            }
+        }
+        for (i, ec) in cset.elliptic.iter().enumerate() {
+            let r = [
+                ec_base[i][0] + alpha * ec_dir[i][0],
+                ec_base[i][1] + alpha * ec_dir[i][1],
+                ec_base[i][2] + alpha * ec_dir[i][2],
+            ];
+            let (_, f, hc) = eval_elliptic(r, ec.d0, ec.mu, ec.impratio);
+            let dr = ec_dir[i];
+            d1 -= f[0] * dr[0] + f[1] * dr[1] + f[2] * dr[2];
+            for a in 0..3 {
+                for b in 0..3 {
+                    d2 += dr[a] * hc[a][b] * dr[b];
+                }
             }
         }
         (d1, d2)
@@ -420,24 +784,24 @@ fn primal_linesearch(
     alpha
 }
 
-/// Solve the primal Newton contact/limit problem, returning `(qacc, hessian_chol, active_rows)`.
+/// Solve the primal Newton contact/limit/equality problem, returning `(qacc, hessian_chol, active_rows)`.
 fn solve_primal_newton(
     m_eff: &[Vec<f64>],
     m_chol: &[f64],
     qacc_smooth: &[f64],
     warm: &[f64],
-    rows: &[ConstraintRow],
+    cset: &ConstraintSet,
     max_iters: usize,
     ls_iters: usize,
 ) -> (Vec<f64>, Vec<f64>, Vec<ConstraintRow>) {
     let nv = qacc_smooth.len();
-    if rows.is_empty() {
+    if cset.rows.is_empty() && cset.elliptic.is_empty() {
         return (qacc_smooth.to_vec(), m_chol.to_vec(), Vec::new());
     }
 
     let mut qacc = if warm.len() == nv
-        && primal_cost(m_eff, warm, qacc_smooth, rows)
-            < primal_cost(m_eff, qacc_smooth, qacc_smooth, rows)
+        && primal_cost(m_eff, warm, qacc_smooth, cset)
+            < primal_cost(m_eff, qacc_smooth, qacc_smooth, cset)
     {
         warm.to_vec()
     } else {
@@ -448,7 +812,6 @@ fn solve_primal_newton(
     let mut hess = vec![vec![0.0; nv]; nv];
 
     for _iter in 0..max_iters.max(1) {
-        // Compute gradient and Hessian for current active set.
         for i in 0..nv {
             let mut sum = 0.0;
             for j in 0..nv {
@@ -458,9 +821,9 @@ fn solve_primal_newton(
             grad[i] = sum;
         }
 
-        for row in rows {
-            let r: f64 = row.j.iter().zip(&qacc).map(|(a, b)| a * b).sum::<f64>() - row.aref;
-            if r < 0.0 {
+        for row in &cset.rows {
+            let r = dot_slice(&row.j, &qacc) - row.aref;
+            if row.bilateral || r < 0.0 {
                 let wr = row.d_weight * r;
                 for i in 0..nv {
                     let ji = row.j[i];
@@ -482,6 +845,40 @@ fn solve_primal_newton(
             }
         }
 
+        for ec in &cset.elliptic {
+            let r = [
+                dot_slice(&ec.j[0], &qacc) - ec.aref[0],
+                dot_slice(&ec.j[1], &qacc) - ec.aref[1],
+                dot_slice(&ec.j[2], &qacc) - ec.aref[2],
+            ];
+            let (_, f, hc) = eval_elliptic(r, ec.d0, ec.mu, ec.impratio);
+            if f == [0.0; 3] && hc[0][0] == 0.0 {
+                continue;
+            }
+            for i in 0..nv {
+                let ji = [ec.j[0][i], ec.j[1][i], ec.j[2][i]];
+                if ji[0] == 0.0 && ji[1] == 0.0 && ji[2] == 0.0 {
+                    continue;
+                }
+                grad[i] -= ji[0] * f[0] + ji[1] * f[1] + ji[2] * f[2];
+                let hji = [
+                    hc[0][0] * ji[0] + hc[0][1] * ji[1] + hc[0][2] * ji[2],
+                    hc[1][0] * ji[0] + hc[1][1] * ji[1] + hc[1][2] * ji[2],
+                    hc[2][0] * ji[0] + hc[2][1] * ji[1] + hc[2][2] * ji[2],
+                ];
+                for j in 0..=i {
+                    let jj = [ec.j[0][j], ec.j[1][j], ec.j[2][j]];
+                    let v = hji[0] * jj[0] + hji[1] * jj[1] + hji[2] * jj[2];
+                    if v != 0.0 {
+                        hess[i][j] += v;
+                        if i != j {
+                            hess[j][i] += v;
+                        }
+                    }
+                }
+            }
+        }
+
         let g_norm: f64 = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
         if g_norm < 1e-10 {
             break;
@@ -490,7 +887,7 @@ fn solve_primal_newton(
         let iter_chol = cholesky_factor(&hess);
         let neg_grad: Vec<f64> = grad.iter().map(|g| -g).collect();
         let dir = cholesky_solve(&iter_chol, &neg_grad);
-        let alpha = primal_linesearch(m_eff, &qacc, qacc_smooth, &dir, rows, ls_iters);
+        let alpha = primal_linesearch(m_eff, &qacc, qacc_smooth, &dir, cset, ls_iters);
         for i in 0..nv {
             qacc[i] += alpha * dir[i];
         }
@@ -507,9 +904,9 @@ fn solve_primal_newton(
             hess[i][j] = m_eff[i][j];
         }
     }
-    for row in rows {
-        let r: f64 = row.j.iter().zip(&qacc).map(|(a, b)| a * b).sum::<f64>() - row.aref;
-        if r < 0.0 {
+    for row in &cset.rows {
+        let r = dot_slice(&row.j, &qacc) - row.aref;
+        if row.bilateral || r < 0.0 {
             for i in 0..nv {
                 let ji = row.j[i];
                 if ji == 0.0 {
@@ -529,9 +926,203 @@ fn solve_primal_newton(
             active_rows.push(row.clone());
         }
     }
+    for ec in &cset.elliptic {
+        let r = [
+            dot_slice(&ec.j[0], &qacc) - ec.aref[0],
+            dot_slice(&ec.j[1], &qacc) - ec.aref[1],
+            dot_slice(&ec.j[2], &qacc) - ec.aref[2],
+        ];
+        let (_, _, hc) = eval_elliptic(r, ec.d0, ec.mu, ec.impratio);
+        if hc[0][0] == 0.0 && hc[1][1] == 0.0 && hc[2][2] == 0.0 {
+            continue;
+        }
+        for i in 0..nv {
+            let ji = [ec.j[0][i], ec.j[1][i], ec.j[2][i]];
+            let hji = [
+                hc[0][0] * ji[0] + hc[0][1] * ji[1] + hc[0][2] * ji[2],
+                hc[1][0] * ji[0] + hc[1][1] * ji[1] + hc[1][2] * ji[2],
+                hc[2][0] * ji[0] + hc[2][1] * ji[1] + hc[2][2] * ji[2],
+            ];
+            for j in 0..=i {
+                let jj = [ec.j[0][j], ec.j[1][j], ec.j[2][j]];
+                let v = hji[0] * jj[0] + hji[1] * jj[1] + hji[2] * jj[2];
+                if v != 0.0 {
+                    hess[i][j] += v;
+                    if i != j {
+                        hess[j][i] += v;
+                    }
+                }
+            }
+        }
+    }
     let h_chol = cholesky_factor(&hess);
 
     (qacc, h_chol, active_rows)
+}
+
+/// MuJoCo `mj_solNoSlip` post-processing: PGS pass over tangential friction rows
+/// with zero regularization (`R_t = 0`), clamped to the contact friction cone.
+#[allow(clippy::too_many_arguments)]
+fn apply_noslip(
+    model: &EngineModel,
+    layout: &Layout,
+    dyn_state: &Dynamics,
+    body_invw: &[f64],
+    qvel: &[f64],
+    contacts: &[Contact],
+    qacc: &mut [f64],
+) {
+    let iters = model.options.noslip_iterations;
+    if iters <= 0 || contacts.is_empty() {
+        return;
+    }
+    let nv = model.dofs.len();
+    let dt = model.options.timestep;
+    let refsafe = (model.options.disableflags & (1 << 11)) == 0;
+    let impratio = model.options.impratio.max(1e-12);
+    let elliptic_mode = model.options.cone == 1;
+
+    struct NoslipContact {
+        jt1: Vec<f64>,
+        jt2: Vec<f64>,
+        minv_jt1: Vec<f64>,
+        minv_jt2: Vec<f64>,
+        a11: f64,
+        a12: f64,
+        a22: f64,
+        aref_t: [f64; 2],
+        fn_cap: f64,
+        mu: [f64; 2],
+        ft: [f64; 2],
+    }
+
+    let mut active = Vec::new();
+    for c in contacts {
+        if c.dim < 3 {
+            continue;
+        }
+        let pos = c.dist - (c.margin - c.gap);
+        if pos >= 0.0 {
+            continue;
+        }
+        let j_frame = contact_jacobian(model, layout, dyn_state, c);
+        let (k, b, imp) = eval_kbimp(c.solref, c.solimp, pos, dt, refsafe);
+        let iw_base = (body_invw[c.body1] + body_invw[c.body2]).max(1e-12);
+        let vn = dot_slice(&j_frame[0], qvel);
+        let vt1 = dot_slice(&j_frame[1], qvel);
+        let vt2 = dot_slice(&j_frame[2], qvel);
+        let mu1 = c.friction[0].max(1e-5);
+        let mu2 = c.friction[1].max(1e-5);
+
+        let (fn_val, ft_init) = if elliptic_mode {
+            let r0 = (iw_base * (1.0 - imp) / imp).max(1e-15);
+            let r = [
+                dot_slice(&j_frame[0], qacc) - (-b * vn - k * imp * pos),
+                dot_slice(&j_frame[1], qacc) - (-b * vt1),
+                dot_slice(&j_frame[2], qacc) - (-b * vt2),
+            ];
+            let (_, f, _) = eval_elliptic(r, 1.0 / r0, [mu1, mu2], impratio);
+            (f[0], [f[1], f[2]])
+        } else {
+            let mut fn_sum = 0.0;
+            let mut ft = [0.0; 2];
+            for (t_idx, mu, sign) in [
+                (0usize, mu1, 1.0),
+                (0, mu1, -1.0),
+                (1, mu2, 1.0),
+                (1, mu2, -1.0),
+            ] {
+                let jt = &j_frame[1 + t_idx];
+                let mut ja = 0.0;
+                let mut v = 0.0;
+                for i in 0..nv {
+                    let ji = j_frame[0][i] + sign * mu * jt[i];
+                    ja += ji * qacc[i];
+                    v += ji * qvel[i];
+                }
+                let aref = -b * v - k * imp * pos;
+                let r = ja - aref;
+                if r < 0.0 {
+                    let iw = iw_base * (1.0 + mu * mu) * 2.0 * mu * mu / impratio;
+                    let d = 1.0 / (iw * (1.0 - imp) / imp).max(1e-15);
+                    let f = -d * r;
+                    fn_sum += f;
+                    ft[t_idx] += sign * mu * f;
+                }
+            }
+            (fn_sum, ft)
+        };
+        if fn_val <= 1e-12 {
+            continue;
+        }
+        let minv_jt1 = cholesky_solve(&dyn_state.chol_l, &j_frame[1]);
+        let minv_jt2 = cholesky_solve(&dyn_state.chol_l, &j_frame[2]);
+        let a11 = dot_slice(&j_frame[1], &minv_jt1);
+        let a12 = dot_slice(&j_frame[1], &minv_jt2);
+        let a22 = dot_slice(&j_frame[2], &minv_jt2);
+        active.push(NoslipContact {
+            jt1: j_frame[1].clone(),
+            jt2: j_frame[2].clone(),
+            minv_jt1,
+            minv_jt2,
+            a11,
+            a12,
+            a22,
+            aref_t: [-vt1 / dt, -vt2 / dt],
+            fn_cap: fn_val,
+            mu: [mu1, mu2],
+            ft: ft_init,
+        });
+    }
+
+    let tol = model.options.noslip_tolerance.max(1e-12);
+    for _ in 0..iters {
+        let mut max_delta = 0.0f64;
+        for nc in &mut active {
+            let r1 =
+                dot_slice(&nc.jt1, qacc) - nc.aref_t[0] - (nc.a11 * nc.ft[0] + nc.a12 * nc.ft[1]);
+            let r2 =
+                dot_slice(&nc.jt2, qacc) - nc.aref_t[1] - (nc.a12 * nc.ft[0] + nc.a22 * nc.ft[1]);
+            let det = nc.a11 * nc.a22 - nc.a12 * nc.a12;
+            let (mut f1, mut f2) = if det > 1e-15 {
+                (
+                    (-nc.a22 * r1 + nc.a12 * r2) / det,
+                    (nc.a12 * r1 - nc.a11 * r2) / det,
+                )
+            } else {
+                (
+                    if nc.a11 > 1e-15 { -r1 / nc.a11 } else { 0.0 },
+                    if nc.a22 > 1e-15 { -r2 / nc.a22 } else { 0.0 },
+                )
+            };
+            // Project onto friction cone.
+            if elliptic_mode {
+                let s1 = f1 / nc.mu[0];
+                let s2 = f2 / nc.mu[1];
+                let norm = (s1 * s1 + s2 * s2).sqrt();
+                if norm > nc.fn_cap {
+                    let scale = nc.fn_cap / norm;
+                    f1 *= scale;
+                    f2 *= scale;
+                }
+            } else {
+                let lim1 = nc.mu[0] * nc.fn_cap;
+                let lim2 = nc.mu[1] * nc.fn_cap;
+                f1 = f1.clamp(-lim1, lim1);
+                f2 = f2.clamp(-lim2, lim2);
+            }
+            let df1 = f1 - nc.ft[0];
+            let df2 = f2 - nc.ft[1];
+            max_delta = max_delta.max(df1.abs()).max(df2.abs());
+            nc.ft = [f1, f2];
+            for i in 0..nv {
+                qacc[i] += nc.minv_jt1[i] * df1 + nc.minv_jt2[i] * df2;
+            }
+        }
+        if max_delta < tol {
+            break;
+        }
+    }
 }
 
 /// Integrate generalized position `qpos` forward by `dt` using `qvel_next`,
@@ -587,7 +1178,12 @@ pub fn integrate_qpos(model: &EngineModel, qpos: &[f64], qvel_next: &[f64], dt: 
                         axis.z * half.sin(),
                     ))
                 } else {
-                    UnitQuaternion::identity()
+                    UnitQuaternion::new_normalize(Quaternion::new(
+                        1.0,
+                        0.5 * dt * w.x,
+                        0.5 * dt * w.y,
+                        0.5 * dt * w.z,
+                    ))
                 };
                 let arr = wxyz(q * dq);
                 next[qa..qa + 4].copy_from_slice(&arr);
@@ -632,8 +1228,14 @@ pub fn step_substep(
     let nv = eff_model.dofs.len();
     let dt = eff_model.options.timestep;
     let dyn_state = dynamics(eff_model, layout, &state.qpos, &state.qvel);
-    let (qfrc_act, qfrc_passive) =
-        actuator_and_passive_forces(eff_model, &state.qpos, &state.qvel, ctrl);
+    let (qfrc_act, qfrc_passive) = actuator_and_passive_forces_full(
+        eff_model,
+        Some(layout),
+        Some(&dyn_state),
+        &state.qpos,
+        &state.qvel,
+        ctrl,
+    );
 
     let mut rhs = vec![0.0; nv];
     for i in 0..nv {
@@ -645,7 +1247,7 @@ pub fn step_substep(
     let qacc_smooth = cholesky_solve(&dyn_state.chol_l, &rhs);
 
     let contacts = detect_contacts(eff_model, &dyn_state.kin, domain.friction_scale);
-    let rows = build_constraints(
+    let cset = build_constraint_set(
         eff_model,
         layout,
         &dyn_state,
@@ -657,14 +1259,23 @@ pub fn step_substep(
 
     let max_iters = (eff_model.options.iterations.max(1)) as usize;
     let ls_iters = (eff_model.options.ls_iterations.max(1)) as usize;
-    let (qacc_con, hessian_chol, active_rows) = solve_primal_newton(
+    let (mut qacc_con, hessian_chol, active_rows) = solve_primal_newton(
         &dyn_state.mass,
         &dyn_state.chol_l,
         &qacc_smooth,
         &state.warm,
-        &rows,
+        &cset,
         max_iters,
         ls_iters,
+    );
+    apply_noslip(
+        eff_model,
+        layout,
+        &dyn_state,
+        body_invw,
+        &state.qvel,
+        &contacts,
+        &mut qacc_con,
     );
 
     // Stage 2 (matching MuJoCo `mj_implicit` / `mj_Euler` with eulerdamp):
@@ -678,6 +1289,35 @@ pub fn step_substep(
         if !passive_disabled {
             for (i, dof) in eff_model.dofs.iter().enumerate() {
                 m_eff[i][i] += dt * dof.damping;
+            }
+            if eff_model.tendons.iter().any(|t| t.damping > 0.0) {
+                let sp = layout.sparse_pattern();
+                for tendon in &eff_model.tendons {
+                    if tendon.damping > 0.0 {
+                        let (_, _, j_row) = eval_tendon(
+                            eff_model,
+                            layout,
+                            &dyn_state,
+                            &state.qpos,
+                            &state.qvel,
+                            tendon,
+                        );
+                        // MuJoCo `implicitfast` restricts `-dt * d(qfrc_passive)/dqvel` to
+                        // the kinematic tree's `SparsePattern` (preserving zero fill-in).
+                        for i in 0..nv {
+                            if j_row[i] == 0.0 {
+                                continue;
+                            }
+                            for &j in &sp.col_ind[sp.row_ptr[i]..sp.row_ptr[i + 1]] {
+                                let v = dt * tendon.damping * j_row[i] * j_row[j];
+                                m_eff[i][j] += v;
+                                if i != j {
+                                    m_eff[j][i] += v;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if eff_model.options.integrator == 3 {

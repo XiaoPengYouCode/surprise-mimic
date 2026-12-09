@@ -442,6 +442,10 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 locomotion: true,
                 timestep: Some(0.005),
                 substeps: 4,
+                integrator: Some(3),
+                solver: Some(2),
+                max_iterations: Some(8),
+                max_ls_iterations: Some(8),
                 ..Default::default()
             };
             export_mjcf_str(&xml, path.display().to_string(), &opts)
@@ -483,6 +487,10 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 locomotion: true,
                 timestep: Some(0.005),
                 substeps: 4,
+                integrator: Some(3),
+                solver: Some(2),
+                max_iterations: Some(8),
+                max_ls_iterations: Some(8),
                 default_armature: Some(0.01),
                 ..Default::default()
             };
@@ -503,6 +511,10 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 locomotion: true,
                 timestep: Some(0.005),
                 substeps: 4,
+                integrator: Some(3),
+                solver: Some(2),
+                max_iterations: Some(8),
+                max_ls_iterations: Some(8),
                 default_armature: Some(0.01),
                 ..Default::default()
             };
@@ -532,6 +544,10 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 locomotion: true,
                 timestep: Some(0.005),
                 substeps: 4,
+                integrator: Some(3),
+                solver: Some(2),
+                max_iterations: Some(8),
+                max_ls_iterations: Some(8),
                 default_armature: Some(0.01),
                 ..Default::default()
             };
@@ -548,6 +564,10 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 locomotion: true,
                 timestep: Some(0.005),
                 substeps: 4,
+                integrator: Some(3),
+                solver: Some(2),
+                max_iterations: Some(8),
+                max_ls_iterations: Some(8),
                 default_armature: Some(0.01),
                 ..Default::default()
             };

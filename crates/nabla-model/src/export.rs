@@ -36,7 +36,15 @@ pub struct ExportOptions {
     pub kp: Option<f64>,
     pub damping: Option<f64>,
     pub timestep: Option<f64>,
-    /// Minimum rotor armature assigned to hinge/slide DOFs whose source armature is 0.
+    /// Explicit opt-in override for `options.integrator` (0=Euler, 1=RK4, 2=implicit, 3=implicitfast).
+    pub integrator: Option<i32>,
+    /// Explicit opt-in override for `options.solver` (0=PGS, 1=CG, 2=Newton).
+    pub solver: Option<i32>,
+    /// Explicit opt-in upper bound on Newton solver iterations.
+    pub max_iterations: Option<i32>,
+    /// Explicit opt-in upper bound on Newton line-search iterations.
+    pub max_ls_iterations: Option<i32>,
+    /// Explicit opt-in minimum rotor armature assigned to hinge/slide DOFs whose source armature is 0.
     pub default_armature: Option<f64>,
 }
 
@@ -55,6 +63,10 @@ impl Default for ExportOptions {
             kp: None,
             damping: None,
             timestep: None,
+            integrator: None,
+            solver: None,
+            max_iterations: None,
+            max_ls_iterations: None,
             default_armature: None,
         }
     }
@@ -401,6 +413,18 @@ impl EngineModel {
         if let Some(dt) = options.timestep {
             self.options.timestep = dt;
         }
+        if let Some(integrator) = options.integrator {
+            self.options.integrator = integrator;
+        }
+        if let Some(solver) = options.solver {
+            self.options.solver = solver;
+        }
+        if let Some(max_iter) = options.max_iterations {
+            self.options.iterations = self.options.iterations.clamp(1, max_iter.max(1));
+        }
+        if let Some(max_ls) = options.max_ls_iterations {
+            self.options.ls_iterations = self.options.ls_iterations.clamp(1, max_ls.max(1));
+        }
     }
 
     /// Copy actuator `forcerange` limits onto the target joint's `actfrcrange`,
@@ -579,14 +603,13 @@ impl EngineModel {
             .collect();
     }
 
-    /// The locomotion contact model: implicitfast Newton solver, pyramidal cone,
-    /// condim <= 3, no margin, and GPU-friendly Newton iteration caps.
+    /// The locomotion contact model matching upstream `export_robot.py --locomotion`:
+    /// pyramidal cone, `condim <= 3`, and zero contact margin/gap. Does NOT silently
+    /// override integrator, solver, or iteration counts (those require explicit opt-in
+    /// fields on [`ExportOptions`]).
     pub fn apply_locomotion(&mut self) {
-        self.options.integrator = 3; // implicitfast
-        self.options.solver = 2; // Newton
         self.options.cone = 0; // pyramidal
-        self.options.iterations = self.options.iterations.clamp(1, 8);
-        self.options.ls_iterations = self.options.ls_iterations.clamp(1, 8);
+        self.options.noslip_iterations = 0;
         for pair in &mut self.pairs {
             pair.dim = pair.dim.min(3);
             pair.margin = 0.0;
@@ -618,7 +641,7 @@ impl EngineModel {
         };
         let _ = writeln!(
             out,
-            "  <option timestep=\"{}\" gravity=\"{} {} {}\" integrator=\"{integrator}\" solver=\"{solver}\" cone=\"{cone}\" iterations=\"{}\" ls_iterations=\"{}\" impratio=\"{}\">",
+            "  <option timestep=\"{}\" gravity=\"{} {} {}\" integrator=\"{integrator}\" solver=\"{solver}\" cone=\"{cone}\" iterations=\"{}\" ls_iterations=\"{}\" impratio=\"{}\" noslip_iterations=\"{}\" noslip_tolerance=\"{}\">",
             FmtG(self.options.timestep),
             FmtG(self.options.gravity[0]),
             FmtG(self.options.gravity[1]),
@@ -626,6 +649,8 @@ impl EngineModel {
             self.options.iterations,
             self.options.ls_iterations,
             FmtG(self.options.impratio),
+            self.options.noslip_iterations,
+            FmtG(self.options.noslip_tolerance),
         );
         if (self.options.disableflags & (1 << 16)) != 0 {
             let _ = writeln!(out, "    <flag eulerdamp=\"disable\"/>");
@@ -1090,7 +1115,7 @@ fn strip_visual_mesh_tags(xml: &str) -> String {
 mod importer {
     use super::*;
     use mujoco_rs::wrappers::mj_model::{
-        MjModel, MjtGeomBase, MjtJoint as MjtJointRaw, MjtObjBase,
+        MjModel, MjtEq, MjtGeomBase, MjtJoint as MjtJointRaw, MjtObjBase, MjtWrap,
     };
 
     fn joint_type(raw: MjtJointRaw) -> JointType {
@@ -1262,6 +1287,13 @@ mod importer {
                         ctrllimited: model.actuator_ctrllimited()[i],
                         forcerange: model.actuator_forcerange()[i],
                         forcelimited: model.actuator_forcelimited()[i],
+                        dynprm: model.actuator_dynprm()[i].to_vec(),
+                        lengthrange: model.actuator_lengthrange()[i],
+                        tendon_target: if trntype == 3 {
+                            usize::try_from(model.actuator_trnid()[i][0]).ok()
+                        } else {
+                            None
+                        },
                     }
                 })
                 .collect();
@@ -1281,6 +1313,8 @@ mod importer {
                 ccd_iterations: opt.ccd_iterations,
                 disableflags: opt.disableflags,
                 enableflags: opt.enableflags,
+                noslip_iterations: opt.noslip_iterations,
+                noslip_tolerance: opt.noslip_tolerance,
             };
 
             let mut init_qpos = model.qpos0().to_vec();
@@ -1321,6 +1355,137 @@ mod importer {
                 })
                 .collect();
 
+            let meshes = (0..model.nmesh() as usize)
+                .map(|i| {
+                    let vadr = model.mesh_vertadr()[i] as usize;
+                    let vnum = model.mesh_vertnum()[i] as usize;
+                    let all_verts = model.mesh_vert();
+                    let vert = (vadr..vadr + vnum)
+                        .map(|k| {
+                            [
+                                all_verts[k][0] as f64,
+                                all_verts[k][1] as f64,
+                                all_verts[k][2] as f64,
+                            ]
+                        })
+                        .collect();
+                    let fadr = model.mesh_faceadr()[i] as usize;
+                    let fnum = model.mesh_facenum()[i] as usize;
+                    let all_faces = model.mesh_face();
+                    let face = (fadr..fadr + fnum)
+                        .map(|k| {
+                            [
+                                all_faces[k][0] as usize,
+                                all_faces[k][1] as usize,
+                                all_faces[k][2] as usize,
+                            ]
+                        })
+                        .collect();
+                    MeshData {
+                        name: name(model, MjtObjBase::mjOBJ_MESH, i, format!("mesh_{i}")),
+                        vert,
+                        face,
+                    }
+                })
+                .collect();
+
+            let hfields = (0..model.nhfield() as usize)
+                .map(|i| {
+                    let nrow = model.hfield_nrow()[i] as usize;
+                    let ncol = model.hfield_ncol()[i] as usize;
+                    let adr = model.hfield_adr()[i] as usize;
+                    let raw = model.hfield_data();
+                    let data = raw[adr..adr + nrow * ncol]
+                        .iter()
+                        .map(|&v| v as f64)
+                        .collect();
+                    HFieldData {
+                        name: name(model, MjtObjBase::mjOBJ_HFIELD, i, format!("hfield_{i}")),
+                        nrow,
+                        ncol,
+                        size: model.hfield_size()[i],
+                        data,
+                    }
+                })
+                .collect();
+
+            let mut equalities = Vec::new();
+            for i in 0..model.neq() as usize {
+                let kind = match model.eq_type()[i] {
+                    MjtEq::mjEQ_CONNECT => EqualityType::Connect,
+                    MjtEq::mjEQ_WELD => EqualityType::Weld,
+                    MjtEq::mjEQ_JOINT => EqualityType::Joint,
+                    _ => continue,
+                };
+                let obj1 = model.eq_obj1id()[i] as usize;
+                let obj2_raw = model.eq_obj2id()[i];
+                let obj2 = if obj2_raw < 0 {
+                    usize::MAX
+                } else {
+                    obj2_raw as usize
+                };
+                let mut eq_data = [0.0; 11];
+                eq_data.copy_from_slice(&model.eq_data()[i][..11]);
+                equalities.push(Equality {
+                    name: name(model, MjtObjBase::mjOBJ_EQUALITY, i, format!("eq_{i}")),
+                    kind,
+                    active: model.eq_active0()[i],
+                    obj1,
+                    obj2,
+                    data: eq_data,
+                    solref: model.eq_solref()[i],
+                    solimp: model.eq_solimp()[i],
+                });
+            }
+
+            let mut tendons = Vec::new();
+            let wrap_type = model.wrap_type();
+            let wrap_objid = model.wrap_objid();
+            let wrap_prm = model.wrap_prm();
+            let site_bodyid = model.site_bodyid();
+            let site_pos = model.site_pos();
+            for i in 0..model.ntendon() as usize {
+                let adr = model.tendon_adr()[i] as usize;
+                let num = model.tendon_num()[i] as usize;
+                let mut joints_vec = Vec::new();
+                let mut sites_vec = Vec::new();
+                for k in adr..adr + num {
+                    let oid = wrap_objid[k] as usize;
+                    match wrap_type[k] {
+                        MjtWrap::mjWRAP_JOINT => {
+                            joints_vec.push((oid, wrap_prm[k]));
+                        }
+                        MjtWrap::mjWRAP_SITE => {
+                            if oid < site_bodyid.len() {
+                                sites_vec.push((site_bodyid[oid] as usize, site_pos[oid]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let kind = if !joints_vec.is_empty() {
+                    TendonType::Fixed
+                } else {
+                    TendonType::Spatial
+                };
+                let ls = model.tendon_lengthspring()[i];
+                let lengthspring = if ls[0] >= 0.0 { ls[0] } else { 0.0 };
+                tendons.push(Tendon {
+                    name: name(model, MjtObjBase::mjOBJ_TENDON, i, format!("tendon_{i}")),
+                    kind,
+                    joints: joints_vec,
+                    sites: sites_vec,
+                    stiffness: model.tendon_stiffness()[i],
+                    damping: model.tendon_damping()[i],
+                    lengthspring,
+                    limited: model.tendon_limited()[i],
+                    range: model.tendon_range()[i],
+                    margin: model.tendon_margin()[i],
+                    solref_lim: model.tendon_solref_lim()[i],
+                    solimp_lim: model.tendon_solimp_lim()[i],
+                });
+            }
+
             Ok(Self {
                 robot: options.robot.clone(),
                 source,
@@ -1337,6 +1502,10 @@ mod importer {
                 com_body,
                 substeps_per_control_step: options.substeps,
                 mujoco_version: "3.17.0".into(),
+                meshes,
+                hfields,
+                equalities,
+                tendons,
             })
         }
     }
@@ -1540,6 +1709,8 @@ mod tests {
                 ccd_iterations: 0,
                 disableflags: 0,
                 enableflags: 0,
+                noslip_iterations: 0,
+                noslip_tolerance: 1e-6,
             },
             init_qpos: vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
             foot_pairs: Vec::new(),
@@ -1547,6 +1718,10 @@ mod tests {
             com_body: "base".into(),
             substeps_per_control_step: 1,
             mujoco_version: "3.17.0".into(),
+            meshes: Vec::new(),
+            hfields: Vec::new(),
+            equalities: Vec::new(),
+            tendons: Vec::new(),
         };
 
         model.fusestatic();

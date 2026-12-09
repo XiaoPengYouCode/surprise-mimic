@@ -113,15 +113,20 @@ pub fn forward(model: &EngineModel, layout: &Layout, qpos: &[f64], qvel: &[f64])
                 let qp = quat(xquat[parent]);
                 let r = qp * vec3(info.pos);
                 let qb = quat(info.quat);
+                let j_pos = joint.map_or([0.0; 3], |j| j.pos);
                 let qa = layout.qadr[body] as usize;
                 let da = layout.dadr[body] as usize;
                 let q_ball = quat([qpos[qa], qpos[qa + 1], qpos[qa + 2], qpos[qa + 3]]);
                 let q = qp * qb * q_ball;
-                let x = vec3(xpos[parent]) + r;
+                let anchor_world = vec3(xpos[parent]) + r + (qp * qb) * vec3(j_pos);
+                let x = anchor_world - q * vec3(j_pos);
                 xpos[body] = [x.x, x.y, x.z];
                 xquat[body] = wxyz(q);
-                w[body] = w[parent] + q * Vector3::new(qvel[da], qvel[da + 1], qvel[da + 2]);
-                v[body] = v[parent] + w[parent].cross(&r);
+                let w_rel = q * Vector3::new(qvel[da], qvel[da + 1], qvel[da + 2]);
+                w[body] = w[parent] + w_rel;
+                v[body] = v[parent]
+                    + w[parent].cross(&(x - vec3(xpos[parent])))
+                    + w_rel.cross(&(x - anchor_world));
             }
         }
 

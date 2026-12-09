@@ -439,3 +439,86 @@ fn forest_multi_robot_corpus_step_and_vjp_match_cpu_reference_on_metal() {
         }
     }
 }
+
+#[test]
+#[ignore = "Metal GPU throughput benchmark (run with --ignored --nocapture)"]
+fn bench_forest_vs_legacy_g1_2048_worlds_metal() {
+    use std::time::Instant;
+    let device = ForestEngine::default_device().unwrap();
+    let legacy = Engine::new(&device).unwrap();
+    let mut model: EngineModel = serde_json::from_str(include_str!(
+        "../../nabla-layout/tests/fixtures/g1_model.json"
+    ))
+    .unwrap();
+    model.substeps_per_control_step = 4;
+    let layout = Layout::from_model(&model, "torso_link").unwrap();
+    let forest = ForestEngine::from_model(&device, &model, &layout).unwrap();
+
+    let n = 2048usize;
+    let mut q_data = Vec::with_capacity(n * 36);
+    for w in 0..n {
+        for (i, &v) in model.init_qpos.iter().enumerate().take(36) {
+            let mut val = v as f32;
+            if i == 2 {
+                val -= 0.01;
+            } else if i >= 7 {
+                val += 0.05 * ((w as f32 * 0.13 + i as f32 * 0.37).sin());
+            }
+            q_data.push(val);
+        }
+    }
+    let state = State {
+        qpos: Tensor::from_data(TensorData::new(q_data, [n, 36]), &device),
+        qvel: Tensor::zeros([n, 35], &device),
+        warm: Tensor::zeros([n, 35], &device),
+    };
+    let ctrl = Tensor::zeros([n, 29], &device);
+    let domain = Domain {
+        friction: Tensor::ones([n], &device),
+        com: Tensor::zeros([n, 3], &device),
+    };
+    let dq = Tensor::ones([n, 36], &device);
+    let dv = Tensor::ones([n, 35], &device);
+
+    let (s_l, t_l) = legacy.step(&state, &ctrl, &domain).unwrap();
+    let _ = legacy.vjp(&t_l, &domain, &dq, &dv).unwrap();
+    let _ = values(s_l.qpos);
+    let (s_f, t_f) = forest.step(&state, &ctrl, &domain).unwrap();
+    let _ = forest.vjp(&t_f, &domain, &dq, &dv).unwrap();
+    let _ = values(s_f.qpos);
+
+    let steps = 20usize;
+    let t0 = Instant::now();
+    let mut cur = state.clone();
+    for _ in 0..steps {
+        let (next, tape) = legacy.step(&cur, &ctrl, &domain).unwrap();
+        let _ = legacy.vjp(&tape, &domain, &dq, &dv).unwrap();
+        cur = next;
+    }
+    let _ = values(cur.qpos);
+    let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+
+    let t1 = Instant::now();
+    let mut cur = state.clone();
+    for _ in 0..steps {
+        cur = forest.forward(&cur, &ctrl, &domain).unwrap();
+    }
+    let _ = values(cur.qpos);
+    let forest_fwd_ms = t1.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+
+    let t2 = Instant::now();
+    let mut cur = state;
+    for _ in 0..steps {
+        let (next, tape) = forest.step(&cur, &ctrl, &domain).unwrap();
+        let _ = forest.vjp(&tape, &domain, &dq, &dv).unwrap();
+        cur = next;
+    }
+    let _ = values(cur.qpos);
+    let forest_ms = t2.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+
+    eprintln!(
+        "2048w G1 (4 substeps): legacy_fwd+vjp={legacy_ms:.2} ms | forest_32lane_sparse: fwd={forest_fwd_ms:.2} ms, vjp={:.2} ms, total={forest_ms:.2} ms (ratio={:.2}x)",
+        forest_ms - forest_fwd_ms,
+        forest_ms / legacy_ms
+    );
+}
