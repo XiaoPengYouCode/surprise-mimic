@@ -15,7 +15,7 @@ use cubecl::server::Handle;
 use nabla_layout::{Layout, model_hash};
 use nabla_model::EngineModel;
 
-use crate::forest_solver::{PackedForestModel, launch_substep, launch_substep_vjp};
+use crate::forest_solver::{PackedForestModel, launch_step, launch_vjp};
 use crate::generic_kinematics::{self, KinDims};
 use crate::{Domain, Error, Kinematics, Result, State, tracking_dsl};
 
@@ -196,53 +196,34 @@ impl ForestEngine {
         };
         let [fric_h, com_h] = self.domain_handles(domain, n)?;
 
-        // Ping-pong buffers so k-th substep reads previous output cleanly without aliasing.
-        let q_a = self.allocate([n, d.nq])?;
-        let v_a = self.allocate([n, d.nv])?;
-        let w_a = self.allocate([n, d.nv])?;
-        let q_b = self.allocate([n, d.nq])?;
-        let v_b = self.allocate([n, d.nv])?;
-        let w_b = self.allocate([n, d.nv])?;
+        let qf = self.allocate([n, d.nq])?;
+        let vf = self.allocate([n, d.nv])?;
+        let wf = self.allocate([n, d.nv])?;
         let work = self.allocate([n, d.work_stride])?;
         let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
         let empty_tape = self.allocate([1])?;
         let tape_handle = tape.map_or(&empty_tape, |t| &t.data);
         let record = tape.is_some();
 
-        for k in 0..d.substeps {
-            let (qi, vi, wi, qo, vo, wo) = if k == 0 {
-                (&q0, &v0, &w0, &q_a, &v_a, &w_a)
-            } else if k % 2 == 1 {
-                (&q_a, &v_a, &w_a, &q_b, &v_b, &w_b)
-            } else {
-                (&q_b, &v_b, &w_b, &q_a, &v_a, &w_a)
-            };
-            launch_substep(
-                &self.client,
-                &self.packed,
-                qi,
-                vi,
-                wi,
-                &ctrl_h,
-                &fric_h,
-                &com_h,
-                &work,
-                &mat_fb,
-                qo,
-                vo,
-                wo,
-                tape_handle,
-                n,
-                k,
-                record,
-            )?;
-        }
+        launch_step(
+            &self.client,
+            &self.packed,
+            &q0,
+            &v0,
+            &w0,
+            &ctrl_h,
+            &fric_h,
+            &com_h,
+            &work,
+            &mat_fb,
+            &qf,
+            &vf,
+            &wf,
+            tape_handle,
+            n,
+            record,
+        )?;
 
-        let (qf, vf, wf) = if d.substeps % 2 == 1 {
-            (q_a, v_a, w_a)
-        } else {
-            (q_b, v_b, w_b)
-        };
         Ok(State {
             qpos: self.tensor(qf, [n, d.nq]),
             qvel: self.tensor(vf, [n, d.nv]),
@@ -272,50 +253,32 @@ impl ForestEngine {
         let dq0 = checked(dq_out, "dq_out", &[n, d.nq], &self.device)?;
         let dv0 = checked(dv_out, "dv_out", &[n, d.nv], &self.device)?;
 
-        let dq_a = self.allocate([n, d.nq])?;
-        let dv_a = self.allocate([n, d.nv])?;
-        let dq_b = self.allocate([n, d.nq])?;
-        let dv_b = self.allocate([n, d.nv])?;
+        let dqf = self.allocate([n, d.nq])?;
+        let dvf = self.allocate([n, d.nv])?;
         let du_handle = if d.nu == 0 {
-            self.allocate_zeros([1])?
+            self.allocate([1])?
         } else {
-            self.allocate_zeros([n, d.nu])?
+            self.allocate([n, d.nu])?
         };
         let work = self.allocate([n, d.work_stride])?;
         let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
 
-        for step_rev in 0..d.substeps {
-            let k = d.substeps - 1 - step_rev;
-            let (bq_out, bv_out, bq_in, bv_in) = if step_rev == 0 {
-                (&dq0, &dv0, &dq_a, &dv_a)
-            } else if step_rev % 2 == 1 {
-                (&dq_a, &dv_a, &dq_b, &dv_b)
-            } else {
-                (&dq_b, &dv_b, &dq_a, &dv_a)
-            };
-            launch_substep_vjp(
-                &self.client,
-                &self.packed,
-                &tape.data,
-                &fric_h,
-                &com_h,
-                bq_out,
-                bv_out,
-                &work,
-                &mat_fb,
-                bq_in,
-                bv_in,
-                &du_handle,
-                n,
-                k,
-            )?;
-        }
+        launch_vjp(
+            &self.client,
+            &self.packed,
+            &tape.data,
+            &fric_h,
+            &com_h,
+            &dq0,
+            &dv0,
+            &work,
+            &mat_fb,
+            &dqf,
+            &dvf,
+            &du_handle,
+            n,
+        )?;
 
-        let (dqf, dvf) = if d.substeps % 2 == 1 {
-            (dq_a, dv_a)
-        } else {
-            (dq_b, dv_b)
-        };
         let du_tensor = if d.nu == 0 {
             Tensor::zeros([n, 0], &self.device)
         } else {

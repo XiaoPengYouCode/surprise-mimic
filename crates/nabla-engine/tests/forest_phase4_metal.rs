@@ -128,6 +128,8 @@ fn free_body_model(name: &str, geom_world: Geom, geom_body: Geom) -> EngineModel
             armature: 0.0,
             damping: 0.0,
             frictionloss: 0.0,
+            solref: [0.02, 1.0],
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
             invweight0: [0.5, 0.5],
             m0: 1.0,
         })
@@ -220,6 +222,8 @@ fn dof_stub(body: usize, joint: usize, parent: usize) -> Dof {
         armature: 0.01,
         damping: 0.05,
         frictionloss: 0.0,
+        solref: [0.02, 1.0],
+        solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
         invweight0: [1.0, 1.0],
         m0: 1.0,
     }
@@ -700,5 +704,274 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         "Metal Eq+Tendon+Muscle VJP dctrl mismatch: gpu={}, cpu={}",
         g_u[0],
         cpu_gc.dctrl[0]
+    );
+}
+
+#[test]
+fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
+    let device = ForestEngine::default_device().unwrap();
+    let world = body_stub("world", 0, [0.0; 3], 0.0, 0);
+    let mut b1 = body_stub("thigh", 0, [0.0, 0.0, 1.0], 1.2, 1);
+    b1.ipos = [-0.08, 0.0, 0.0];
+    b1.jntnum = 1;
+    b1.jntadr = 0;
+    b1.dofnum = 1;
+    b1.dofadr = 0;
+    let mut b2 = body_stub("calf", 1, [-0.13, 0.0, 0.046], 0.8, 1);
+    b2.ipos = [-0.04, 0.0, -0.06];
+    b2.jntnum = 1;
+    b2.jntadr = 1;
+    b2.dofnum = 1;
+    b2.dofadr = 1;
+
+    let mut j1 = joint_stub("j_hip", JointType::Hinge, 1, 0, 0);
+    j1.axis = [0.0, 1.0, 0.0];
+    let mut j2 = joint_stub("j_knee", JointType::Hinge, 2, 1, 1);
+    j2.axis = [0.0, 1.0, 0.0];
+    j2.pos = [-0.05003347, 0.0, -0.04149627];
+
+    let mut d0 = dof_stub(1, 0, usize::MAX);
+    d0.frictionloss = 0.3;
+    let mut d1 = dof_stub(2, 1, 0);
+    d1.frictionloss = 0.15;
+
+    let mut opts = base_options();
+    opts.timestep = 0.002;
+    opts.iterations = 30;
+    opts.ls_iterations = 15;
+    let model = EngineModel {
+        robot: "jpos_floss".into(),
+        source: "synthetic".into(),
+        bodies: vec![world, b1, b2],
+        joints: vec![j1, j2],
+        dofs: vec![d0, d1],
+        geoms: Vec::new(),
+        pairs: Vec::new(),
+        actuators: vec![Actuator {
+            name: "hip_act".into(),
+            trntype: 0,
+            target: Some(0),
+            target_name: "j_hip".into(),
+            tendon_target: None,
+            gaintype: 0,
+            biastype: 0,
+            dyntype: 0,
+            gainprm: vec![5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            biasprm: vec![0.0; 10],
+            dynprm: vec![0.0; 10],
+            gear: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ctrlrange: [-10.0, 10.0],
+            ctrllimited: true,
+            forcerange: [-50.0, 50.0],
+            forcelimited: true,
+            lengthrange: [0.0, 0.0],
+        }],
+        options: opts,
+        init_qpos: vec![0.0, 0.0],
+        foot_pairs: Vec::new(),
+        foot_geoms: Vec::new(),
+        com_body: "thigh".into(),
+        substeps_per_control_step: 1,
+        mujoco_version: "test".into(),
+        meshes: Vec::new(),
+        hfields: Vec::new(),
+        equalities: Vec::new(),
+        tendons: Vec::new(),
+    };
+    let layout = Layout::from_model(&model, "thigh").unwrap();
+    let invw = compute_body_invweight0(&model, &layout);
+    // One joint fast (sliding frictionloss), one joint near-zero (sticking frictionloss).
+    let q0 = [0.4, -0.7];
+    let v0 = [2.5, 0.001];
+    let u0 = [0.8];
+    let (gpu_q, gpu_v, eng, tape) = run_gpu_step(&device, &model, "thigh", &q0, &v0, &u0);
+    let (cpu_out, cpu_tape) = step_substep(
+        &model,
+        &layout,
+        &invw,
+        &SimState {
+            qpos: q0.to_vec(),
+            qvel: v0.to_vec(),
+            warm: vec![0.0; 2],
+        },
+        &u0,
+        DomainParams::default(),
+    );
+    for i in 0..2 {
+        assert!(
+            (gpu_q[i] as f64 - cpu_out.qpos[i]).abs() < 1e-4,
+            "jpos+floss qpos[{i}] mismatch: gpu={}, cpu={}",
+            gpu_q[i],
+            cpu_out.qpos[i]
+        );
+        assert!(
+            (gpu_v[i] as f64 - cpu_out.qvel[i]).abs() < 5e-4,
+            "jpos+floss qvel[{i}] mismatch: gpu={}, cpu={}",
+            gpu_v[i],
+            cpu_out.qvel[i]
+        );
+    }
+
+    let domain = Domain {
+        friction: Tensor::ones([1], &device),
+        com: Tensor::zeros([1, 3], &device),
+    };
+    let bq = [0.6, -0.9];
+    let bv = [-0.4, 1.1];
+    let (gdq, gdv, gdu) = eng
+        .vjp(
+            &tape,
+            &domain,
+            &tensor_1x(&bq, &device),
+            &tensor_1x(&bv, &device),
+        )
+        .unwrap();
+    let gdq = read_vec(gdq);
+    let gdv = read_vec(gdv);
+    let gdu = read_vec(gdu);
+    let cpu_g = step_substep_vjp(
+        &model,
+        &layout,
+        &invw,
+        &cpu_tape,
+        DomainParams::default(),
+        &bq,
+        &bv,
+    );
+    for i in 0..2 {
+        assert!(
+            (gdq[i] as f64 - cpu_g.dqpos[i]).abs() < 5e-3,
+            "jpos+floss dqpos[{i}] mismatch: gpu={}, cpu={}",
+            gdq[i],
+            cpu_g.dqpos[i]
+        );
+        assert!(
+            (gdv[i] as f64 - cpu_g.dqvel[i]).abs() < 5e-3,
+            "jpos+floss dqvel[{i}] mismatch: gpu={}, cpu={}",
+            gdv[i],
+            cpu_g.dqvel[i]
+        );
+    }
+    assert!(
+        (gdu[0] as f64 - cpu_g.dctrl[0]).abs() < 5e-3,
+        "jpos+floss dctrl[0] mismatch: gpu={}, cpu={}",
+        gdu[0],
+        cpu_g.dctrl[0]
+    );
+}
+
+#[test]
+#[ignore = "Requires exported serialleg JSON (set NABLA_SERIALLEG_JSON)"]
+fn metal_serialleg_closed_chain_matches_cpu_fwd_and_vjp() {
+    let json_path = std::env::var("NABLA_SERIALLEG_JSON").expect("set NABLA_SERIALLEG_JSON");
+    let text = std::fs::read_to_string(&json_path).unwrap();
+    let mut model: EngineModel = serde_json::from_str(&text).unwrap();
+    model.substeps_per_control_step = 1;
+    model.options.iterations = 30;
+    model.options.ls_iterations = 15;
+
+    let layout = Layout::from_model(&model, "base_link").unwrap();
+    let invw = compute_body_invweight0(&model, &layout);
+    let device = ForestEngine::default_device().unwrap();
+
+    let q0 = model.init_qpos.clone();
+    let v0: Vec<f64> = (0..model.nv())
+        .map(|i| 0.1 * ((i as f64) * 0.7).sin())
+        .collect();
+    let u0 = vec![0.0; model.nu()];
+
+    let (gpu_q, gpu_v, eng, tape) = run_gpu_step(&device, &model, "base_link", &q0, &v0, &u0);
+    let (cpu_out, cpu_tape) = step_substep(
+        &model,
+        &layout,
+        &invw,
+        &SimState {
+            qpos: q0,
+            qvel: v0,
+            warm: vec![0.0; model.nv()],
+        },
+        &u0,
+        DomainParams::default(),
+    );
+
+    let max_q: f64 = gpu_q
+        .iter()
+        .zip(&cpu_out.qpos)
+        .map(|(&g, &c)| (g as f64 - c).abs())
+        .fold(0.0, f64::max);
+    let max_v: f64 = gpu_v
+        .iter()
+        .zip(&cpu_out.qvel)
+        .map(|(&g, &c)| (g as f64 - c).abs())
+        .fold(0.0, f64::max);
+    eprintln!("serialleg Metal GPU vs CPU: max_q_err={max_q:.3e}, max_v_err={max_v:.3e}");
+    assert!(max_q < 5e-4, "serialleg GPU vs CPU max_q={max_q}");
+    assert!(max_v < 5e-3, "serialleg GPU vs CPU max_v={max_v}");
+
+    let bq: Vec<f64> = (0..model.nq()).map(|i| ((i as f64) * 0.37).sin()).collect();
+    let bv: Vec<f64> = (0..model.nv()).map(|i| ((i as f64) * 0.43).cos()).collect();
+    let domain = Domain {
+        friction: Tensor::ones([1], &device),
+        com: Tensor::zeros([1, 3], &device),
+    };
+    let (gdq, gdv, _) = eng
+        .vjp(
+            &tape,
+            &domain,
+            &tensor_1x(&bq, &device),
+            &tensor_1x(&bv, &device),
+        )
+        .unwrap();
+    let gdq = read_vec(gdq);
+    let gdv = read_vec(gdv);
+    let cpu_g = step_substep_vjp(
+        &model,
+        &layout,
+        &invw,
+        &cpu_tape,
+        DomainParams::default(),
+        &bq,
+        &bv,
+    );
+    let dq_num: f64 = gdq
+        .iter()
+        .zip(&cpu_g.dqpos)
+        .map(|(&g, &c)| (g as f64 - c).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let dq_den: f64 = cpu_g
+        .dqpos
+        .iter()
+        .map(|&c| c * c)
+        .sum::<f64>()
+        .sqrt()
+        .max(1.0);
+    let dv_num: f64 = gdv
+        .iter()
+        .zip(&cpu_g.dqvel)
+        .map(|(&g, &c)| (g as f64 - c).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let dv_den: f64 = cpu_g
+        .dqvel
+        .iter()
+        .map(|&c| c * c)
+        .sum::<f64>()
+        .sqrt()
+        .max(1.0);
+    eprintln!(
+        "serialleg Metal GPU vs CPU VJP: dqpos_rel_l2={:.3e}, dqvel_rel_l2={:.3e}",
+        dq_num / dq_den,
+        dv_num / dv_den
+    );
+    assert!(
+        dq_num / dq_den < 5e-2,
+        "serialleg dqpos rel_l2={}",
+        dq_num / dq_den
+    );
+    assert!(
+        dv_num / dv_den < 1e-4,
+        "serialleg dqvel rel_l2={}",
+        dv_num / dv_den
     );
 }
