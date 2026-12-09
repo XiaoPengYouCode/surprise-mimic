@@ -3982,6 +3982,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mujoco-rs"
+version = "7.2.0+mj-3.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8985b4686324f438798f90c9ae091d651125d8944067a3b313782e398b24e1c9"
+dependencies = [
+ "bytemuck",
+ "log",
+ "paste",
+ "pkg-config",
+]
+
+[[package]]
 name = "multiversion"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4010,6 +4022,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc0287524726960e07b119cebd01678f852f147742ae0d925e6a520dca956126"
 
 [[package]]
+name = "nabla-codegen"
+version = "0.1.0"
+dependencies = [
+ "nabla-layout",
+ "nabla-model",
+ "serde_json",
+]
+
+[[package]]
 name = "nabla-engine"
 version = "0.1.0"
 dependencies = [
@@ -4022,6 +4043,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nabla-layout"
+version = "0.1.0"
+dependencies = [
+ "nabla-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nabla-mimic"
 version = "0.1.0"
 dependencies = [
@@ -4031,6 +4062,16 @@ dependencies = [
  "nalgebra",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nabla-model"
+version = "0.1.0"
+dependencies = [
+ "mujoco-rs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4054,6 +4095,17 @@ dependencies = [
  "burn-cubecl",
  "burn-dispatch",
  "cubecl",
+]
+
+[[package]]
+name = "nabla-sim"
+version = "0.1.0"
+dependencies = [
+ "nabla-layout",
+ "nabla-model",
+ "nalgebra",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

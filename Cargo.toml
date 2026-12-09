@@ -1,9 +1,13 @@
 [workspace]
 members = [
+    "crates/nabla-codegen",
     "crates/nabla-engine",
     "crates/nabla-mimic",
+    "crates/nabla-layout",
+    "crates/nabla-model",
     "crates/nabla-po",
     "crates/nabla-random",
+    "crates/nabla-sim",
     "crates/nabla-train",
     "xtask",
 ]

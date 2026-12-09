@@ -90,8 +90,8 @@ impl MotionLibrary {
                 let yaw = (2. * (w * z + x * y)).atan2(1. - 2. * (y * y + z * z));
                 let heading = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), -yaw)
                     * Vector3::from_column_slice(&v[..3]);
-                goals.extend((0..29).map(|j| (p[7 + j] - model.offset[j]) as f32));
-                goals.extend(v[6..].iter().map(|x| (x * 0.2) as f32));
+                goals.extend((0..model.joints()).map(|j| (p[7 + j] - model.offset[j]) as f32));
+                goals.extend(v[6..6 + model.joints()].iter().map(|x| (x * 0.2) as f32));
                 goals.extend(g.iter().map(|&x| x as f32));
                 goals.extend(v[3..6].iter().map(|x| (x * 0.5) as f32));
                 goals.extend(heading.iter().map(|&x| x as f32));
@@ -103,10 +103,10 @@ impl MotionLibrary {
             clips,
             frames: u32::try_from(f)?,
             last,
-            qpos: Tensor::from_data(TensorData::new(qs, [f, 36]), device),
-            qvel: Tensor::from_data(TensorData::new(vs, [f, 35]), device),
-            bodies: Tensor::from_data(TensorData::new(geom, [f, 14, 13]), device),
-            goal: Tensor::from_data(TensorData::new(goals, [f, 68]), device),
+            qpos: Tensor::from_data(TensorData::new(qs, [f, model.qpos()]), device),
+            qvel: Tensor::from_data(TensorData::new(vs, [f, model.qvel()]), device),
+            bodies: Tensor::from_data(TensorData::new(geom, [f, model.tracked.len(), 13]), device),
+            goal: Tensor::from_data(TensorData::new(goals, [f, model.goal_channels()]), device),
         })
     }
     pub(crate) fn into_device(self, device: &Device) -> Self {

@@ -81,6 +81,7 @@ pub struct TrackingTask {
     #[cfg(feature = "metal")]
     engine: Option<Arc<Engine>>,
     tracked_ids: Tensor<1, Int>,
+    torso_tracked: usize,
 }
 
 fn data<const D: usize>(v: Vec<f32>, dims: [usize; D], d: &Device) -> Tensor<D> {
@@ -90,15 +91,20 @@ fn data<const D: usize>(v: Vec<f32>, dims: [usize; D], d: &Device) -> Tensor<D> 
 impl TrackingTask {
     pub fn new(library: MotionLibrary, d: &Device) -> Result<Self> {
         let model = Model::new()?;
-        let parameter = |xs: [f64; 29]| data(xs.map(|x| x as f32).to_vec(), [1, 29], d);
+        let parameter = |xs: &[f64]| data(xs.iter().map(|&x| x as f32).collect(), [1, xs.len()], d);
+        let torso_tracked = model
+            .tracked
+            .iter()
+            .position(|&id| id == model.torso)
+            .ok_or_else(|| crate::Error::Invalid("torso link is not tracked".into()))?;
         Ok(Self {
             kin: Kinematics::new(&model, d)?,
-            offset: parameter(model.offset),
-            scale: parameter(model.scale),
-            lo: parameter(model.control[0]),
-            hi: parameter(model.control[1]),
-            soft_lo: parameter(model.soft[0]),
-            soft_hi: parameter(model.soft[1]),
+            offset: parameter(&model.offset),
+            scale: parameter(&model.scale),
+            lo: parameter(&model.control[0]),
+            hi: parameter(&model.control[1]),
+            soft_lo: parameter(&model.soft[0]),
+            soft_hi: parameter(&model.soft[1]),
             #[cfg(feature = "metal")]
             engine: None,
             tracked_ids: {
@@ -112,6 +118,7 @@ impl TrackingTask {
             model,
             library: library.into_device(d),
             device: d.clone(),
+            torso_tracked,
         })
     }
 
@@ -151,9 +158,10 @@ impl TrackingTask {
         bias: &Tensor<2>,
         previous: &Tensor<2>,
     ) -> Tensor<2> {
+        let joints = self.model.joints();
         cat(vec![
-            part(qpos, 7, 29) - self.offset.clone() + bias.clone(),
-            part(qvel, 6, 29) * 0.2,
+            part(qpos, 7, joints) - self.offset.clone() + bias.clone(),
+            part(qvel, 6, joints) * 0.2,
             part(qvel, 3, 3) * 0.5,
             gravity(&part(qpos, 3, 4)),
             previous.clone(),
@@ -171,6 +179,7 @@ impl TrackingTask {
         }
         let n = frames.len();
         let d = &self.device;
+        let joints = self.model.joints();
         let ids = self.ids(frames);
         let qpos = self.library.qpos.clone().select(0, ids.clone());
         let qvel = self.library.qvel.clone().select(0, ids);
@@ -185,10 +194,10 @@ impl TrackingTask {
                 qvel,
                 Tensor::ones([n], d),
                 Tensor::zeros([n, 3], d),
-                Tensor::zeros([n, 29], d),
+                Tensor::zeros([n, joints], d),
             ),
         };
-        let previous = Tensor::zeros([n, 29], d);
+        let previous = Tensor::zeros([n, joints], d);
         let mut reading = self.proprio(&qpos, &qvel, &bias, &previous);
         if mode == Mode::Train {
             reading = reading + sensor_noise(&keys.child(4)?)?;
@@ -197,7 +206,7 @@ impl TrackingTask {
         Ok(State {
             qpos,
             qvel,
-            warm: Tensor::zeros([n, 35], d),
+            warm: Tensor::zeros([n, self.model.qvel()], d),
             history: reading.unsqueeze_dim(1).repeat_dim(1, 10),
             previous,
             friction,
@@ -217,7 +226,7 @@ impl TrackingTask {
                 .clone()
                 .select(0, self.ids(&self.next(frames)?)),
             7,
-            29,
+            self.model.joints(),
         ))
     }
 
@@ -257,7 +266,7 @@ impl TrackingTask {
             &part(
                 &self.library.qpos.clone().select(0, self.ids(&frames)),
                 7,
-                29,
+                self.model.joints(),
             ),
         );
         let reading = self.proprio(&qpos, &qvel, &state.bias, &applied);
@@ -339,7 +348,7 @@ impl TrackingTask {
             .goal
             .clone()
             .select(0, self.ids(&ids))
-            .reshape([frames.len(), 680]))
+            .reshape([frames.len(), 10 * self.model.goal_channels()]))
     }
 
     fn anchor(&self, state: &State) -> Result<Tensor<2>> {
@@ -348,13 +357,13 @@ impl TrackingTask {
             .bodies
             .clone()
             .select(0, self.ids(&state.frames))
-            .slice_dim(1, 7..8)
+            .slice_dim(1, self.torso_tracked..self.torso_tracked + 1)
             .squeeze_dim(1);
         #[cfg(feature = "metal")]
         if let Some(engine) = &self.engine
             && !state.qpos.is_tracked()
         {
-            let offset = self.model.links[14].offset.map(|v| v as f32);
+            let offset = self.model.links[self.model.torso].offset.map(|v| v as f32);
             return Ok(engine.torso_anchor(
                 &state.qpos.clone().inner(),
                 &reference.inner(),
@@ -415,7 +424,10 @@ impl TrackingTask {
         let orientation = part(&self.anchor(state)?, 3, 6);
         let goal = cat(vec![self.static_actor_goal(&state.frames)?, orientation]);
         Ok((
-            state.history.clone().reshape([state.frames.len(), 930]),
+            state
+                .history
+                .clone()
+                .reshape([state.frames.len(), 10 * self.model.proprio_channels()]),
             goal,
         ))
     }
@@ -431,7 +443,10 @@ impl TrackingTask {
         )?;
         let orientation = self.orientation_noise(orientation, mode, key)?;
         Ok(Observation {
-            history: state.history.clone().reshape([state.frames.len(), 930]),
+            history: state
+                .history
+                .clone()
+                .reshape([state.frames.len(), 10 * self.model.proprio_channels()]),
             goal: cat(vec![reference, orientation]),
             critic,
         })
@@ -508,7 +523,11 @@ impl TrackingTask {
             })
             .collect();
         let reference = self.library.qpos.clone().select(0, self.ids(&state.frames));
-        Ok((part(&state.qpos, 7, 29) - part(&reference, 7, 29), falls))
+        let joints = self.model.joints();
+        Ok((
+            part(&state.qpos, 7, joints) - part(&reference, 7, joints),
+            falls,
+        ))
     }
 
     fn change(&self, state: &State, action: &Tensor<2>) -> Result<Tensor<2>> {
@@ -516,7 +535,7 @@ impl TrackingTask {
         let now = part(
             &self.library.qpos.clone().select(0, self.ids(&state.frames)),
             7,
-            29,
+            self.model.joints(),
         );
         let fresh: Vec<_> = state.steps.iter().map(|&step| step == 0).collect();
         let fresh = Tensor::<2, Bool>::from_data(
@@ -527,7 +546,7 @@ impl TrackingTask {
             .history
             .clone()
             .equal(state.history.clone().slice_dim(1, 0..1))
-            .reshape([state.steps.len(), 930])
+            .reshape([state.steps.len(), 10 * self.model.proprio_channels()])
             .all_dim(1);
         let rest = state.previous.clone().equal_elem(0.).all_dim(1);
         let reset = fresh.bool_or(same.bool_and(rest));
@@ -569,7 +588,10 @@ impl TrackingTask {
             .select(0, self.ids(&state.frames));
         let (ap, aq) = (part(&actual, 0, 3), part(&actual, 3, 4));
         let (rp, rq) = (part(&reference, 0, 3), part(&reference, 3, 4));
-        let torso = |x: &Tensor<3>| x.clone().slice_dim(1, 7..8);
+        let torso = |x: &Tensor<3>| {
+            x.clone()
+                .slice_dim(1, self.torso_tracked..self.torso_tracked + 1)
+        };
         let (pa, pr) = (torso(&ap), torso(&rp));
         let (qa, qr) = (torso(&aq), torso(&rq));
         let delta = yaw(&multiply(&qa, &conjugate(&qr)));
@@ -579,7 +601,7 @@ impl TrackingTask {
         let err =
             |a: Tensor<3>, b: Tensor<3>| (a - b).square().sum_dim(2).mean_dim(1).squeeze_dim(2);
         let term = |x: Tensor<2>, std: f64, w: f64| (x * (-1. / (std * std))).exp() * (0.02 * w);
-        let q = part(&state.qpos, 7, 29);
+        let q = part(&state.qpos, 7, self.model.joints());
         let limit = (relu(q.clone() - self.soft_hi.clone()) + relu(self.soft_lo.clone() - q))
             .sum_dim(1)
             * -0.04;

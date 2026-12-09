@@ -1,0 +1,14 @@
+[package]
+name = "nabla-sim"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+nabla-layout = { path = "../nabla-layout" }
+nabla-model = { path = "../nabla-model" }
+nalgebra = { workspace = true, features = ["std"] }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

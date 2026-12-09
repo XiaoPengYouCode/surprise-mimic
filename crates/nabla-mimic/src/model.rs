@@ -1,24 +1,9 @@
 use crate::Result;
+use crate::robot::{FootCapsule, RobotSpec};
 use nalgebra::{Quaternion, Unit, UnitQuaternion, Vector3};
-use serde::Deserialize;
 
-pub const JOINTS: usize = 29;
-pub const BODY_NAMES: [&str; 14] = [
-    "pelvis",
-    "left_hip_roll_link",
-    "left_knee_link",
-    "left_ankle_roll_link",
-    "right_hip_roll_link",
-    "right_knee_link",
-    "right_ankle_roll_link",
-    "torso_link",
-    "left_shoulder_roll_link",
-    "left_elbow_link",
-    "left_wrist_yaw_link",
-    "right_shoulder_roll_link",
-    "right_elbow_link",
-    "right_wrist_yaw_link",
-];
+pub use crate::robot::{G1_JOINTS as JOINTS, G1_TRACKED_BODIES as BODY_NAMES, Link};
+
 pub(crate) fn quat<T: Copy + Into<f64>>(v: &[T]) -> UnitQuaternion<f64> {
     UnitQuaternion::new_normalize(Quaternion::new(
         v[0].into(),
@@ -31,34 +16,12 @@ pub(crate) fn wxyz(q: UnitQuaternion<f64>) -> [f64; 4] {
     [q.w, q.i, q.j, q.k]
 }
 
-#[derive(Deserialize)]
-pub struct Link {
-    pub name: String,
-    pub parent: usize,
-    pub offset: [f64; 3],
-    pub rotation: [f64; 4],
-    pub axis: [f64; 3],
-    pub joint: String,
-    pub limit: [f64; 2],
-    pub effort: f64,
-    pub armature: f64,
-}
-#[derive(Deserialize)]
-struct Capsule {
-    body: usize,
-    radius: f64,
-    points: [[f64; 3]; 2],
-}
-#[derive(Deserialize)]
-struct Geometry {
-    links: Vec<Link>,
-    feet: Vec<Capsule>,
-}
-
 pub struct Model {
     pub links: Vec<Link>,
-    feet: Vec<Capsule>,
+    feet: Vec<FootCapsule>,
     pub tracked: Vec<usize>,
+    /// Link index used as the torso reference by observations and rewards.
+    pub torso: usize,
     pub offset: [f64; JOINTS],
     pub scale: [f64; JOINTS],
     pub control: [[f64; JOINTS]; 2],
@@ -83,28 +46,32 @@ impl Body {
 }
 
 impl Model {
+    /// Build the G1 model. Equivalent to `from_spec(&RobotSpec::g1()?)`.
     pub fn new() -> Result<Self> {
-        let Geometry { links, feet } = serde_json::from_str(include_str!("../assets/g1.json"))?;
-        if links.len() != 30 || feet.len() != 6 {
-            return Err(crate::Error::Invalid("invalid G1 geometry".into()));
+        Self::from_spec(&RobotSpec::g1()?)
+    }
+
+    /// Build a fixed-size model from a robot specification.
+    ///
+    /// The current storage is sized for G1, so specs with a different joint count are rejected.
+    pub fn from_spec(spec: &RobotSpec) -> Result<Self> {
+        if spec.joints != JOINTS
+            || spec.links.len() != JOINTS + 1
+            || spec.default_pose.len() != JOINTS
+            || spec.torso >= spec.links.len()
+            || spec.tracked.iter().any(|&id| id >= spec.links.len())
+        {
+            return Err(crate::Error::Invalid(format!(
+                "unsupported robot geometry: {} joints",
+                spec.joints
+            )));
         }
-        let mut offset = [0.; 29];
-        let mut scale = [0.; 29];
-        let mut control = [[0.; 29]; 2];
-        let mut soft = [[0.; 29]; 2];
-        for (i, j) in links[1..].iter().enumerate() {
-            offset[i] = [
-                ("hip_pitch", -0.312),
-                ("knee", 0.669),
-                ("ankle_pitch", -0.363),
-                ("elbow", 0.6),
-                ("left_shoulder_roll", 0.2),
-                ("right_shoulder_roll", -0.2),
-                ("shoulder_pitch", 0.2),
-            ]
-            .into_iter()
-            .find(|(name, _)| j.joint.contains(name))
-            .map_or(0., |(_, v)| v);
+        let mut offset = [0.; JOINTS];
+        let mut scale = [0.; JOINTS];
+        let mut control = [[0.; JOINTS]; 2];
+        let mut soft = [[0.; JOINTS]; 2];
+        for (i, j) in spec.links[1..].iter().enumerate() {
+            offset[i] = spec.default_pose[i];
             scale[i] = 0.25 * j.effort / (j.armature * (10. * std::f64::consts::TAU).powi(2));
             control[0][i] = j.limit[0] - 4. * scale[i];
             control[1][i] = j.limit[1] + 4. * scale[i];
@@ -112,25 +79,43 @@ impl Model {
             soft[0][i] = j.limit[0] + margin;
             soft[1][i] = j.limit[1] - margin;
         }
-        let tracked = BODY_NAMES
-            .iter()
-            .map(|n| {
-                links
-                    .iter()
-                    .position(|j| j.name == *n)
-                    .ok_or_else(|| crate::Error::Invalid(format!("missing {n}")))
-            })
-            .collect::<Result<_>>()?;
         Ok(Self {
-            links,
-            feet,
-            tracked,
+            links: spec.links.clone(),
+            feet: spec.feet.clone(),
+            tracked: spec.tracked.clone(),
+            torso: spec.torso,
             offset,
             scale,
             control,
             soft,
         })
     }
+
+    /// Number of actuated joints (excluding the free root).
+    pub fn joints(&self) -> usize {
+        self.links.len() - 1
+    }
+
+    /// Width of a generalized position vector.
+    pub fn qpos(&self) -> usize {
+        self.joints() + 7
+    }
+
+    /// Width of a generalized velocity vector.
+    pub fn qvel(&self) -> usize {
+        self.joints() + 6
+    }
+
+    /// Per-frame proprioception width used by the observation history.
+    pub fn proprio_channels(&self) -> usize {
+        3 * self.joints() + 6
+    }
+
+    /// Per-frame reference-goal width.
+    pub fn goal_channels(&self) -> usize {
+        2 * self.joints() + 10
+    }
+
     pub(crate) fn bodies(&self, qpos: &[f64; 36], qvel: &[f64; 35]) -> [Body; 30] {
         let mut out = [Body::default(); 30];
         let q = quat(&qpos[3..7]);
