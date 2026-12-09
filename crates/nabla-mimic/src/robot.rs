@@ -1,10 +1,13 @@
 //! Robot-specific geometry and metadata consumed by the model, motion, and task layers.
 //!
-//! [`RobotSpec`] is the seam for future multi-robot support. The rest of the crate still
-//! assumes the fixed-size G1 layout (29 joints, 14 tracked bodies); [`RobotSpec::g1`] is the
-//! only constructor today and [`crate::Model::new`] remains the G1 default.
+//! [`RobotSpec`] can be loaded either from the embedded G1 geometry ([`RobotSpec::g1`])
+//! or derived dynamically from any compiled [`EngineModel`] + [`Layout`] via
+//! [`RobotSpec::from_engine_model`].
 
 use crate::Result;
+use nabla_layout::Layout;
+use nabla_model::{EngineModel, GeomType, JointType};
+use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
 
 pub const G1_JOINTS: usize = 29;
@@ -72,9 +75,9 @@ struct Geometry {
 #[derive(Clone, Debug)]
 pub struct RobotSpec {
     /// Stable identifier used to select assets and checkpoints.
-    pub id: &'static str,
+    pub id: String,
     /// Human-readable robot name.
-    pub name: &'static str,
+    pub name: String,
     /// Number of actuated joints (excluding the free root).
     pub joints: usize,
     /// Generalized position width: root position (3) + quaternion (4) + joints.
@@ -86,12 +89,12 @@ pub struct RobotSpec {
     /// Link indices selected for tracking, parallel to [`Self::tracked_bodies`].
     pub tracked: Vec<usize>,
     /// Names of the tracked links in tracking order.
-    pub tracked_bodies: Vec<&'static str>,
+    pub tracked_bodies: Vec<String>,
     /// Joint names in qpos order.
     pub joint_names: Vec<String>,
     /// Per-joint position limits in qpos order.
     pub joint_limits: Vec<[f64; 2]>,
-    /// Neutral joint pose in qpos order. For G1 this is also the observation offset.
+    /// Neutral joint pose in qpos order.
     pub default_pose: Vec<f64>,
     /// Link index used as the torso reference for root-relative observations.
     pub torso: usize,
@@ -135,15 +138,206 @@ impl RobotSpec {
             })
             .collect();
         Ok(Self {
-            id: "g1",
-            name: "Unitree G1",
+            id: "g1".into(),
+            name: "Unitree G1".into(),
             joints,
             qpos: joints + 7,
             qvel: joints + 6,
             links,
             feet,
             tracked,
-            tracked_bodies: G1_TRACKED_BODIES.to_vec(),
+            tracked_bodies: G1_TRACKED_BODIES.iter().map(|&s| s.to_owned()).collect(),
+            joint_names,
+            joint_limits,
+            default_pose,
+            torso,
+        })
+    }
+
+    /// Derive a [`RobotSpec`] dynamically from any compiled [`EngineModel`] and [`Layout`].
+    ///
+    /// If `tracked_names` is empty, automatically selects root, torso, and key
+    /// limb/end-effector bodies (or all bodies if the robot is compact).
+    pub fn from_engine_model(
+        model: &EngineModel,
+        layout: &Layout,
+        tracked_names: &[&str],
+    ) -> Result<Self> {
+        if model.bodies.len() < 3 {
+            return Err(crate::Error::Invalid(
+                "EngineModel must have world + free root + at least one actuated body".into(),
+            ));
+        }
+        // Build 0-based links from bodies[1..].
+        let mut links = Vec::with_capacity(model.bodies.len() - 1);
+        for b in 1..model.bodies.len() {
+            let body = &model.bodies[b];
+            let joint = model.joints.get(body.jntadr).ok_or_else(|| {
+                crate::Error::Invalid(format!("body {} missing joint", body.name))
+            })?;
+            let parent = if body.parent == 0 { 0 } else { body.parent - 1 };
+            let (axis, limit, effort, armature) = if joint.kind == JointType::Free {
+                ([0.0, 0.0, 1.0], [0.0, 0.0], 0.0, 0.0)
+            } else {
+                let dof = model.dofs.get(joint.dofadr);
+                let armature = dof.map_or(0.01, |d| d.armature.max(1e-4));
+                let act = model
+                    .actuators
+                    .iter()
+                    .find(|a| a.target == Some(body.jntadr));
+                let effort = if joint.actfrclimited && joint.actfrcrange[1] > 0.0 {
+                    joint.actfrcrange[1]
+                } else if let Some(a) = act
+                    && a.forcelimited
+                    && a.forcerange[1] > 0.0
+                {
+                    a.forcerange[1]
+                } else {
+                    88.0
+                };
+                let limit = if joint.limited {
+                    joint.range
+                } else {
+                    [-std::f64::consts::PI, std::f64::consts::PI]
+                };
+                (joint.axis, limit, effort, armature)
+            };
+            links.push(Link {
+                name: body.name.clone(),
+                parent,
+                offset: body.pos,
+                rotation: body.quat,
+                axis,
+                joint: joint.name.clone(),
+                limit,
+                effort,
+                armature,
+            });
+        }
+
+        let joints = links.len() - 1;
+        let torso = layout.torso.saturating_sub(1);
+        if torso >= links.len() {
+            return Err(crate::Error::Invalid("torso index out of range".into()));
+        }
+
+        // Extract foot contact capsules/spheres/boxes from foot_geoms or foot_pairs.
+        let mut feet = Vec::new();
+        for g in &model.geoms {
+            if g.body == 0 {
+                continue;
+            }
+            let is_foot = model.foot_geoms.iter().any(|f| f == &g.name)
+                || g.name.contains("foot")
+                || g.name.contains("ankle");
+            if !is_foot {
+                continue;
+            }
+            let link_idx = g.body - 1;
+            let q = UnitQuaternion::new_normalize(Quaternion::new(
+                g.quat[0], g.quat[1], g.quat[2], g.quat[3],
+            ));
+            let center = Vector3::from(g.pos);
+            match g.kind {
+                GeomType::Capsule => {
+                    let half = q * Vector3::new(0.0, 0.0, g.size[1]);
+                    let p0 = center - half;
+                    let p1 = center + half;
+                    feet.push(FootCapsule {
+                        body: link_idx,
+                        radius: g.size[0],
+                        points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
+                    });
+                }
+                GeomType::Sphere => {
+                    feet.push(FootCapsule {
+                        body: link_idx,
+                        radius: g.size[0],
+                        points: [g.pos, g.pos],
+                    });
+                }
+                GeomType::Box => {
+                    let p0 = center + q * Vector3::new(-g.size[0], 0.0, -g.size[2]);
+                    let p1 = center + q * Vector3::new(g.size[0], 0.0, -g.size[2]);
+                    feet.push(FootCapsule {
+                        body: link_idx,
+                        radius: 0.0,
+                        points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let tracked: Vec<usize> = if !tracked_names.is_empty() {
+            tracked_names
+                .iter()
+                .map(|name| {
+                    links.iter().position(|l| l.name == *name).ok_or_else(|| {
+                        crate::Error::Invalid(format!("missing tracked body {name}"))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let mut picks = vec![0usize];
+            if !picks.contains(&torso) {
+                picks.push(torso);
+            }
+            let keywords = [
+                "hip_roll",
+                "hip_x",
+                "knee",
+                "ankle_roll",
+                "ankle_x",
+                "foot",
+                "shoulder_roll",
+                "shoulder_x",
+                "elbow",
+                "wrist_yaw",
+                "wrist_pitch",
+                "hand",
+            ];
+            for (idx, link) in links.iter().enumerate() {
+                if !picks.contains(&idx)
+                    && keywords
+                        .iter()
+                        .any(|kw| link.name.to_lowercase().contains(kw))
+                {
+                    picks.push(idx);
+                }
+            }
+            // Guarantee at least all leaf links are tracked.
+            for (idx, _) in links.iter().enumerate() {
+                let has_child = links
+                    .iter()
+                    .enumerate()
+                    .any(|(c, l)| c != 0 && l.parent == idx);
+                if !has_child && !picks.contains(&idx) {
+                    picks.push(idx);
+                }
+            }
+            picks.sort_unstable();
+            picks
+        };
+        let tracked_bodies = tracked.iter().map(|&i| links[i].name.clone()).collect();
+        let joint_names = links[1..].iter().map(|l| l.joint.clone()).collect();
+        let joint_limits = links[1..].iter().map(|l| l.limit).collect();
+        let default_pose = if model.init_qpos.len() >= 7 + joints {
+            model.init_qpos[7..7 + joints].to_vec()
+        } else {
+            vec![0.0; joints]
+        };
+
+        Ok(Self {
+            id: model.robot.clone(),
+            name: model.robot.clone(),
+            joints,
+            qpos: joints + 7,
+            qvel: joints + 6,
+            links,
+            feet,
+            tracked,
+            tracked_bodies,
             joint_names,
             joint_limits,
             default_pose,

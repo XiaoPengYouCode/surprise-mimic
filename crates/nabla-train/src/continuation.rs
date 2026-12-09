@@ -2,7 +2,7 @@
 use crate::training::Dimensions;
 use crate::{Error, Result, sampler::Sampler};
 use burn::tensor::Device;
-use nabla_po::{Checkpoint, Learner};
+use nabla_po::{Checkpoint, Learner, PolicySpec, RobotMetadata};
 use std::path::Path;
 
 pub(crate) struct TrainingRun {
@@ -22,8 +22,18 @@ impl TrainingRun {
             .with_scalar("regression_rows", self.dimensions.regression_rows.into())
     }
 
-    pub fn restore(path: &Path, device: &Device) -> Result<Self> {
-        Self::from_checkpoint(&Checkpoint::open(path)?, device)
+    pub fn restore_for_robot(
+        path: &Path,
+        expected_spec: PolicySpec,
+        expected_meta: Option<&RobotMetadata>,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::from_checkpoint_for_robot(
+            &Checkpoint::open(path)?,
+            expected_spec,
+            expected_meta,
+            device,
+        )
     }
 
     pub fn from_checkpoint(checkpoint: &Checkpoint, device: &Device) -> Result<Self> {
@@ -42,6 +52,35 @@ impl TrainingRun {
             seconds,
             sampler: Sampler::from_tensors(&checkpoint.tensors)?,
             learner: Learner::from_checkpoint(checkpoint, device)?,
+        })
+    }
+
+    pub fn from_checkpoint_for_robot(
+        checkpoint: &Checkpoint,
+        expected_spec: PolicySpec,
+        expected_meta: Option<&RobotMetadata>,
+        device: &Device,
+    ) -> Result<Self> {
+        let seconds: f64 = checkpoint.scalar("training_seconds")?;
+        if !seconds.is_finite() || seconds < 0. {
+            return Err(Error::Checkpoint(
+                "invalid cumulative training seconds".into(),
+            ));
+        }
+        Ok(Self {
+            dimensions: Dimensions {
+                worlds: checkpoint.scalar("worlds")?,
+                horizon: checkpoint.scalar("horizon")?,
+                regression_rows: checkpoint.scalar("regression_rows")?,
+            },
+            seconds,
+            sampler: Sampler::from_tensors(&checkpoint.tensors)?,
+            learner: Learner::from_checkpoint_for_robot(
+                checkpoint,
+                expected_spec,
+                expected_meta,
+                device,
+            )?,
         })
     }
 }

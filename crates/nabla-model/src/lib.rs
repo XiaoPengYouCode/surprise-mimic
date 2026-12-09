@@ -10,7 +10,10 @@ mod model;
 
 pub use capability::{Finding, Report, Scope, Status, UnsupportedModel, check};
 pub use error::{Error, Result};
-pub use export::{ExportMeta, ExportOptions, export_mjcf};
+pub use export::{
+    ExportMeta, ExportOptions, ensure_floor_plane, export_mjcf, export_mjcf_str,
+    mix_contact_params, preprocess_mjcf_strip_visual_meshes, preprocess_urdf_for_mujoco,
+};
 pub use model::{
     Actuator, Body, ContactPair, Dof, EngineModel, Geom, GeomType, Joint, JointType, Options,
 };

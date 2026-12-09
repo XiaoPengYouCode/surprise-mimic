@@ -56,6 +56,7 @@ pub struct Schedule<'a> {
     pub worlds: Option<usize>,
     pub horizon: Option<usize>,
     pub regression_rows: Option<u32>,
+    pub robot: crate::RobotConfig<'a>,
 }
 
 impl Schedule<'_> {
@@ -86,13 +87,15 @@ impl Schedule<'_> {
 /// Train or resume the tracking policy in a new output directory.
 pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<()> {
     let started = chrono::Local::now();
-    let (device, engine, task) = crate::runtime(data)?;
+    let (device, engine, task) = crate::runtime(data, schedule.robot)?;
     if !(1..=16384).contains(&schedule.chunk_rows) {
         return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
     }
+    let policy_spec = crate::policy_spec_for_task(&task);
+    let robot_meta = engine.robot_metadata();
     let valid = task.library().valid_frames();
     let run = if let Some(path) = schedule.resume {
-        let run = TrainingRun::restore(path, &device)?;
+        let run = TrainingRun::restore_for_robot(path, policy_spec, Some(&robot_meta), &device)?;
         if schedule.dimensions(run.dimensions)? != run.dimensions {
             return Err(Error::Invalid(
                 "resume requires the checkpoint window and actor regression dimensions".into(),
@@ -101,7 +104,8 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         run
     } else {
         let dimensions = schedule.dimensions(Dimensions::default())?;
-        let mut learner = Learner::new(schedule.seed, &device)?;
+        let mut learner = Learner::with_spec(schedule.seed, policy_spec, &device)?
+            .with_robot_metadata(robot_meta.clone());
         if let Some(policy) = schedule.init_policy {
             learner
                 .load_policy(policy)
@@ -145,11 +149,29 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     fs::write(out.join("config.resolved.toml"), config)?;
     put_json(
         &out.join("run.json"),
-        &json!({"seed":seed,"training_physics":"NablaEngine G1 CubeCL Metal",
-        "learner":"Burn", "updates":UPDATES,"worlds":worlds,"horizon":horizon,"regression_rows":regression_rows,
-        "chunk_rows":schedule.chunk_rows,"reference_frame_hz":50,"resume_at_update":start_update,
-        "actor_hidden":nabla_po::ACTOR_HIDDEN,"linear_frames":cfg!(feature = "linear-frames"),
-        "init_policy":schedule.init_policy}),
+        &json!({
+            "seed": seed,
+            "robot_id": robot_meta.robot_id,
+            "model_hash": robot_meta.model_hash,
+            "layout_hash": robot_meta.layout_hash,
+            "substeps": robot_meta.substeps,
+            "joints": policy_spec.joints,
+            "history_dim": policy_spec.history_dim,
+            "goal_dim": policy_spec.goal_dim,
+            "critic_dim": policy_spec.critic_dim,
+            "training_physics": engine.backend_label(),
+            "learner": "Burn",
+            "updates": UPDATES,
+            "worlds": worlds,
+            "horizon": horizon,
+            "regression_rows": regression_rows,
+            "chunk_rows": schedule.chunk_rows,
+            "reference_frame_hz": 50,
+            "resume_at_update": start_update,
+            "actor_hidden": nabla_po::ACTOR_HIDDEN,
+            "linear_frames": cfg!(feature = "linear-frames"),
+            "init_policy": schedule.init_policy
+        }),
     )?;
     let agent = Agent {
         scale: task.action_scale(),
@@ -158,7 +180,7 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     };
     let worlds_init = TrackingWorlds {
         task: Arc::new(task),
-        engine,
+        engine: Arc::new(engine),
         seed: kr,
     };
     let strategy = WindowStrategy {
@@ -334,7 +356,10 @@ mod tests {
     #[test]
     #[ignore = "requires the 40 G1 LAFAN1 clips and an Apple Metal GPU"]
     fn initial_frames_match_upstream_jit_choice() -> Result<()> {
-        let (d, _, task) = runtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))?;
+        let (d, _, task) = runtime(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+            crate::RobotConfig::default(),
+        )?;
         let valid = task.library().valid_frames();
         let kr = Key::seed(42).child(0).child(0).child(1);
         let frames = Sampler::new(&valid)?.draw(&valid, 2048, kr.child(0), &d)?;

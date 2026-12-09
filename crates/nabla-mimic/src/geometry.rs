@@ -98,13 +98,22 @@ struct Layer {
     rotation: Tensor<3>,
 }
 
+struct TorsoStep {
+    qpos_index: usize,
+    offset: Tensor<2>,
+    rotation: Tensor<2>,
+    axis: Tensor<2>,
+}
+
 pub struct Kinematics {
+    joints: usize,
     layers: Vec<Layer>,
-    waist_offset: Tensor<2>,
+    torso_steps: Vec<TorsoStep>,
 }
 
 impl Kinematics {
     pub fn new(model: &Model, device: &Device) -> Result<Self> {
+        let joints = model.joints();
         let paths: Vec<_> = model
             .tracked
             .iter()
@@ -129,10 +138,27 @@ impl Kinematics {
                 for path in &paths {
                     let id = path.get(depth).copied().unwrap_or(0);
                     let link = &model.links[id];
-                    indices.push(if id == 0 { 29 } else { i32::try_from(id - 1)? });
-                    axes.extend(link.axis.map(|v| v as f32));
+                    indices.push(if id == 0 {
+                        i32::try_from(joints)?
+                    } else {
+                        i32::try_from(id - 1)?
+                    });
+                    let anorm = link
+                        .axis
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
+                    axes.extend(link.axis.map(|v| (v / anorm) as f32));
                     offsets.extend(link.offset.map(|v| v as f32));
-                    let norm = link.rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let norm = link
+                        .rotation
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-12);
                     rotations.extend(link.rotation.map(|v| (v / norm) as f32));
                 }
                 Ok(Layer {
@@ -143,42 +169,67 @@ impl Kinematics {
                 })
             })
             .collect::<Result<_>>()?;
-        let waist_offset = vector(model.links[14].offset.map(|v| v as f32), device);
+
+        // Build generic kinematic chain from root (link 0) to torso link.
+        let mut torso_ids = Vec::new();
+        let mut cur = model.torso;
+        while cur != 0 {
+            torso_ids.push(cur);
+            cur = model.links[cur].parent;
+        }
+        torso_ids.reverse();
+        let torso_steps = torso_ids
+            .into_iter()
+            .map(|id| {
+                let link = &model.links[id];
+                let anorm = link
+                    .axis
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f64>()
+                    .sqrt()
+                    .max(1e-12);
+                let rnorm = link
+                    .rotation
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f64>()
+                    .sqrt()
+                    .max(1e-12);
+                TorsoStep {
+                    qpos_index: id + 6,
+                    offset: vector(link.offset.map(|v| v as f32), device),
+                    rotation: vector(link.rotation.map(|v| (v / rnorm) as f32), device),
+                    axis: vector(link.axis.map(|v| (v / anorm) as f32), device),
+                }
+            })
+            .collect();
+
         Ok(Self {
+            joints,
             layers,
-            waist_offset,
+            torso_steps,
         })
     }
 
     pub fn torso_pose(&self, qpos: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
-        let root = unit_root(qpos);
-        let theta = part(qpos, 19, 3) * 0.5;
-        let (c, s) = (theta.clone().cos(), theta.sin());
-        let zero = part(&s, 0, 1).zeros_like();
-        let yaw = cat(vec![
-            part(&c, 0, 1),
-            zero.clone(),
-            zero.clone(),
-            part(&s, 0, 1),
-        ]);
-        let roll = cat(vec![
-            part(&c, 1, 1),
-            part(&s, 1, 1),
-            zero.clone(),
-            zero.clone(),
-        ]);
-        let pitch = cat(vec![part(&c, 2, 1), zero.clone(), part(&s, 2, 1), zero]);
-        let waist = multiply(&root, &yaw);
-        let position = part(qpos, 0, 3) + rotate(&waist, &self.waist_offset);
-        let orientation = multiply(&waist, &multiply(&roll, &pitch));
-        (position, orientation)
+        let mut pos = part(qpos, 0, 3);
+        let mut q = unit_root(qpos);
+        for step in &self.torso_steps {
+            pos = pos + rotate(&q, &step.offset);
+            let start = multiply(&q, &step.rotation);
+            let half = part(qpos, step.qpos_index, 1) * 0.5;
+            let local = cat(vec![half.clone().cos(), half.sin() * step.axis.clone()]);
+            q = multiply(&start, &local);
+        }
+        (pos, q)
     }
 
     pub fn bodies(&self, qpos: &Tensor<2>, qvel: &Tensor<2>) -> Tensor<3> {
         let [n, _] = qpos.dims();
         let pad = Tensor::zeros([n, 1], &qpos.device());
-        let angles = cat(vec![part(qpos, 7, 29), pad.clone()]);
-        let speeds = cat(vec![part(qvel, 6, 29), pad]);
+        let angles = cat(vec![part(qpos, 7, self.joints), pad.clone()]);
+        let speeds = cat(vec![part(qvel, 6, self.joints), pad]);
         let mut pos = part(qpos, 0, 3).unsqueeze_dim(1);
         let mut q = unit_root(qpos).unsqueeze_dim(1);
         let mut v = part(qvel, 0, 3).unsqueeze_dim(1);

@@ -32,12 +32,13 @@ struct Recording {
     clip: Clip,
     all: Totals,
     fall: Option<Fall>,
-    joint: [f64; 29],
-    joint_abs: [f64; 29],
+    joint: Vec<f64>,
+    joint_abs: Vec<f64>,
 }
 pub struct Evaluation {
     runs: Vec<Recording>,
     bins: Vec<Totals>,
+    joints: usize,
 }
 #[derive(Serialize)]
 pub struct ClipScore {
@@ -62,12 +63,16 @@ pub struct Scores {
     pub bins_s: Vec<u32>,
     pub bins_alive: Vec<u32>,
     pub term_frac_by_bin: Vec<[f64; N]>,
-    pub joint_signed_err: [f64; 29],
-    pub joint_abs_err: [f64; 29],
+    pub joint_signed_err: Vec<f64>,
+    pub joint_abs_err: Vec<f64>,
     pub per_clip: Vec<ClipScore>,
 }
 impl Evaluation {
     pub fn new(clips: &[Clip]) -> Result<Self> {
+        Self::with_joints(clips, crate::JOINTS)
+    }
+
+    pub fn with_joints(clips: &[Clip], joints: usize) -> Result<Self> {
         if clips.is_empty() || clips.iter().any(|c| c.frames < 2) {
             return Err(crate::Error::Invalid(
                 "evaluation needs clips with at least two frames".into(),
@@ -81,20 +86,28 @@ impl Evaluation {
                     clip,
                     all: Totals::default(),
                     fall: None,
-                    joint: [0.; 29],
-                    joint_abs: [0.; 29],
+                    joint: vec![0.; joints],
+                    joint_abs: vec![0.; joints],
                 })
                 .collect(),
             bins: Vec::new(),
+            joints,
         })
     }
     pub fn record(
         &mut self,
         index: usize,
         terms: [f32; N],
-        joint_error: &[f32; 29],
+        joint_error: &[f32],
         fall: Option<Fall>,
     ) -> Result<()> {
+        if joint_error.len() != self.joints {
+            return Err(crate::Error::Invalid(format!(
+                "expected {} joint errors, got {}",
+                self.joints,
+                joint_error.len()
+            )));
+        }
         let s = self
             .runs
             .get_mut(index)
@@ -121,8 +134,8 @@ impl Evaluation {
     pub fn finish(self) -> Result<Scores> {
         let mut per_clip = Vec::with_capacity(self.runs.len());
         let mut all = Totals::default();
-        let mut signed = [0.; 29];
-        let mut abs = [0.; 29];
+        let mut signed = vec![0.; self.joints];
+        let mut abs = vec![0.; self.joints];
         let count = self.runs.len() as f64;
         for r in self.runs {
             let n = r.all.steps;
@@ -149,7 +162,7 @@ impl Evaluation {
             for (t, v) in all.terms.iter_mut().zip(terms) {
                 *t += v;
             }
-            for i in 0..29 {
+            for i in 0..self.joints {
                 signed[i] += r.joint[i] / f64::from(n) / count;
                 abs[i] += r.joint_abs[i] / f64::from(n) / count;
             }

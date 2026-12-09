@@ -1,14 +1,14 @@
 use super::transition::{Action, Observation};
+use crate::SimEngine;
 use crate::rollout::{domain, physics, tracking_step};
 use burn::rl::{Environment, EnvironmentInit, StepResult};
-use nabla_engine::Engine;
 use nabla_mimic::{Mode, State, TrackingTask};
 use nabla_random::Key;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) struct TrackingWorlds {
-    pub engine: Arc<Engine>,
+    pub engine: Arc<SimEngine>,
     pub task: Arc<TrackingTask>,
     pub seed: Key,
 }

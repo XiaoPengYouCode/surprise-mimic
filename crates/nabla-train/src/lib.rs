@@ -1,4 +1,4 @@
-//! Data preparation, training and evaluation for G1 motion tracking.
+//! Data preparation, training and evaluation for multi-robot motion tracking.
 
 mod error;
 pub use error::{Error, Result};
@@ -7,28 +7,186 @@ pub mod checkpoint;
 mod continuation;
 mod evaluate;
 mod probe_random;
+pub mod retarget;
 mod rollout;
 pub mod sampler;
+mod sim_engine;
 mod training;
 
-pub use evaluate::{evaluate, record};
+pub use evaluate::{evaluate, evaluate_with_robot, record, record_with_robot};
+pub use retarget::{RetargetSummary, retarget_from_g1};
+pub use sim_engine::{EngineKind, SimEngine, SimTape};
 pub use training::{Schedule, train};
 
 use burn::tensor::Device;
 use nabla_engine::Engine;
-use nabla_mimic::{MotionLibrary, TrackingTask};
-use std::{path::Path, sync::Arc};
+#[cfg(target_os = "macos")]
+use nabla_engine::ForestEngine;
+use nabla_layout::Layout;
+use nabla_mimic::{Model, MotionLibrary, RobotSpec, TrackingTask};
+use nabla_model::EngineModel;
+use nabla_po::PolicySpec;
+use std::{fs, path::Path, sync::Arc};
 
-fn runtime(data: &Path) -> Result<(Device, Arc<Engine>, TrackingTask)> {
+const G1_ENGINE_MODEL_JSON: &str = include_str!("../../nabla-layout/tests/fixtures/g1_model.json");
+
+/// Robot and simulator selection for training, evaluation, and recording.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RobotConfig<'a> {
+    /// Robot identifier (`"g1"` by default, or any robot id matching `model_json`).
+    pub robot: Option<&'a str>,
+    /// Optional path to an exported [`EngineModel`] JSON file (`OUT.json`).
+    pub model_json: Option<&'a Path>,
+    /// Physics backend (`Forest` by default; `Legacy` is G1-only).
+    pub engine: EngineKind,
+}
+
+impl RobotConfig<'_> {
+    pub fn robot_name(&self) -> &str {
+        self.robot.unwrap_or("g1")
+    }
+}
+
+pub(crate) fn policy_spec_for_task(task: &TrackingTask) -> PolicySpec {
+    let model = task.model();
+    PolicySpec {
+        history_dim: model.history_dim(),
+        goal_dim: model.goal_dim(),
+        critic_dim: model.critic_dim(),
+        joints: model.joints(),
+    }
+}
+
+const CONTROL_DT: f64 = 0.02;
+
+fn normalize_control_substeps(model: &mut EngineModel) -> Result<()> {
+    let dt = model.options.timestep;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err(Error::Invalid(format!("invalid model timestep {dt}")));
+    }
+    let expected = (CONTROL_DT / dt).round().max(1.0) as usize;
+    if (dt * model.substeps_per_control_step as f64 - CONTROL_DT).abs() > 1e-4 {
+        model.substeps_per_control_step = expected;
+    }
+    Ok(())
+}
+
+fn load_engine_model(robot: RobotConfig<'_>) -> Result<EngineModel> {
+    let mut model: EngineModel = if let Some(path) = robot.model_json {
+        let text = fs::read_to_string(path)
+            .map_err(|source| Error::file("reading robot model", path, source))?;
+        let mut model: EngineModel = serde_json::from_str(&text)?;
+        if let Some(name) = robot.robot {
+            model.robot = name.to_owned();
+        }
+        model
+    } else {
+        match robot.robot_name() {
+            "g1" => serde_json::from_str(G1_ENGINE_MODEL_JSON)?,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "robot {other:?} requires --model PATH pointing to an exported EngineModel JSON"
+                )));
+            }
+        }
+    };
+    normalize_control_substeps(&mut model)?;
+    Ok(model)
+}
+
+fn default_com_body(model: &EngineModel) -> Result<&str> {
+    let preferred = [
+        "torso_link",
+        "torso",
+        "trunk",
+        "chest",
+        "base_link",
+        "pelvis",
+    ];
+    for candidate in preferred {
+        if let Some(body) = model
+            .bodies
+            .iter()
+            .skip(1)
+            .find(|b| b.name.split('/').next_back() == Some(candidate))
+        {
+            return Ok(body.name.split('/').next_back().unwrap_or(&body.name));
+        }
+    }
+    if let Some(body) = model.bodies.iter().skip(1).find(|b| {
+        let lower = b.name.to_lowercase();
+        lower.contains("torso") || lower.contains("trunk") || lower.contains("chest")
+    }) {
+        return Ok(body.name.split('/').next_back().unwrap_or(&body.name));
+    }
+    if let Some(shoulder) = model
+        .bodies
+        .iter()
+        .skip(1)
+        .find(|b| b.name.to_lowercase().contains("shoulder"))
+        && let Some(parent) = model.bodies.get(shoulder.parent)
+        && shoulder.parent > 0
+    {
+        return Ok(parent.name.split('/').next_back().unwrap_or(&parent.name));
+    }
+    model
+        .bodies
+        .get(1)
+        .map(|b| b.name.split('/').next_back().unwrap_or(&b.name))
+        .ok_or_else(|| Error::Invalid("EngineModel has no movable root body".into()))
+}
+
+pub(crate) fn runtime(
+    data: &Path,
+    robot: RobotConfig<'_>,
+) -> Result<(Device, SimEngine, TrackingTask)> {
     if !cfg!(target_os = "macos") {
         return Err(Error::Invalid(
-            "G1 physics requires an Apple Metal GPU".into(),
+            "Differentiable physics requires an Apple Metal GPU".into(),
         ));
     }
     let device = Engine::default_device()?;
-    let engine = Arc::new(Engine::new(&device)?);
-    let task = TrackingTask::new(MotionLibrary::load(data, &device)?, &device)?;
-    #[cfg(target_os = "macos")]
-    let task = task.with_engine(engine.clone());
-    Ok((device, engine, task))
+    match robot.engine {
+        EngineKind::Legacy => {
+            if robot.robot_name() != "g1" || robot.model_json.is_some() {
+                return Err(Error::Invalid(
+                    "--engine legacy only supports Unitree G1; use --engine forest for other robots"
+                        .into(),
+                ));
+            }
+            let engine = Arc::new(Engine::new(&device)?);
+            let task = TrackingTask::new(MotionLibrary::load(data, &device)?, &device)?;
+            #[cfg(target_os = "macos")]
+            let task = task.with_engine(engine.clone());
+            Ok((device, SimEngine::Legacy(engine), task))
+        }
+        EngineKind::Forest => {
+            #[cfg(target_os = "macos")]
+            {
+                let engine_model = load_engine_model(robot)?;
+                let com_body = default_com_body(&engine_model)?;
+                let layout = Layout::from_model(&engine_model, com_body)?;
+                let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
+                let is_g1 = engine_model.robot == "g1" && robot.model_json.is_none();
+                let spec = if is_g1 {
+                    RobotSpec::g1()?
+                } else {
+                    RobotSpec::from_engine_model(&engine_model, &layout, &[])?
+                };
+                let model = Model::from_spec(&spec)?;
+                let library = if is_g1 {
+                    MotionLibrary::load(data, &device)?
+                } else {
+                    MotionLibrary::load_for_model(data, &model, &device)?
+                };
+                let task = TrackingTask::from_model(library, model, &device)?
+                    .with_forest_engine(forest.clone());
+                Ok((device, SimEngine::Forest(forest), task))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Err(Error::Invalid(
+                "ForestEngine requires an Apple Metal GPU".into(),
+            ))
+        }
+    }
 }

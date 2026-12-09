@@ -4,7 +4,7 @@ use burn::tensor::{Bool, DType, Device, Tensor};
 use crate::network::{Actor, Critic, LATENT, TAIL};
 use crate::optim::{Accumulator, Optimizer, ema};
 use crate::window::{action_targets, indices};
-use crate::{CRITIC_DIM, Error, GOAL_DIM, HISTORY_DIM, JOINTS, Result, td_lambda};
+use crate::{Error, PolicySpec, Result, RobotMetadata, td_lambda};
 
 const REGRESSION_ROWS: u32 = 16384;
 const ACTOR_STEPS: u32 = 8;
@@ -26,7 +26,7 @@ pub struct WindowBatch {
 }
 
 impl WindowBatch {
-    fn shape(&self) -> Result<(usize, usize, u32)> {
+    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
         let [h, n] = self.reward.dims();
         let rows = h
             .checked_mul(n)
@@ -36,12 +36,12 @@ impl WindowBatch {
                 Error::Invalid("window must contain four equal nonempty critic minibatches".into())
             })?;
         for (tensor, width) in [
-            (&self.history, HISTORY_DIM),
-            (&self.goal, GOAL_DIM),
-            (&self.action, JOINTS),
-            (&self.raw_loss_action_grad, JOINTS),
-            (&self.critic_pre, CRITIC_DIM),
-            (&self.critic_post, CRITIC_DIM),
+            (&self.history, spec.history_dim),
+            (&self.goal, spec.goal_dim),
+            (&self.action, spec.joints),
+            (&self.raw_loss_action_grad, spec.joints),
+            (&self.critic_pre, spec.critic_dim),
+            (&self.critic_post, spec.critic_dim),
         ] {
             if tensor.dims() != [h, n, width] {
                 return Err(Error::Invalid(format!(
@@ -82,8 +82,12 @@ pub struct ActorPolicy {
 }
 
 impl ActorPolicy {
+    pub fn spec(&self) -> PolicySpec {
+        self.actor.spec
+    }
+
     pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
-        Learner::check_actor_inputs(history, goal)?;
+        Learner::check_actor_inputs_for(self.actor.spec, history, goal)?;
         Ok(self.actor.apply(history, goal, self.precision))
     }
 
@@ -108,6 +112,8 @@ fn rollout_precision(device: &Device) -> DType {
 /// Owns the live actor, its evaluation EMA, and the critic and optimizer states.
 #[derive(Clone)]
 pub struct Learner {
+    pub(crate) spec: PolicySpec,
+    pub(crate) robot: Option<RobotMetadata>,
     pub(crate) actor: Actor,
     pub(crate) ema: Actor,
     pub(crate) critic: Critic,
@@ -121,17 +127,25 @@ pub struct Learner {
 }
 
 impl Learner {
-    /// Initializes the actor and critic using the reference Threefry initialization.
+    /// Initializes the actor and critic for G1 using the reference Threefry initialization.
     pub fn new(seed: u64, device: &Device) -> Result<Self> {
+        Self::with_spec(seed, PolicySpec::g1(), device)
+    }
+
+    /// Initializes the actor and critic for an arbitrary robot [`PolicySpec`].
+    pub fn with_spec(seed: u64, spec: PolicySpec, device: &Device) -> Result<Self> {
+        spec.validate()?;
         let device = device.clone().without_autodiff();
         let precision = rollout_precision(&device);
         let root = Key::seed(seed);
-        let actor = Actor::new(root.child(1), &device)?;
-        let critic = Critic::new(root.child(2), &device)?;
+        let actor = Actor::with_spec(spec, root.child(1), &device)?;
+        let critic = Critic::with_spec(spec, root.child(2), &device)?;
         let ema = actor.clone();
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
         Ok(Self {
+            spec,
+            robot: None,
             actor,
             ema,
             critic,
@@ -143,6 +157,23 @@ impl Learner {
             env_steps: 0,
             precision,
         })
+    }
+
+    pub fn with_robot_metadata(mut self, metadata: RobotMetadata) -> Self {
+        self.robot = Some(metadata);
+        self
+    }
+
+    pub fn set_robot_metadata(&mut self, metadata: RobotMetadata) {
+        self.robot = Some(metadata);
+    }
+
+    pub fn spec(&self) -> PolicySpec {
+        self.spec
+    }
+
+    pub fn robot_metadata(&self) -> Option<&RobotMetadata> {
+        self.robot.as_ref()
     }
 
     /// Key passed to the upstream actor step for the upcoming update.
@@ -170,39 +201,49 @@ impl Learner {
         self.actor = policy.actor;
     }
 
-    fn check_actor_inputs(history: &Tensor<2>, goal: &Tensor<2>) -> Result<()> {
+    fn check_actor_inputs_for(
+        spec: PolicySpec,
+        history: &Tensor<2>,
+        goal: &Tensor<2>,
+    ) -> Result<()> {
         let [rows, width] = history.dims();
-        if width != HISTORY_DIM || goal.dims() != [rows, GOAL_DIM] {
+        if width != spec.history_dim || goal.dims() != [rows, spec.goal_dim] {
             return Err(Error::Invalid(format!(
-                "expected history [B,{HISTORY_DIM}] and goal [B,{GOAL_DIM}]"
+                "expected history [B,{}] and goal [B,{}]",
+                spec.history_dim, spec.goal_dim
             )));
         }
         Ok(())
     }
 
+    fn check_actor_inputs(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<()> {
+        Self::check_actor_inputs_for(self.spec, history, goal)
+    }
+
     /// Runs the live actor at rollout precision.
     pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
-        Self::check_actor_inputs(history, goal)?;
+        self.check_actor_inputs(history, goal)?;
         Ok(self.actor.apply(history, goal, self.precision))
     }
 
     /// Runs the EMA actor at rollout precision.
     pub fn ema_act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
-        Self::check_actor_inputs(history, goal)?;
+        self.check_actor_inputs(history, goal)?;
         Ok(self.ema.apply(history, goal, self.precision))
     }
 
     /// Runs the EMA actor with FP32 matrices for official evaluation.
     pub fn eval_act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
-        Self::check_actor_inputs(history, goal)?;
+        self.check_actor_inputs(history, goal)?;
         Ok(self.ema.apply(history, goal, DType::F32))
     }
 
     /// Estimates values for critic observations.
     pub fn value(&self, obs: &Tensor<2>) -> Result<Tensor<1>> {
-        if obs.dims()[1] != CRITIC_DIM {
+        if obs.dims()[1] != self.spec.critic_dim {
             return Err(Error::Invalid(format!(
-                "expected critic observation [B,{CRITIC_DIM}]"
+                "expected critic observation [B,{}]",
+                self.spec.critic_dim
             )));
         }
         Ok(self.critic.value(obs, self.precision))
@@ -210,10 +251,10 @@ impl Learner {
 
     /// Encodes the static portion of an actor goal at rollout precision.
     pub fn encode(&self, static_goal: &Tensor<2>) -> Result<Tensor<2>> {
-        if static_goal.dims()[1] != GOAL_DIM - TAIL {
+        let expected = self.spec.static_goal_dim();
+        if static_goal.dims()[1] != expected {
             return Err(Error::Invalid(format!(
-                "expected static goal [B,{}]",
-                GOAL_DIM - TAIL
+                "expected static goal [B,{expected}]"
             )));
         }
         Ok(self.actor.encode(static_goal, self.precision))
@@ -227,7 +268,10 @@ impl Learner {
         tail: &Tensor<2>,
     ) -> Result<Tensor<2>> {
         let [rows, width] = history.dims();
-        if width != HISTORY_DIM || latent.dims() != [rows, LATENT] || tail.dims() != [rows, TAIL] {
+        if width != self.spec.history_dim
+            || latent.dims() != [rows, LATENT]
+            || tail.dims() != [rows, TAIL]
+        {
             return Err(Error::Invalid(
                 "invalid actor decoder input dimensions".into(),
             ));
@@ -242,9 +286,10 @@ impl Learner {
         goal: &Tensor<2>,
         cotangent: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
-        if cotangent.dims() != [history.dims()[0], JOINTS] {
+        if cotangent.dims() != [history.dims()[0], self.spec.joints] {
             return Err(Error::Invalid(format!(
-                "expected actor cotangent [B,{JOINTS}]"
+                "expected actor cotangent [B,{}]",
+                self.spec.joints
             )));
         }
         let h = history.clone().without_autodiff().autodiff().require_grad();
@@ -293,7 +338,8 @@ impl Learner {
         chunk_rows: usize,
         regression_rows: u32,
     ) -> Result<Update> {
-        let (history, worlds, rows) = batch.shape()?;
+        let spec = self.spec;
+        let (history, worlds, rows) = batch.shape(spec)?;
         if chunk_rows == 0 || regression_rows == 0 {
             return Err(Error::Invalid(
                 "optimizer chunk and regression rows must be positive".into(),
@@ -314,12 +360,16 @@ impl Learner {
         let device = batch.action.device().without_autodiff();
         let scale = action_scale.clone().without_autodiff();
         let (target, live) = action_targets(
-            &batch.action.clone().without_autodiff().reshape([m, JOINTS]),
+            &batch
+                .action
+                .clone()
+                .without_autodiff()
+                .reshape([m, spec.joints]),
             &batch
                 .raw_loss_action_grad
                 .clone()
                 .without_autodiff()
-                .reshape([m, JOINTS]),
+                .reshape([m, spec.joints]),
             &scale,
             self.iteration,
         )?;
@@ -327,13 +377,13 @@ impl Learner {
             .history
             .clone()
             .without_autodiff()
-            .reshape([m, HISTORY_DIM])
+            .reshape([m, spec.history_dim])
             .cast(self.precision);
         let goal = batch
             .goal
             .clone()
             .without_autodiff()
-            .reshape([m, GOAL_DIM])
+            .reshape([m, spec.goal_dim])
             .cast(self.precision);
         let reg_key = self.key.child(1).child(2);
         let mut losses = Vec::new();
@@ -381,12 +431,12 @@ impl Learner {
             .critic_pre
             .clone()
             .without_autodiff()
-            .reshape([m, CRITIC_DIM]);
+            .reshape([m, spec.critic_dim]);
         let post = batch
             .critic_post
             .clone()
             .without_autodiff()
-            .reshape([m, CRITIC_DIM]);
+            .reshape([m, spec.critic_dim]);
         let critic_key = self.key.child(2);
         let mini = m / CRITIC_MINIBATCHES;
         let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
@@ -452,13 +502,20 @@ mod tests {
     }
 
     fn exercise_update(d: &Device) -> Result<()> {
+        exercise_update_for_spec(PolicySpec::g1(), d)?;
+        exercise_update_for_spec(PolicySpec::for_joints(28), d)
+    }
+
+    fn exercise_update_for_spec(spec: PolicySpec, d: &Device) -> Result<()> {
         let root = Key::seed(1);
-        let actor = Actor::small_for_test(root.child(1), d)?;
+        let actor = Actor::small_for_test_with_spec(spec, root.child(1), d)?;
         let ema = actor.clone();
-        let critic = Critic::new(root.child(2), d)?;
+        let critic = Critic::with_spec(spec, root.child(2), d)?;
         let actor_opt = Optimizer::new(actor.params(), true);
         let critic_opt = Optimizer::new(critic.net.params(), false);
         let mut learner = Learner {
+            spec,
+            robot: None,
             actor,
             ema,
             critic,
@@ -471,18 +528,18 @@ mod tests {
             precision: DType::BF16,
         };
         let batch = WindowBatch {
-            history: Tensor::ones([2, 2, HISTORY_DIM], d) * 0.1,
-            goal: Tensor::ones([2, 2, GOAL_DIM], d) * 0.2,
-            action: Tensor::zeros([2, 2, JOINTS], d),
-            raw_loss_action_grad: Tensor::ones([2, 2, JOINTS], d),
-            critic_pre: Tensor::ones([2, 2, CRITIC_DIM], d) * 0.1,
-            critic_post: Tensor::ones([2, 2, CRITIC_DIM], d) * 0.2,
+            history: Tensor::ones([2, 2, spec.history_dim], d) * 0.1,
+            goal: Tensor::ones([2, 2, spec.goal_dim], d) * 0.2,
+            action: Tensor::zeros([2, 2, spec.joints], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, spec.joints], d),
+            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
             reward: Tensor::ones([2, 2], d),
             terminal: Tensor::zeros([2, 2], d),
             done: Tensor::zeros([2, 2], d),
             next_value: Tensor::zeros([2, 2], d),
         };
-        let scale = Tensor::ones([JOINTS], d);
+        let scale = Tensor::ones([spec.joints], d);
         let update = learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
         assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
         assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
@@ -493,13 +550,14 @@ mod tests {
             CRITIC_EPOCHS * u32::try_from(CRITIC_MINIBATCHES).unwrap()
         );
         assert_eq!(learner.env_steps, 4);
-        let h = batch.history.reshape([4, HISTORY_DIM]);
-        let g = batch.goal.reshape([4, GOAL_DIM]);
-        let cotangent = Tensor::ones([4, JOINTS], d);
+        let h = batch.history.reshape([4, spec.history_dim]);
+        let g = batch.goal.reshape([4, spec.goal_dim]);
+        let cotangent = Tensor::ones([4, spec.joints], d);
         let action = learner.act(&h, &g)?;
         let eval = learner.eval_act(&h, &g)?;
-        let latent = learner.encode(&g.clone().slice_dim(1, 0..GOAL_DIM - TAIL))?;
-        let tail = g.clone().slice_dim(1, GOAL_DIM - TAIL..GOAL_DIM);
+        let static_dim = spec.static_goal_dim();
+        let latent = learner.encode(&g.clone().slice_dim(1, 0..static_dim))?;
+        let tail = g.clone().slice_dim(1, static_dim..spec.goal_dim);
         let decoded = learner.decode(&latent, &h, &tail)?;
         assert!((action.clone() - decoded).abs().max().into_scalar::<f32>() < 1e-6);
         assert!(action.clone().abs().max().into_scalar::<f32>() > 0.);

@@ -18,7 +18,8 @@ pub(crate) fn fixture(d: &Device) -> Result<MotionLibrary> {
         for j in 0..29 {
             q[j + 7] = model.offset[j] + 0.05 * (i as f64 * 0.1 + j as f64).sin();
         }
-        let v = std::array::from_fn(|j| (j as f64 * 0.25 + i as f64 * 0.15).sin() * 0.04);
+        let v: [f64; 35] =
+            std::array::from_fn(|j| (j as f64 * 0.25 + i as f64 * 0.15).sin() * 0.04);
         qs.extend(q.map(|x| x as f32));
         vs.extend(v.map(|x| x as f32));
         let bodies = model.bodies(&q, &v);

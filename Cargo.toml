@@ -27,7 +27,9 @@ burn-dispatch = { version = "=0.22.1", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cubecl = { version = "=0.11.4", default-features = false }
 nabla-engine = { path = "crates/nabla-engine" }
+nabla-layout = { path = "crates/nabla-layout" }
 nabla-mimic = { path = "crates/nabla-mimic" }
+nabla-model = { path = "crates/nabla-model" }
 nabla-po = { path = "crates/nabla-po", default-features = false }
 nabla-random = { path = "crates/nabla-random" }
 nabla-train = { path = "crates/nabla-train", default-features = false }

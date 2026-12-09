@@ -633,3 +633,88 @@ fn metal_tracking_noise_matches_jax() -> Result<()> {
     assert_eq!(kr.child(1).randints(18, 500).last(), Some(382));
     Ok(())
 }
+
+#[test]
+fn non_29dof_robot_spec_drives_tracking_task_end_to_end() -> Result<()> {
+    use crate::{Model, RobotSpec};
+
+    // Build a synthetic 28-DoF robot by dropping the last link from G1's spec.
+    let mut spec = RobotSpec::g1()?;
+    spec.id = "synthetic_28dof".into();
+    spec.name = "Synthetic 28-DoF".into();
+    let dropped_idx = spec.links.len() - 1;
+    let dropped_link = spec.links.pop().ok_or("missing link")?;
+    spec.joints = 28;
+    spec.qpos = 35;
+    spec.qvel = 34;
+    spec.joint_names.pop();
+    spec.joint_limits.pop();
+    spec.default_pose.pop();
+    spec.tracked.retain(|&idx| idx != dropped_idx);
+    spec.tracked_bodies
+        .retain(|name| name != &dropped_link.name);
+    assert_eq!(spec.joints, 28);
+    assert_eq!(spec.qpos, 35);
+    assert_eq!(spec.qvel, 34);
+
+    let model = Model::from_spec(&spec)?;
+    assert_eq!(model.joints(), 28);
+    assert_eq!(model.history_dim(), 900);
+    assert_eq!(model.goal_dim(), 666);
+    assert_eq!(model.critic_dim(), 801);
+
+    let device = Device::flex();
+    let n = 12usize;
+    let mut poses = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut q = vec![0.0f64; model.qpos()];
+        q[0] = i as f64 * 0.01;
+        q[2] = 0.8;
+        q[3] = 1.0;
+        for j in 0..28 {
+            q[7 + j] = model.offset[j] + 0.03 * (i as f64 * 0.1 + j as f64).sin();
+        }
+        poses.push(q);
+    }
+    let lib = MotionLibrary::from_poses(&[("synth_28", poses)], &model, &device)?;
+    let task = TrackingTask::from_model(lib, model, &device)?;
+
+    let key = Key::seed(77);
+    let state = task.reset(&[0, 5], Mode::Eval, key)?;
+    let obs = task.observe(&state, Mode::Eval, key)?;
+    assert_eq!(obs.history.dims(), [2, 900]);
+    assert_eq!(obs.goal.dims(), [2, 666]);
+    assert_eq!(obs.critic.dims(), [2, 801]);
+
+    let next_ref = task.reset(&[1, 6], Mode::Eval, key)?;
+    let action = Tensor::zeros([2, 28], &device);
+    let next = task.advance(
+        &state,
+        &action,
+        (next_ref.qpos, next_ref.qvel, state.warm.clone()),
+        Mode::Eval,
+    )?;
+    let reward = task.reward(&state, &next, &action)?;
+    assert!(
+        reward
+            .total()?
+            .into_data()
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+    let penalty = task.penalty(&next)?;
+    assert!(
+        penalty
+            .into_data()
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+    let (term, trunc) = task.ends(&next)?;
+    assert_eq!(term.dims(), [2]);
+    assert_eq!(trunc.dims(), [2]);
+    Ok(())
+}

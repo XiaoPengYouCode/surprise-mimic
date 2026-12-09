@@ -1,15 +1,26 @@
-//! Model import and the metadata written next to an exported engine model.
+//! Model import, scene editing, and MJCF/JSON export.
 //!
-//! The MuJoCo-backed importer is feature-gated. It reads a compiled `MjModel`
-//! and fills [`EngineModel`] without Python. Scene editing (visual removal,
-//! actuator reordering, `fusestatic`) follows in Stage A's second half.
+//! Ports the scene-editing pipeline from upstream `scripts/robots/export_robot.py`:
+//! - `contype`/`conaffinity` expansion into explicit [`ContactPair`]s with MuJoCo's
+//!   exact mixed contact parameters (`condim`, `friction`, `solref`, `solimp`, `margin`, `gap`);
+//! - visual geom and unpaired mesh removal (`retain_collision_geoms`, `drop_unpaired_meshes`);
+//! - static child-body fusion (`fusestatic`) via parallel-axis inertia composition;
+//! - actuator reordering, servo conversion, and actuator force-limit migration onto joints;
+//! - `invweight0` validation and `OUT.xml` / `OUT.json` export.
 
+use std::fmt::Write as _;
+use std::path::Path;
+
+use nalgebra::{Matrix3, Quaternion, SymmetricEigen, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "mujoco")]
 use crate::capability::{self, Scope, UnsupportedModel};
 use crate::error::{Error, Result};
 use crate::model::*;
+
+/// MuJoCo's minimum friction coefficient (`mjMINMU`).
+const MJ_MIN_MU: f64 = 1e-5;
 
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
@@ -69,6 +80,84 @@ pub struct ExportMeta {
     pub mujoco_version: String,
 }
 
+fn quat_from_wxyz(q: [f64; 4]) -> UnitQuaternion<f64> {
+    UnitQuaternion::new_normalize(Quaternion::new(q[0], q[1], q[2], q[3]))
+}
+
+fn wxyz_from_quat(q: UnitQuaternion<f64>) -> [f64; 4] {
+    let q = if q.w < 0.0 {
+        -q.into_inner()
+    } else {
+        q.into_inner()
+    };
+    [q.w, q.i, q.j, q.k]
+}
+
+fn vec3(v: [f64; 3]) -> Vector3<f64> {
+    Vector3::new(v[0], v[1], v[2])
+}
+
+/// Mix two geoms' contact parameters following MuJoCo's `mj_contactParam` rules.
+pub fn mix_contact_params(g1: &Geom, g2: &Geom, geom1: usize, geom2: usize) -> ContactPair {
+    let margin = g1.margin.max(g2.margin);
+    let gap = g1.gap.max(g2.gap);
+
+    let (dim, friction, solref, solimp) = if g1.priority != g2.priority {
+        let hi = if g1.priority > g2.priority { g1 } else { g2 };
+        let f = [
+            hi.friction[0].max(MJ_MIN_MU),
+            hi.friction[0].max(MJ_MIN_MU),
+            hi.friction[1].max(MJ_MIN_MU),
+            hi.friction[2].max(MJ_MIN_MU),
+            hi.friction[2].max(MJ_MIN_MU),
+        ];
+        (hi.condim, f, hi.solref, hi.solimp)
+    } else {
+        let dim = g1.condim.max(g2.condim);
+        let f0 = g1.friction[0].max(g2.friction[0]).max(MJ_MIN_MU);
+        let f1 = g1.friction[1].max(g2.friction[1]).max(MJ_MIN_MU);
+        let f2 = g1.friction[2].max(g2.friction[2]).max(MJ_MIN_MU);
+        let friction = [f0, f0, f1, f2, f2];
+
+        let mix_sum = g1.solmix + g2.solmix;
+        let w = if mix_sum >= 1e-10 {
+            g1.solmix / mix_sum
+        } else {
+            0.5
+        };
+        let solref = if (g1.solref[0] > 0.0 && g2.solref[0] > 0.0)
+            || (g1.solref[0] < 0.0 && g2.solref[0] < 0.0)
+        {
+            [
+                w * g1.solref[0] + (1.0 - w) * g2.solref[0],
+                w * g1.solref[1] + (1.0 - w) * g2.solref[1],
+            ]
+        } else {
+            [
+                g1.solref[0].min(g2.solref[0]),
+                g1.solref[1].min(g2.solref[1]),
+            ]
+        };
+        let mut solimp = [0.0; 5];
+        for k in 0..5 {
+            solimp[k] = w * g1.solimp[k] + (1.0 - w) * g2.solimp[k];
+        }
+        (dim, friction, solref, solimp)
+    };
+
+    ContactPair {
+        name: format!("pair_{}_{}", g1.name, g2.name),
+        geom1,
+        geom2,
+        dim,
+        friction,
+        solref,
+        solimp,
+        margin,
+        gap,
+    }
+}
+
 impl EngineModel {
     pub fn meta(&self, options: &ExportOptions) -> ExportMeta {
         ExportMeta {
@@ -93,6 +182,95 @@ impl EngineModel {
         }
     }
 
+    /// Expand `contype`/`conaffinity` into explicit [`ContactPair`]s when no
+    /// explicit pairs are present.
+    ///
+    /// Mirrors MuJoCo's default collision filtering:
+    /// - skip same body or same welded body (`weldid`);
+    /// - skip parent-child body pairs (unless one body is world `0`);
+    /// - skip world-world pairs and plane-plane pairs;
+    /// - require `(g1.contype & g2.conaffinity) != 0 || (g2.contype & g1.conaffinity) != 0`;
+    /// - when `feet_only` is true and `foot_geoms` is non-empty, keep only
+    ///   pairs between world geoms and named foot geoms.
+    pub fn generate_explicit_pairs(&mut self, feet_only: bool) {
+        if !self.pairs.is_empty() {
+            return;
+        }
+        let mut pairs = Vec::new();
+        let n = self.geoms.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let g1 = &self.geoms[i];
+                let g2 = &self.geoms[j];
+                if g1.body == g2.body {
+                    continue;
+                }
+                if g1.body == 0 && g2.body == 0 {
+                    continue;
+                }
+                if g1.kind == GeomType::Plane && g2.kind == GeomType::Plane {
+                    continue;
+                }
+                let b1 = &self.bodies[g1.body];
+                let b2 = &self.bodies[g2.body];
+                if b1.weldid == b2.weldid {
+                    continue;
+                }
+                // Filter parent-child bodies when neither is world (unless FILTERPARENT is disabled).
+                let filter_parent = (self.options.disableflags & (1 << 9)) == 0;
+                if filter_parent
+                    && g1.body != 0
+                    && g2.body != 0
+                    && (b1.parent == g2.body || b2.parent == g1.body)
+                {
+                    continue;
+                }
+                let compatible =
+                    ((g1.contype & g2.conaffinity) != 0) || ((g2.contype & g1.conaffinity) != 0);
+                if !compatible {
+                    continue;
+                }
+                if feet_only {
+                    let is_foot = |name: &str| self.foot_geoms.iter().any(|f| f == name);
+                    let world_foot =
+                        (g1.body == 0 && is_foot(&g2.name)) || (g2.body == 0 && is_foot(&g1.name));
+                    let any_world_pair =
+                        self.foot_geoms.is_empty() && (g1.body == 0 || g2.body == 0);
+                    if !world_foot && !any_world_pair {
+                        continue;
+                    }
+                }
+                // Canonical order: place world/plane geom first if present (matches MuJoCo).
+                let (idx1, idx2) = if g2.kind == GeomType::Plane && g1.kind != GeomType::Plane {
+                    (j, i)
+                } else {
+                    (i, j)
+                };
+                pairs.push(mix_contact_params(
+                    &self.geoms[idx1],
+                    &self.geoms[idx2],
+                    idx1,
+                    idx2,
+                ));
+            }
+        }
+        self.pairs = pairs;
+    }
+
+    /// Drop mesh geoms not referenced by any explicit contact pair and remap indices.
+    pub fn drop_unpaired_meshes(&mut self) {
+        let mut referenced = vec![false; self.geoms.len()];
+        for pair in &self.pairs {
+            if pair.geom1 < referenced.len() {
+                referenced[pair.geom1] = true;
+            }
+            if pair.geom2 < referenced.len() {
+                referenced[pair.geom2] = true;
+            }
+        }
+        self.filter_geoms(|i, g| g.kind != GeomType::Mesh || referenced[i]);
+    }
+
     /// Drop geoms that are neither collision geoms nor referenced by an
     /// explicit pair. Mirrors the visual-mesh removal in `export_robot.py`.
     pub fn retain_collision_geoms(&mut self) {
@@ -105,10 +283,14 @@ impl EngineModel {
                 referenced[pair.geom2] = true;
             }
         }
+        self.filter_geoms(|i, g| !g.is_visual() || referenced[i]);
+    }
+
+    fn filter_geoms(&mut self, keep: impl Fn(usize, &Geom) -> bool) {
         let mut remap = vec![usize::MAX; self.geoms.len()];
         let mut kept = Vec::with_capacity(self.geoms.len());
         for (i, geom) in self.geoms.iter().enumerate() {
-            if !geom.is_visual() || referenced[i] {
+            if keep(i, geom) {
                 remap[i] = kept.len();
                 kept.push(geom.clone());
             }
@@ -118,12 +300,251 @@ impl EngineModel {
             pair.geom2 = remap[pair.geom2];
         }
         self.geoms = kept;
+        self.rebuild_body_geom_ranges();
+    }
+
+    fn rebuild_body_geom_ranges(&mut self) {
+        for body in &mut self.bodies {
+            body.geomnum = 0;
+            body.geomadr = 0;
+        }
+        for (i, geom) in self.geoms.iter().enumerate() {
+            if let Some(body) = self.bodies.get_mut(geom.body) {
+                if body.geomnum == 0 {
+                    body.geomadr = i;
+                }
+                body.geomnum += 1;
+            }
+        }
     }
 
     /// Sort actuators by their target joint, as `export_robot.py` does.
     pub fn sort_actuators_by_joint(&mut self) {
         self.actuators
             .sort_by_key(|a| a.target.unwrap_or(usize::MAX));
+    }
+
+    /// Convert all joint actuators into affine PD position servos `(kp, kv)`.
+    ///
+    /// If an actuator was a pure torque motor (`biastype == 0`) with a `ctrlrange`,
+    /// its torque range is migrated to `forcerange` before replacing `ctrlrange`
+    /// with the target joint's position range.
+    pub fn apply_servo(&mut self, kp: f64, kv: f64) {
+        for act in &mut self.actuators {
+            let Some(target) = act.target else {
+                continue;
+            };
+            let Some(joint) = self.joints.get(target) else {
+                continue;
+            };
+            // Torque motor -> position servo: preserve torque limits as force limits.
+            if act.biastype == 0 && act.ctrllimited && !act.forcelimited {
+                act.forcerange = act.ctrlrange;
+                act.forcelimited = true;
+            }
+            act.dyntype = 0;
+            act.gaintype = 0;
+            act.biastype = 1;
+            act.gainprm = vec![kp];
+            act.biasprm = vec![0.0, -kp, -kv];
+            act.gear = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            if joint.limited {
+                act.ctrlrange = joint.range;
+                act.ctrllimited = true;
+            } else {
+                act.ctrllimited = false;
+            }
+        }
+    }
+
+    /// Apply optional `servo`, `kp`, `damping`, and `timestep` overrides.
+    pub fn apply_export_overrides(&mut self, options: &ExportOptions) {
+        if let Some([kp, kv]) = options.servo {
+            self.apply_servo(kp, kv);
+        }
+        if let Some(kp) = options.kp {
+            for act in &mut self.actuators {
+                if !act.gainprm.is_empty() {
+                    act.gainprm[0] = kp;
+                } else {
+                    act.gainprm.push(kp);
+                }
+                if act.biastype == 1 {
+                    if act.biasprm.len() < 2 {
+                        act.biasprm.resize(2, 0.0);
+                    }
+                    act.biasprm[1] = -kp;
+                }
+            }
+        }
+        if let Some(damping) = options.damping {
+            for dof in &mut self.dofs {
+                if dof.body > 1 {
+                    dof.damping = damping;
+                }
+            }
+        }
+        if let Some(dt) = options.timestep {
+            self.options.timestep = dt;
+        }
+    }
+
+    /// Copy actuator `forcerange` limits onto the target joint's `actfrcrange`,
+    /// mirroring `export_robot.py`'s actuator force-limit migration.
+    pub fn move_force_limits_to_joints(&mut self) {
+        for act in &self.actuators {
+            let Some(target) = act.target else {
+                continue;
+            };
+            if !act.forcelimited {
+                continue;
+            }
+            if let Some(joint) = self.joints.get_mut(target) {
+                if !joint.actfrclimited {
+                    joint.actfrcrange = act.forcerange;
+                    joint.actfrclimited = true;
+                } else {
+                    joint.actfrcrange = [
+                        joint.actfrcrange[0].max(act.forcerange[0]),
+                        joint.actfrcrange[1].min(act.forcerange[1]),
+                    ];
+                }
+            }
+        }
+    }
+
+    /// Fuse static non-world child bodies (`jntnum == 0 && parent > 0`) into
+    /// their parent body using exact rigid-body inertia composition, and
+    /// transform their geoms into the parent frame.
+    pub fn fusestatic(&mut self) {
+        // Process leaves-to-root so chains of static bodies collapse cleanly.
+        let mut removed = vec![false; self.bodies.len()];
+        for b in (1..self.bodies.len()).rev() {
+            if self.bodies[b].jntnum != 0 || self.bodies[b].parent == 0 {
+                continue;
+            }
+            let p = self.bodies[b].parent;
+            let child = self.bodies[b].clone();
+            let parent = self.bodies[p].clone();
+
+            let q_cb = quat_from_wxyz(child.quat);
+            let p_cb = vec3(child.pos);
+
+            // Transform child geoms into parent frame.
+            for geom in &mut self.geoms {
+                if geom.body == b {
+                    let g_pos = p_cb + q_cb * vec3(geom.pos);
+                    let g_quat = q_cb * quat_from_wxyz(geom.quat);
+                    geom.body = p;
+                    geom.pos = [g_pos.x, g_pos.y, g_pos.z];
+                    geom.quat = wxyz_from_quat(g_quat);
+                }
+            }
+            // Reparent any children of `b` (if any remained, though we iterate bottom-up).
+            for other in &mut self.bodies {
+                if other.parent == b {
+                    let o_pos = p_cb + q_cb * vec3(other.pos);
+                    let o_quat = q_cb * quat_from_wxyz(other.quat);
+                    other.parent = p;
+                    other.pos = [o_pos.x, o_pos.y, o_pos.z];
+                    other.quat = wxyz_from_quat(o_quat);
+                }
+            }
+
+            // Combine inertial properties in parent frame.
+            let m1 = parent.mass;
+            let m2 = child.mass;
+            let m_tot = m1 + m2;
+            if m_tot > 0.0 && m2 > 0.0 {
+                let c1 = vec3(parent.ipos);
+                let c2 = p_cb + q_cb * vec3(child.ipos);
+                let c = (c1 * m1 + c2 * m2) / m_tot;
+
+                let r1 = quat_from_wxyz(parent.iquat)
+                    .to_rotation_matrix()
+                    .into_inner();
+                let r2 = (q_cb * quat_from_wxyz(child.iquat))
+                    .to_rotation_matrix()
+                    .into_inner();
+                let i1_local = Matrix3::from_diagonal(&vec3(parent.inertia));
+                let i2_local = Matrix3::from_diagonal(&vec3(child.inertia));
+
+                let d1 = c1 - c;
+                let d2 = c2 - c;
+                let shift = |m: f64, d: Vector3<f64>| {
+                    Matrix3::identity() * (m * d.norm_squared()) - (d * d.transpose()) * m
+                };
+                let i_tot = r1 * i1_local * r1.transpose()
+                    + shift(m1, d1)
+                    + r2 * i2_local * r2.transpose()
+                    + shift(m2, d2);
+                let sym = (i_tot + i_tot.transpose()) * 0.5;
+                let eigen = SymmetricEigen::new(sym);
+                let mut r_eig = eigen.eigenvectors;
+                // Ensure right-handed rotation matrix (det = +1).
+                if r_eig.determinant() < 0.0 {
+                    r_eig.column_mut(2).neg_mut();
+                }
+                let q_eig = UnitQuaternion::from_rotation_matrix(
+                    &nalgebra::Rotation3::from_matrix_unchecked(r_eig),
+                );
+                let p_body = &mut self.bodies[p];
+                p_body.mass = m_tot;
+                p_body.ipos = [c.x, c.y, c.z];
+                p_body.iquat = wxyz_from_quat(q_eig);
+                p_body.inertia = [
+                    eigen.eigenvalues[0].max(0.0),
+                    eigen.eigenvalues[1].max(0.0),
+                    eigen.eigenvalues[2].max(0.0),
+                ];
+            }
+            removed[b] = true;
+        }
+
+        if !removed.iter().any(|&r| r) {
+            return;
+        }
+
+        // Compact bodies and remap all body references.
+        let mut remap = vec![0usize; self.bodies.len()];
+        let mut kept = Vec::with_capacity(self.bodies.len());
+        for (i, body) in self.bodies.iter().enumerate() {
+            if !removed[i] {
+                remap[i] = kept.len();
+                kept.push(body.clone());
+            }
+        }
+        for body in &mut kept {
+            body.parent = remap[body.parent];
+            body.rootid = remap[body.rootid];
+            body.weldid = remap[body.weldid];
+        }
+        for joint in &mut self.joints {
+            joint.body = remap[joint.body];
+        }
+        for dof in &mut self.dofs {
+            dof.body = remap[dof.body];
+        }
+        for geom in &mut self.geoms {
+            geom.body = remap[geom.body];
+        }
+        self.bodies = kept;
+        self.rebuild_body_geom_ranges();
+    }
+
+    /// Ensure `dof.invweight0` has finite positive values (preserving MuJoCo's
+    /// compiled values when already populated).
+    pub fn ensure_invweight(&mut self) {
+        for dof in &mut self.dofs {
+            if !dof.invweight0[0].is_finite() || dof.invweight0[0] <= 0.0 {
+                let m0 = if dof.m0.is_finite() && dof.m0 > 1e-9 {
+                    dof.m0
+                } else {
+                    1.0
+                };
+                dof.invweight0[0] = 1.0 / m0;
+            }
+        }
     }
 
     /// The foot pairs are the existing explicit pairs between a named foot
@@ -144,14 +565,509 @@ impl EngineModel {
             .collect();
     }
 
-    /// The locomotion contact model: pyramidal cone, condim <= 3, no margin.
+    /// The locomotion contact model: pyramidal cone, condim <= 3, no margin,
+    /// and GPU-friendly Newton iteration caps (preserving lower values such as G1's 5/8).
     pub fn apply_locomotion(&mut self) {
+        self.options.cone = 0;
+        self.options.iterations = self.options.iterations.clamp(1, 8);
+        self.options.ls_iterations = self.options.ls_iterations.clamp(1, 8);
         for pair in &mut self.pairs {
             pair.dim = pair.dim.min(3);
             pair.margin = 0.0;
             pair.gap = 0.0;
         }
     }
+
+    /// Emit a canonical, self-contained MJCF XML (`OUT.xml`) representing this
+    /// exported `EngineModel` with explicit `<contact><pair .../>` entries.
+    pub fn to_mjcf_xml(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "<mujoco model=\"{}\">", xml_escape(&self.robot));
+        let _ = writeln!(out, "  <compiler angle=\"radian\"/>");
+        let integrator = match self.options.integrator {
+            0 => "Euler",
+            1 => "RK4",
+            2 => "implicit",
+            _ => "implicitfast",
+        };
+        let solver = match self.options.solver {
+            0 => "PGS",
+            1 => "CG",
+            _ => "Newton",
+        };
+        let cone = if self.options.cone == 1 {
+            "elliptic"
+        } else {
+            "pyramidal"
+        };
+        let _ = writeln!(
+            out,
+            "  <option timestep=\"{}\" gravity=\"{} {} {}\" integrator=\"{integrator}\" solver=\"{solver}\" cone=\"{cone}\" iterations=\"{}\" ls_iterations=\"{}\" impratio=\"{}\">",
+            FmtG(self.options.timestep),
+            FmtG(self.options.gravity[0]),
+            FmtG(self.options.gravity[1]),
+            FmtG(self.options.gravity[2]),
+            self.options.iterations,
+            self.options.ls_iterations,
+            FmtG(self.options.impratio),
+        );
+        if (self.options.disableflags & (1 << 16)) != 0 {
+            let _ = writeln!(out, "    <flag eulerdamp=\"disable\"/>");
+        }
+        let _ = writeln!(out, "  </option>");
+
+        // Worldbody and recursive kinematic tree.
+        let mut children = vec![Vec::new(); self.bodies.len()];
+        for b in 1..self.bodies.len() {
+            children[self.bodies[b].parent].push(b);
+        }
+        let _ = writeln!(out, "  <worldbody>");
+        for geom in self.geoms.iter().filter(|g| g.body == 0) {
+            write_geom_xml(&mut out, geom, 4);
+        }
+        for &root in &children[0] {
+            write_body_xml(&mut out, self, &children, root, 4);
+        }
+        let _ = writeln!(out, "  </worldbody>");
+
+        if !self.pairs.is_empty() {
+            let _ = writeln!(out, "  <contact>");
+            for pair in &self.pairs {
+                let g1 = &self.geoms[pair.geom1].name;
+                let g2 = &self.geoms[pair.geom2].name;
+                let _ = writeln!(
+                    out,
+                    "    <pair name=\"{}\" geom1=\"{}\" geom2=\"{}\" condim=\"{}\" friction=\"{} {} {} {} {}\" solref=\"{} {}\" solimp=\"{} {} {} {} {}\" margin=\"{}\" gap=\"{}\"/>",
+                    xml_escape(&pair.name),
+                    xml_escape(g1),
+                    xml_escape(g2),
+                    pair.dim,
+                    FmtG(pair.friction[0]),
+                    FmtG(pair.friction[1]),
+                    FmtG(pair.friction[2]),
+                    FmtG(pair.friction[3]),
+                    FmtG(pair.friction[4]),
+                    FmtG(pair.solref[0]),
+                    FmtG(pair.solref[1]),
+                    FmtG(pair.solimp[0]),
+                    FmtG(pair.solimp[1]),
+                    FmtG(pair.solimp[2]),
+                    FmtG(pair.solimp[3]),
+                    FmtG(pair.solimp[4]),
+                    FmtG(pair.margin),
+                    FmtG(pair.gap),
+                );
+            }
+            let _ = writeln!(out, "  </contact>");
+        }
+
+        if !self.actuators.is_empty() {
+            let _ = writeln!(out, "  <actuator>");
+            for act in &self.actuators {
+                let joint = act
+                    .target
+                    .and_then(|j| self.joints.get(j))
+                    .map_or(act.target_name.as_str(), |j| j.name.as_str());
+                let gain = act.gainprm.first().copied().unwrap_or(1.0);
+                let bias0 = act.biasprm.first().copied().unwrap_or(0.0);
+                let bias1 = act.biasprm.get(1).copied().unwrap_or(0.0);
+                let bias2 = act.biasprm.get(2).copied().unwrap_or(0.0);
+                let biastype = if act.biastype == 1 { "affine" } else { "none" };
+                let _ = write!(
+                    out,
+                    "    <general name=\"{}\" joint=\"{}\" gaintype=\"fixed\" biastype=\"{biastype}\" gainprm=\"{}\" biasprm=\"{} {} {}\" gear=\"{}\"",
+                    xml_escape(&act.name),
+                    xml_escape(joint),
+                    FmtG(gain),
+                    FmtG(bias0),
+                    FmtG(bias1),
+                    FmtG(bias2),
+                    FmtG(act.gear[0]),
+                );
+                if act.ctrllimited {
+                    let _ = write!(
+                        out,
+                        " ctrllimited=\"true\" ctrlrange=\"{} {}\"",
+                        FmtG(act.ctrlrange[0]),
+                        FmtG(act.ctrlrange[1]),
+                    );
+                }
+                if act.forcelimited {
+                    let _ = write!(
+                        out,
+                        " forcelimited=\"true\" forcerange=\"{} {}\"",
+                        FmtG(act.forcerange[0]),
+                        FmtG(act.forcerange[1]),
+                    );
+                }
+                let _ = writeln!(out, "/>");
+            }
+            let _ = writeln!(out, "  </actuator>");
+        }
+
+        if !self.init_qpos.is_empty() {
+            let qpos_str: String = self
+                .init_qpos
+                .iter()
+                .map(|&v| format!("{}", FmtG(v)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(out, "  <keyframe>");
+            let _ = writeln!(out, "    <key name=\"home\" qpos=\"{qpos_str}\"/>");
+            let _ = writeln!(out, "  </keyframe>");
+        }
+
+        let _ = writeln!(out, "</mujoco>");
+        out
+    }
+
+    /// Write both `OUT.xml` and `OUT.json` to disk.
+    pub fn write_exported(
+        &self,
+        xml_path: impl AsRef<Path>,
+        json_path: impl AsRef<Path>,
+        options: &ExportOptions,
+    ) -> Result<()> {
+        std::fs::write(xml_path, self.to_mjcf_xml())?;
+        let meta = self.meta(options);
+        std::fs::write(json_path, serde_json::to_vec_pretty(&meta)?)?;
+        Ok(())
+    }
+}
+
+struct FmtG(f64);
+
+impl std::fmt::Display for FmtG {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 0.0 {
+            f.write_str("0")
+        } else {
+            write!(f, "{:.12}", self.0)
+        }
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn geom_type_xml(kind: GeomType) -> &'static str {
+    match kind {
+        GeomType::Plane => "plane",
+        GeomType::Hfield => "hfield",
+        GeomType::Sphere => "sphere",
+        GeomType::Capsule => "capsule",
+        GeomType::Ellipsoid => "ellipsoid",
+        GeomType::Cylinder => "cylinder",
+        GeomType::Box => "box",
+        GeomType::Mesh => "mesh",
+        GeomType::Sdf => "sdf",
+    }
+}
+
+fn write_geom_xml(out: &mut String, geom: &Geom, indent: usize) {
+    let pad = " ".repeat(indent);
+    let size = match geom.kind {
+        GeomType::Sphere => format!("{}", FmtG(geom.size[0])),
+        GeomType::Capsule | GeomType::Cylinder => {
+            format!("{} {}", FmtG(geom.size[0]), FmtG(geom.size[1]))
+        }
+        _ => format!(
+            "{} {} {}",
+            FmtG(geom.size[0]),
+            FmtG(geom.size[1]),
+            FmtG(geom.size[2])
+        ),
+    };
+    let _ = writeln!(
+        out,
+        "{pad}<geom name=\"{}\" type=\"{}\" pos=\"{} {} {}\" quat=\"{} {} {} {}\" size=\"{size}\" contype=\"0\" conaffinity=\"0\" group=\"{}\"/>",
+        xml_escape(&geom.name),
+        geom_type_xml(geom.kind),
+        FmtG(geom.pos[0]),
+        FmtG(geom.pos[1]),
+        FmtG(geom.pos[2]),
+        FmtG(geom.quat[0]),
+        FmtG(geom.quat[1]),
+        FmtG(geom.quat[2]),
+        FmtG(geom.quat[3]),
+        geom.group,
+    );
+}
+
+fn write_body_xml(
+    out: &mut String,
+    model: &EngineModel,
+    children: &[Vec<usize>],
+    b: usize,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let inner = " ".repeat(indent + 2);
+    let body = &model.bodies[b];
+    let _ = writeln!(
+        out,
+        "{pad}<body name=\"{}\" pos=\"{} {} {}\" quat=\"{} {} {} {}\" gravcomp=\"{}\">",
+        xml_escape(&body.name),
+        FmtG(body.pos[0]),
+        FmtG(body.pos[1]),
+        FmtG(body.pos[2]),
+        FmtG(body.quat[0]),
+        FmtG(body.quat[1]),
+        FmtG(body.quat[2]),
+        FmtG(body.quat[3]),
+        FmtG(body.gravcomp),
+    );
+    let _ = writeln!(
+        out,
+        "{inner}<inertial pos=\"{} {} {}\" quat=\"{} {} {} {}\" mass=\"{}\" diaginertia=\"{} {} {}\"/>",
+        FmtG(body.ipos[0]),
+        FmtG(body.ipos[1]),
+        FmtG(body.ipos[2]),
+        FmtG(body.iquat[0]),
+        FmtG(body.iquat[1]),
+        FmtG(body.iquat[2]),
+        FmtG(body.iquat[3]),
+        FmtG(body.mass),
+        FmtG(body.inertia[0]),
+        FmtG(body.inertia[1]),
+        FmtG(body.inertia[2]),
+    );
+    for j in body.jntadr..body.jntadr + body.jntnum {
+        if let Some(joint) = model.joints.get(j) {
+            match joint.kind {
+                JointType::Free => {
+                    let _ = writeln!(
+                        out,
+                        "{inner}<freejoint name=\"{}\"/>",
+                        xml_escape(&joint.name)
+                    );
+                }
+                JointType::Hinge | JointType::Slide | JointType::Ball => {
+                    let kind = match joint.kind {
+                        JointType::Hinge => "hinge",
+                        JointType::Slide => "slide",
+                        JointType::Ball => "ball",
+                        JointType::Free => "free",
+                    };
+                    let dof = model.dofs.get(joint.dofadr);
+                    let armature = dof.map_or(0.0, |d| d.armature);
+                    let damping = dof.map_or(0.0, |d| d.damping);
+                    let _ = write!(
+                        out,
+                        "{inner}<joint name=\"{}\" type=\"{kind}\" axis=\"{} {} {}\" armature=\"{}\" damping=\"{}\"",
+                        xml_escape(&joint.name),
+                        FmtG(joint.axis[0]),
+                        FmtG(joint.axis[1]),
+                        FmtG(joint.axis[2]),
+                        FmtG(armature),
+                        FmtG(damping),
+                    );
+                    if joint.limited {
+                        let _ = write!(
+                            out,
+                            " limited=\"true\" range=\"{} {}\" solreflimit=\"{} {}\" solimplimit=\"{} {} {} {} {}\"",
+                            FmtG(joint.range[0]),
+                            FmtG(joint.range[1]),
+                            FmtG(joint.solref[0]),
+                            FmtG(joint.solref[1]),
+                            FmtG(joint.solimp[0]),
+                            FmtG(joint.solimp[1]),
+                            FmtG(joint.solimp[2]),
+                            FmtG(joint.solimp[3]),
+                            FmtG(joint.solimp[4]),
+                        );
+                    }
+                    if joint.actfrclimited {
+                        let _ = write!(
+                            out,
+                            " actuatorfrclimited=\"true\" actuatorfrcrange=\"{} {}\"",
+                            FmtG(joint.actfrcrange[0]),
+                            FmtG(joint.actfrcrange[1]),
+                        );
+                    }
+                    let _ = writeln!(out, "/>");
+                }
+            }
+        }
+    }
+    for geom in model.geoms.iter().filter(|g| g.body == b) {
+        write_geom_xml(out, geom, indent + 2);
+    }
+    for &child in &children[b] {
+        write_body_xml(out, model, children, child, indent + 2);
+    }
+    let _ = writeln!(out, "{pad}</body>");
+}
+
+/// Inline `<include file="..."/>` directives and strip visual mesh references
+/// so raw vendor MJCFs whose visual STL files are not vendored can be compiled
+/// by MuJoCo without altering any collision geometry or dynamics.
+pub fn preprocess_mjcf_strip_visual_meshes(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let inlined = inline_includes(&raw, base_dir)?;
+    Ok(strip_visual_mesh_tags(&inlined))
+}
+
+/// Ensure the MJCF `<worldbody>` contains a ground plane geom when the vendor
+/// file only defines the robot without a floor.
+pub fn ensure_floor_plane(xml: &str) -> String {
+    if xml.contains("type=\"plane\"") || xml.contains("type='plane'") {
+        return xml.to_owned();
+    }
+    if let Some(pos) = xml.find("<worldbody>") {
+        let insert_at = pos + "<worldbody>".len();
+        let mut out = String::with_capacity(xml.len() + 96);
+        out.push_str(&xml[..insert_at]);
+        out.push_str(
+            "\n    <geom name=\"floor\" type=\"plane\" size=\"0 0 0.05\" condim=\"3\" contype=\"1\" conaffinity=\"1\"/>",
+        );
+        out.push_str(&xml[insert_at..]);
+        return out;
+    }
+    xml.to_owned()
+}
+
+/// Preprocess a raw URDF file so MuJoCo can compile its collision geometry and
+/// inertial tree without requiring external visual `.dae`/`.STL` mesh files.
+pub fn preprocess_urdf_for_mujoco(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    // Strip `<visual>...</visual>` blocks and any `<collision>...</collision>`
+    // blocks that reference external mesh files.
+    let strip_blocks = |input: &str, tag: &str, only_if_contains: Option<&str>| -> String {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(start) = rest.find(&open) {
+            out.push_str(&rest[..start]);
+            let after = &rest[start..];
+            if let Some(end) = after.find(&close) {
+                let block = &after[..end + close.len()];
+                if only_if_contains.is_some_and(|needle| !block.contains(needle)) {
+                    out.push_str(block);
+                }
+                rest = &after[end + close.len()..];
+            } else {
+                out.push_str(after);
+                return out;
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let stripped = strip_blocks(&raw, "visual", None);
+    let stripped = strip_blocks(&stripped, "collision", Some("<mesh"));
+    // Inject MuJoCo compiler directives right after `<robot ...>`.
+    if !stripped.contains("<mujoco>")
+        && let Some(rpos) = stripped.find("<robot")
+        && let Some(gt) = stripped[rpos..].find('>')
+    {
+        let insert_at = rpos + gt + 1;
+        let mut out = String::with_capacity(stripped.len() + 128);
+        out.push_str(&stripped[..insert_at]);
+        out.push_str(
+            "\n  <mujoco><compiler balanceinertia=\"true\" discardvisual=\"true\" fusestatic=\"false\"/></mujoco>",
+        );
+        out.push_str(&stripped[insert_at..]);
+        return Ok(out);
+    }
+    Ok(stripped)
+}
+
+fn inline_includes(xml: &str, base_dir: &Path) -> Result<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<include ") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let Some(end) = after.find("/>") else {
+            out.push_str(after);
+            return Ok(out);
+        };
+        let tag = &after[..end + 2];
+        rest = &after[end + 2..];
+        if let Some(file) = extract_xml_attr(tag, "file") {
+            let inc_path = base_dir.join(file);
+            let inc_raw = std::fs::read_to_string(&inc_path)?;
+            let inc_dir = inc_path.parent().unwrap_or(base_dir);
+            let inc_inlined = inline_includes(&inc_raw, inc_dir)?;
+            // Strip outer `<mujoco ...>` and `</mujoco>` wrapper + `<?xml ...?>`.
+            let inner = strip_outer_mujoco_wrapper(&inc_inlined);
+            out.push_str(inner);
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn strip_outer_mujoco_wrapper(xml: &str) -> &str {
+    let mut s = xml.trim();
+    if let Some(end_decl) = s.find("?>") {
+        s = s[end_decl + 2..].trim();
+    }
+    if let Some(start_tag_end) = s
+        .find("<mujoco")
+        .and_then(|p| s[p..].find('>').map(|e| p + e + 1))
+    {
+        s = &s[start_tag_end..];
+    }
+    if let Some(close_pos) = s.rfind("</mujoco>") {
+        s = &s[..close_pos];
+    }
+    s
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+/// Remove `<mesh .../>` asset declarations and visual mesh `<geom .../>` tags
+/// (either `class="visual"` or `type="mesh"` with `contype="0" conaffinity="0"`).
+fn strip_visual_mesh_tags(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        if after.starts_with("<!--")
+            && let Some(end) = after.find("-->")
+        {
+            out.push_str(&after[..end + 3]);
+            rest = &after[end + 3..];
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = &after[..=gt];
+        rest = &after[gt + 1..];
+
+        let is_mesh_asset =
+            (tag.starts_with("<mesh ") || tag.starts_with("<hfield ")) && tag.ends_with("/>");
+        let is_visual_geom = tag.starts_with("<geom ")
+            && tag.ends_with("/>")
+            && (tag.contains("class=\"visual\"")
+                || (tag.contains("type=\"mesh\"")
+                    && (tag.contains("contype=\"0\"") || !tag.contains("contype=")))
+                || (tag.contains("mesh=\"")
+                    && !tag.contains("class=\"collision\"")
+                    && !tag.contains("contype=\"1\"")));
+        if is_mesh_asset || is_visual_geom {
+            continue;
+        }
+        out.push_str(tag);
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(feature = "mujoco")]
@@ -411,20 +1327,26 @@ mod importer {
 }
 
 #[cfg(feature = "mujoco")]
-pub fn export_mjcf(
-    path: impl AsRef<std::path::Path>,
-    options: &ExportOptions,
-) -> Result<EngineModel> {
-    let path = path.as_ref();
-    let model = mujoco_rs::wrappers::mj_model::MjModel::from_xml(path)
-        .map_err(|e| Error::Mujoco(e.to_string()))?;
-    let mut engine = EngineModel::from_mujoco(&model, path.display().to_string(), options)?;
+fn finalize_exported(mut engine: EngineModel, options: &ExportOptions) -> Result<EngineModel> {
+    if options.fusestatic {
+        engine.fusestatic();
+    }
+    engine.generate_explicit_pairs(options.feet_only);
+    engine.drop_unpaired_meshes();
     engine.retain_collision_geoms();
+    // Clear implicit bitmasks once explicit pairs have been materialized (matches export_robot.py).
+    for geom in &mut engine.geoms {
+        geom.contype = 0;
+        geom.conaffinity = 0;
+    }
     engine.sort_actuators_by_joint();
+    engine.apply_export_overrides(options);
+    engine.move_force_limits_to_joints();
     engine.record_foot_pairs();
     if options.locomotion {
         engine.apply_locomotion();
     }
+    engine.ensure_invweight();
     let report = capability::check(&engine, Scope::Forest);
     if !report.ok() {
         return Err(Error::Unsupported(UnsupportedModel { report }));
@@ -432,12 +1354,196 @@ pub fn export_mjcf(
     Ok(engine)
 }
 
+#[cfg(feature = "mujoco")]
+pub fn export_mjcf_str(
+    xml: &str,
+    source: impl Into<String>,
+    options: &ExportOptions,
+) -> Result<EngineModel> {
+    let model = mujoco_rs::wrappers::mj_model::MjModel::from_xml_string(xml)
+        .map_err(|e| Error::Mujoco(e.to_string()))?;
+    let engine = EngineModel::from_mujoco(&model, source, options)?;
+    finalize_exported(engine, options)
+}
+
 #[cfg(not(feature = "mujoco"))]
-pub fn export_mjcf(
-    _path: impl AsRef<std::path::Path>,
+pub fn export_mjcf_str(
+    _xml: &str,
+    _source: impl Into<String>,
     _options: &ExportOptions,
 ) -> Result<EngineModel> {
     Err(Error::MujocoDisabled(
         "build nabla-model with --features mujoco",
     ))
+}
+
+#[cfg(feature = "mujoco")]
+pub fn export_mjcf(path: impl AsRef<Path>, options: &ExportOptions) -> Result<EngineModel> {
+    let path = path.as_ref();
+    let model = match mujoco_rs::wrappers::mj_model::MjModel::from_xml(path) {
+        Ok(m) => m,
+        Err(_) => {
+            // Retry after stripping visual mesh references (for vendor MJCFs
+            // whose visual STLs are not vendored locally).
+            let stripped = preprocess_mjcf_strip_visual_meshes(path)?;
+            mujoco_rs::wrappers::mj_model::MjModel::from_xml_string(&stripped)
+                .map_err(|e| Error::Mujoco(e.to_string()))?
+        }
+    };
+    let engine = EngineModel::from_mujoco(&model, path.display().to_string(), options)?;
+    finalize_exported(engine, options)
+}
+
+#[cfg(not(feature = "mujoco"))]
+pub fn export_mjcf(_path: impl AsRef<Path>, _options: &ExportOptions) -> Result<EngineModel> {
+    Err(Error::MujocoDisabled(
+        "build nabla-model with --features mujoco",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_geom(name: &str, kind: GeomType, body: usize, contype: i32, conaffinity: i32) -> Geom {
+        Geom {
+            name: name.into(),
+            kind,
+            body,
+            size: [0.05, 0.1, 0.0],
+            pos: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            rbound: 0.1,
+            friction: [0.8, 0.005, 0.0001],
+            condim: 3,
+            solmix: 1.0,
+            solref: [0.02, 1.0],
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+            margin: 0.0,
+            gap: 0.0,
+            priority: 0,
+            contype,
+            conaffinity,
+            group: 3,
+            dataid: -1,
+        }
+    }
+
+    #[test]
+    fn contact_param_mixing_matches_mujoco_rules() {
+        let mut g1 = test_geom("floor", GeomType::Plane, 0, 1, 1);
+        g1.friction = [0.6, 0.005, 0.0001];
+        g1.solref = [0.01, 1.0];
+        g1.solmix = 1.0;
+        g1.condim = 3;
+
+        let mut g2 = test_geom("foot", GeomType::Capsule, 2, 1, 1);
+        g2.friction = [1.0, 0.002, 0.0002];
+        g2.solref = [0.03, 0.8];
+        g2.solmix = 3.0;
+        g2.condim = 4;
+        g2.margin = 0.002;
+
+        let pair = mix_contact_params(&g1, &g2, 0, 1);
+        assert_eq!(pair.dim, 4);
+        assert_eq!(pair.friction, [1.0, 1.0, 0.005, 0.0002, 0.0002]);
+        assert!((pair.solref[0] - (0.25 * 0.01 + 0.75 * 0.03)).abs() < 1e-12);
+        assert!((pair.solref[1] - (0.25 * 1.0 + 0.75 * 0.8)).abs() < 1e-12);
+        assert!((pair.margin - 0.002).abs() < 1e-12);
+
+        // Priority override selects higher-priority geom's condim/friction/solref.
+        g1.priority = 2;
+        let hi = mix_contact_params(&g1, &g2, 0, 1);
+        assert_eq!(hi.dim, 3);
+        assert_eq!(hi.friction[0], 0.6);
+        assert_eq!(hi.solref, [0.01, 1.0]);
+        assert!((hi.margin - 0.002).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fusestatic_preserves_mass_com_and_transforms_geoms() {
+        let mk_body = |name: &str, parent: usize, pos: [f64; 3], mass: f64, jntnum: usize| Body {
+            name: name.into(),
+            parent,
+            pos,
+            quat: [1.0, 0.0, 0.0, 0.0],
+            ipos: [0.0; 3],
+            iquat: [1.0, 0.0, 0.0, 0.0],
+            mass,
+            inertia: [0.1, 0.1, 0.1],
+            gravcomp: 0.0,
+            jntnum,
+            jntadr: 0,
+            dofnum: if jntnum == 0 { 0 } else { 6 },
+            dofadr: 0,
+            geomnum: 0,
+            geomadr: 0,
+            rootid: if name == "world" { 0 } else { 1 },
+            weldid: if name == "world" { 0 } else { 1 },
+        };
+        let mut model = EngineModel {
+            robot: "fuse_test".into(),
+            source: "synthetic".into(),
+            bodies: vec![
+                mk_body("world", 0, [0.0; 3], 0.0, 0),
+                mk_body("base", 0, [0.0, 0.0, 1.0], 2.0, 1),
+                mk_body("sensor_pod", 1, [0.0, 0.0, 0.5], 2.0, 0),
+            ],
+            joints: vec![Joint {
+                name: "root".into(),
+                kind: JointType::Free,
+                body: 1,
+                qposadr: 0,
+                dofadr: 0,
+                axis: [0.0, 0.0, 1.0],
+                pos: [0.0; 3],
+                range: [0.0, 0.0],
+                limited: false,
+                solref: [0.02, 1.0],
+                solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+                margin: 0.0,
+                stiffness: 0.0,
+                actfrcrange: [0.0, 0.0],
+                actfrclimited: false,
+            }],
+            dofs: Vec::new(),
+            geoms: vec![test_geom("pod_sphere", GeomType::Sphere, 2, 1, 1)],
+            pairs: Vec::new(),
+            actuators: Vec::new(),
+            options: Options {
+                timestep: 0.004,
+                gravity: [0.0, 0.0, -9.81],
+                integrator: 0,
+                solver: 2,
+                cone: 0,
+                iterations: 100,
+                ls_iterations: 50,
+                tolerance: 1e-8,
+                ls_tolerance: 0.01,
+                impratio: 1.0,
+                ccd_iterations: 0,
+                disableflags: 0,
+                enableflags: 0,
+            },
+            init_qpos: vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            foot_pairs: Vec::new(),
+            foot_geoms: Vec::new(),
+            com_body: "base".into(),
+            substeps_per_control_step: 1,
+            mujoco_version: "3.17.0".into(),
+        };
+
+        model.fusestatic();
+        assert_eq!(model.bodies.len(), 2);
+        assert!((model.bodies[1].mass - 4.0).abs() < 1e-12);
+        assert!((model.bodies[1].ipos[2] - 0.25).abs() < 1e-12);
+        // Parallel axis: I_xx = 0.1 + 2*(0.25^2) + 0.1 + 2*(0.25^2) = 0.45, I_zz = 0.2
+        let mut sorted_i = model.bodies[1].inertia;
+        sorted_i.sort_by(|a, b| a.total_cmp(b));
+        assert!((sorted_i[0] - 0.2).abs() < 1e-10);
+        assert!((sorted_i[1] - 0.45).abs() < 1e-10);
+        assert!((sorted_i[2] - 0.45).abs() < 1e-10);
+        assert_eq!(model.geoms[0].body, 1);
+        assert!((model.geoms[0].pos[2] - 0.5).abs() < 1e-12);
+    }
 }

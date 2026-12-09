@@ -1,10 +1,8 @@
 use crate::{
-    Result,
+    PolicySpec, Result,
     random::{Key, Keys},
 };
 use burn::tensor::{DType, Device, Tensor, activation};
-
-use crate::{CRITIC_DIM, GOAL_DIM, HISTORY_DIM, JOINTS};
 
 pub(crate) const LATENT: usize = 32;
 pub(crate) const TAIL: usize = 6;
@@ -19,16 +17,17 @@ const FRAMES: usize = if cfg!(feature = "linear-frames") {
 } else {
     10
 };
-const REF_CHANNELS: usize = (GOAL_DIM - TAIL) / 10;
-const HIST_CHANNELS: usize = HISTORY_DIM / 10;
 
 const fn actor_dims(input: usize, output: usize) -> [usize; 6] {
     let [a, b, c, d] = ACTOR_HIDDEN;
     [input, a, b, c, d, output]
 }
-pub(crate) const ENCODER_DIMS: [usize; 6] = actor_dims(FRAMES * REF_CHANNELS, LATENT);
-pub(crate) const DECODER_DIMS: [usize; 6] =
-    actor_dims(LATENT + FRAMES * HIST_CHANNELS + TAIL, JOINTS);
+pub(crate) const fn encoder_dims(spec: PolicySpec) -> [usize; 6] {
+    actor_dims(FRAMES * spec.ref_channels(), LATENT)
+}
+pub(crate) const fn decoder_dims(spec: PolicySpec) -> [usize; 6] {
+    actor_dims(LATENT + FRAMES * spec.hist_channels() + TAIL, spec.joints)
+}
 
 const KNOTS: [usize; 4] = [0, 3, 6, 9];
 
@@ -250,17 +249,20 @@ pub(super) fn reference_activation(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor
 
 #[derive(Clone)]
 pub(crate) struct Actor {
+    pub(crate) spec: PolicySpec,
     encoder: Mlp,
     decoder: Mlp,
 }
 
 impl Actor {
-    pub(crate) fn new(key: Key, device: &Device) -> Result<Self> {
-        let mut enc_dims = ENCODER_DIMS;
-        let mut dec_dims = DECODER_DIMS;
-        enc_dims[0] = GOAL_DIM - TAIL;
-        dec_dims[0] = LATENT + HISTORY_DIM + TAIL;
+    pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
+        spec.validate()?;
+        let mut enc_dims = encoder_dims(spec);
+        let mut dec_dims = decoder_dims(spec);
+        enc_dims[0] = spec.static_goal_dim();
+        dec_dims[0] = LATENT + spec.history_dim + TAIL;
         let actor = Self {
+            spec,
             encoder: Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?,
             decoder: Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device)?,
         };
@@ -268,9 +270,9 @@ impl Actor {
         let actor = {
             let mut actor = actor;
             let w = &mut actor.encoder.0[0].weight.value;
-            *w = fold_interpolation(w, 0, REF_CHANNELS, 0);
+            *w = fold_interpolation(w, 0, spec.ref_channels(), 0);
             let w = &mut actor.decoder.0[0].weight.value;
-            *w = fold_interpolation(w, LATENT, HIST_CHANNELS, TAIL);
+            *w = fold_interpolation(w, LATENT, spec.hist_channels(), TAIL);
             actor
         };
         Ok(actor)
@@ -286,6 +288,7 @@ impl Actor {
 
     pub(crate) fn trainable(&self, precision: DType) -> Self {
         Self {
+            spec: self.spec,
             encoder: self.encoder.trainable(precision),
             decoder: self.decoder.trainable(precision),
         }
@@ -293,7 +296,7 @@ impl Actor {
 
     pub(crate) fn encode(&self, goal: &Tensor<2>, precision: DType) -> Tensor<2> {
         self.encoder
-            .apply(&policy_frames(goal, REF_CHANNELS), precision)
+            .apply(&policy_frames(goal, self.spec.ref_channels()), precision)
             .tanh()
     }
 
@@ -308,7 +311,7 @@ impl Actor {
             &Tensor::cat(
                 vec![
                     latent.clone(),
-                    policy_frames(history, HIST_CHANNELS),
+                    policy_frames(history, self.spec.hist_channels()),
                     tail.clone(),
                 ],
                 1,
@@ -323,11 +326,12 @@ impl Actor {
         goal: &Tensor<2>,
         precision: DType,
     ) -> Tensor<2> {
-        let latent = self.encode(&goal.clone().slice_dim(1, 0..GOAL_DIM - TAIL), precision);
+        let static_dim = self.spec.static_goal_dim();
+        let latent = self.encode(&goal.clone().slice_dim(1, 0..static_dim), precision);
         self.decode(
             &latent,
             history,
-            &goal.clone().slice_dim(1, GOAL_DIM - TAIL..GOAL_DIM),
+            &goal.clone().slice_dim(1, static_dim..self.spec.goal_dim),
             precision,
         )
     }
@@ -341,11 +345,12 @@ pub(crate) struct Critic {
 }
 
 impl Critic {
-    pub(crate) fn new(key: Key, device: &Device) -> Result<Self> {
+    pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
+        spec.validate()?;
         Ok(Self {
-            net: Mlp::new("", &[CRITIC_DIM, 256, 128, 1], 0., false, key, device)?,
-            mean: Tensor::zeros([CRITIC_DIM], (device, DType::F32)),
-            var: Tensor::ones([CRITIC_DIM], (device, DType::F32)),
+            net: Mlp::new("", &[spec.critic_dim, 256, 128, 1], 0., false, key, device)?,
+            mean: Tensor::zeros([spec.critic_dim], (device, DType::F32)),
+            var: Tensor::ones([spec.critic_dim], (device, DType::F32)),
         })
     }
 
@@ -368,11 +373,18 @@ impl Critic {
 
 #[cfg(test)]
 impl Actor {
-    pub(crate) fn small_for_test(key: Key, device: &Device) -> Result<Self> {
+    pub(crate) fn small_for_test_with_spec(
+        spec: PolicySpec,
+        key: Key,
+        device: &Device,
+    ) -> Result<Self> {
+        let enc = encoder_dims(spec);
+        let dec = decoder_dims(spec);
         Ok(Self {
+            spec,
             encoder: Mlp::new(
                 "['enc']",
-                &[ENCODER_DIMS[0], 8, 8, LATENT],
+                &[enc[0], 8, 8, LATENT],
                 1.,
                 true,
                 key.child(0),
@@ -380,7 +392,7 @@ impl Actor {
             )?,
             decoder: Mlp::new(
                 "['dec']",
-                &[DECODER_DIMS[0], 8, 8, JOINTS],
+                &[dec[0], 8, 8, spec.joints],
                 0.,
                 true,
                 key.child(1),

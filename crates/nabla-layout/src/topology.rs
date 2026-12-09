@@ -1,8 +1,8 @@
-//! Kinematic-tree layout, ported from NablaEngine's `forest_engine/kinematics.py`
-//! and `source.py` width rules.
+//! Kinematic-tree and forest layout, ported from NablaEngine's
+//! `forest_engine/kinematics.py` and `source.py` width rules.
 //!
-//! The layout is deliberately independent of G1: child and ancestor widths are
-//! derived from the tree, up to the forest engine's limits.
+//! Supports both single-tree robots and multi-tree forests (e.g., robot + free
+//! objects) with arbitrary body counts up to 128 bodies.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ pub const ANCESTOR_UNROLLED: usize = 16;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TopologyError {
-    #[error("expected world, free root and at least one hinge body")]
+    #[error("expected world and at least one body")]
     Shape,
     #[error("body {body} has parent {parent}; parents must precede children")]
     ParentOrder { body: usize, parent: usize },
@@ -24,42 +24,52 @@ pub enum TopologyError {
     TooManyAncestors { body: usize, count: usize },
 }
 
-/// The body tree and the derived tables the kernels consume.
+/// The body forest and the derived tables the kernels consume.
 ///
-/// `parents[0]` is the world body and `parents[1]` the free-root body. Hinge
-/// bodies start at index 2, matching MuJoCo's compiled order.
+/// `parents[0]` is the world body; any body `b >= 1` with `parents[b] == 0`
+/// starts an independent kinematic tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Topology {
     parents: Vec<usize>,
     depths: Vec<usize>,
+    roots: Vec<usize>,
+    root_of: Vec<usize>,
     children: Vec<Vec<usize>>,
     child_width: usize,
     ancestors: Vec<Vec<usize>>,
     ancestor_width: usize,
     ancestor_masks: Vec<u64>,
+    ancestor_masks_wide: Vec<[u64; 2]>,
     dof_body: Vec<usize>,
 }
 
 impl Topology {
     pub fn new(parents: &[usize]) -> Result<Self, TopologyError> {
         let n = parents.len();
-        if n < 3 || parents[..2] != [0, 0] {
+        if n < 2 || parents[0] != 0 {
             return Err(TopologyError::Shape);
         }
 
         let mut depths = vec![0usize; n];
         let mut children = vec![Vec::new(); n];
+        let mut roots = Vec::new();
+        let mut root_of = vec![0usize; n];
+
         for (body, &parent) in parents.iter().enumerate().skip(1) {
             if parent >= body {
                 return Err(TopologyError::ParentOrder { body, parent });
             }
-            if body > 1 && parent == 0 {
-                return Err(TopologyError::ForeignRoot { body });
-            }
             depths[body] = depths[parent] + 1;
-            if parent > 0 {
+            if parent == 0 {
+                roots.push(body);
+                root_of[body] = body;
+            } else {
+                root_of[body] = root_of[parent];
                 children[parent].push(body);
             }
+        }
+        if roots.is_empty() {
+            return Err(TopologyError::Shape);
         }
 
         let mut child_width = 3;
@@ -73,10 +83,15 @@ impl Topology {
             child_width = child_width.max(list.len());
         }
 
+        // Ancestors exclude the world body and the body's own tree root (which
+        // holds the root joint), matching `forest_engine/kinematics.py`.
         let mut ancestors = vec![Vec::new(); n];
-        for body in 2..n {
+        for body in 1..n {
+            if parents[body] == 0 {
+                continue;
+            }
             let mut parent = parents[body];
-            while parent >= 2 {
+            while parent > 0 && parents[parent] != 0 {
                 ancestors[body].push(parent);
                 if ancestors[body].len() > MAX_ANCESTORS {
                     return Err(TopologyError::TooManyAncestors {
@@ -87,6 +102,7 @@ impl Topology {
                 parent = parents[parent];
             }
         }
+
         let ancestor_width = ancestors.iter().map(Vec::len).max().unwrap_or(0).max(1);
         let ancestor_width = if ancestor_width <= 12 {
             12
@@ -97,23 +113,42 @@ impl Topology {
         };
 
         let mut ancestor_masks = vec![0u64; n];
+        let mut ancestor_masks_wide = vec![[0u64; 2]; n];
         for body in 1..n {
             let parent = parents[body];
-            ancestor_masks[body] = ancestor_masks[parent] | (1u64 << body);
+            let mut lo = ancestor_masks_wide[parent][0];
+            let mut hi = ancestor_masks_wide[parent][1];
+            if body < 64 {
+                lo |= 1u64 << body;
+            } else if body < 128 {
+                hi |= 1u64 << (body - 64);
+            }
+            ancestor_masks[body] = lo;
+            ancestor_masks_wide[body] = [lo, hi];
         }
 
+        // Default single-tree free+hinge dof_body mapping; Layout overrides
+        // from actual model DOFs when available.
         let mut dof_body = Vec::with_capacity(6 + n.saturating_sub(2));
-        dof_body.extend(std::iter::repeat_n(1usize, 6));
-        dof_body.extend(2..n);
+        for (body, &parent) in parents.iter().enumerate().skip(1) {
+            if parent == 0 {
+                dof_body.extend(std::iter::repeat_n(body, 6));
+            } else {
+                dof_body.push(body);
+            }
+        }
 
         Ok(Self {
             parents: parents.to_vec(),
             depths,
+            roots,
+            root_of,
             children,
             child_width,
             ancestors,
             ancestor_width,
             ancestor_masks,
+            ancestor_masks_wide,
             dof_body,
         })
     }
@@ -128,6 +163,14 @@ impl Topology {
 
     pub fn depths(&self) -> &[usize] {
         &self.depths
+    }
+
+    pub fn roots(&self) -> &[usize] {
+        &self.roots
+    }
+
+    pub fn root_of(&self) -> &[usize] {
+        &self.root_of
     }
 
     pub fn children(&self) -> &[Vec<usize>] {
@@ -148,6 +191,10 @@ impl Topology {
 
     pub fn ancestor_masks(&self) -> &[u64] {
         &self.ancestor_masks
+    }
+
+    pub fn ancestor_masks_wide(&self) -> &[[u64; 2]] {
+        &self.ancestor_masks_wide
     }
 
     pub fn dof_body(&self) -> &[usize] {
@@ -210,6 +257,17 @@ mod tests {
                 | (1u64 << 1)
         );
         assert_eq!(tree.dof_body()[..7], [1, 1, 1, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn supports_multi_tree_forest() {
+        // Tree 1: root 1 -> child 2 -> child 3. Tree 2: free object root 4 -> child 5.
+        let tree = Topology::new(&[0, 0, 1, 2, 0, 4]).unwrap();
+        assert_eq!(tree.roots(), &[1, 4]);
+        assert_eq!(tree.root_of(), &[0, 1, 1, 1, 4, 4]);
+        assert_eq!(tree.ancestors()[3], vec![2]);
+        assert!(tree.ancestors()[4].is_empty());
+        assert!(tree.ancestors()[5].is_empty());
     }
 
     #[test]

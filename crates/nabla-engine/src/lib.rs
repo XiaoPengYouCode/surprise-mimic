@@ -5,6 +5,12 @@ use burn::tensor::{Device, Tensor};
 pub use error::{Error, Result};
 
 #[cfg(target_os = "macos")]
+mod forest;
+#[cfg(target_os = "macos")]
+mod forest_solver;
+#[cfg(target_os = "macos")]
+mod generic_kinematics;
+#[cfg(target_os = "macos")]
 mod kinematics_dsl;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -49,6 +55,8 @@ pub struct Tape {
     data: cubecl::server::Handle,
 }
 
+#[cfg(target_os = "macos")]
+pub use forest::{ForestEngine, ForestTape};
 #[cfg(target_os = "macos")]
 pub use metal::Engine;
 

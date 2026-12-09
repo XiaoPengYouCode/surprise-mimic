@@ -31,6 +31,7 @@ impl Randomization {
         hi: &Tensor<2>,
     ) -> Result<Self> {
         let d = q.device();
+        let nj = lo.dims()[1];
         let pose = keys.child(0)?;
         let position = part(&q, 0, 3) + perturb(&pose.child(0)?, limits([0.05, 0.05, 0.01], &d))?;
         let axis = perturb(&pose.child(1)?, limits([0.1, 0.1, 0.2], &d))?;
@@ -41,7 +42,7 @@ impl Randomization {
             axis / (length + 1e-9) * half.sin(),
         ]);
         let quat = multiply(&rotation, &part(&q, 3, 4));
-        let joints = (part(&q, 7, 29) + (keys.child(2)?.uniform(29)? * 0.2 - 0.1))
+        let joints = (part(&q, 7, nj) + (keys.child(2)?.uniform(nj)? * 0.2 - 0.1))
             .max_pair(lo.clone())
             .min_pair(hi.clone());
         let root_vel = part(&v, 0, 6)
@@ -52,21 +53,22 @@ impl Randomization {
         let domain = keys.child(3)?;
         Ok(Self {
             qpos: cat(vec![position, quat, joints]),
-            qvel: cat(vec![root_vel, part(&v, 6, 29)]),
+            qvel: cat(vec![root_vel, part(&v, 6, nj)]),
             friction: (domain.child(0)?.uniform(1)? * f64::from(1.2f32 - 0.3f32) + 0.3)
                 .squeeze_dim(1),
-            bias: domain.child(1)?.uniform(29)? * 0.02 - 0.01,
+            bias: domain.child(1)?.uniform(nj)? * 0.02 - 0.01,
             com: perturb(&domain.child(2)?, limits([0.025, 0.05, 0.05], &d))?,
         })
     }
 }
 
-pub(crate) fn sensor_noise(keys: &Keys) -> Result<Tensor<2>> {
-    let u = keys.uniform(93)? * 2. - 1.;
+pub(crate) fn sensor_noise(keys: &Keys, joints: usize) -> Result<Tensor<2>> {
+    let width = 3 * joints + 6;
+    let u = keys.uniform(width)? * 2. - 1.;
     Ok(cat(vec![
-        part(&u, 0, 29) * 0.01,
-        part(&u, 29, 32) * 0.1,
-        part(&u, 61, 3) * 0.05,
-        part(&u, 64, 29) * 0.,
+        part(&u, 0, joints) * 0.01,
+        part(&u, joints, joints + 3) * 0.1,
+        part(&u, 2 * joints + 3, 3) * 0.05,
+        part(&u, 2 * joints + 6, joints) * 0.,
     ]))
 }

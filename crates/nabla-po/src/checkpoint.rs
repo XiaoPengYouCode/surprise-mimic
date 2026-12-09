@@ -4,11 +4,67 @@ use burn::store::{
 };
 use std::{collections::BTreeMap, path::Path};
 
-use burn::tensor::{Device, Tensor};
+use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::network::Parameter;
 use crate::optim::{Moment, Optimizer};
-use crate::{ActorPolicy, Error, Learner, Result};
+use crate::{ActorPolicy, Error, Learner, PolicySpec, Result, RobotMetadata};
+
+const ROBOT_META_TENSOR: &str = "meta/robot_metadata";
+
+fn pack_robot_metadata(meta: &RobotMetadata) -> PackTensor {
+    let payload = format!(
+        "robot_id={}\nmodel_hash={}\nlayout_hash={}\nsubsteps={}\n",
+        meta.robot_id, meta.model_hash, meta.layout_hash, meta.substeps
+    );
+    let bytes = payload.into_bytes();
+    let len = bytes.len();
+    bridge::from_data(
+        TensorData::new(bytes, [len]),
+        ROBOT_META_TENSOR.into(),
+        None,
+    )
+}
+
+fn unpack_robot_metadata(files: &BTreeMap<String, PackTensor>) -> Result<Option<RobotMetadata>> {
+    let Some(tensor) = files.get(ROBOT_META_TENSOR) else {
+        return Ok(None);
+    };
+    let bytes = bridge::to_data(tensor)?
+        .try_into_vec::<u8>()
+        .map_err(|e| Error::Invalid(format!("invalid {ROBOT_META_TENSOR} bytes: {e}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| Error::Invalid(format!("non-UTF-8 {ROBOT_META_TENSOR}: {e}")))?;
+    let mut robot_id = None;
+    let mut model_hash = None;
+    let mut layout_hash = None;
+    let mut substeps = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "robot_id" => robot_id = Some(v.to_owned()),
+            "model_hash" => model_hash = Some(v.to_owned()),
+            "layout_hash" => layout_hash = Some(v.to_owned()),
+            "substeps" => {
+                substeps =
+                    Some(v.parse::<usize>().map_err(|_| {
+                        Error::Invalid(format!("invalid substeps in metadata: {v}"))
+                    })?);
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(RobotMetadata {
+        robot_id: robot_id.ok_or_else(|| Error::Invalid("missing robot_id in metadata".into()))?,
+        model_hash: model_hash
+            .ok_or_else(|| Error::Invalid("missing model_hash in metadata".into()))?,
+        layout_hash: layout_hash
+            .ok_or_else(|| Error::Invalid("missing layout_hash in metadata".into()))?,
+        substeps: substeps.ok_or_else(|| Error::Invalid("missing substeps in metadata".into()))?,
+    }))
+}
 
 fn entry<'a>(files: &'a BTreeMap<String, PackTensor>, name: &str) -> Result<&'a PackTensor> {
     files
@@ -62,6 +118,42 @@ impl Checkpoint {
             .get(name)
             .ok_or_else(|| Error::Invalid(format!("missing checkpoint scalar {name}")))?;
         T::try_from(*value).map_err(|_| Error::Invalid(format!("invalid checkpoint scalar {name}")))
+    }
+
+    pub fn optional_scalar<T: TryFrom<Scalar>>(&self, name: &str) -> Result<Option<T>> {
+        let Some(value) = self.scalars.get(name) else {
+            return Ok(None);
+        };
+        T::try_from(*value)
+            .map(Some)
+            .map_err(|_| Error::Invalid(format!("invalid checkpoint scalar {name}")))
+    }
+
+    /// Reads the recorded [`PolicySpec`], falling back to G1 dimensions for legacy checkpoints.
+    pub fn policy_spec(&self) -> Result<PolicySpec> {
+        let Some(joints) = self.optional_scalar::<u64>("policy.joints")? else {
+            return Ok(PolicySpec::g1());
+        };
+        let history_dim: u64 = self.scalar("policy.history_dim")?;
+        let goal_dim: u64 = self.scalar("policy.goal_dim")?;
+        let critic_dim: u64 = self.scalar("policy.critic_dim")?;
+        let spec = PolicySpec {
+            history_dim: usize::try_from(history_dim)
+                .map_err(|_| Error::Invalid("policy.history_dim overflow".into()))?,
+            goal_dim: usize::try_from(goal_dim)
+                .map_err(|_| Error::Invalid("policy.goal_dim overflow".into()))?,
+            critic_dim: usize::try_from(critic_dim)
+                .map_err(|_| Error::Invalid("policy.critic_dim overflow".into()))?,
+            joints: usize::try_from(joints)
+                .map_err(|_| Error::Invalid("policy.joints overflow".into()))?,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Reads optional robot/model/layout metadata recorded in this checkpoint.
+    pub fn robot_metadata(&self) -> Result<Option<RobotMetadata>> {
+        unpack_robot_metadata(&self.tensors)
     }
 }
 
@@ -139,6 +231,20 @@ impl Learner {
     /// Initializes both actors from the EMA in a training checkpoint.
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let checkpoint = Checkpoint::open(path)?;
+        let ckpt_spec = checkpoint.policy_spec()?;
+        if ckpt_spec != self.spec {
+            return Err(Error::Invalid(format!(
+                "checkpoint policy spec {ckpt_spec:?} does not match learner spec {:?}",
+                self.spec
+            )));
+        }
+        if let (Some(expected), Some(actual)) = (&self.robot, checkpoint.robot_metadata()?)
+            && expected != &actual
+        {
+            return Err(Error::Invalid(format!(
+                "checkpoint robot metadata mismatch: expected {expected:?}, got {actual:?}"
+            )));
+        }
         let mut actor = self.actor.clone();
         for param in actor.params_mut() {
             restore_weight(
@@ -194,21 +300,45 @@ impl Learner {
             &self.critic_opt,
             self.critic.net.params(),
         );
+        if let Some(meta) = &self.robot {
+            tensors.push(pack_robot_metadata(meta));
+        }
         Checkpoint::new(tensors)
             .with_scalar("seed", self.seed.into())
             .with_scalar("env_steps", self.env_steps.into())
             .with_scalar("iteration", self.iteration.into())
             .with_scalar("actor_opt.count", self.actor_opt.count.into())
             .with_scalar("critic_opt.count", self.critic_opt.count.into())
+            .with_scalar("policy.history_dim", (self.spec.history_dim as u64).into())
+            .with_scalar("policy.goal_dim", (self.spec.goal_dim as u64).into())
+            .with_scalar("policy.critic_dim", (self.spec.critic_dim as u64).into())
+            .with_scalar("policy.joints", (self.spec.joints as u64).into())
     }
 
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
         Self::from_checkpoint(&Checkpoint::open(path)?, device)
     }
 
+    pub fn load_for_robot(
+        path: impl AsRef<Path>,
+        expected_spec: PolicySpec,
+        expected_meta: Option<&RobotMetadata>,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::from_checkpoint_for_robot(
+            &Checkpoint::open(path)?,
+            expected_spec,
+            expected_meta,
+            device,
+        )
+    }
+
     pub fn from_checkpoint(checkpoint: &Checkpoint, device: &Device) -> Result<Self> {
+        let spec = checkpoint.policy_spec()?;
+        let robot = checkpoint.robot_metadata()?;
         let files = &checkpoint.tensors;
-        let mut learner = Self::new(checkpoint.scalar("seed")?, device)?;
+        let mut learner = Self::with_spec(checkpoint.scalar("seed")?, spec, device)?;
+        learner.robot = robot;
         learner.iteration = checkpoint.scalar("iteration")?;
         learner.env_steps = checkpoint.scalar("env_steps")?;
         learner.actor_opt.count = checkpoint.scalar("actor_opt.count")?;
@@ -236,6 +366,33 @@ impl Learner {
             &mut learner.critic_opt,
             learner.critic.net.params(),
         )?;
+        Ok(learner)
+    }
+
+    pub fn from_checkpoint_for_robot(
+        checkpoint: &Checkpoint,
+        expected_spec: PolicySpec,
+        expected_meta: Option<&RobotMetadata>,
+        device: &Device,
+    ) -> Result<Self> {
+        let actual_spec = checkpoint.policy_spec()?;
+        if actual_spec != expected_spec {
+            return Err(Error::Invalid(format!(
+                "checkpoint policy spec {actual_spec:?} does not match expected {expected_spec:?}"
+            )));
+        }
+        let actual_meta = checkpoint.robot_metadata()?;
+        if let (Some(expected), Some(actual)) = (expected_meta, &actual_meta)
+            && expected != actual
+        {
+            return Err(Error::Invalid(format!(
+                "checkpoint robot metadata mismatch: expected {expected:?}, got {actual:?}"
+            )));
+        }
+        let mut learner = Self::from_checkpoint(checkpoint, device)?;
+        if let Some(expected) = expected_meta {
+            learner.robot = Some(expected.clone());
+        }
         Ok(learner)
     }
 }
@@ -305,6 +462,37 @@ mod tests {
             fresh.actor.apply(&history, &goal, DType::F32).into_data(),
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_round_trip_validates_policy_spec_and_robot_metadata() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rp1_learner.bpk");
+        let device = &Device::flex();
+        let spec = PolicySpec::for_joints(28);
+        let meta = RobotMetadata {
+            robot_id: "rp1".into(),
+            model_hash: "0123456789abcdef0123456789abcdef".into(),
+            layout_hash: "fedcba9876543210fedcba9876543210".into(),
+            substeps: 4,
+        };
+        let learner = Learner::with_spec(11, spec, device)?.with_robot_metadata(meta.clone());
+        learner.save(&path)?;
+
+        let restored = Learner::load_for_robot(&path, spec, Some(&meta), device)?;
+        assert_eq!(restored.spec(), spec);
+        assert_eq!(restored.robot_metadata(), Some(&meta));
+
+        // Mismatched layout_hash must be rejected.
+        let bad_meta = RobotMetadata {
+            layout_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ..meta.clone()
+        };
+        assert!(Learner::load_for_robot(&path, spec, Some(&bad_meta), device).is_err());
+
+        // Mismatched policy spec (e.g. G1 29-DoF) must be rejected.
+        assert!(Learner::load_for_robot(&path, PolicySpec::g1(), None, device).is_err());
         Ok(())
     }
 }

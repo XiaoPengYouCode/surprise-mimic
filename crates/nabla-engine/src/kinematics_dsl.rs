@@ -5,7 +5,7 @@ use cubecl::server::Handle;
 
 use crate::{Error, Result};
 
-mod math;
+pub(crate) mod math;
 mod model;
 
 use math::{Quat, Vec3};

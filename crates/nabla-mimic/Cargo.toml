@@ -8,6 +8,8 @@ license.workspace = true
 metal = ["nabla-random/metal", "burn/metal", "burn/autodiff", "dep:nabla-engine"]
 
 [dependencies]
+nabla-layout = { path = "../nabla-layout" }
+nabla-model = { path = "../nabla-model" }
 nabla-random.workspace = true
 burn = { workspace = true, features = ["std"] }
 nalgebra = { workspace = true, features = ["std"] }

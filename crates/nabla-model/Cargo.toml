@@ -9,6 +9,7 @@ default = []
 mujoco = ["dep:mujoco-rs"]
 
 [dependencies]
+nalgebra = { workspace = true, features = ["std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = "2"

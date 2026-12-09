@@ -16,16 +16,18 @@ pub(crate) fn wxyz(q: UnitQuaternion<f64>) -> [f64; 4] {
     [q.w, q.i, q.j, q.k]
 }
 
+#[derive(Clone, Debug)]
 pub struct Model {
+    pub id: String,
     pub links: Vec<Link>,
     feet: Vec<FootCapsule>,
     pub tracked: Vec<usize>,
     /// Link index used as the torso reference by observations and rewards.
     pub torso: usize,
-    pub offset: [f64; JOINTS],
-    pub scale: [f64; JOINTS],
-    pub control: [[f64; JOINTS]; 2],
-    pub soft: [[f64; JOINTS]; 2],
+    pub offset: Vec<f64>,
+    pub scale: Vec<f64>,
+    pub control: [Vec<f64>; 2],
+    pub soft: [Vec<f64>; 2],
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Body {
@@ -51,43 +53,48 @@ impl Model {
         Self::from_spec(&RobotSpec::g1()?)
     }
 
-    /// Build a fixed-size model from a robot specification.
-    ///
-    /// The current storage is sized for G1, so specs with a different joint count are rejected.
+    /// Build a robot model of arbitrary joint count from a [`RobotSpec`].
     pub fn from_spec(spec: &RobotSpec) -> Result<Self> {
-        if spec.joints != JOINTS
-            || spec.links.len() != JOINTS + 1
-            || spec.default_pose.len() != JOINTS
+        let nj = spec.joints;
+        if nj == 0
+            || spec.links.len() != nj + 1
+            || spec.default_pose.len() != nj
             || spec.torso >= spec.links.len()
+            || spec.tracked.is_empty()
             || spec.tracked.iter().any(|&id| id >= spec.links.len())
         {
             return Err(crate::Error::Invalid(format!(
-                "unsupported robot geometry: {} joints",
-                spec.joints
+                "invalid robot geometry: {} joints, {} links",
+                spec.joints,
+                spec.links.len()
             )));
         }
-        let mut offset = [0.; JOINTS];
-        let mut scale = [0.; JOINTS];
-        let mut control = [[0.; JOINTS]; 2];
-        let mut soft = [[0.; JOINTS]; 2];
+        let mut offset = vec![0.; nj];
+        let mut scale = vec![0.; nj];
+        let mut ctrl_lo = vec![0.; nj];
+        let mut ctrl_hi = vec![0.; nj];
+        let mut soft_lo = vec![0.; nj];
+        let mut soft_hi = vec![0.; nj];
         for (i, j) in spec.links[1..].iter().enumerate() {
             offset[i] = spec.default_pose[i];
-            scale[i] = 0.25 * j.effort / (j.armature * (10. * std::f64::consts::TAU).powi(2));
-            control[0][i] = j.limit[0] - 4. * scale[i];
-            control[1][i] = j.limit[1] + 4. * scale[i];
+            let arm = j.armature.max(1e-4);
+            scale[i] = 0.25 * j.effort / (arm * (10. * std::f64::consts::TAU).powi(2));
+            ctrl_lo[i] = j.limit[0] - 4. * scale[i];
+            ctrl_hi[i] = j.limit[1] + 4. * scale[i];
             let margin = (j.limit[1] - j.limit[0]) * 0.05;
-            soft[0][i] = j.limit[0] + margin;
-            soft[1][i] = j.limit[1] - margin;
+            soft_lo[i] = j.limit[0] + margin;
+            soft_hi[i] = j.limit[1] - margin;
         }
         Ok(Self {
+            id: spec.id.clone(),
             links: spec.links.clone(),
             feet: spec.feet.clone(),
             tracked: spec.tracked.clone(),
             torso: spec.torso,
             offset,
             scale,
-            control,
-            soft,
+            control: [ctrl_lo, ctrl_hi],
+            soft: [soft_lo, soft_hi],
         })
     }
 
@@ -116,8 +123,23 @@ impl Model {
         2 * self.joints() + 10
     }
 
-    pub(crate) fn bodies(&self, qpos: &[f64; 36], qvel: &[f64; 35]) -> [Body; 30] {
-        let mut out = [Body::default(); 30];
+    /// Total actor history input width (10 frames).
+    pub fn history_dim(&self) -> usize {
+        10 * self.proprio_channels()
+    }
+
+    /// Total actor goal input width (10 reference frames + 6 orientation channels).
+    pub fn goal_dim(&self) -> usize {
+        10 * self.goal_channels() + 6
+    }
+
+    /// Total critic input width derived from joint count.
+    pub fn critic_dim(&self) -> usize {
+        24 * self.joints() + 129
+    }
+
+    pub(crate) fn bodies(&self, qpos: &[f64], qvel: &[f64]) -> Vec<Body> {
+        let mut out = vec![Body::default(); self.links.len()];
         let q = quat(&qpos[3..7]);
         out[0] = Body {
             p: Vector3::from_column_slice(&qpos[..3]),
@@ -129,8 +151,7 @@ impl Model {
             let p = out[j.parent];
             let delta = p.q * Vector3::from(j.offset);
             let target = p.q * quat(&j.rotation);
-            // The embedded G1 model specifies unit joint axes.
-            let axis = Unit::new_unchecked(Vector3::from(j.axis));
+            let axis = Unit::new_normalize(Vector3::from(j.axis));
             out[i] = Body {
                 p: p.p + delta,
                 q: target * UnitQuaternion::from_axis_angle(&axis, qpos[i + 6]),
@@ -140,8 +161,13 @@ impl Model {
         }
         out
     }
-    pub fn foot_min(&self, q: &[f64; 36]) -> f64 {
-        let state = self.bodies(q, &[0.; 35]);
+
+    pub fn foot_min(&self, q: &[f64]) -> f64 {
+        let zeros = vec![0.; self.qvel()];
+        let state = self.bodies(q, &zeros);
+        if self.feet.is_empty() {
+            return state.iter().map(|b| b.p.z).fold(f64::INFINITY, f64::min);
+        }
         self.feet
             .iter()
             .flat_map(|foot| {

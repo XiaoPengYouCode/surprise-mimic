@@ -1,4 +1,4 @@
-use nabla_train::Schedule;
+use nabla_train::{EngineKind, RobotConfig, Schedule};
 use std::{
     collections::BTreeSet,
     env,
@@ -8,8 +8,9 @@ use std::{
     str::FromStr,
 };
 
-const HELP: &str = "Usage: cargo x <prepare|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <prepare|retarget|train|evaluate|record>
   prepare   Download missing G1 motion files
+  retarget  Retarget G1 LAFAN1 CSV clips onto another exported robot model
   train     Train or resume a tracking policy
   evaluate  Score a saved policy on all motion clips
   record    Record reference and policy poses for selected clips
@@ -19,17 +20,23 @@ Use -h, --help for task options or -V, --version for the version.";
 fn usage(task: &str) -> Option<&'static str> {
     Some(match task {
         "prepare" => "Usage: cargo x prepare [--data DIR]",
-        "evaluate" => "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR]",
+        "retarget" => {
+            "Usage: cargo x retarget --model JSON --output DIR [--data DIR] [--max-clips N]"
+        }
+        "evaluate" => {
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--engine forest|legacy]"
+        }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR]"
+            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--engine forest|legacy]"
         }
         "train" => {
             "Usage: cargo x train [--output DIR] [--data DIR]
+  [--robot ID] [--model JSON] [--engine forest|legacy]
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
 
-Defaults: data directory data, output root logs, seed 0, chunk rows 1024.
+Defaults: data directory data, output root logs, robot g1, engine forest, seed 0, chunk rows 1024.
 Fresh runs use 2048 worlds, horizon 64 and 16384 regression rows.
 --until-update is an absolute update number."
         }
@@ -52,6 +59,12 @@ enum Task<'a> {
     Prepare {
         data: &'a Path,
     },
+    Retarget {
+        model: &'a Path,
+        source: &'a Path,
+        output: &'a Path,
+        max_clips: Option<usize>,
+    },
     Train {
         data: &'a Path,
         output: &'a Path,
@@ -61,12 +74,15 @@ enum Task<'a> {
         data: &'a Path,
         checkpoint: &'a Path,
         output: &'a Path,
+        robot: RobotConfig<'a>,
     },
     Record {
         data: &'a Path,
         checkpoint: &'a Path,
         clips: &'a str,
         output: &'a Path,
+        follow: bool,
+        robot: RobotConfig<'a>,
     },
 }
 
@@ -110,6 +126,9 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     let mut output = None;
     let mut checkpoint = None;
     let mut clips = None;
+    let mut follow = false;
+    let mut max_clips = None;
+    let mut robot = RobotConfig::default();
     let mut schedule = Schedule {
         seed: 0,
         chunk_rows: 1024,
@@ -119,6 +138,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         worlds: None,
         horizon: None,
         regression_rows: None,
+        robot,
     };
     let mut seen = BTreeSet::new();
     let mut args = args.iter();
@@ -130,6 +150,13 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             break;
         }
         let (key, inline) = split_flag(arg)?;
+        if command == "record" && key == "--follow" {
+            if inline.is_some() {
+                return Err("--follow takes no value".into());
+            }
+            follow = true;
+            continue;
+        }
         let value = match inline {
             Some(v) => v,
             None => args
@@ -143,7 +170,20 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         }
         match (command, key) {
             (_, "--data") => data = Path::new(value),
-            ("train" | "evaluate" | "record", "--output") => output = Some(Path::new(value)),
+            ("retarget" | "train" | "evaluate" | "record", "--output") => {
+                output = Some(Path::new(value))
+            }
+            ("train" | "evaluate" | "record", "--robot") => {
+                robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
+            }
+            ("retarget" | "train" | "evaluate" | "record", "--model") => {
+                robot.model_json = Some(Path::new(value));
+            }
+            ("retarget", "--max-clips") => max_clips = Some(number(key, value)?),
+            ("train" | "evaluate" | "record", "--engine") => {
+                let raw = value.to_str().ok_or("--engine requires UTF-8 text")?;
+                robot.engine = EngineKind::parse(raw)?;
+            }
             ("evaluate" | "record", "--checkpoint") => checkpoint = Some(Path::new(value)),
             ("record", "--clips") => {
                 clips = Some(value.to_str().ok_or("--clips requires UTF-8 text")?)
@@ -159,18 +199,28 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             _ => return Err(format!("unexpected {key} for {command}")),
         }
     }
+    schedule.robot = robot;
     match command {
         "prepare" => Ok(Task::Prepare { data }),
+        "retarget" => Ok(Task::Retarget {
+            model: robot.model_json.ok_or("missing --model")?,
+            source: data,
+            output: output.ok_or("missing --output")?,
+            max_clips,
+        }),
         "evaluate" => Ok(Task::Evaluate {
             data,
             checkpoint: checkpoint.ok_or("missing --checkpoint")?,
             output: output.ok_or("missing --output")?,
+            robot,
         }),
         "record" => Ok(Task::Record {
             data,
             checkpoint: checkpoint.ok_or("missing --checkpoint")?,
             clips: clips.ok_or("missing --clips")?,
             output: output.ok_or("missing --output")?,
+            follow,
+            robot,
         }),
         "train" => {
             if schedule.resume.is_some() && schedule.init_policy.is_some() {
@@ -195,6 +245,22 @@ impl Task<'_> {
                 nabla_train::assets::prepare(data, true)?;
                 println!("All 40 G1 LAFAN1 motion files are present");
             }
+            Self::Retarget {
+                model,
+                source,
+                output,
+                max_clips,
+            } => {
+                let summary = nabla_train::retarget_from_g1(model, source, output, max_clips)?;
+                println!(
+                    "Retargeted {} clips ({} frames) onto {} ({}/{} joints matched)",
+                    summary.clips_written,
+                    summary.frames_written,
+                    summary.robot_id,
+                    summary.matched_joints,
+                    summary.target_joints,
+                );
+            }
             Self::Train {
                 data,
                 output,
@@ -204,13 +270,16 @@ impl Task<'_> {
                 data,
                 checkpoint,
                 output,
-            } => nabla_train::evaluate(data, checkpoint, output)?,
+                robot,
+            } => nabla_train::evaluate_with_robot(data, checkpoint, output, robot)?,
             Self::Record {
                 data,
                 checkpoint,
                 clips,
                 output,
-            } => nabla_train::record(data, checkpoint, clips, output)?,
+                follow,
+                robot,
+            } => nabla_train::record_with_robot(data, checkpoint, clips, output, follow, robot)?,
         }
         Ok(())
     }
@@ -252,6 +321,14 @@ mod tests {
             "full",
             "--init-policy",
             "model_0.bpk"
+        ]));
+        assert!(valid(&[
+            "train", "--robot", "rp1", "--model", "rp1.json", "--engine", "forest", "--output",
+            "run"
+        ]));
+        assert!(!valid(&["train", "--engine", "unknown"]));
+        assert!(valid(&[
+            "retarget", "--model", "rp1.json", "--data", "data", "--output", "out"
         ]));
     }
 }
