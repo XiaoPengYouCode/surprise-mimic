@@ -1209,6 +1209,8 @@ mod importer {
                     armature: model.dof_armature()[i],
                     damping: model.dof_damping()[i],
                     frictionloss: model.dof_frictionloss()[i],
+                    solref: model.dof_solref()[i],
+                    solimp: model.dof_solimp()[i],
                     invweight0: [model.dof_invweight0()[i], 0.0],
                     m0: model.dof_m0()[i],
                 })
@@ -1409,6 +1411,10 @@ mod importer {
                 })
                 .collect();
 
+            let site_bodyid = model.site_bodyid();
+            let site_pos = model.site_pos();
+            let site_quat = model.site_quat();
+            let eq_objtype = model.eq_objtype();
             let mut equalities = Vec::new();
             for i in 0..model.neq() as usize {
                 let kind = match model.eq_type()[i] {
@@ -1417,15 +1423,50 @@ mod importer {
                     MjtEq::mjEQ_JOINT => EqualityType::Joint,
                     _ => continue,
                 };
-                let obj1 = model.eq_obj1id()[i] as usize;
+                let mut obj1 = model.eq_obj1id()[i] as usize;
                 let obj2_raw = model.eq_obj2id()[i];
-                let obj2 = if obj2_raw < 0 {
+                let mut obj2 = if obj2_raw < 0 {
                     usize::MAX
                 } else {
                     obj2_raw as usize
                 };
                 let mut eq_data = [0.0; 11];
                 eq_data.copy_from_slice(&model.eq_data()[i][..11]);
+
+                // MuJoCo allows `connect` and `weld` to reference sites (`mjOBJ_SITE`);
+                // unpack them to owning `(body_id, site_pos[, site_relquat])` so the
+                // solver operates uniformly on body frames.
+                if matches!(kind, EqualityType::Connect | EqualityType::Weld)
+                    && eq_objtype[i] == MjtObjBase::mjOBJ_SITE
+                {
+                    let s1 = obj1;
+                    if s1 < site_bodyid.len() {
+                        obj1 = site_bodyid[s1] as usize;
+                        eq_data[0..3].copy_from_slice(&site_pos[s1]);
+                    }
+                    if obj2 != usize::MAX && obj2 < site_bodyid.len() {
+                        let s2 = obj2;
+                        obj2 = site_bodyid[s2] as usize;
+                        eq_data[3..6].copy_from_slice(&site_pos[s2]);
+                        if kind == EqualityType::Weld {
+                            // World site alignment: q_b1 * q_s1 == q_b2 * q_s2
+                            // => q_b1 * (q_s1 * conj(q_s2)) == q_b2.
+                            let a = site_quat[s1];
+                            let b = [
+                                site_quat[s2][0],
+                                -site_quat[s2][1],
+                                -site_quat[s2][2],
+                                -site_quat[s2][3],
+                            ];
+                            eq_data[6] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+                            eq_data[7] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+                            eq_data[8] = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+                            eq_data[9] = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+                        }
+                    } else if obj2 == usize::MAX {
+                        obj2 = 0;
+                    }
+                }
                 equalities.push(Equality {
                     name: name(model, MjtObjBase::mjOBJ_EQUALITY, i, format!("eq_{i}")),
                     kind,
@@ -1442,8 +1483,6 @@ mod importer {
             let wrap_type = model.wrap_type();
             let wrap_objid = model.wrap_objid();
             let wrap_prm = model.wrap_prm();
-            let site_bodyid = model.site_bodyid();
-            let site_pos = model.site_pos();
             for i in 0..model.ntendon() as usize {
                 let adr = model.tendon_adr()[i] as usize;
                 let num = model.tendon_num()[i] as usize;

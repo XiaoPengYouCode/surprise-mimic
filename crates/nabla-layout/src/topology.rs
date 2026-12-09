@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CHILDREN: usize = 8;
+pub const MAX_CHILDREN: usize = 32;
 pub const MAX_ANCESTORS: usize = 40;
 pub const ANCESTOR_UNROLLED: usize = 16;
 

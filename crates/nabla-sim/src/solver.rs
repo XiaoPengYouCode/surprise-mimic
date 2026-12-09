@@ -58,11 +58,35 @@ pub struct EllipticContact {
     pub impratio: f64,
 }
 
+/// One scalar DOF dry-friction (`mjCNSTR_FRICTION_DOF`) constraint row with
+/// 1-hot Jacobian `e_dof`, clamping force to `[-floss, +floss]`.
+#[derive(Clone, Debug)]
+pub struct FrictionDofRow {
+    pub dof: usize,
+    pub aref: f64,
+    pub d_weight: f64,
+    pub floss: f64,
+}
+
 /// Combined constraint set for primal Newton + IFT adjoint.
 #[derive(Clone, Debug, Default)]
 pub struct ConstraintSet {
     pub rows: Vec<ConstraintRow>,
     pub elliptic: Vec<EllipticContact>,
+    pub friction_dof: Vec<FrictionDofRow>,
+}
+
+/// Evaluate MuJoCo's exact 3-zone Huber penalty for a scalar DOF dry-friction row:
+/// returns `(cost, force = -dΦ/dr, hess_diag = d²Φ/dr²)`.
+pub fn eval_friction_dof(res: f64, d_weight: f64, floss: f64) -> (f64, f64, f64) {
+    let rf = floss / d_weight.max(1e-15);
+    if res <= -rf {
+        (floss * (-0.5 * rf - res), floss, 0.0)
+    } else if res >= rf {
+        (floss * (res - 0.5 * rf), -floss, 0.0)
+    } else {
+        (0.5 * d_weight * res * res, -d_weight * res, d_weight)
+    }
 }
 
 /// Evaluate MuJoCo's exact 3-zone primal elliptic cone penalty, force `f = -∇_r Φ(r)`,
@@ -356,11 +380,30 @@ pub fn build_constraint_set(
     let dt = model.options.timestep;
     let refsafe = (model.options.disableflags & (1 << 11)) == 0;
     let equality_disabled = (model.options.disableflags & (1 << 1)) != 0;
+    let frictionloss_disabled = (model.options.disableflags & (1 << 2)) != 0;
     let limits_disabled = (model.options.disableflags & (1 << 3)) != 0;
     let impratio = model.options.impratio.max(1e-12);
     let elliptic_mode = model.options.cone == 1;
     let mut rows = Vec::new();
     let mut elliptic = Vec::new();
+    let mut friction_dof = Vec::new();
+
+    // 0b. DOF dry-friction constraints (`mjCNSTR_FRICTION_DOF`).
+    if !frictionloss_disabled {
+        for (d, dof) in model.dofs.iter().enumerate() {
+            if dof.frictionloss > 0.0 {
+                let (_, b, imp) = eval_kbimp(dof.solref, dof.solimp, 0.0, dt, refsafe);
+                let iw = dof.invweight0[0].max(1e-12);
+                let r = (iw * (1.0 - imp) / imp).max(1e-15);
+                friction_dof.push(FrictionDofRow {
+                    dof: d,
+                    aref: -b * qvel[d],
+                    d_weight: 1.0 / r,
+                    floss: dof.frictionloss,
+                });
+            }
+        }
+    }
 
     // 0. Bilateral equality constraints (Connect, Weld, Joint).
     if !equality_disabled {
@@ -633,7 +676,11 @@ pub fn build_constraint_set(
         }
     }
 
-    ConstraintSet { rows, elliptic }
+    ConstraintSet {
+        rows,
+        elliptic,
+        friction_dof,
+    }
 }
 
 /// Assemble scalar constraint rows (compatibility helper for pyramidal-only callers).
@@ -681,6 +728,10 @@ fn primal_cost(m_eff: &[Vec<f64>], qacc: &[f64], qacc_smooth: &[f64], cset: &Con
             dot_slice(&ec.j[2], qacc) - ec.aref[2],
         ];
         let (c, _, _) = eval_elliptic(r, ec.d0, ec.mu, ec.impratio);
+        cost += c;
+    }
+    for fr in &cset.friction_dof {
+        let (c, _, _) = eval_friction_dof(qacc[fr.dof] - fr.aref, fr.d_weight, fr.floss);
         cost += c;
     }
     cost
@@ -766,6 +817,13 @@ fn primal_linesearch(
                 }
             }
         }
+        for fr in &cset.friction_dof {
+            let dr = dir[fr.dof];
+            let r = (qacc[fr.dof] - fr.aref) + alpha * dr;
+            let (_, f, h) = eval_friction_dof(r, fr.d_weight, fr.floss);
+            d1 -= f * dr;
+            d2 += h * dr * dr;
+        }
         (d1, d2)
     };
 
@@ -795,7 +853,7 @@ fn solve_primal_newton(
     ls_iters: usize,
 ) -> (Vec<f64>, Vec<f64>, Vec<ConstraintRow>) {
     let nv = qacc_smooth.len();
-    if cset.rows.is_empty() && cset.elliptic.is_empty() {
+    if cset.rows.is_empty() && cset.elliptic.is_empty() && cset.friction_dof.is_empty() {
         return (qacc_smooth.to_vec(), m_chol.to_vec(), Vec::new());
     }
 
@@ -879,6 +937,12 @@ fn solve_primal_newton(
             }
         }
 
+        for fr in &cset.friction_dof {
+            let (_, f, h) = eval_friction_dof(qacc[fr.dof] - fr.aref, fr.d_weight, fr.floss);
+            grad[fr.dof] -= f;
+            hess[fr.dof][fr.dof] += h;
+        }
+
         let g_norm: f64 = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
         if g_norm < 1e-10 {
             break;
@@ -954,6 +1018,10 @@ fn solve_primal_newton(
                 }
             }
         }
+    }
+    for fr in &cset.friction_dof {
+        let (_, _, h) = eval_friction_dof(qacc[fr.dof] - fr.aref, fr.d_weight, fr.floss);
+        hess[fr.dof][fr.dof] += h;
     }
     let h_chol = cholesky_factor(&hess);
 

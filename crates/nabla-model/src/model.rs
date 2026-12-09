@@ -72,6 +72,10 @@ pub struct Dof {
     pub armature: f64,
     pub damping: f64,
     pub frictionloss: f64,
+    #[serde(default = "default_solref")]
+    pub solref: [f64; 2],
+    #[serde(default = "default_solimp")]
+    pub solimp: [f64; 5],
     pub invweight0: [f64; 2],
     pub m0: f64,
 }

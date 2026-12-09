@@ -619,6 +619,8 @@ mod tests {
                     armature: 0.01,
                     damping: 0.1,
                     frictionloss: 0.0,
+                    solref: [0.02, 1.0],
+                    solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
                     invweight0: [1.0, 1.0],
                     m0: 1.0,
                 })

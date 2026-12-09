@@ -87,6 +87,8 @@ fn dof_stub(body: usize, joint: usize, parent: usize) -> Dof {
         armature: 0.01,
         damping: 0.05,
         frictionloss: 0.0,
+        solref: [0.02, 1.0],
+        solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
         invweight0: [1.0, 1.0],
         m0: 1.0,
     }
@@ -537,4 +539,157 @@ fn mujoco_parity_ball_joint_equality_and_fixed_tendon() {
             d_eq.qfrc_bias(),
         );
     }
+
+    // 3. Site-based closed-chain <connect site1= site2=> + non-zero joint.pos + DOF frictionloss.
+    let xml_closed = r#"
+<mujoco model="closed_chain_jpos_floss">
+  <option timestep="0.002" integrator="implicitfast" solver="Newton" iterations="30"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <joint name="root" type="free"/>
+      <inertial pos="0 0 0" mass="4.0" diaginertia="0.08 0.08 0.08"/>
+      <body name="thigh" pos="0 0.1 0">
+        <joint name="j_hip" type="hinge" axis="0 1 0" armature="0.01" damping="0.02" frictionloss="0.3"/>
+        <inertial pos="-0.08 0 0" mass="0.4" diaginertia="0.002 0.002 0.002"/>
+        <body name="calf" pos="-0.12 0 0.04">
+          <joint name="j_knee" type="hinge" pos="-0.05 0 -0.04" axis="0 1 0" damping="0.005" frictionloss="0.15"/>
+          <inertial pos="-0.04 0 -0.06" mass="0.3" diaginertia="0.001 0.001 0.001"/>
+          <site name="s_calf" pos="0 0 0" size="0.01"/>
+        </body>
+      </body>
+      <body name="bar" pos="0 0.1 0">
+        <joint name="j_bar" type="hinge" axis="0 1 0" armature="0.01" damping="0.02" frictionloss="0.3"/>
+        <inertial pos="0.02 0 0.02" mass="0.1" diaginertia="0.0005 0.0005 0.0005"/>
+        <body name="coupler" pos="0.04 0 0.045">
+          <joint name="j_coup" type="hinge" axis="0 1 0" damping="0.005"/>
+          <inertial pos="-0.08 0 0" mass="0.05" diaginertia="0.0002 0.0002 0.0002"/>
+          <site name="s_coup" pos="-0.16 0 -0.005" size="0.01"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <connect name="closure" site1="s_coup" site2="s_calf" solref="0.01 1.05" solimp="0.99 0.999 0.001 0.5 2"/>
+  </equality>
+</mujoco>"#;
+    let mut opts_cl = ExportOptions::default();
+    opts_cl.robot = "closed_chain_jpos_floss".into();
+    opts_cl.com_body = "base".into();
+    let m_cl = export_mjcf_str(xml_closed, "inline", &opts_cl).unwrap();
+    // Verify site1/site2 were unpacked to owning body ids and site offsets.
+    assert_eq!(m_cl.equalities.len(), 1);
+    assert_ne!(m_cl.equalities[0].obj1, m_cl.equalities[0].obj2);
+    assert!((m_cl.equalities[0].data[0] - (-0.16)).abs() < 1e-12);
+    assert!((m_cl.equalities[0].data[2] - (-0.005)).abs() < 1e-12);
+
+    let l_cl = Layout::from_model(&m_cl, "base").unwrap();
+    let iw_cl = compute_body_invweight0(&m_cl, &l_cl);
+
+    let mj_cl = MjModel::from_xml_string(xml_closed).unwrap();
+    let mut d_cl = mj_cl.make_data();
+    let q0_cl = vec![0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.15, -0.25, -0.1, 0.2];
+    let v0_cl = vec![0.05, -0.02, 0.0, 0.01, -0.03, 0.02, 0.2, -0.01, -0.15, 0.1];
+    d_cl.qpos_mut().copy_from_slice(&q0_cl);
+    d_cl.qvel_mut().copy_from_slice(&v0_cl);
+    d_cl.step();
+
+    let (ns_cl, _) = step_substep(
+        &m_cl,
+        &l_cl,
+        &iw_cl,
+        &SimState {
+            qpos: q0_cl,
+            qvel: v0_cl,
+            warm: vec![0.0; 10],
+        },
+        &[],
+        DomainParams::default(),
+    );
+    for i in 0..10 {
+        assert!(
+            (ns_cl.qvel[i] - d_cl.qvel()[i]).abs() < 2e-3,
+            "closed_chain+jpos+floss qvel[{i}] mismatch: sim={:?}, mj={:?}",
+            ns_cl.qvel,
+            d_cl.qvel(),
+        );
+    }
+    for i in 0..11 {
+        assert!(
+            (ns_cl.qpos[i] - d_cl.qpos()[i]).abs() < 1e-5,
+            "closed_chain+jpos+floss qpos[{i}] mismatch: sim={:?}, mj={:?}",
+            ns_cl.qpos,
+            d_cl.qpos(),
+        );
+    }
+}
+
+#[cfg(feature = "mujoco")]
+#[test]
+#[ignore = "Requires external se3-rl serialleg XML (set NABLA_SERIALLEG_XML)"]
+fn serialleg_closed_chain_matches_mujoco_317() {
+    use mujoco_rs::prelude::*;
+    use nabla_model::{ExportOptions, export_mjcf};
+
+    let xml_path = std::env::var("NABLA_SERIALLEG_XML").expect("set NABLA_SERIALLEG_XML");
+    let mut opts = ExportOptions::default();
+    opts.robot = "serialleg".into();
+    opts.com_body = "base_link".into();
+    opts.substeps = 1;
+    opts.key = Some("standing".into());
+    let mut model = export_mjcf(std::path::Path::new(&xml_path), &opts).unwrap();
+    model.options.iterations = 30;
+    model.options.ls_iterations = 15;
+    if let Ok(dump_path) = std::env::var("NABLA_SERIALLEG_JSON_OUT") {
+        std::fs::write(&dump_path, serde_json::to_string_pretty(&model).unwrap()).unwrap();
+    }
+
+    let layout = Layout::from_model(&model, "base_link").unwrap();
+    let invw = compute_body_invweight0(&model, &layout);
+
+    let mj = MjModel::from_xml(&xml_path).unwrap();
+    let mut mj_data = mj.make_data();
+    // Use the standing keyframe if present, lifted slightly above floor or resting on ground.
+    let mut q0 = model.init_qpos.clone();
+    if mj.nkey() > 0 {
+        let nq = model.nq();
+        q0.copy_from_slice(&mj.key_qpos()[..nq]);
+    }
+    let v0: Vec<f64> = (0..model.nv())
+        .map(|i| 0.1 * ((i as f64) * 0.7).sin())
+        .collect();
+    let u0 = vec![0.0; model.nu()];
+
+    mj_data.qpos_mut().copy_from_slice(&q0);
+    mj_data.qvel_mut().copy_from_slice(&v0);
+    mj_data.ctrl_mut().copy_from_slice(&u0);
+
+    let mut state = SimState {
+        qpos: q0,
+        qvel: v0,
+        warm: vec![0.0; model.nv()],
+    };
+    let mut max_q_err = 0.0f64;
+    let mut max_v_err = 0.0f64;
+    for step_idx in 0..5 {
+        mj_data.step();
+        let (ns, _) = step_substep(&model, &layout, &invw, &state, &u0, DomainParams::default());
+        for i in 0..model.nq() {
+            max_q_err = max_q_err.max((ns.qpos[i] - mj_data.qpos()[i]).abs());
+        }
+        for i in 0..model.nv() {
+            max_v_err = max_v_err.max((ns.qvel[i] - mj_data.qvel()[i]).abs());
+        }
+        if step_idx == 0 {
+            eprintln!(
+                "serialleg step 0: max_q_err={max_q_err:.3e}, max_v_err={max_v_err:.3e}, ncon_mj={}",
+                mj_data.ncon()
+            );
+        }
+        state = ns;
+    }
+    eprintln!(
+        "serialleg 5-step CPU vs MuJoCo 3.17: max_q_err={max_q_err:.3e}, max_v_err={max_v_err:.3e}"
+    );
+    assert!(max_q_err < 1e-4, "serialleg max_q_err={max_q_err}");
+    assert!(max_v_err < 5e-3, "serialleg max_v_err={max_v_err}");
 }

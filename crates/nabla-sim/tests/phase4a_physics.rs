@@ -96,6 +96,8 @@ fn free_body_model(name: &str, geom_world: Geom, geom_body: Geom) -> EngineModel
             armature: 0.0,
             damping: 0.0,
             frictionloss: 0.0,
+            solref: [0.02, 1.0],
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
             invweight0: [0.5, 0.5],
             m0: 1.0,
         })

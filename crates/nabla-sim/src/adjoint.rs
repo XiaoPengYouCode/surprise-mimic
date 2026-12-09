@@ -15,7 +15,9 @@ use crate::dynamics::{
     eval_actuator_gain_bias, eval_tendon,
 };
 use crate::kinematics::{quat, vec3};
-use crate::solver::{DomainParams, SubstepTape, build_constraint_set, eval_elliptic};
+use crate::solver::{
+    DomainParams, SubstepTape, build_constraint_set, eval_elliptic, eval_friction_dof,
+};
 
 /// Reverse-mode gradients for one or more physics steps.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +113,10 @@ fn ift_residual_scalar(
             ec.j[2].iter().zip(lam1).map(|(a, b)| a * b).sum::<f64>(),
         ];
         val += f[0] * j_lam[0] + f[1] * j_lam[1] + f[2] * j_lam[2];
+    }
+    for fr in &cset.friction_dof {
+        let (_, f, _) = eval_friction_dof(qacc_con[fr.dof] - fr.aref, fr.d_weight, fr.floss);
+        val += f * lam1[fr.dof];
     }
 
     val
