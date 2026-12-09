@@ -8,8 +8,9 @@ use std::{
     str::FromStr,
 };
 
-const HELP: &str = "Usage: cargo x <prepare|retarget|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <prepare|export|retarget|train|evaluate|record>
   prepare   Download missing G1 motion files
+  export    Export known humanoid robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|all)
   retarget  Retarget G1 LAFAN1 CSV clips onto another exported robot model
   train     Train or resume a tracking policy
   evaluate  Score a saved policy on all motion clips
@@ -20,6 +21,9 @@ Use -h, --help for task options or -V, --version for the version.";
 fn usage(task: &str) -> Option<&'static str> {
     Some(match task {
         "prepare" => "Usage: cargo x prepare [--data DIR]",
+        "export" => {
+            "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
+        }
         "retarget" => {
             "Usage: cargo x retarget --model JSON --output DIR [--data DIR] [--max-clips N]"
         }
@@ -58,6 +62,11 @@ enum Task<'a> {
     Version,
     Prepare {
         data: &'a Path,
+    },
+    Export {
+        robot: &'a str,
+        assets: &'a Path,
+        output: &'a Path,
     },
     Retarget {
         model: &'a Path,
@@ -123,6 +132,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     }
     let help = usage(command).ok_or_else(|| format!("unknown task {command}\n{HELP}"))?;
     let mut data = Path::new("data");
+    let mut assets = Path::new("assets/robots");
     let mut output = None;
     let mut checkpoint = None;
     let mut clips = None;
@@ -170,10 +180,11 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         }
         match (command, key) {
             (_, "--data") => data = Path::new(value),
-            ("retarget" | "train" | "evaluate" | "record", "--output") => {
+            ("export", "--assets") => assets = Path::new(value),
+            ("export" | "retarget" | "train" | "evaluate" | "record", "--output") => {
                 output = Some(Path::new(value))
             }
-            ("train" | "evaluate" | "record", "--robot") => {
+            ("export" | "train" | "evaluate" | "record", "--robot") => {
                 robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
             }
             ("retarget" | "train" | "evaluate" | "record", "--model") => {
@@ -202,6 +213,11 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     schedule.robot = robot;
     match command {
         "prepare" => Ok(Task::Prepare { data }),
+        "export" => Ok(Task::Export {
+            robot: robot.robot.unwrap_or("all"),
+            assets,
+            output: output.unwrap_or(Path::new("runs/models")),
+        }),
         "retarget" => Ok(Task::Retarget {
             model: robot.model_json.ok_or("missing --model")?,
             source: data,
@@ -244,6 +260,16 @@ impl Task<'_> {
             Self::Prepare { data } => {
                 nabla_train::assets::prepare(data, true)?;
                 println!("All 40 G1 LAFAN1 motion files are present");
+            }
+            Self::Export {
+                robot,
+                assets,
+                output,
+            } => {
+                let exported = nabla_train::export_robots(robot, assets, output)?;
+                for line in exported {
+                    println!("Exported {line} -> {}", output.display());
+                }
             }
             Self::Retarget {
                 model,
@@ -329,6 +355,15 @@ mod tests {
         assert!(!valid(&["train", "--engine", "unknown"]));
         assert!(valid(&[
             "retarget", "--model", "rp1.json", "--data", "data", "--output", "out"
+        ]));
+        assert!(valid(&[
+            "export",
+            "--robot",
+            "all",
+            "--assets",
+            "assets/robots",
+            "--output",
+            "runs/models"
         ]));
     }
 }

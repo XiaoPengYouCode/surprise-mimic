@@ -267,8 +267,8 @@ fn rp1_28dof_step_matches_mujoco_free_and_contact() {
 }
 
 #[test]
-fn vendor_humanoids_dr02_a3_rpo_match_mujoco_on_cpu() {
-    use nabla_model::{ensure_floor_plane, export_mjcf_str, preprocess_mjcf_strip_visual_meshes};
+fn vendor_humanoids_dr02_a3_rpo_pm01_match_mujoco_free_and_contact() {
+    use nabla_model::{export_known_robot, preset};
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/robots");
     if !root.exists() {
@@ -276,32 +276,20 @@ fn vendor_humanoids_dr02_a3_rpo_match_mujoco_on_cpu() {
     }
 
     let cases = [
-        ("dr02_std", "dr02/mjcf/DR02_std.xml", "body", 21usize, 1.8),
-        ("dr02_pro", "dr02/mjcf/DR02_pro.xml", "body", 31usize, 1.8),
-        ("a3", "a3/mjcf/a3_t2d5.xml", "torso_Link", 31usize, 1.8),
-        ("rpo", "rpo/mjcf/rpo.xml", "torso_link", 23usize, 1.8),
+        ("rpo", 1.8, 0.73),
+        ("dr02_std", 1.8, 0.89),
+        ("dr02_pro", 1.8, 0.89),
+        ("a3", 1.8, 0.96),
+        ("pm01", 1.8, 0.80),
     ];
 
-    for (name, rel_path, com_body, expected_nu, z_air) in cases {
-        let path = root.join(rel_path);
-        if !path.exists() {
+    for (name, z_air, z_contact) in cases {
+        let p = preset(name).expect("preset");
+        if !root.join(p.relative_asset).exists() {
             continue;
         }
-        let xml = preprocess_mjcf_strip_visual_meshes(&path).expect("preprocess xml");
-        let xml = ensure_floor_plane(&xml);
-        let opts = ExportOptions {
-            robot: name.into(),
-            com_body: com_body.into(),
-            servo: Some([75.0, 2.0]),
-            fusestatic: true,
-            feet_only: true,
-            locomotion: true,
-            timestep: Some(0.005),
-            substeps: 4,
-            ..Default::default()
-        };
-        let model = export_mjcf_str(&xml, name, &opts).expect("export vendor robot");
-        assert_eq!(model.nu(), expected_nu);
+        let model = export_known_robot(name, &root).expect("export vendor robot");
+        assert_eq!(model.nu(), p.expected_dof);
 
         let mut qpos_air = model.init_qpos.clone();
         qpos_air[2] = z_air;
@@ -311,9 +299,18 @@ fn vendor_humanoids_dr02_a3_rpo_match_mujoco_on_cpu() {
         let ctrl: Vec<f64> = (0..model.nu())
             .map(|i| 0.05 * ((i as f64) * 0.3).sin())
             .collect();
-        check_mujoco_step_parity(&model, com_body, &qpos_air, &qvel, &ctrl, false, 1e-6, 1e-5);
+        check_mujoco_step_parity(
+            &model, p.com_body, &qpos_air, &qvel, &ctrl, false, 1e-6, 1e-5,
+        );
+
+        let mut qpos_con = model.init_qpos.clone();
+        qpos_con[2] = z_contact;
+        check_mujoco_step_parity(
+            &model, p.com_body, &qpos_con, &qvel, &ctrl, true, 5e-5, 5e-4,
+        );
         eprintln!(
-            "  [{name} ({expected_nu} DoF)] nabla-sim CPU == MuJoCo 3.17 (<1e-6 qpos, <1e-5 qvel)"
+            "  [{name} ({} DoF)] nabla-sim CPU == MuJoCo 3.17 (free <1e-6 & active foot contact <5e-5)",
+            p.expected_dof
         );
     }
 }

@@ -9,6 +9,7 @@ use crate::{Error, Result, default_com_body};
 use nabla_layout::Layout;
 use nabla_mimic::{Model, RobotSpec};
 use nabla_model::EngineModel;
+use nalgebra::{Matrix3, Quaternion, Unit, UnitQuaternion, Vector3};
 use std::fmt::Write as _;
 use std::{fs, path::Path};
 
@@ -135,13 +136,20 @@ fn build_joint_mapping(g1: &Model, target: &Model) -> Vec<JointMap> {
             let matched = key.and_then(|tk| {
                 // Exact semantic match first.
                 g1_keys.iter().position(|gk| *gk == Some(tk)).or_else(|| {
-                    // Allow single-DoF knee/elbow to match pitch variant.
-                    if matches!(tk.part, Part::Knee | Part::Elbow) {
-                        g1_keys.iter().position(|gk| {
-                            gk.is_some_and(|k| k.side == tk.side && k.part == tk.part)
-                        })
-                    } else {
-                        None
+                    match (tk.part, tk.dof) {
+                        // Single-DoF knee/elbow or elbow pitch matches G1 knee/elbow.
+                        (Part::Knee, _) | (Part::Elbow, Dof::Single | Dof::Pitch) => {
+                            g1_keys.iter().position(|gk| {
+                                gk.is_some_and(|k| k.side == tk.side && k.part == tk.part)
+                            })
+                        }
+                        // Forearm pronation/supination (`elbow_yaw` on RPO/PM01) maps to G1 wrist roll.
+                        (Part::Elbow, Dof::Yaw) => g1_keys.iter().position(|gk| {
+                            gk.is_some_and(|k| {
+                                k.side == tk.side && k.part == Part::Wrist && k.dof == Dof::Roll
+                            })
+                        }),
+                        _ => None,
                     }
                 })
             });
@@ -159,6 +167,95 @@ fn build_joint_mapping(g1: &Model, target: &Model) -> Vec<JointMap> {
             }
         })
         .collect()
+}
+
+/// 3-DoF spherical-equivalent joint chain (e.g. left/right hip) solved via 3D
+/// rotation matching so arbitrary joint orders (pitch-roll-yaw vs yaw-roll-pitch)
+/// and oblique/canted axes (e.g. RPO's 30°-canted hip or PM01's 15°-canted hip)
+/// produce the exact same 3D thigh orientation as G1.
+#[derive(Clone, Copy, Debug)]
+struct Chain3D {
+    g1_joints: [usize; 3],
+    target_joints: [usize; 3],
+}
+
+fn find_hip_chain(model: &Model, side: Side) -> Option<[usize; 3]> {
+    let mut indices = Vec::new();
+    for (j, link) in model.links.iter().skip(1).enumerate() {
+        if let Some(key) = canonical_joint_key(&link.joint, link.axis)
+            && key.side == side
+            && key.part == Part::Hip
+        {
+            indices.push(j);
+        }
+    }
+    if indices.len() == 3 {
+        Some([indices[0], indices[1], indices[2]])
+    } else {
+        None
+    }
+}
+
+fn chain_rotation(model: &Model, joints: [usize; 3], angles: [f64; 3]) -> UnitQuaternion<f64> {
+    let mut r = UnitQuaternion::identity();
+    for (&j, &ang) in joints.iter().zip(&angles) {
+        let link = &model.links[j + 1];
+        let q_rest = UnitQuaternion::new_normalize(Quaternion::new(
+            link.rotation[0],
+            link.rotation[1],
+            link.rotation[2],
+            link.rotation[3],
+        ));
+        let axis = Unit::new_normalize(Vector3::from(link.axis));
+        r = r * q_rest * UnitQuaternion::from_axis_angle(&axis, ang);
+    }
+    r
+}
+
+/// Solve `target_joints` angles so the 3D orientation of the target 3-joint hip
+/// chain matches `r_desired` (in pelvis frame), regardless of joint ordering or
+/// non-cardinal/oblique hinge axes.
+fn solve_chain_3d(
+    model: &Model,
+    joints: [usize; 3],
+    r_desired: UnitQuaternion<f64>,
+    init: [f64; 3],
+) -> [f64; 3] {
+    let mut theta = init;
+    for _ in 0..8 {
+        let mut r = UnitQuaternion::identity();
+        let mut cols = [Vector3::zeros(); 3];
+        for k in 0..3 {
+            let link = &model.links[joints[k] + 1];
+            let q_rest = UnitQuaternion::new_normalize(Quaternion::new(
+                link.rotation[0],
+                link.rotation[1],
+                link.rotation[2],
+                link.rotation[3],
+            ));
+            let axis = Unit::new_normalize(Vector3::from(link.axis));
+            r *= q_rest;
+            cols[k] = r * axis.into_inner();
+            r *= UnitQuaternion::from_axis_angle(&axis, theta[k]);
+        }
+        // Spatial orientation error in pelvis frame: r_err * r = r_desired.
+        let r_err = r_desired * r.inverse();
+        let err = r_err.scaled_axis();
+        if err.norm() < 1e-10 {
+            break;
+        }
+        let jmat = Matrix3::from_columns(&cols);
+        let h = jmat.transpose() * jmat + Matrix3::identity() * 1e-6;
+        let rhs = jmat.transpose() * err;
+        let Some(delta) = h.lu().solve(&rhs) else {
+            break;
+        };
+        for k in 0..3 {
+            let lim = model.links[joints[k] + 1].limit;
+            theta[k] = (theta[k] + delta[k]).clamp(lim[0], lim[1]);
+        }
+    }
+    theta
 }
 
 /// Summary reported after retargeting a dataset of G1 CSV clips to a target robot.
@@ -189,6 +286,15 @@ pub fn retarget_from_g1(
     let g1 = Model::new()?;
     let mapping = build_joint_mapping(&g1, &target);
     let matched_joints = mapping.iter().filter(|m| m.g1_index.is_some()).count();
+    let hip_chains: Vec<Chain3D> = [Side::Left, Side::Right]
+        .into_iter()
+        .filter_map(|side| {
+            Some(Chain3D {
+                g1_joints: find_hip_chain(&g1, side)?,
+                target_joints: find_hip_chain(&target, side)?,
+            })
+        })
+        .collect();
 
     let mut csvs: Vec<_> = fs::read_dir(source_dir)?
         .filter_map(|e| e.ok())
@@ -255,6 +361,25 @@ pub fn retarget_from_g1(
                 };
                 tgt_wxyz[7 + j] = raw_angle.clamp(map.limit[0], map.limit[1]);
             }
+            // Refine 3-DoF hip chains via exact 3D rotation matching (handles arbitrary
+            // joint orderings like RPO's yaw->roll->pitch and canted/oblique axes).
+            for chain in &hip_chains {
+                let g1_ang = [
+                    g1_wxyz[7 + chain.g1_joints[0]],
+                    g1_wxyz[7 + chain.g1_joints[1]],
+                    g1_wxyz[7 + chain.g1_joints[2]],
+                ];
+                let r_des = chain_rotation(&g1, chain.g1_joints, g1_ang);
+                let init = [
+                    tgt_wxyz[7 + chain.target_joints[0]],
+                    tgt_wxyz[7 + chain.target_joints[1]],
+                    tgt_wxyz[7 + chain.target_joints[2]],
+                ];
+                let solved = solve_chain_3d(&target, chain.target_joints, r_des, init);
+                for k in 0..3 {
+                    tgt_wxyz[7 + chain.target_joints[k]] = solved[k];
+                }
+            }
 
             let g1_foot = g1.foot_min(&g1_wxyz);
             let tgt_foot = target.foot_min(&tgt_wxyz);
@@ -311,6 +436,29 @@ mod tests {
         assert_eq!(
             canonical_joint_key("waist_yaw_joint", [0.0, 0.0, 1.0]),
             canonical_joint_key("waist_z_joint", [0.0, 0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn oblique_rpo_hip_chain_matches_g1_3d_thigh_orientation() {
+        let g1 = Model::new().expect("g1 model");
+        let mut rpo_hip = g1.clone();
+        // Configure links 1..4 to match RPO's 30°-canted (yaw -> roll -> pitch) hip chain.
+        rpo_hip.links[1].axis = [-0.499998, 0.0, -0.866027];
+        rpo_hip.links[1].limit = [-2.5, 2.5];
+        rpo_hip.links[2].axis = [0.866027, 0.0, -0.499998];
+        rpo_hip.links[2].limit = [-2.5, 2.5];
+        rpo_hip.links[3].axis = [0.0, 1.0, 0.0];
+        rpo_hip.links[3].limit = [-2.5, 2.5];
+
+        let g1_angles = [-0.42, 0.18, -0.27];
+        let r_des = chain_rotation(&g1, [0, 1, 2], g1_angles);
+        let solved = solve_chain_3d(&rpo_hip, [0, 1, 2], r_des, [0.0; 3]);
+        let r_got = chain_rotation(&rpo_hip, [0, 1, 2], solved);
+        let err = (r_des * r_got.inverse()).angle();
+        assert!(
+            err < 1e-8,
+            "oblique RPO hip 3D rotation mismatch: {err} rad"
         );
     }
 }

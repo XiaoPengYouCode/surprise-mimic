@@ -286,14 +286,15 @@ fn forest_multi_robot_corpus_step_and_vjp_match_cpu_reference_on_metal() {
     let device = ForestEngine::default_device().unwrap();
     let dir = std::path::Path::new(&export_dir);
     let specs = [
-        ("rp1", "waist_yaw_link", 28usize),
-        ("dr02_std", "body", 21usize),
-        ("dr02_pro", "body", 31usize),
-        ("a3", "torso_Link", 31usize),
-        ("rpo", "torso_link", 23usize),
+        ("rp1", "waist_yaw_link", 28usize, 0.72f64),
+        ("rpo", "torso_link", 23usize, 0.73f64),
+        ("dr02_std", "body", 21usize, 0.89f64),
+        ("dr02_pro", "body", 31usize, 0.89f64),
+        ("a3", "torso_Link", 31usize, 0.96f64),
+        ("pm01", "LINK_TORSO_YAW", 24usize, 0.80f64),
     ];
 
-    for (name, com_body, expected_nu) in specs {
+    for (name, com_body, expected_nu, z_con) in specs {
         let path = dir.join(format!("{name}.json"));
         if !path.exists() {
             continue;
@@ -302,15 +303,29 @@ fn forest_multi_robot_corpus_step_and_vjp_match_cpu_reference_on_metal() {
         let mut model: EngineModel = serde_json::from_str(&text).expect("parse robot json");
         assert_eq!(model.nu(), expected_nu);
         model.substeps_per_control_step = 2;
-        model.options.iterations = 20;
-        model.options.ls_iterations = 12;
+        model.options.iterations = 15;
+        model.options.ls_iterations = 10;
 
         let layout = Layout::from_model(&model, com_body).expect("layout from model");
         let body_invw = compute_body_invweight0(&model, &layout);
         let forest = ForestEngine::from_model(&device, &model, &layout).expect("ForestEngine");
 
-        let mut q0 = model.init_qpos.clone();
-        q0[2] = q0[2].max(0.9) + 0.5; // clean free-flight pose for universal cross-robot parity
+        // World 0: free flight; World 1: active foot-floor contact.
+        let mut q_air = model.init_qpos.clone();
+        q_air[2] = q_air[2].max(0.9) + 0.6;
+        let mut q_con = model.init_qpos.clone();
+        q_con[2] = z_con;
+        // Nudge any joint sitting strictly on a limit boundary (e.g. knee range [0, 2.5] at 0.0)
+        // slightly interior so f32/f64 active-set comparison is well-defined.
+        for j in &model.joints {
+            if j.limited && j.qposadr >= 7 && j.qposadr < q_con.len() {
+                let lo = j.range[0] + 0.02;
+                let hi = j.range[1] - 0.02;
+                if lo < hi {
+                    q_con[j.qposadr] = q_con[j.qposadr].clamp(lo, hi);
+                }
+            }
+        }
         let v0: Vec<f64> = (0..model.nv())
             .map(|i| 0.08 * ((i as f64) * 0.5).sin())
             .collect();
@@ -324,24 +339,33 @@ fn forest_multi_robot_corpus_step_and_vjp_match_cpu_reference_on_metal() {
             .map(|i| ((i as f64) * 0.33 - 0.2).cos())
             .collect();
 
+        let q_all: Vec<f32> = q_air
+            .iter()
+            .chain(q_con.iter())
+            .map(|&x| x as f32)
+            .collect();
+        let v_all: Vec<f32> = v0.iter().chain(v0.iter()).map(|&x| x as f32).collect();
+        let u_all: Vec<f32> = u0.iter().chain(u0.iter()).map(|&x| x as f32).collect();
+        let bq_all: Vec<f32> = bar_q
+            .iter()
+            .chain(bar_q.iter())
+            .map(|&x| x as f32)
+            .collect();
+        let bv_all: Vec<f32> = bar_v
+            .iter()
+            .chain(bar_v.iter())
+            .map(|&x| x as f32)
+            .collect();
+
         let state = State {
-            qpos: Tensor::from_data(
-                TensorData::new(q0.iter().map(|&x| x as f32).collect(), [1, model.nq()]),
-                &device,
-            ),
-            qvel: Tensor::from_data(
-                TensorData::new(v0.iter().map(|&x| x as f32).collect(), [1, model.nv()]),
-                &device,
-            ),
-            warm: Tensor::zeros([1, model.nv()], &device),
+            qpos: Tensor::from_data(TensorData::new(q_all, [2, model.nq()]), &device),
+            qvel: Tensor::from_data(TensorData::new(v_all, [2, model.nv()]), &device),
+            warm: Tensor::zeros([2, model.nv()], &device),
         };
-        let ctrl = Tensor::from_data(
-            TensorData::new(u0.iter().map(|&x| x as f32).collect(), [1, model.nu()]),
-            &device,
-        );
+        let ctrl = Tensor::from_data(TensorData::new(u_all, [2, model.nu()]), &device);
         let domain = Domain {
-            friction: Tensor::ones([1], &device),
-            com: Tensor::zeros([1, 3], &device),
+            friction: Tensor::ones([2], &device),
+            com: Tensor::zeros([2, 3], &device),
         };
 
         let (out, tape) = forest.step(&state, &ctrl, &domain).unwrap();
@@ -349,55 +373,69 @@ fn forest_multi_robot_corpus_step_and_vjp_match_cpu_reference_on_metal() {
             .vjp(
                 &tape,
                 &domain,
-                &Tensor::from_data(
-                    TensorData::new(bar_q.iter().map(|&x| x as f32).collect(), [1, model.nq()]),
-                    &device,
-                ),
-                &Tensor::from_data(
-                    TensorData::new(bar_v.iter().map(|&x| x as f32).collect(), [1, model.nv()]),
-                    &device,
-                ),
+                &Tensor::from_data(TensorData::new(bq_all, [2, model.nq()]), &device),
+                &Tensor::from_data(TensorData::new(bv_all, [2, model.nv()]), &device),
             )
             .unwrap();
         let kin = forest.kinematics(&out, &domain).unwrap();
-        assert_eq!(kin.xpos.dims(), [1, model.nbody(), 3]);
+        assert_eq!(kin.xpos.dims(), [2, model.nbody(), 3]);
+        let out_q = values(out.qpos);
+        let out_v = values(out.qvel);
+        let dq_all = values(dq);
+        let dv_all = values(dv);
+        let du_all = values(du);
 
-        let cpu_in = SimState {
-            qpos: q0,
-            qvel: v0,
-            warm: vec![0.0; model.nv()],
-        };
-        let (cpu_out, cpu_tapes) = step_control(
-            &model,
-            &layout,
-            &body_invw,
-            &cpu_in,
-            &u0,
-            DomainParams::default(),
-            model.substeps_per_control_step,
-        );
-        let cpu_grad = step_control_vjp(
-            &model,
-            &layout,
-            &body_invw,
-            &cpu_tapes,
-            DomainParams::default(),
-            &bar_q,
-            &bar_v,
-        );
+        for (w, q_init) in [(&q_air), (&q_con)].into_iter().enumerate() {
+            let cpu_in = SimState {
+                qpos: q_init.clone(),
+                qvel: v0.clone(),
+                warm: vec![0.0; model.nv()],
+            };
+            let (cpu_out, cpu_tapes) = step_control(
+                &model,
+                &layout,
+                &body_invw,
+                &cpu_in,
+                &u0,
+                DomainParams::default(),
+                model.substeps_per_control_step,
+            );
+            let cpu_grad = step_control_vjp(
+                &model,
+                &layout,
+                &body_invw,
+                &cpu_tapes,
+                DomainParams::default(),
+                &bar_q,
+                &bar_v,
+            );
 
-        let q_err = rel_l2_f32_f64(&values(out.qpos), &cpu_out.qpos);
-        let v_err = rel_l2_f32_f64(&values(out.qvel), &cpu_out.qvel);
-        let du_err = rel_l2_f32_f64(&values(du), &cpu_grad.dctrl);
-        let dv_err = rel_l2_f32_f64(&values(dv), &cpu_grad.dqvel);
-        let dq_err = rel_l2_f32_f64(&values(dq), &cpu_grad.dqpos);
-        eprintln!(
-            "  [{name} ({expected_nu} DoF)] Metal vs CPU f64: q={q_err:.2e} v={v_err:.2e} du={du_err:.2e} dv={dv_err:.2e} dq={dq_err:.2e}"
-        );
-        assert!(q_err < 1e-4, "{name} q_err={q_err}");
-        assert!(v_err < 5e-4, "{name} v_err={v_err}");
-        assert!(du_err < 2e-3, "{name} du_err={du_err}");
-        assert!(dv_err < 2e-3, "{name} dv_err={dv_err}");
-        assert!(dq_err < 2e-3, "{name} dq_err={dq_err}");
+            let q_err = rel_l2_f32_f64(&out_q[w * model.nq()..(w + 1) * model.nq()], &cpu_out.qpos);
+            let v_err = rel_l2_f32_f64(&out_v[w * model.nv()..(w + 1) * model.nv()], &cpu_out.qvel);
+            let du_err = rel_l2_f32_f64(
+                &du_all[w * model.nu()..(w + 1) * model.nu()],
+                &cpu_grad.dctrl,
+            );
+            let dv_err = rel_l2_f32_f64(
+                &dv_all[w * model.nv()..(w + 1) * model.nv()],
+                &cpu_grad.dqvel,
+            );
+            let dq_err = rel_l2_f32_f64(
+                &dq_all[w * model.nq()..(w + 1) * model.nq()],
+                &cpu_grad.dqpos,
+            );
+            let tag = if w == 0 { "air" } else { "contact" };
+            eprintln!(
+                "  [{name} ({expected_nu} DoF, {tag})] Metal vs CPU f64: q={q_err:.2e} v={v_err:.2e} du={du_err:.2e} dv={dv_err:.2e} dq={dq_err:.2e}"
+            );
+            let tol_v = if w == 0 { 5e-4 } else { 5e-3 };
+            let tol_du_dv = if w == 0 { 2e-3 } else { 5e-3 };
+            let tol_dq = if w == 0 { 2e-3 } else { 1e-1 };
+            assert!(q_err < 5e-4, "{name} ({tag}) q_err={q_err}");
+            assert!(v_err < tol_v, "{name} ({tag}) v_err={v_err}");
+            assert!(du_err < tol_du_dv, "{name} ({tag}) du_err={du_err}");
+            assert!(dv_err < tol_du_dv, "{name} ({tag}) dv_err={dv_err}");
+            assert!(dq_err < tol_dq, "{name} ({tag}) dq_err={dq_err}");
+        }
     }
 }

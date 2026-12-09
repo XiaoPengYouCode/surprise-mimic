@@ -81,17 +81,62 @@ fn load_engine_model(robot: RobotConfig<'_>) -> Result<EngineModel> {
         }
         model
     } else {
-        match robot.robot_name() {
-            "g1" => serde_json::from_str(G1_ENGINE_MODEL_JSON)?,
-            other => {
-                return Err(Error::Invalid(format!(
-                    "robot {other:?} requires --model PATH pointing to an exported EngineModel JSON"
-                )));
-            }
+        let name = robot.robot_name();
+        let canonical = nabla_model::preset(name).map_or(name, |p| p.id);
+        let cached = Path::new("runs/models").join(format!("{canonical}.json"));
+        if canonical == "g1" {
+            serde_json::from_str(G1_ENGINE_MODEL_JSON)?
+        } else if cached.is_file() {
+            let text = fs::read_to_string(&cached)
+                .map_err(|source| Error::file("reading cached robot model", &cached, source))?;
+            serde_json::from_str(&text)?
+        } else if cfg!(feature = "mujoco") && Path::new("assets/robots").exists() {
+            nabla_model::export_known_robot(canonical, Path::new("assets/robots"))?
+        } else {
+            return Err(Error::Invalid(format!(
+                "robot {name:?} requires --model PATH or a cached runs/models/{canonical}.json (generate via `cargo x export --robot {canonical}` with --features mujoco)"
+            )));
         }
     };
     normalize_control_substeps(&mut model)?;
     Ok(model)
+}
+
+/// Export one or all known humanoid robots (`g1`, `rp1`, `rpo`, `dr02_std`, `dr02_pro`,
+/// `a3`, `pm01`) into `output_dir` as `<id>.json` and `<id>.xml`.
+pub fn export_robots(robot: &str, assets_root: &Path, output_dir: &Path) -> Result<Vec<String>> {
+    fs::create_dir_all(output_dir)?;
+    let targets: Vec<&str> = if robot.eq_ignore_ascii_case("all") {
+        nabla_model::KNOWN_ROBOTS.to_vec()
+    } else {
+        let p = nabla_model::preset(robot).ok_or_else(|| {
+            Error::Invalid(format!(
+                "unknown robot {robot:?}; expected \"all\" or one of {:?}",
+                nabla_model::KNOWN_ROBOTS
+            ))
+        })?;
+        vec![p.id]
+    };
+    let mut exported = Vec::with_capacity(targets.len());
+    for id in targets {
+        let model = nabla_model::export_known_robot(id, assets_root)?;
+        let json = serde_json::to_string_pretty(&model)?;
+        let xml = model.to_mjcf_xml();
+        let json_path = output_dir.join(format!("{id}.json"));
+        let xml_path = output_dir.join(format!("{id}.xml"));
+        fs::write(&json_path, json)
+            .map_err(|source| Error::file("writing exported JSON", &json_path, source))?;
+        fs::write(&xml_path, xml)
+            .map_err(|source| Error::file("writing exported XML", &xml_path, source))?;
+        exported.push(format!(
+            "{id} ({} DoF, nb={}, npair={}, foot_pairs={})",
+            model.nu(),
+            model.nbody(),
+            model.npair(),
+            model.foot_pairs.len()
+        ));
+    }
+    Ok(exported)
 }
 
 fn default_com_body(model: &EngineModel) -> Result<&str> {

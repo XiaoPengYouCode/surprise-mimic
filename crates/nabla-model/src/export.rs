@@ -36,6 +36,8 @@ pub struct ExportOptions {
     pub kp: Option<f64>,
     pub damping: Option<f64>,
     pub timestep: Option<f64>,
+    /// Minimum rotor armature assigned to hinge/slide DOFs whose source armature is 0.
+    pub default_armature: Option<f64>,
 }
 
 impl Default for ExportOptions {
@@ -53,6 +55,7 @@ impl Default for ExportOptions {
             kp: None,
             damping: None,
             timestep: None,
+            default_armature: None,
         }
     }
 }
@@ -377,6 +380,17 @@ impl EngineModel {
                 }
             }
         }
+        if let Some(arm) = options.default_armature {
+            for dof in &mut self.dofs {
+                let is_root_free = self
+                    .joints
+                    .get(dof.joint)
+                    .is_some_and(|j| j.kind == JointType::Free);
+                if !is_root_free && dof.armature == 0.0 {
+                    dof.armature = arm;
+                }
+            }
+        }
         if let Some(damping) = options.damping {
             for dof in &mut self.dofs {
                 if dof.body > 1 {
@@ -565,10 +579,12 @@ impl EngineModel {
             .collect();
     }
 
-    /// The locomotion contact model: pyramidal cone, condim <= 3, no margin,
-    /// and GPU-friendly Newton iteration caps (preserving lower values such as G1's 5/8).
+    /// The locomotion contact model: implicitfast Newton solver, pyramidal cone,
+    /// condim <= 3, no margin, and GPU-friendly Newton iteration caps.
     pub fn apply_locomotion(&mut self) {
-        self.options.cone = 0;
+        self.options.integrator = 3; // implicitfast
+        self.options.solver = 2; // Newton
+        self.options.cone = 0; // pyramidal
         self.options.iterations = self.options.iterations.clamp(1, 8);
         self.options.ls_iterations = self.options.ls_iterations.clamp(1, 8);
         for pair in &mut self.pairs {

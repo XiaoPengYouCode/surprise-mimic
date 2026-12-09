@@ -221,15 +221,20 @@ impl RobotSpec {
             return Err(crate::Error::Invalid("torso index out of range".into()));
         }
 
-        // Extract foot contact capsules/spheres/boxes from foot_geoms or foot_pairs.
+        // Extract foot contact capsules/spheres/boxes/cylinders from foot_geoms or foot bodies.
         let mut feet = Vec::new();
         for g in &model.geoms {
             if g.body == 0 {
                 continue;
             }
+            let body_lower = model.bodies[g.body].name.to_lowercase();
+            let geom_lower = g.name.to_lowercase();
             let is_foot = model.foot_geoms.iter().any(|f| f == &g.name)
-                || g.name.contains("foot")
-                || g.name.contains("ankle");
+                || geom_lower.contains("foot")
+                || geom_lower.contains("ankle")
+                || body_lower.contains("foot")
+                || body_lower.contains("ankle_roll")
+                || body_lower.contains("ankle_x");
             if !is_foot {
                 continue;
             }
@@ -262,6 +267,16 @@ impl RobotSpec {
                     feet.push(FootCapsule {
                         body: link_idx,
                         radius: 0.0,
+                        points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
+                    });
+                }
+                GeomType::Cylinder => {
+                    let half = q * Vector3::new(0.0, 0.0, g.size[1]);
+                    let p0 = center - half;
+                    let p1 = center + half;
+                    feet.push(FootCapsule {
+                        body: link_idx,
+                        radius: g.size[0],
                         points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
                     });
                 }

@@ -20,6 +20,7 @@ nabla-layout.workspace = true
 nabla-mimic.workspace = true
 nabla-model.workspace = true
 nabla-po.workspace = true
+nalgebra.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

@@ -7,6 +7,7 @@ mod capability;
 mod error;
 mod export;
 mod model;
+pub mod robots;
 
 pub use capability::{Finding, Report, Scope, Status, UnsupportedModel, check};
 pub use error::{Error, Result};
@@ -17,3 +18,4 @@ pub use export::{
 pub use model::{
     Actuator, Body, ContactPair, Dof, EngineModel, Geom, GeomType, Joint, JointType, Options,
 };
+pub use robots::{KNOWN_ROBOTS, RobotPreset, export_known_robot, preset};

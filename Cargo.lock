@@ -4127,6 +4127,7 @@ dependencies = [
  "nabla-model",
  "nabla-po",
  "nabla-random",
+ "nalgebra",
  "serde_json",
  "tempfile",
 ]
