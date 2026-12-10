@@ -1,0 +1,119 @@
+[robot]
+id = "g1"
+display_name = "Unitree G1"
+relative_asset = "crates/nabla-model/tests/fixtures/g1_mjx_feet.xml"
+com_body = "torso_link"
+expected_dof = 29
+
+[export]
+timestep = 0.004
+substeps = 5
+integrator = 3
+solver = 2
+max_iterations = 5
+max_ls_iterations = 8
+fusestatic = false
+feet_only = true
+locomotion = true
+key = "knees_bent"
+foot_geoms = [
+  "left_foot1_collision",
+  "left_foot2_collision",
+  "left_foot3_collision",
+  "right_foot1_collision",
+  "right_foot2_collision",
+  "right_foot3_collision",
+]
+
+[control]
+# Preserve G1's upstream XML per-joint kp/kv and effort/armature action scales.
+preserve_xml_actuators = true
+default_kp = 75.0
+default_kv = 2.0
+default_action_scale = 0.50
+
+[[joints]]
+match = "hip_pitch"
+action_scale = 0.5475
+
+[[joints]]
+match = "hip_roll"
+action_scale = 0.3507
+
+[[joints]]
+match = "hip_yaw"
+action_scale = 0.5475
+
+[[joints]]
+match = "knee"
+action_scale = 0.3507
+
+[[joints]]
+match = "ankle"
+kp = 20.0
+kv = 2.0
+action_scale = 0.4386
+
+[[joints]]
+match = "waist_yaw"
+action_scale = 0.5475
+
+[[joints]]
+match = "waist_roll"
+action_scale = 0.4386
+
+[[joints]]
+match = "waist_pitch"
+action_scale = 0.4386
+
+[[joints]]
+match = "shoulder"
+action_scale = 0.4386
+
+[[joints]]
+match = "elbow"
+action_scale = 0.4386
+
+[[joints]]
+match = "wrist_roll"
+action_scale = 0.4386
+
+[[joints]]
+match = "wrist_pitch"
+action_scale = 0.0745
+
+[[joints]]
+match = "wrist_yaw"
+action_scale = 0.0745
+
+[tracking]
+tracked_bodies = [
+  "pelvis",
+  "left_hip_roll_link",
+  "left_knee_link",
+  "left_ankle_roll_link",
+  "right_hip_roll_link",
+  "right_knee_link",
+  "right_ankle_roll_link",
+  "torso_link",
+  "left_shoulder_roll_link",
+  "left_elbow_link",
+  "left_wrist_yaw_link",
+  "right_shoulder_roll_link",
+  "right_elbow_link",
+  "right_wrist_yaw_link",
+]
+
+[tracking.default_pose]
+left_hip_pitch_joint = -0.312
+right_hip_pitch_joint = -0.312
+left_knee_joint = 0.669
+right_knee_joint = 0.669
+left_ankle_pitch_joint = -0.363
+right_ankle_pitch_joint = -0.363
+left_elbow_joint = 0.6
+right_elbow_joint = 0.6
+left_shoulder_roll_joint = 0.2
+right_shoulder_roll_joint = -0.2
+left_shoulder_pitch_joint = 0.2
+right_shoulder_pitch_joint = 0.2

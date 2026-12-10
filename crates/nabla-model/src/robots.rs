@@ -237,7 +237,11 @@ pub fn export_urdf_floating_humanoid(
             spec.ys,
         );
         xml = next_xml;
-        foot_names.extend(added);
+        for name in added {
+            if !foot_names.contains(&name) {
+                foot_names.push(name);
+            }
+        }
     }
     let mut final_opts = options.clone();
     final_opts.foot_geoms = foot_names;
@@ -373,7 +377,7 @@ fn write_urdf_body(
 
 /// Export any of the 7 natively supported humanoid robots (`g1`, `rp1`, `rpo`,
 /// `dr02_std`, `dr02_pro`, `a3`, `pm01`) from `assets_root` (typically `assets/robots`)
-/// into a validated, ForestEngine-ready [`EngineModel`].
+/// into a validated, ForestEngine-ready [`EngineModel`], driven by `configs/robots/<id>.toml`.
 #[cfg(feature = "mujoco")]
 pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineModel> {
     let p = preset(robot_id).ok_or_else(|| {
@@ -382,76 +386,32 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
             KNOWN_ROBOTS
         ))
     })?;
+    let profile = crate::profile::RobotProfile::load_for_robot(p.id)?.ok_or_else(|| {
+        Error::Invalid(format!(
+            "missing declarative robot profile configs/robots/{}.toml",
+            p.id
+        ))
+    })?;
+    let opts = profile.to_export_options();
     match p.id {
         "g1" => {
-            let path = if assets_root.join(p.relative_asset).exists() {
-                assets_root.join(p.relative_asset)
+            let rel = &profile.robot.relative_asset;
+            let path = if assets_root.join(rel).exists() {
+                assets_root.join(rel)
+            } else if Path::new(rel).exists() {
+                Path::new(rel).to_path_buf()
             } else {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/g1_mjx_feet.xml")
-            };
-            let opts = ExportOptions {
-                robot: "g1".into(),
-                foot_geoms: [
-                    "left_foot1_collision",
-                    "left_foot2_collision",
-                    "left_foot3_collision",
-                    "right_foot1_collision",
-                    "right_foot2_collision",
-                    "right_foot3_collision",
-                ]
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-                com_body: "torso_link".into(),
-                substeps: 5,
-                key: Some("knees_bent".into()),
-                feet_only: true,
-                locomotion: true,
-                ..Default::default()
             };
             crate::export::export_mjcf(&path, &opts)
         }
         "rp1" => {
-            let path = assets_root.join(p.relative_asset);
+            let path = assets_root.join(&profile.robot.relative_asset);
             let xml = ensure_floor_plane(&preprocess_mjcf_strip_visual_meshes(&path)?);
-            let opts = ExportOptions {
-                robot: "rp1".into(),
-                foot_geoms: [
-                    "left_foot_toe_neg_collision",
-                    "left_foot_outer_neg_collision",
-                    "left_foot_inner_neg_collision",
-                    "left_foot_center_collision",
-                    "left_foot_inner_pos_collision",
-                    "left_foot_outer_pos_collision",
-                    "left_foot_toe_pos_collision",
-                    "right_foot_toe_neg_collision",
-                    "right_foot_outer_neg_collision",
-                    "right_foot_inner_neg_collision",
-                    "right_foot_center_collision",
-                    "right_foot_inner_pos_collision",
-                    "right_foot_outer_pos_collision",
-                    "right_foot_toe_pos_collision",
-                ]
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-                com_body: p.com_body.into(),
-                servo: Some([75.0, 2.0]),
-                fusestatic: true,
-                feet_only: true,
-                locomotion: true,
-                timestep: Some(0.005),
-                substeps: 4,
-                integrator: Some(3),
-                solver: Some(2),
-                max_iterations: Some(8),
-                max_ls_iterations: Some(8),
-                ..Default::default()
-            };
             export_mjcf_str(&xml, path.display().to_string(), &opts)
         }
         "rpo" => {
-            let path = assets_root.join(p.relative_asset);
+            let path = assets_root.join(&profile.robot.relative_asset);
             let xml = ensure_floor_plane(&preprocess_mjcf_strip_visual_meshes(&path)?);
             // RPO vendor MJCF has only STL mesh geoms; place 3 foot capsules per foot matching
             // standing ankle height (base_link z=0.75, ankle z=0.041 -> sole z=-0.041).
@@ -475,49 +435,17 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 0.105,
                 &[-0.025, 0.0, 0.025],
             );
-            let mut foot_geoms = l_feet;
-            foot_geoms.extend(r_feet);
-            let opts = ExportOptions {
-                robot: "rpo".into(),
-                foot_geoms,
-                com_body: p.com_body.into(),
-                servo: Some([75.0, 2.0]),
-                fusestatic: true,
-                feet_only: true,
-                locomotion: true,
-                timestep: Some(0.005),
-                substeps: 4,
-                integrator: Some(3),
-                solver: Some(2),
-                max_iterations: Some(8),
-                max_ls_iterations: Some(8),
-                default_armature: Some(0.01),
-                ..Default::default()
-            };
+            let mut opts = opts;
+            if opts.foot_geoms.is_empty() {
+                opts.foot_geoms = l_feet.into_iter().chain(r_feet).collect();
+            }
             export_mjcf_str(&xml, path.display().to_string(), &opts)
         }
         "dr02_std" | "dr02_pro" => {
-            let path = assets_root.join(p.relative_asset);
+            let path = assets_root.join(&profile.robot.relative_asset);
             let xml = ensure_floor_plane(&preprocess_mjcf_strip_visual_meshes(&path)?);
             let xml = name_foot_geom_in_body(&xml, "left_ankle_x_link", "left_foot_collision");
             let xml = name_foot_geom_in_body(&xml, "right_ankle_x_link", "right_foot_collision");
-            let opts = ExportOptions {
-                robot: p.id.into(),
-                foot_geoms: vec!["left_foot_collision".into(), "right_foot_collision".into()],
-                com_body: p.com_body.into(),
-                servo: Some([75.0, 2.0]),
-                fusestatic: true,
-                feet_only: true,
-                locomotion: true,
-                timestep: Some(0.005),
-                substeps: 4,
-                integrator: Some(3),
-                solver: Some(2),
-                max_iterations: Some(8),
-                max_ls_iterations: Some(8),
-                default_armature: Some(0.01),
-                ..Default::default()
-            };
             let mut model = export_mjcf_str(&xml, path.display().to_string(), &opts)?;
             // Vendor DR02 MJCF starts base_link at z=0; lift standing init pose above floor.
             if model.init_qpos.len() > 2 && model.init_qpos[2] < 0.2 {
@@ -526,51 +454,12 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
             Ok(model)
         }
         "a3" => {
-            let path = assets_root.join(p.relative_asset);
+            let path = assets_root.join(&profile.robot.relative_asset);
             let xml = ensure_floor_plane(&preprocess_mjcf_strip_visual_meshes(&path)?);
-            let mut foot_geoms = Vec::with_capacity(26);
-            for side in ["left", "right"] {
-                for i in 1..=13 {
-                    foot_geoms.push(format!("{side}_foot{i}_collision"));
-                }
-            }
-            let opts = ExportOptions {
-                robot: "a3".into(),
-                foot_geoms,
-                com_body: p.com_body.into(),
-                servo: Some([75.0, 2.0]),
-                fusestatic: true,
-                feet_only: true,
-                locomotion: true,
-                timestep: Some(0.005),
-                substeps: 4,
-                integrator: Some(3),
-                solver: Some(2),
-                max_iterations: Some(8),
-                max_ls_iterations: Some(8),
-                default_armature: Some(0.01),
-                ..Default::default()
-            };
             export_mjcf_str(&xml, path.display().to_string(), &opts)
         }
         "pm01" => {
-            let path = assets_root.join(p.relative_asset);
-            let opts = ExportOptions {
-                robot: "pm01".into(),
-                com_body: p.com_body.into(),
-                servo: Some([75.0, 2.0]),
-                fusestatic: true,
-                feet_only: true,
-                locomotion: true,
-                timestep: Some(0.005),
-                substeps: 4,
-                integrator: Some(3),
-                solver: Some(2),
-                max_iterations: Some(8),
-                max_ls_iterations: Some(8),
-                default_armature: Some(0.01),
-                ..Default::default()
-            };
+            let path = assets_root.join(&profile.robot.relative_asset);
             // PM01 URDF defines J_FIXED_FOOT_L/R at z=-0.04631 below LINK_ANKLE_ROLL_L/R,
             // and leg chain sum is ~0.775m -> standing base_link height ~0.822m.
             export_urdf_floating_humanoid(

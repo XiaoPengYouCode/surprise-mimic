@@ -1,0 +1,96 @@
+[robot]
+id = "rpo"
+display_name = "RPO Humanoid"
+relative_asset = "rpo/mjcf/rpo.xml"
+com_body = "torso_link"
+expected_dof = 23
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+default_armature = 0.01
+foot_geoms = [
+  "left_foot1_collision",
+  "left_foot2_collision",
+  "left_foot3_collision",
+  "right_foot1_collision",
+  "right_foot2_collision",
+  "right_foot3_collision",
+]
+
+[control]
+# RPO is a 33.8 kg humanoid whose raw XML sets effort=200 on all 23 joints
+# (including 0.08 kg arm/ankle links). Explicit per-group gains & effort caps
+# prevent the 1.27 rad action_scale explosion seen with formula-derived scales.
+default_kp = 60.0
+default_kv = 2.0
+default_action_scale = 0.35
+
+[[joints]]
+match = "thigh"
+kp = 90.0
+kv = 3.0
+effort = 120.0
+action_scale = 0.45
+
+[[joints]]
+match = "knee"
+kp = 100.0
+kv = 3.5
+effort = 140.0
+action_scale = 0.45
+
+[[joints]]
+match = "ankle"
+kp = 35.0
+kv = 2.0
+effort = 50.0
+action_scale = 0.30
+
+[[joints]]
+match = "torso"
+kp = 80.0
+kv = 3.0
+effort = 90.0
+action_scale = 0.35
+
+[[joints]]
+match = "arm"
+kp = 35.0
+kv = 1.5
+effort = 35.0
+action_scale = 0.30
+
+[[joints]]
+match = "elbow"
+kp = 25.0
+kv = 1.2
+effort = 25.0
+action_scale = 0.30
+
+[tracking]
+tracked_bodies = [
+  "base_link",
+  "left_thigh_roll_link",
+  "left_knee_link",
+  "left_ankle_roll_link",
+  "right_thigh_roll_link",
+  "right_knee_link",
+  "right_ankle_roll_link",
+  "torso_link",
+  "left_arm_roll_link",
+  "left_elbow_pitch_link",
+  "left_elbow_yaw_link",
+  "right_arm_roll_link",
+  "right_elbow_pitch_link",
+  "right_elbow_yaw_link",
+]
+
+[tracking.default_pose]

@@ -8,11 +8,10 @@ use std::{
     str::FromStr,
 };
 
-const HELP: &str = "Usage: cargo x <prepare|export|codegen|retarget|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <prepare|export|codegen|train|evaluate|record>
   prepare   Download missing G1 motion files
   export    Export known humanoid robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|all)
   codegen   Emit a standalone per-model CubeCL solver module (.rs)
-  retarget  Retarget G1 LAFAN1 CSV clips onto another exported robot model
   train     Train or resume a tracking policy
   evaluate  Score a saved policy on all motion clips
   record    Record reference and policy poses for selected clips
@@ -25,19 +24,18 @@ fn usage(task: &str) -> Option<&'static str> {
         "export" => {
             "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
         }
-        "codegen" => "Usage: cargo x codegen [--robot ID] [--model JSON] --output FILE.rs",
-        "retarget" => {
-            "Usage: cargo x retarget --model JSON --output DIR [--data DIR] [--max-clips N]"
+        "codegen" => {
+            "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--engine forest|legacy]"
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--robot-config TOML] [--engine forest|legacy]"
         }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--engine forest|legacy]"
+            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--robot-config TOML] [--engine forest|legacy]"
         }
         "train" => {
             "Usage: cargo x train [--output DIR] [--data DIR]
-  [--robot ID] [--model JSON] [--engine forest|legacy]
+  [--robot ID] [--model JSON] [--robot-config TOML] [--engine forest|legacy]
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
@@ -73,12 +71,6 @@ enum Task<'a> {
     Codegen {
         robot: RobotConfig<'a>,
         output: &'a Path,
-    },
-    Retarget {
-        model: &'a Path,
-        source: &'a Path,
-        output: &'a Path,
-        max_clips: Option<usize>,
     },
     Train {
         data: &'a Path,
@@ -143,7 +135,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     let mut checkpoint = None;
     let mut clips = None;
     let mut follow = false;
-    let mut max_clips = None;
     let mut robot = RobotConfig::default();
     let mut schedule = Schedule {
         seed: 0,
@@ -187,16 +178,18 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         match (command, key) {
             (_, "--data") => data = Path::new(value),
             ("export", "--assets") => assets = Path::new(value),
-            ("export" | "codegen" | "retarget" | "train" | "evaluate" | "record", "--output") => {
+            ("export" | "codegen" | "train" | "evaluate" | "record", "--output") => {
                 output = Some(Path::new(value))
             }
             ("export" | "codegen" | "train" | "evaluate" | "record", "--robot") => {
                 robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
             }
-            ("codegen" | "retarget" | "train" | "evaluate" | "record", "--model") => {
+            ("codegen" | "train" | "evaluate" | "record", "--model") => {
                 robot.model_json = Some(Path::new(value));
             }
-            ("retarget", "--max-clips") => max_clips = Some(number(key, value)?),
+            ("codegen" | "train" | "evaluate" | "record", "--robot-config") => {
+                robot.robot_config = Some(Path::new(value));
+            }
             ("train" | "evaluate" | "record", "--engine") => {
                 let raw = value.to_str().ok_or("--engine requires UTF-8 text")?;
                 robot.engine = EngineKind::parse(raw)?;
@@ -227,12 +220,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         "codegen" => Ok(Task::Codegen {
             robot,
             output: output.ok_or("missing --output")?,
-        }),
-        "retarget" => Ok(Task::Retarget {
-            model: robot.model_json.ok_or("missing --model")?,
-            source: data,
-            output: output.ok_or("missing --output")?,
-            max_clips,
         }),
         "evaluate" => Ok(Task::Evaluate {
             data,
@@ -284,22 +271,6 @@ impl Task<'_> {
             Self::Codegen { robot, output } => {
                 let summary = nabla_train::codegen_solver(robot, output)?;
                 println!("Generated {summary} -> {}", output.display());
-            }
-            Self::Retarget {
-                model,
-                source,
-                output,
-                max_clips,
-            } => {
-                let summary = nabla_train::retarget_from_g1(model, source, output, max_clips)?;
-                println!(
-                    "Retargeted {} clips ({} frames) onto {} ({}/{} joints matched)",
-                    summary.clips_written,
-                    summary.frames_written,
-                    summary.robot_id,
-                    summary.matched_joints,
-                    summary.target_joints,
-                );
             }
             Self::Train {
                 data,
@@ -363,13 +334,19 @@ mod tests {
             "model_0.bpk"
         ]));
         assert!(valid(&[
-            "train", "--robot", "rp1", "--model", "rp1.json", "--engine", "forest", "--output",
+            "train",
+            "--robot",
+            "rp1",
+            "--model",
+            "rp1.json",
+            "--robot-config",
+            "configs/robots/rp1.toml",
+            "--engine",
+            "forest",
+            "--output",
             "run"
         ]));
         assert!(!valid(&["train", "--engine", "unknown"]));
-        assert!(valid(&[
-            "retarget", "--model", "rp1.json", "--data", "data", "--output", "out"
-        ]));
         assert!(valid(&[
             "export",
             "--robot",

@@ -1,0 +1,96 @@
+[robot]
+id = "dr02_std"
+display_name = "DEEP Robotics DR02 Standard"
+relative_asset = "dr02/mjcf/DR02_std.xml"
+com_body = "body"
+expected_dof = 21
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+default_armature = 0.01
+foot_geoms = [
+  "left_foot_collision",
+  "right_foot_collision",
+]
+
+[control]
+# DR02 Standard is a ~67.6 kg full-size humanoid. Explicit mass-scaled PD gains
+# and bounded action_scales replace the under-stiff kp=75 default and avoid the
+# 2.30 rad action_scale explosion from raw effort=363 / armature=0.01.
+default_kp = 80.0
+default_kv = 2.5
+default_action_scale = 0.35
+
+[[joints]]
+match = "hip_y"
+kp = 160.0
+kv = 4.5
+action_scale = 0.45
+
+[[joints]]
+match = "hip_x"
+kp = 160.0
+kv = 4.5
+action_scale = 0.40
+
+[[joints]]
+match = "hip_z"
+kp = 120.0
+kv = 3.5
+action_scale = 0.40
+
+[[joints]]
+match = "knee"
+kp = 180.0
+kv = 5.0
+action_scale = 0.45
+
+[[joints]]
+match = "ankle"
+kp = 55.0
+kv = 2.5
+action_scale = 0.35
+
+[[joints]]
+match = "waist"
+kp = 140.0
+kv = 4.0
+action_scale = 0.40
+
+[[joints]]
+match = "shoulder"
+kp = 55.0
+kv = 2.0
+action_scale = 0.35
+
+[[joints]]
+match = "elbow"
+kp = 45.0
+kv = 1.8
+action_scale = 0.35
+
+[tracking]
+tracked_bodies = [
+  "base_link",
+  "left_hip_x_link",
+  "left_knee_link",
+  "left_ankle_x_link",
+  "right_hip_x_link",
+  "right_knee_link",
+  "right_ankle_x_link",
+  "body",
+  "left_shoulder_x_link",
+  "left_elbow_link",
+  "right_shoulder_x_link",
+  "right_elbow_link",
+]
+
+[tracking.default_pose]

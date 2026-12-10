@@ -69,6 +69,14 @@ impl Model {
                 spec.links.len()
             )));
         }
+        if let Some(scales) = &spec.action_scales
+            && (scales.len() != nj || scales.iter().any(|s| !s.is_finite() || *s <= 0.0))
+        {
+            return Err(crate::Error::Invalid(format!(
+                "invalid explicit action_scales for robot `{}`: expected {nj} finite positive entries",
+                spec.id
+            )));
+        }
         let mut offset = vec![0.; nj];
         let mut scale = vec![0.; nj];
         let mut ctrl_lo = vec![0.; nj];
@@ -77,8 +85,12 @@ impl Model {
         let mut soft_hi = vec![0.; nj];
         for (i, j) in spec.links[1..].iter().enumerate() {
             offset[i] = spec.default_pose[i];
-            let arm = j.armature.max(1e-4);
-            scale[i] = 0.25 * j.effort / (arm * (10. * std::f64::consts::TAU).powi(2));
+            scale[i] = if let Some(scales) = &spec.action_scales {
+                scales[i]
+            } else {
+                let arm = j.armature.max(1e-4);
+                0.25 * j.effort / (arm * (10. * std::f64::consts::TAU).powi(2))
+            };
             ctrl_lo[i] = j.limit[0] - 4. * scale[i];
             ctrl_hi[i] = j.limit[1] + 4. * scale[i];
             let margin = (j.limit[1] - j.limit[0]) * 0.05;

@@ -7,14 +7,12 @@ pub mod checkpoint;
 mod continuation;
 mod evaluate;
 mod probe_random;
-pub mod retarget;
 mod rollout;
 pub mod sampler;
 mod sim_engine;
 mod training;
 
 pub use evaluate::{evaluate, evaluate_with_robot, record, record_with_robot};
-pub use retarget::{RetargetSummary, retarget_from_g1};
 pub use sim_engine::{EngineKind, SimEngine, SimTape};
 pub use training::{Schedule, train};
 
@@ -24,7 +22,7 @@ use nabla_engine::Engine;
 use nabla_engine::ForestEngine;
 use nabla_layout::Layout;
 use nabla_mimic::{Model, MotionLibrary, RobotSpec, TrackingTask};
-use nabla_model::EngineModel;
+use nabla_model::{EngineModel, RobotProfile};
 use nabla_po::PolicySpec;
 use std::{fs, path::Path, sync::Arc};
 
@@ -37,6 +35,8 @@ pub struct RobotConfig<'a> {
     pub robot: Option<&'a str>,
     /// Optional path to an exported [`EngineModel`] JSON file (`OUT.json`).
     pub model_json: Option<&'a Path>,
+    /// Optional path to a declarative per-robot TOML profile (`configs/robots/<id>.toml`).
+    pub robot_config: Option<&'a Path>,
     /// Physics backend (`Forest` by default; `Legacy` is G1-only).
     pub engine: EngineKind,
 }
@@ -139,10 +139,23 @@ pub fn export_robots(robot: &str, assets_root: &Path, output_dir: &Path) -> Resu
     Ok(exported)
 }
 
+fn load_robot_profile(robot: RobotConfig<'_>, model: &EngineModel) -> Result<Option<RobotProfile>> {
+    if let Some(path) = robot.robot_config {
+        Ok(Some(RobotProfile::load_from_path(path)?))
+    } else {
+        Ok(RobotProfile::load_for_robot(&model.robot)?)
+    }
+}
+
 /// Generate a standalone compilable per-model Rust/CubeCL solver module (`*.rs`).
 pub fn codegen_solver(robot: RobotConfig<'_>, output: &Path) -> Result<String> {
     let model = load_engine_model(robot)?;
-    let com_body = default_com_body(&model)?;
+    let profile = load_robot_profile(robot, &model)?;
+    let com_body = if let Some(p) = &profile {
+        p.robot.com_body.as_str()
+    } else {
+        default_com_body(&model)?
+    };
     let layout = Layout::from_model(&model, com_body)?;
     let src = nabla_codegen::emit_cubecl_solver_module(&model, &layout);
     if let Some(parent) = output.parent()
@@ -232,14 +245,26 @@ pub(crate) fn runtime(
             #[cfg(target_os = "macos")]
             {
                 let engine_model = load_engine_model(robot)?;
-                let com_body = default_com_body(&engine_model)?;
+                let profile = load_robot_profile(robot, &engine_model)?;
+                let com_body = if let Some(p) = &profile {
+                    p.robot.com_body.as_str()
+                } else {
+                    default_com_body(&engine_model)?
+                };
                 let layout = Layout::from_model(&engine_model, com_body)?;
                 let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
-                let is_g1 = engine_model.robot == "g1" && robot.model_json.is_none();
+                let is_g1 = engine_model.robot == "g1"
+                    && robot.model_json.is_none()
+                    && robot.robot_config.is_none();
                 let spec = if is_g1 {
                     RobotSpec::g1()?
                 } else {
-                    RobotSpec::from_engine_model(&engine_model, &layout, &[])?
+                    let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
+                    if let Some(p) = &profile {
+                        base.with_profile(p)?
+                    } else {
+                        base
+                    }
                 };
                 let model = Model::from_spec(&spec)?;
                 let library = if is_g1 {

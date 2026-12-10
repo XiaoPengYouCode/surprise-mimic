@@ -1,0 +1,135 @@
+[robot]
+id = "a3"
+display_name = "AgiBot A3 T2.5"
+relative_asset = "a3/mjcf/a3_t2d5.xml"
+com_body = "torso_Link"
+expected_dof = 31
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+default_armature = 0.01
+foot_geoms = [
+  "left_foot1_collision",
+  "left_foot2_collision",
+  "left_foot3_collision",
+  "left_foot4_collision",
+  "left_foot5_collision",
+  "left_foot6_collision",
+  "left_foot7_collision",
+  "left_foot8_collision",
+  "left_foot9_collision",
+  "left_foot10_collision",
+  "left_foot11_collision",
+  "left_foot12_collision",
+  "left_foot13_collision",
+  "right_foot1_collision",
+  "right_foot2_collision",
+  "right_foot3_collision",
+  "right_foot4_collision",
+  "right_foot5_collision",
+  "right_foot6_collision",
+  "right_foot7_collision",
+  "right_foot8_collision",
+  "right_foot9_collision",
+  "right_foot10_collision",
+  "right_foot11_collision",
+  "right_foot12_collision",
+  "right_foot13_collision",
+]
+
+[control]
+# AgiBot A3 T2.5 is a ~58.0 kg humanoid. Raw vendor XML sets high frictionloss
+# (up to 2.43 N*m) on some joints and uneven effort/armature ratios; capping
+# frictionloss and setting explicit per-joint PD gains & action scales stabilizes it.
+default_kp = 60.0
+default_kv = 2.0
+default_action_scale = 0.35
+max_frictionloss = 0.15
+
+[[joints]]
+match = "hip_pitch"
+kp = 150.0
+kv = 4.5
+action_scale = 0.45
+
+[[joints]]
+match = "hip_roll"
+kp = 140.0
+kv = 4.0
+action_scale = 0.40
+
+[[joints]]
+match = "hip_yaw"
+kp = 110.0
+kv = 3.5
+action_scale = 0.40
+
+[[joints]]
+match = "knee"
+kp = 165.0
+kv = 4.8
+action_scale = 0.45
+
+[[joints]]
+match = "ankle"
+kp = 45.0
+kv = 2.2
+action_scale = 0.35
+
+[[joints]]
+match = "waist"
+kp = 120.0
+kv = 3.8
+action_scale = 0.40
+
+[[joints]]
+match = "shoulder"
+kp = 45.0
+kv = 1.8
+action_scale = 0.35
+
+[[joints]]
+match = "elbow"
+kp = 40.0
+kv = 1.6
+action_scale = 0.35
+
+[[joints]]
+match = "wrist"
+kp = 18.0
+kv = 1.0
+action_scale = 0.25
+
+[[joints]]
+match = "head"
+kp = 18.0
+kv = 1.0
+action_scale = 0.20
+
+[tracking]
+tracked_bodies = [
+  "pelvis_link",
+  "left_hip_roll_Link",
+  "left_knee_Link",
+  "left_ankle_roll_Link",
+  "right_hip_roll_Link",
+  "right_knee_Link",
+  "right_ankle_roll_Link",
+  "torso_Link",
+  "left_shoulder_roll_Link",
+  "left_elbow_Link",
+  "left_wrist_yaw_Link",
+  "right_shoulder_roll_Link",
+  "right_elbow_Link",
+  "right_wrist_yaw_Link",
+]
+
+[tracking.default_pose]

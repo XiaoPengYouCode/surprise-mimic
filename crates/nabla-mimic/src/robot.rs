@@ -6,7 +6,7 @@
 
 use crate::Result;
 use nabla_layout::Layout;
-use nabla_model::{EngineModel, GeomType, JointType};
+use nabla_model::{EngineModel, GeomType, JointType, RobotProfile};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
 
@@ -96,6 +96,9 @@ pub struct RobotSpec {
     pub joint_limits: Vec<[f64; 2]>,
     /// Neutral joint pose in qpos order.
     pub default_pose: Vec<f64>,
+    /// Explicit per-joint action scale overrides (rad per unit policy action).
+    /// When `None`, [`crate::Model::from_spec`] falls back to the effort/armature formula.
+    pub action_scales: Option<Vec<f64>>,
     /// Link index used as the torso reference for root-relative observations.
     pub torso: usize,
 }
@@ -150,6 +153,7 @@ impl RobotSpec {
             joint_names,
             joint_limits,
             default_pose,
+            action_scales: None,
             torso,
         })
     }
@@ -356,8 +360,50 @@ impl RobotSpec {
             joint_names,
             joint_limits,
             default_pose,
+            action_scales: None,
             torso,
         })
+    }
+
+    /// Overlay explicit `tracked_bodies`, per-joint `action_scales`, and
+    /// `default_pose` from a declarative [`RobotProfile`] (`configs/robots/<id>.toml`).
+    pub fn with_profile(mut self, profile: &RobotProfile) -> Result<Self> {
+        self.name = profile.robot.display_name.clone();
+        if !profile.tracking.tracked_bodies.is_empty() {
+            let tracked = profile
+                .tracking
+                .tracked_bodies
+                .iter()
+                .map(|name| {
+                    self.links
+                        .iter()
+                        .position(|l| l.name == *name)
+                        .ok_or_else(|| {
+                            crate::Error::Invalid(format!(
+                                "profile `{}` references unknown tracked body `{name}`",
+                                profile.robot.id
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.tracked = tracked;
+            self.tracked_bodies = profile.tracking.tracked_bodies.clone();
+        }
+        for (joint_name, &angle) in &profile.tracking.default_pose {
+            let idx = self
+                .joint_names
+                .iter()
+                .position(|j| j == joint_name)
+                .ok_or_else(|| {
+                    crate::Error::Invalid(format!(
+                        "profile `{}` default_pose references unknown joint `{joint_name}`",
+                        profile.robot.id
+                    ))
+                })?;
+            self.default_pose[idx] = angle;
+        }
+        self.action_scales = Some(profile.resolve_action_scales(&self.joint_names));
+        Ok(self)
     }
 }
 
@@ -402,6 +448,24 @@ mod tests {
                 .map_or(0., |(_, value)| value);
             assert!((pose - expected).abs() < f64::EPSILON, "{name}: {pose}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn robot_profile_overlays_explicit_action_scales_and_tracked_bodies() -> Result<()> {
+        let profile = RobotProfile::load_for_robot("g1")
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?
+            .ok_or_else(|| crate::Error::Invalid("missing g1.toml".into()))?;
+        let spec = RobotSpec::g1()?.with_profile(&profile)?;
+        assert_eq!(spec.tracked_bodies.len(), 14);
+        let scales = spec
+            .action_scales
+            .as_ref()
+            .ok_or_else(|| crate::Error::Invalid("missing action_scales".into()))?;
+        assert_eq!(scales.len(), spec.joints);
+        let model = crate::Model::from_spec(&spec)?;
+        assert_eq!(model.scale, *scales);
+        assert!(model.scale.iter().all(|&s| (0.05..=0.60).contains(&s)));
         Ok(())
     }
 }

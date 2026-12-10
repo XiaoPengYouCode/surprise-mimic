@@ -1,0 +1,108 @@
+[robot]
+id = "dr02_pro"
+display_name = "DEEP Robotics DR02 Pro"
+relative_asset = "dr02/mjcf/DR02_pro.xml"
+com_body = "body"
+expected_dof = 31
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+default_armature = 0.01
+foot_geoms = [
+  "left_foot_collision",
+  "right_foot_collision",
+]
+
+[control]
+# DR02 Pro is a ~78.1 kg full-size humanoid with 3-DoF waist, 3-DoF wrists, and 2-DoF neck.
+default_kp = 80.0
+default_kv = 2.5
+default_action_scale = 0.35
+
+[[joints]]
+match = "hip_y"
+kp = 180.0
+kv = 5.0
+action_scale = 0.45
+
+[[joints]]
+match = "hip_x"
+kp = 180.0
+kv = 5.0
+action_scale = 0.40
+
+[[joints]]
+match = "hip_z"
+kp = 135.0
+kv = 4.0
+action_scale = 0.40
+
+[[joints]]
+match = "knee"
+kp = 200.0
+kv = 5.5
+action_scale = 0.45
+
+[[joints]]
+match = "ankle"
+kp = 60.0
+kv = 2.5
+action_scale = 0.35
+
+[[joints]]
+match = "waist"
+kp = 150.0
+kv = 4.5
+action_scale = 0.40
+
+[[joints]]
+match = "shoulder"
+kp = 60.0
+kv = 2.2
+action_scale = 0.35
+
+[[joints]]
+match = "elbow"
+kp = 50.0
+kv = 2.0
+action_scale = 0.35
+
+[[joints]]
+match = "wrist"
+kp = 20.0
+kv = 1.0
+action_scale = 0.25
+
+[[joints]]
+match = "neck"
+kp = 20.0
+kv = 1.0
+action_scale = 0.20
+
+[tracking]
+tracked_bodies = [
+  "base_link",
+  "left_hip_x_link",
+  "left_knee_link",
+  "left_ankle_x_link",
+  "right_hip_x_link",
+  "right_knee_link",
+  "right_ankle_x_link",
+  "body",
+  "left_shoulder_x_link",
+  "left_elbow_link",
+  "left_wrist_x_link",
+  "right_shoulder_x_link",
+  "right_elbow_link",
+  "right_wrist_x_link",
+]
+
+[tracking.default_pose]

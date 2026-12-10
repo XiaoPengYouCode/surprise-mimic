@@ -46,6 +46,8 @@ pub struct ExportOptions {
     pub max_ls_iterations: Option<i32>,
     /// Explicit opt-in minimum rotor armature assigned to hinge/slide DOFs whose source armature is 0.
     pub default_armature: Option<f64>,
+    /// Optional declarative per-robot TOML profile applied during export.
+    pub profile: Option<crate::profile::RobotProfile>,
 }
 
 impl Default for ExportOptions {
@@ -68,6 +70,7 @@ impl Default for ExportOptions {
             max_iterations: None,
             max_ls_iterations: None,
             default_armature: None,
+            profile: None,
         }
     }
 }
@@ -376,6 +379,9 @@ impl EngineModel {
     pub fn apply_export_overrides(&mut self, options: &ExportOptions) {
         if let Some([kp, kv]) = options.servo {
             self.apply_servo(kp, kv);
+        }
+        if let Some(profile) = &options.profile {
+            profile.apply_control_to_model(self);
         }
         if let Some(kp) = options.kp {
             for act in &mut self.actuators {
