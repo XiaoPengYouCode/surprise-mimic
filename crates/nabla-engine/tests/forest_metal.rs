@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use burn::tensor::{Tensor, TensorData};
-use nabla_engine::{Domain, Engine, ForestEngine, Kinematics, State};
+use nabla_engine::{Domain, ForestEngine, State};
 use nabla_layout::Layout;
 use nabla_model::EngineModel;
 use nabla_sim::{DomainParams, SimState, compute_body_invweight0, step_control, step_control_vjp};
@@ -22,104 +22,8 @@ fn rel_l2_f32_f64(a: &[f32], b: &[f64]) -> f64 {
     num / den
 }
 
-fn rel_l2_f32(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    let num: f32 = a
-        .iter()
-        .zip(b)
-        .map(|(&x, &y)| (x - y).powi(2))
-        .sum::<f32>()
-        .sqrt();
-    let den: f32 = b.iter().map(|&y| y * y).sum::<f32>().sqrt().max(1.0);
-    num / den
-}
-
 fn dot_f32_f64(a: &[f32], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(&x, &y)| f64::from(x) * y).sum()
-}
-
-#[test]
-fn forest_g1_kinematics_matches_legacy_g1_engine_on_metal() {
-    let device = ForestEngine::default_device().unwrap();
-    let legacy = Engine::new(&device).unwrap();
-
-    let model: EngineModel = serde_json::from_str(include_str!(
-        "../../nabla-layout/tests/fixtures/g1_model.json"
-    ))
-    .unwrap();
-    let layout = Layout::from_model(&model, "torso_link").unwrap();
-    let forest = ForestEngine::from_model(&device, &model, &layout).unwrap();
-
-    let n = 4usize;
-    let mut q_data = Vec::with_capacity(n * 36);
-    let mut v_data = Vec::with_capacity(n * 35);
-    let mut com_data = Vec::with_capacity(n * 3);
-    for w in 0..n {
-        for (i, &init) in model.init_qpos.iter().enumerate().take(36) {
-            let base = init as f32;
-            let perturb = if i >= 7 {
-                0.15 * ((w as f32 + 1.0) * (i as f32) * 0.37).sin()
-            } else {
-                0.0
-            };
-            q_data.push(base + perturb);
-        }
-        for i in 0..35 {
-            v_data.push(0.2 * ((w as f32 + 1.0) * (i as f32) * 0.53).cos());
-        }
-        com_data.extend_from_slice(&[0.01 * w as f32, -0.005 * w as f32, 0.002 * w as f32]);
-    }
-    let state = State {
-        qpos: Tensor::from_data(TensorData::new(q_data, [n, 36]), &device),
-        qvel: Tensor::from_data(TensorData::new(v_data, [n, 35]), &device),
-        warm: Tensor::zeros([n, 35], &device),
-    };
-    let domain = Domain {
-        friction: Tensor::ones([n], &device),
-        com: Tensor::from_data(TensorData::new(com_data, [n, 3]), &device),
-    };
-
-    let kl = legacy.kinematics(&state, &domain).unwrap();
-    let kf = forest.kinematics(&state, &domain).unwrap();
-
-    assert!(rel_l2_f32(&values(kf.qpos.clone()), &values(kl.qpos.clone())) < 1e-6);
-    assert!(rel_l2_f32(&values(kf.xpos.clone()), &values(kl.xpos.clone())) < 1e-5);
-    assert!(rel_l2_f32(&values(kf.xquat.clone()), &values(kl.xquat.clone())) < 1e-5);
-    assert!(rel_l2_f32(&values(kf.cvel.clone()), &values(kl.cvel.clone())) < 1e-5);
-    assert!(
-        rel_l2_f32(
-            &values(kf.subtree_com.clone()),
-            &values(kl.subtree_com.clone())
-        ) < 1e-5
-    );
-
-    // Check kinematics VJP parity too!
-    let mk_bar = |len: usize, seed: f32| -> Vec<f32> {
-        (0..len).map(|i| ((i as f32) * 0.31 + seed).sin()).collect()
-    };
-    let grad = Kinematics {
-        qpos: Tensor::from_data(TensorData::new(mk_bar(n * 36, 0.1), [n, 36]), &device),
-        xpos: Tensor::from_data(
-            TensorData::new(mk_bar(n * 31 * 3, 0.2), [n, 31, 3]),
-            &device,
-        ),
-        xquat: Tensor::from_data(
-            TensorData::new(mk_bar(n * 31 * 4, 0.3), [n, 31, 4]),
-            &device,
-        ),
-        cvel: Tensor::from_data(
-            TensorData::new(mk_bar(n * 31 * 6, 0.4), [n, 31, 6]),
-            &device,
-        ),
-        subtree_com: Tensor::from_data(
-            TensorData::new(mk_bar(n * 31 * 3, 0.5), [n, 31, 3]),
-            &device,
-        ),
-    };
-    let (glq, glv) = legacy.kinematics_vjp(&state, &domain, &grad).unwrap();
-    let (gfq, gfv) = forest.kinematics_vjp(&state, &domain, &grad).unwrap();
-    assert!(rel_l2_f32(&values(gfq), &values(glq)) < 1e-5);
-    assert!(rel_l2_f32(&values(gfv), &values(glv)) < 1e-5);
 }
 
 #[test]
@@ -442,10 +346,9 @@ fn forest_multi_robot_corpus_step_and_vjp_match_cpu_reference_on_metal() {
 
 #[test]
 #[ignore = "Metal GPU throughput benchmark (run with --ignored --nocapture)"]
-fn bench_forest_vs_legacy_g1_2048_worlds_metal() {
+fn bench_forest_g1_2048_worlds_metal() {
     use std::time::Instant;
     let device = ForestEngine::default_device().unwrap();
-    let legacy = Engine::new(&device).unwrap();
     let mut model: EngineModel = serde_json::from_str(include_str!(
         "../../nabla-layout/tests/fixtures/g1_model.json"
     ))
@@ -480,24 +383,11 @@ fn bench_forest_vs_legacy_g1_2048_worlds_metal() {
     let dq = Tensor::ones([n, 36], &device);
     let dv = Tensor::ones([n, 35], &device);
 
-    let (s_l, t_l) = legacy.step(&state, &ctrl, &domain).unwrap();
-    let _ = legacy.vjp(&t_l, &domain, &dq, &dv).unwrap();
-    let _ = values(s_l.qpos);
     let (s_f, t_f) = forest.step(&state, &ctrl, &domain).unwrap();
     let _ = forest.vjp(&t_f, &domain, &dq, &dv).unwrap();
     let _ = values(s_f.qpos);
 
     let steps = 20usize;
-    let t0 = Instant::now();
-    let mut cur = state.clone();
-    for _ in 0..steps {
-        let (next, tape) = legacy.step(&cur, &ctrl, &domain).unwrap();
-        let _ = legacy.vjp(&tape, &domain, &dq, &dv).unwrap();
-        cur = next;
-    }
-    let _ = values(cur.qpos);
-    let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
-
     let t1 = Instant::now();
     let mut cur = state.clone();
     for _ in 0..steps {
@@ -517,8 +407,7 @@ fn bench_forest_vs_legacy_g1_2048_worlds_metal() {
     let forest_ms = t2.elapsed().as_secs_f64() * 1000.0 / steps as f64;
 
     eprintln!(
-        "2048w G1 (4 substeps): legacy_fwd+vjp={legacy_ms:.2} ms | forest_32lane_sparse: fwd={forest_fwd_ms:.2} ms, vjp={:.2} ms, total={forest_ms:.2} ms (ratio={:.2}x)",
+        "2048w G1 (4 substeps): forest_32lane_sparse: fwd={forest_fwd_ms:.2} ms, vjp={:.2} ms, total={forest_ms:.2} ms",
         forest_ms - forest_fwd_ms,
-        forest_ms / legacy_ms
     );
 }

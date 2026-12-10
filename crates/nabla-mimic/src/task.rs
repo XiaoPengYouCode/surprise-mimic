@@ -12,7 +12,7 @@ use nabla_random::{Key, Keys};
 
 #[cfg(feature = "metal")]
 use {
-    nabla_engine::{Domain, Engine, ForestEngine},
+    nabla_engine::{Domain, ForestEngine},
     std::sync::Arc,
 };
 
@@ -79,8 +79,6 @@ pub struct TrackingTask {
     soft_lo: Tensor<2>,
     soft_hi: Tensor<2>,
     #[cfg(feature = "metal")]
-    engine: Option<Arc<Engine>>,
-    #[cfg(feature = "metal")]
     forest: Option<Arc<ForestEngine>>,
     tracked_ids: Tensor<1, Int>,
     torso_tracked: usize,
@@ -112,8 +110,6 @@ impl TrackingTask {
             soft_lo: parameter(&model.soft[0]),
             soft_hi: parameter(&model.soft[1]),
             #[cfg(feature = "metal")]
-            engine: None,
-            #[cfg(feature = "metal")]
             forest: None,
             tracked_ids: {
                 let ids = model
@@ -133,13 +129,6 @@ impl TrackingTask {
     /// Access the robot model metadata & derived observation/action dimensions.
     pub fn model(&self) -> &Model {
         &self.model
-    }
-
-    /// Use the legacy G1 Metal kernels for tracking operations without a gradient graph.
-    #[cfg(feature = "metal")]
-    pub fn with_engine(mut self, engine: Arc<Engine>) -> Self {
-        self.engine = Some(engine);
-        self
     }
 
     /// Use the generic multi-robot [`ForestEngine`] Metal kernels for kinematics & rotation error.
@@ -335,10 +324,6 @@ impl TrackingTask {
                 let k = forest.kinematics(&physical, &domain)?;
                 return Ok(self.tracked_bodies(k.xpos, k.xquat, k.cvel, k.subtree_com));
             }
-            if let Some(engine) = &self.engine {
-                let k = engine.kinematics(&physical, &domain)?;
-                return Ok(self.tracked_bodies(k.xpos, k.xquat, k.cvel, k.subtree_com));
-            }
         }
         Ok(self.kin.bodies(&state.qpos, &state.qvel))
     }
@@ -384,17 +369,6 @@ impl TrackingTask {
             .select(0, self.ids(&state.frames))
             .slice_dim(1, self.torso_tracked..self.torso_tracked + 1)
             .squeeze_dim(1);
-        #[cfg(feature = "metal")]
-        if let Some(engine) = &self.engine
-            && !state.qpos.is_tracked()
-        {
-            let offset = self.model.links[self.model.torso].offset.map(|v| v as f32);
-            return Ok(engine.torso_anchor(
-                &state.qpos.clone().inner(),
-                &reference.inner(),
-                offset,
-            )?);
-        }
         let (position, orientation) = self.kin.torso_pose(&state.qpos);
         let inv = conjugate(&orientation);
         Ok(cat(vec![
@@ -588,9 +562,6 @@ impl TrackingTask {
             let r = r.clone().reshape([n * bodies, 4]).inner();
             if let Some(forest) = &self.forest {
                 return Ok(forest.rotation_error(&q, &r)?.reshape([n, bodies, 1]));
-            }
-            if let Some(engine) = &self.engine {
-                return Ok(engine.rotation_error(&q, &r)?.reshape([n, bodies, 1]));
             }
         }
         Ok(angle_squared(q, r))

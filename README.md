@@ -95,7 +95,7 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 | [`nabla-layout`](crates/nabla-layout) | Articulated tree topology, constant buffers, and sparse Cholesky schedules |
 | [`nabla-codegen`](crates/nabla-codegen) | Per-model C/CubeCL header and solver code generation |
 | [`nabla-sim`](crates/nabla-sim) | Float64 CPU reference dynamics, contacts, constraints, and IFT adjoints |
-| [`nabla-engine`](crates/nabla-engine) | Multi-robot CubeCL Metal physics solver (`ForestEngine`) and legacy G1 engine |
+| [`nabla-engine`](crates/nabla-engine) | Multi-robot CubeCL Metal physics solver (`ForestEngine`) |
 | [`nabla-mimic`](crates/nabla-mimic) | Reference motions, observations, rewards, and termination |
 | [`nabla-po`](crates/nabla-po) | Burn actor and critic, action-target regression, and Burnpack weights |
 | [`nabla-train`](crates/nabla-train) | Export, training, checkpoints, evaluation, and rollout recording |

@@ -95,7 +95,7 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 | [`nabla-layout`](crates/nabla-layout) | 铰接树拓扑、常量缓冲布局与稀疏 Cholesky 调度 |
 | [`nabla-codegen`](crates/nabla-codegen) | 按机型生成 C/CubeCL 头文件与求解器源码 |
 | [`nabla-sim`](crates/nabla-sim) | Float64 CPU 参考动力学、接触、约束与 IFT 伴随 |
-| [`nabla-engine`](crates/nabla-engine) | 多机器人 CubeCL Metal 物理引擎（`ForestEngine`）与旧版 G1 引擎 |
+| [`nabla-engine`](crates/nabla-engine) | 多机器人 CubeCL Metal 物理引擎（`ForestEngine`） |
 | [`nabla-mimic`](crates/nabla-mimic) | 参考动作、观测、奖励和终止条件 |
 | [`nabla-po`](crates/nabla-po) | Burn 策略与价值网络、动作目标回归和 Burnpack 权重 |
 | [`nabla-train`](crates/nabla-train) | 导出、训练、检查点、评估和轨迹录制 |

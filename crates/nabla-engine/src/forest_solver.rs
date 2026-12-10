@@ -27,7 +27,7 @@ use nabla_layout::Layout;
 use nabla_model::{EngineModel, EqualityType, GeomType, JointType, TendonType};
 use nabla_sim::{compute_body_invweight0, eval_kbimp};
 
-use crate::kinematics_dsl::math::{Quat, Vec3};
+use crate::math::{Quat, Vec3};
 use crate::{Error, Result};
 
 /// Geom type numeric tags stored in `model_u32`.

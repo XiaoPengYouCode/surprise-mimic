@@ -1,4 +1,4 @@
-use nabla_train::{EngineKind, RobotConfig, Schedule};
+use nabla_train::{RobotConfig, Schedule};
 use std::{
     collections::BTreeSet,
     env,
@@ -28,19 +28,19 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--robot-config TOML] [--engine forest|legacy]"
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--robot-config TOML]"
         }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--robot-config TOML] [--engine forest|legacy]"
+            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--robot-config TOML]"
         }
         "train" => {
             "Usage: cargo x train [--output DIR] [--data DIR]
-  [--robot ID] [--model JSON] [--robot-config TOML] [--engine forest|legacy]
+  [--robot ID] [--model JSON] [--robot-config TOML]
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
 
-Defaults: data directory data, output root logs, robot g1, engine forest, seed 0, chunk rows 1024.
+Defaults: data directory data, output root logs, robot g1, seed 0, chunk rows 1024.
 Fresh runs use 2048 worlds, horizon 64 and 16384 regression rows.
 --until-update is an absolute update number."
         }
@@ -190,10 +190,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             ("codegen" | "train" | "evaluate" | "record", "--robot-config") => {
                 robot.robot_config = Some(Path::new(value));
             }
-            ("train" | "evaluate" | "record", "--engine") => {
-                let raw = value.to_str().ok_or("--engine requires UTF-8 text")?;
-                robot.engine = EngineKind::parse(raw)?;
-            }
             ("evaluate" | "record", "--checkpoint") => checkpoint = Some(Path::new(value)),
             ("record", "--clips") => {
                 clips = Some(value.to_str().ok_or("--clips requires UTF-8 text")?)
@@ -341,12 +337,10 @@ mod tests {
             "rp1.json",
             "--robot-config",
             "configs/robots/rp1.toml",
-            "--engine",
-            "forest",
             "--output",
             "run"
         ]));
-        assert!(!valid(&["train", "--engine", "unknown"]));
+        assert!(!valid(&["train", "--engine", "legacy"]));
         assert!(valid(&[
             "export",
             "--robot",

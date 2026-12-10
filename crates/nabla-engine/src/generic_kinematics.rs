@@ -5,7 +5,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use nabla_layout::Layout;
 
-use crate::kinematics_dsl::math::{Quat, Vec3};
+use crate::math::{Quat, Vec3};
 use crate::{Error, Result};
 
 const VECTOR: usize = 3;

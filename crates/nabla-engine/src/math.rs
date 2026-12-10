@@ -79,18 +79,6 @@ impl Vec3 {
             fma(self.x, rhs.y, -(self.y * rhs.x)),
         )
     }
-
-    pub(crate) fn sum_plane(self) -> Self {
-        let mut sum = self;
-        #[unroll]
-        for step in 0..5 {
-            let offset = 16u32 >> step;
-            sum.x += plane_shuffle_xor(sum.x, offset);
-            sum.y += plane_shuffle_xor(sum.y, offset);
-            sum.z += plane_shuffle_xor(sum.z, offset);
-        }
-        sum
-    }
 }
 
 #[derive(CubeType, Clone, Copy)]

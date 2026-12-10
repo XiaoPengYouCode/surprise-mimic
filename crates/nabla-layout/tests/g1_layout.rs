@@ -2,7 +2,7 @@ use nabla_layout::Layout;
 use nabla_model::EngineModel;
 
 fn model_words() -> Vec<u32> {
-    let source = include_str!("../../nabla-engine/src/solver_dsl/model.rs");
+    let source = include_str!("fixtures/g1_model_words.rs");
     let body = source.split("MODEL_WORDS").nth(1).unwrap();
     let body = body.split("];").next().unwrap();
     body.split(|c: char| c == ',' || c.is_whitespace())

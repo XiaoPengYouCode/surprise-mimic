@@ -252,7 +252,7 @@ fn official_mjx_tracking_vjp_cpu() -> Result<()> {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn official_mjx_tracking_vjp_metal() -> Result<()> {
-    let device = nabla_engine::Engine::default_device()?.autodiff();
+    let device = nabla_engine::ForestEngine::default_device()?.autodiff();
     official_gradients(small_task(&device)?, &device)
 }
 
@@ -365,26 +365,41 @@ fn check_gradients(task: TrackingTask, d: &Device) -> Result<()> {
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
+fn g1_forest_engine(device: &Device) -> Result<nabla_engine::ForestEngine> {
+    let model: nabla_model::EngineModel = serde_json::from_str(include_str!(
+        "../../nabla-layout/tests/fixtures/g1_model.json"
+    ))?;
+    let layout = nabla_layout::Layout::from_model(&model, "torso_link")
+        .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+    Ok(nabla_engine::ForestEngine::from_model(
+        device, &model, &layout,
+    )?)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn tracking_and_gradients_on_cubecl_metal() -> Result<()> {
-    use nabla_engine::Engine;
+    use nabla_engine::ForestEngine;
     use std::sync::Arc;
 
-    let device = Engine::default_device()?;
-    let engine = Arc::new(Engine::new(&device)?);
+    let device = ForestEngine::default_device()?;
+    let engine = Arc::new(g1_forest_engine(&device)?);
     check_tracking(small_task(&device)?, &device)?;
-    check_tracking(small_task(&device)?.with_engine(engine.clone()), &device)?;
+    check_tracking(
+        small_task(&device)?.with_forest_engine(engine.clone()),
+        &device,
+    )?;
     let autodiff = device.autodiff();
-    check_gradients(small_task(&autodiff)?.with_engine(engine), &autodiff)
+    check_gradients(small_task(&autodiff)?.with_forest_engine(engine), &autodiff)
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
-    use nabla_engine::{Domain, Engine, Kinematics, State};
+    use nabla_engine::{Domain, ForestEngine, Kinematics, State};
 
-    let device = Engine::default_device()?;
-    let engine = Engine::new(&device)?;
+    let device = ForestEngine::default_device()?;
+    let engine = g1_forest_engine(&device)?;
     let task = small_task(&device)?;
     let mut state = task.reset(&[2, 9], Mode::Train, Key::seed(31))?;
     let physical = State {
@@ -441,53 +456,13 @@ fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
-fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
-    use crate::{
-        Model,
-        geometry::{Kinematics, angle_squared, cat, columns, conjugate, multiply, part, rotate},
-    };
-    use nabla_engine::Engine;
+fn fused_rotation_matches_tensor_vjp() -> Result<()> {
+    use crate::geometry::angle_squared;
+    use nabla_engine::ForestEngine;
 
-    let device = Engine::default_device()?;
-    let engine = Engine::new(&device)?;
+    let device = ForestEngine::default_device()?;
+    let engine = g1_forest_engine(&device)?;
     let d = &device.autodiff();
-    let task = small_task(d)?;
-    let frames = [4, 6, 11];
-    let q = task
-        .reset(&frames, Mode::Train, Key::seed(124))?
-        .qpos
-        .require_grad();
-    let reference = task
-        .library()
-        .bodies
-        .clone()
-        .select(0, Tensor::from_data([4i32, 6, 11], d))
-        .slice_dim(1, 7..8)
-        .squeeze_dim(1);
-    let model = Model::new()?;
-    let offset = model.links[14].offset.map(|v| v as f32);
-    let (position, orientation) = Kinematics::new(&model, d)?.torso_pose(&q);
-    let inv = conjugate(&orientation);
-    let expected = cat(vec![
-        rotate(&inv, &(part(&reference, 0, 3) - position)),
-        columns(&multiply(&inv, &part(&reference, 3, 4))),
-    ]);
-    let actual = engine.torso_anchor(&q.clone().inner(), &reference.clone().inner(), offset)?;
-    assert!((expected.clone() - actual).abs().max().into_scalar::<f32>() < 3e-6);
-    let weights = Tensor::from_data(
-        TensorData::new(
-            (0..27)
-                .map(|i| (i as f32 * 0.577).sin())
-                .collect::<Vec<_>>(),
-            [3, 9],
-        ),
-        d,
-    );
-    let baseline = (expected * weights.clone()).sum().backward();
-    let expected = q.grad(&baseline).ok_or("torso anchor gradient")?;
-    let actual =
-        engine.torso_anchor_vjp(&q.inner(), &reference.inner(), offset, &weights.inner())?;
-    assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
 
     let lhs = Tensor::from_data(
         TensorData::new(
@@ -534,7 +509,7 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
 #[cfg(feature = "metal")]
 #[test]
 fn metal_tracking_noise_matches_jax() -> Result<()> {
-    let d = nabla_engine::Engine::default_device()?;
+    let d = nabla_engine::ForestEngine::default_device()?;
     let task = small_task(&d)?;
     let kr = Key::seed(42).child(0).child(0).child(1);
     let key = Key::seed(42)

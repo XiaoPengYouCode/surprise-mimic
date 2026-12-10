@@ -13,12 +13,10 @@ mod sim_engine;
 mod training;
 
 pub use evaluate::{evaluate, evaluate_with_robot, record, record_with_robot};
-pub use sim_engine::{EngineKind, SimEngine, SimTape};
+pub use sim_engine::{SimEngine, SimTape};
 pub use training::{Schedule, train};
 
 use burn::tensor::Device;
-use nabla_engine::Engine;
-#[cfg(target_os = "macos")]
 use nabla_engine::ForestEngine;
 use nabla_layout::Layout;
 use nabla_mimic::{Model, MotionLibrary, RobotSpec, TrackingTask};
@@ -28,7 +26,7 @@ use std::{fs, path::Path, sync::Arc};
 
 const G1_ENGINE_MODEL_JSON: &str = include_str!("../../nabla-layout/tests/fixtures/g1_model.json");
 
-/// Robot and simulator selection for training, evaluation, and recording.
+/// Robot selection for training, evaluation, and recording.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RobotConfig<'a> {
     /// Robot identifier (`"g1"` by default, or any robot id matching `model_json`).
@@ -37,8 +35,6 @@ pub struct RobotConfig<'a> {
     pub model_json: Option<&'a Path>,
     /// Optional path to a declarative per-robot TOML profile (`configs/robots/<id>.toml`).
     pub robot_config: Option<&'a Path>,
-    /// Physics backend (`Forest` by default; `Legacy` is G1-only).
-    pub engine: EngineKind,
 }
 
 impl RobotConfig<'_> {
@@ -226,60 +222,36 @@ pub(crate) fn runtime(
             "Differentiable physics requires an Apple Metal GPU".into(),
         ));
     }
-    let device = Engine::default_device()?;
-    match robot.engine {
-        EngineKind::Legacy => {
-            if robot.robot_name() != "g1" || robot.model_json.is_some() {
-                return Err(Error::Invalid(
-                    "--engine legacy only supports Unitree G1; use --engine forest for other robots"
-                        .into(),
-                ));
-            }
-            let engine = Arc::new(Engine::new(&device)?);
-            let task = TrackingTask::new(MotionLibrary::load(data, &device)?, &device)?;
-            #[cfg(target_os = "macos")]
-            let task = task.with_engine(engine.clone());
-            Ok((device, SimEngine::Legacy(engine), task))
+    let device = ForestEngine::default_device()?;
+    let engine_model = load_engine_model(robot)?;
+    let profile = load_robot_profile(robot, &engine_model)?;
+    let com_body = if let Some(p) = &profile {
+        p.robot.com_body.as_str()
+    } else {
+        default_com_body(&engine_model)?
+    };
+    let layout = Layout::from_model(&engine_model, com_body)?;
+    let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
+    let is_g1 =
+        engine_model.robot == "g1" && robot.model_json.is_none() && robot.robot_config.is_none();
+    let spec = if is_g1 {
+        RobotSpec::g1()?
+    } else {
+        let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
+        if let Some(p) = &profile {
+            base.with_profile(p)?
+        } else {
+            base
         }
-        EngineKind::Forest => {
-            #[cfg(target_os = "macos")]
-            {
-                let engine_model = load_engine_model(robot)?;
-                let profile = load_robot_profile(robot, &engine_model)?;
-                let com_body = if let Some(p) = &profile {
-                    p.robot.com_body.as_str()
-                } else {
-                    default_com_body(&engine_model)?
-                };
-                let layout = Layout::from_model(&engine_model, com_body)?;
-                let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
-                let is_g1 = engine_model.robot == "g1"
-                    && robot.model_json.is_none()
-                    && robot.robot_config.is_none();
-                let spec = if is_g1 {
-                    RobotSpec::g1()?
-                } else {
-                    let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
-                    if let Some(p) = &profile {
-                        base.with_profile(p)?
-                    } else {
-                        base
-                    }
-                };
-                let model = Model::from_spec(&spec)?;
-                let library = if is_g1 {
-                    MotionLibrary::load(data, &device)?
-                } else {
-                    MotionLibrary::load_for_model(data, &model, &device)?
-                };
-                let task = TrackingTask::from_model(library, model, &device)?
-                    .with_forest_engine(forest.clone());
-                Ok((device, SimEngine::Forest(forest), task))
-            }
-            #[cfg(not(target_os = "macos"))]
-            Err(Error::Invalid(
-                "ForestEngine requires an Apple Metal GPU".into(),
-            ))
-        }
-    }
+    };
+    let model = Model::from_spec(&spec)?;
+    let library = if is_g1 {
+        MotionLibrary::load(data, &device)?
+    } else {
+        MotionLibrary::load_for_model(data, &model, &device)?
+    };
+    let task = TrackingTask::from_model(library, model, &device)?;
+    #[cfg(target_os = "macos")]
+    let task = task.with_forest_engine(forest.clone());
+    Ok((device, SimEngine::new(forest), task))
 }
