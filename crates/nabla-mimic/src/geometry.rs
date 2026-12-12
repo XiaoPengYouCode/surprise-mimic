@@ -98,7 +98,7 @@ struct Layer {
     rotation: Tensor<3>,
 }
 
-struct TorsoStep {
+pub(crate) struct ChainStep {
     qpos_index: usize,
     offset: Tensor<2>,
     rotation: Tensor<2>,
@@ -108,7 +108,7 @@ struct TorsoStep {
 pub struct Kinematics {
     joints: usize,
     layers: Vec<Layer>,
-    torso_steps: Vec<TorsoStep>,
+    torso_steps: Vec<ChainStep>,
 }
 
 impl Kinematics {
@@ -170,16 +170,24 @@ impl Kinematics {
             })
             .collect::<Result<_>>()?;
 
-        // Build generic kinematic chain from root (link 0) to torso link.
-        let mut torso_ids = Vec::new();
-        let mut cur = model.torso;
+        let torso_steps = Self::chain(model, model.torso, device);
+
+        Ok(Self {
+            joints,
+            layers,
+            torso_steps,
+        })
+    }
+
+    pub(crate) fn chain(model: &Model, target_body: usize, device: &Device) -> Vec<ChainStep> {
+        let mut ids = Vec::new();
+        let mut cur = target_body;
         while cur != 0 {
-            torso_ids.push(cur);
+            ids.push(cur);
             cur = model.links[cur].parent;
         }
-        torso_ids.reverse();
-        let torso_steps = torso_ids
-            .into_iter()
+        ids.reverse();
+        ids.into_iter()
             .map(|id| {
                 let link = &model.links[id];
                 let anorm = link
@@ -196,26 +204,20 @@ impl Kinematics {
                     .sum::<f64>()
                     .sqrt()
                     .max(1e-12);
-                TorsoStep {
+                ChainStep {
                     qpos_index: id + 6,
                     offset: vector(link.offset.map(|v| v as f32), device),
                     rotation: vector(link.rotation.map(|v| (v / rnorm) as f32), device),
                     axis: vector(link.axis.map(|v| (v / anorm) as f32), device),
                 }
             })
-            .collect();
-
-        Ok(Self {
-            joints,
-            layers,
-            torso_steps,
-        })
+            .collect()
     }
 
-    pub fn torso_pose(&self, qpos: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+    pub(crate) fn eval_chain(qpos: &Tensor<2>, steps: &[ChainStep]) -> (Tensor<2>, Tensor<2>) {
         let mut pos = part(qpos, 0, 3);
         let mut q = unit_root(qpos);
-        for step in &self.torso_steps {
+        for step in steps {
             pos = pos + rotate(&q, &step.offset);
             let start = multiply(&q, &step.rotation);
             let half = part(qpos, step.qpos_index, 1) * 0.5;
@@ -223,6 +225,10 @@ impl Kinematics {
             q = multiply(&start, &local);
         }
         (pos, q)
+    }
+
+    pub fn torso_pose(&self, qpos: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        Self::eval_chain(qpos, &self.torso_steps)
     }
 
     pub fn bodies(&self, qpos: &Tensor<2>, qvel: &Tensor<2>) -> Tensor<3> {

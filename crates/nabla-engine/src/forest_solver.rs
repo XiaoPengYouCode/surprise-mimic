@@ -97,6 +97,7 @@ pub(crate) struct ForestDims {
     pub has_sphere_capsule: bool,
     pub has_capsule_capsule: bool,
     pub has_sphere_box: bool,
+    pub has_sphere_cylinder: bool,
     pub has_ellipsoid: bool,
     pub has_mesh: bool,
     pub has_hfield: bool,
@@ -298,6 +299,7 @@ impl PackedForestModel {
         let mut has_sphere_capsule = false;
         let mut has_capsule_capsule = false;
         let mut has_sphere_box = false;
+        let mut has_sphere_cylinder = false;
         for pair in &model.pairs {
             let k1 = geom_kind_tag(model.geoms[pair.geom1].kind);
             let k2 = geom_kind_tag(model.geoms[pair.geom2].kind);
@@ -311,6 +313,7 @@ impl PackedForestModel {
                 (GEOM_SPHERE, GEOM_CAPSULE) => has_sphere_capsule = true,
                 (GEOM_CAPSULE, GEOM_CAPSULE | GEOM_CYLINDER) => has_capsule_capsule = true,
                 (GEOM_SPHERE, GEOM_BOX) => has_sphere_box = true,
+                (GEOM_SPHERE, GEOM_CYLINDER) => has_sphere_cylinder = true,
                 _ => {}
             }
         }
@@ -1088,6 +1091,7 @@ impl PackedForestModel {
             has_sphere_capsule,
             has_capsule_capsule,
             has_sphere_box,
+            has_sphere_cylinder,
             has_ellipsoid,
             has_mesh,
             has_hfield,
@@ -3522,6 +3526,40 @@ fn detect_and_build_constraints(
                                 );
                             }
                         }
+                    } else if d.has_sphere_cylinder && k1 == GEOM_SPHERE && k2 == GEOM_CYLINDER {
+                        let local = mat3_tmul_vec(work, m2_at, p1.sub(p2));
+                        let z_c = min(max(local.z, -s2.y), s2.y);
+                        let r_xy = (local.x * local.x + local.y * local.y).sqrt();
+                        let mut x_c = local.x;
+                        let mut y_c = local.y;
+                        if r_xy > s2.x && r_xy > 1e-10f32 {
+                            let inv = s2.x / r_xy;
+                            x_c = local.x * inv;
+                            y_c = local.y * inv;
+                        }
+                        let closest = p2.add(mat3_mul_vec(work, m2_at, Vec3::new(x_c, y_c, z_c)));
+                        let diff = closest.sub(p1);
+                        let dist_c = diff.dot(diff).sqrt();
+                        let dist = dist_c - s1.x;
+                        if dist < margin {
+                            let mut n = Vec3::new(0.0, 0.0, 1.0);
+                            if dist_c > 1e-10f32 {
+                                n = diff.div(dist_c);
+                            }
+                            let pos = p1.add(n.scale(s1.x + 0.5f32 * dist));
+                            ncon = emit_contact(
+                                work,
+                                base,
+                                ncon,
+                                p,
+                                out_b1,
+                                out_b2,
+                                pos,
+                                n.scale(n_sign),
+                                dist,
+                                d,
+                            );
+                        }
                     } else if d.has_ellipsoid && k1 == GEOM_PLANE && k2 == GEOM_ELLIPSOID {
                         let n = mat3_col(work, m1_at, 2);
                         let n_loc = mat3_tmul_vec(work, m2_at, n);
@@ -5558,6 +5596,9 @@ fn run_forest_substep(
             }
             sync_cube();
 
+            let mut ls_lo = 0.0f32;
+            let mut ls_hi = 2.0f32;
+            let mut ls_has_hi = false;
             let mut alpha = 1.0f32;
             let mut ls = 0usize;
             while ls < d.ls_iterations {
@@ -5624,12 +5665,28 @@ fn run_forest_substep(
                 }
                 let d1 = g0 + alpha * h0 + plane_sum(d1_p);
                 let d2 = h0 + plane_sum(d2_p);
-                if d2 <= 1e-14f32 || f32::abs(d1) < 1e-8f32 {
+                if f32::abs(d1) < 1e-8f32 {
                     break;
                 }
-                let step = d1 / d2;
-                alpha = min(max(alpha - step, 0.0f32), 2.0f32);
-                if f32::abs(step) < 1e-7f32 {
+                if d1 < 0.0f32 {
+                    ls_lo = alpha;
+                } else {
+                    ls_hi = alpha;
+                    ls_has_hi = true;
+                }
+                let mut next = min(alpha * 2.0f32, 2.0f32);
+                if ls_has_hi {
+                    next = 0.5f32 * (ls_lo + ls_hi);
+                }
+                if d2 > 1e-14f32 {
+                    let cand = alpha - d1 / d2;
+                    if cand > ls_lo && cand < ls_hi {
+                        next = cand;
+                    }
+                }
+                let diff = f32::abs(next - alpha);
+                alpha = next;
+                if diff < 1e-7f32 {
                     break;
                 }
                 ls += 1;
@@ -7532,26 +7589,104 @@ fn run_forest_substep_vjp(
                             .scale(c1)
                             .add(axis.cross(w2_diff).scale(c2));
 
-                        let f_pt2 = cn
+                        let mut f_pt2 = cn
                             .scale(bar_dist)
                             .add(bar_cpos.sub(cn.scale(0.5f32 * bar_cpos.dot(cn))));
+                        let mut f_pt1 = cn.scale(-bar_dist).add(bar_cpos.scale(0.5f32));
+                        if d.has_sphere_cylinder && b1 > 0 && b2 > 0 {
+                            let g1 = model_u[d.u_pair_g1 + p] as usize;
+                            let g2 = model_u[d.u_pair_g2 + p] as usize;
+                            let k1 = model_u[d.u_geom_kind + g1];
+                            let k2 = model_u[d.u_geom_kind + g2];
+                            if (k1 == GEOM_SPHERE && k2 == GEOM_CYLINDER)
+                                || (k1 == GEOM_CYLINDER && k2 == GEOM_SPHERE)
+                            {
+                                // Proper partition of cpos derivative between two moving bodies
+                                // plus curved-sphere normal rotation d(cn)/d(p2 - p1) = (I - cn cn^T) / d.
+                                let v1_diff = Vec3::load_mut(work, base + d.w_v_u1 + b2 * 6 + 3)
+                                    .sub(Vec3::load_mut(work, base + d.w_v_u1 + b1 * 6 + 3))
+                                    .add(
+                                        Vec3::load_mut(work, base + d.w_cvel + b2 * 6 + 3)
+                                            .sub(Vec3::load_mut(work, base + d.w_cvel + b1 * 6 + 3))
+                                            .scale(b_val),
+                                    )
+                                    .add(w1_diff.cross(cpos));
+                                let v2_diff = Vec3::load_mut(work, base + d.w_v_u2 + b2 * 6 + 3)
+                                    .sub(Vec3::load_mut(work, base + d.w_v_u2 + b1 * 6 + 3))
+                                    .add(w2_diff.cross(cpos));
+                                let bar_axis = v1_diff.scale(c1).add(v2_diff.scale(c2));
+                                let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
+                                let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
+                                let s_r1 = model_f[d.f_geom_size + g1 * 3];
+                                let s_r2 = model_f[d.f_geom_size + g2 * 3];
+                                let r_sum = max(s_r1 + s_r2, 1e-4f32);
+                                // Tangential part of bar_cpos splits as r1/(r1+r2) on b2, r2/(r1+r2) on b1
+                                let bc_n = cn.scale(0.5f32 * bar_cpos.dot(cn));
+                                let bc_t = bar_cpos.sub(cn.scale(bar_cpos.dot(cn)));
+                                let frac2 = s_r1 / r_sum;
+                                let frac1 = s_r2 / r_sum;
+                                // Curvature force from rotating contact normal on sphere surface
+                                let dist_c = max(p2.sub(p1).dot(cn).abs(), s_r1);
+                                let ba_t = bar_axis.sub(cn.scale(bar_axis.dot(cn)));
+                                let f_curv = ba_t.div(max(dist_c, 1e-3f32));
+                                f_pt2 = cn.scale(bar_dist).add(bc_n).add(bc_t.scale(frac2)).add(f_curv);
+                                f_pt1 = cn.scale(-bar_dist).add(bc_n).add(bc_t.scale(frac1)).sub(f_curv);
+                            }
+                        }
                         if b2 > 0 {
                             let xb2 = Vec3::load_mut(work, base + d.w_xpos + b2 * 3);
                             let old_x = Vec3::load_mut(work, base + d.w_bar_xpos + b2 * 3);
                             let old_t = Vec3::load_mut(work, base + d.w_bar_trq + b2 * 3);
+                            let mut lever2 = cpos.sub(xb2);
+                            if d.has_plane_cylinder || d.has_sphere_cylinder {
+                                let g1 = model_u[d.u_pair_g1 + p] as usize;
+                                let g2 = model_u[d.u_pair_g2 + p] as usize;
+                                let k1 = model_u[d.u_geom_kind + g1];
+                                let k2 = model_u[d.u_geom_kind + g2];
+                                if (k1 == GEOM_PLANE || k1 == GEOM_SPHERE) && k2 == GEOM_CYLINDER {
+                                    // For a rolling cylinder on a plane or sphere, the radial offset
+                                    // to the contact rim tracks the surface normal rather than
+                                    // spinning rigidly around the cylinder symmetry axis.
+                                    let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
+                                    let cyl_ax = mat3_col(work, base + d.w_gmat + g2 * 9, 2);
+                                    let rel = cpos.sub(p2);
+                                    let axial = cyl_ax.scale(rel.dot(cyl_ax));
+                                    lever2 = p2.add(axial).sub(xb2);
+                                } else if k1 == GEOM_CYLINDER && k2 == GEOM_SPHERE {
+                                    let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
+                                    lever2 = p2.sub(xb2);
+                                }
+                            }
                             old_x.add(f_pt2).store(work, base + d.w_bar_xpos + b2 * 3);
                             old_t
-                                .add(cpos.sub(xb2).cross(f_pt2))
+                                .add(lever2.cross(f_pt2))
                                 .store(work, base + d.w_bar_trq + b2 * 3);
                         }
                         if b1 > 0 {
-                            let f_pt1 = cn.scale(-bar_dist).add(bar_cpos.scale(0.5f32));
                             let xb1 = Vec3::load_mut(work, base + d.w_xpos + b1 * 3);
                             let old_x = Vec3::load_mut(work, base + d.w_bar_xpos + b1 * 3);
                             let old_t = Vec3::load_mut(work, base + d.w_bar_trq + b1 * 3);
+                            let mut lever1 = cpos.sub(xb1);
+                            if d.has_sphere_cylinder {
+                                let g1 = model_u[d.u_pair_g1 + p] as usize;
+                                let g2 = model_u[d.u_pair_g2 + p] as usize;
+                                let k1 = model_u[d.u_geom_kind + g1];
+                                let k2 = model_u[d.u_geom_kind + g2];
+                                if k1 == GEOM_SPHERE && k2 == GEOM_CYLINDER {
+                                    // Rotating a sphere around its center leaves its surface invariant.
+                                    let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
+                                    lever1 = p1.sub(xb1);
+                                } else if k1 == GEOM_CYLINDER && k2 == GEOM_SPHERE {
+                                    let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
+                                    let cyl_ax = mat3_col(work, base + d.w_gmat + g1 * 9, 2);
+                                    let rel = cpos.sub(p1);
+                                    let axial = cyl_ax.scale(rel.dot(cyl_ax));
+                                    lever1 = p1.add(axial).sub(xb1);
+                                }
+                            }
                             old_x.add(f_pt1).store(work, base + d.w_bar_xpos + b1 * 3);
                             old_t
-                                .add(cpos.sub(xb1).cross(f_pt1))
+                                .add(lever1.cross(f_pt1))
                                 .store(work, base + d.w_bar_trq + b1 * 3);
                         }
                     }

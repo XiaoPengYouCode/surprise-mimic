@@ -1,9 +1,9 @@
 use crate::random::Key;
-use burn::tensor::{Bool, DType, Device, Tensor};
+use burn::tensor::{Bool, DType, Device, Tensor, TensorData};
 
 use crate::network::{Actor, Critic, LATENT, TAIL};
 use crate::optim::{Accumulator, Optimizer, ema};
-use crate::window::{action_targets, indices};
+use crate::window::{ActionLayout, action_targets_grouped, indices};
 use crate::{Error, PolicySpec, Result, RobotMetadata, td_lambda};
 
 const REGRESSION_ROWS: u32 = 16384;
@@ -113,6 +113,7 @@ fn rollout_precision(device: &Device) -> DType {
 #[derive(Clone)]
 pub struct Learner {
     pub(crate) spec: PolicySpec,
+    pub(crate) action_layout: ActionLayout,
     pub(crate) robot: Option<RobotMetadata>,
     pub(crate) actor: Actor,
     pub(crate) ema: Actor,
@@ -135,6 +136,7 @@ impl Learner {
     /// Initializes the actor and critic for an arbitrary robot [`PolicySpec`].
     pub fn with_spec(seed: u64, spec: PolicySpec, device: &Device) -> Result<Self> {
         spec.validate()?;
+        let action_layout = ActionLayout::uniform_position(spec.joints)?;
         let device = device.clone().without_autodiff();
         let precision = rollout_precision(&device);
         let root = Key::seed(seed);
@@ -145,6 +147,7 @@ impl Learner {
         let critic_opt = Optimizer::new(critic.net.params(), false);
         Ok(Self {
             spec,
+            action_layout,
             robot: None,
             actor,
             ema,
@@ -166,6 +169,30 @@ impl Learner {
 
     pub fn set_robot_metadata(&mut self, metadata: RobotMetadata) {
         self.robot = Some(metadata);
+    }
+
+    /// Configures per-group action isolation (for example, separating position joints from velocity wheels).
+    pub fn with_action_layout(mut self, layout: ActionLayout) -> Result<Self> {
+        self.set_action_layout(layout)?;
+        Ok(self)
+    }
+
+    /// Replaces the active [`ActionLayout`], verifying its joint count matches [`Self::spec`].
+    pub fn set_action_layout(&mut self, layout: ActionLayout) -> Result<()> {
+        if layout.joints() != self.spec.joints {
+            return Err(Error::Invalid(format!(
+                "action layout has {} joints, expected {}",
+                layout.joints(),
+                self.spec.joints
+            )));
+        }
+        self.action_layout = layout;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn action_layout(&self) -> &ActionLayout {
+        &self.action_layout
     }
 
     pub fn spec(&self) -> PolicySpec {
@@ -359,7 +386,7 @@ impl Learner {
             u32::try_from(worlds).map_err(|_| Error::Invalid("too many rollout worlds".into()))?;
         let device = batch.action.device().without_autodiff();
         let scale = action_scale.clone().without_autodiff();
-        let (target, live) = action_targets(
+        let (target, live) = action_targets_grouped(
             &batch
                 .action
                 .clone()
@@ -372,7 +399,17 @@ impl Learner {
                 .reshape([m, spec.joints]),
             &scale,
             self.iteration,
+            &self.action_layout,
         )?;
+        let reg_weight = if self.action_layout.is_single_default_position() {
+            scale.clone()
+        } else {
+            let factors = Tensor::from_data(
+                TensorData::new(self.action_layout.regression_scale_factors(), [spec.joints]),
+                &device,
+            );
+            scale.clone() * factors
+        };
         let history = batch
             .history
             .clone()
@@ -401,7 +438,7 @@ impl Learner {
                 let g = goal.clone().select(0, ix.clone()).cast(DType::F32);
                 let y = target.clone().select(0, ix);
                 let err = ((model.apply(&x, &g, self.precision) - y)
-                    * scale.clone().unsqueeze_dim(0))
+                    * reg_weight.clone().unsqueeze_dim(0))
                 .square()
                 .mean_dim(1)
                 .squeeze_dim::<1>(1);
@@ -515,6 +552,7 @@ mod tests {
         let critic_opt = Optimizer::new(critic.net.params(), false);
         let mut learner = Learner {
             spec,
+            action_layout: ActionLayout::uniform_position(spec.joints)?,
             robot: None,
             actor,
             ema,
@@ -567,6 +605,80 @@ mod tests {
             assert!(dh.abs().max().into_scalar::<f32>() > 0.);
             assert!(dg.abs().max().into_scalar::<f32>() > 0.);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_learner_update_balances_mixed_position_and_velocity_joints() -> Result<()> {
+        let d = &Device::flex();
+        let spec = PolicySpec::for_joints(7);
+        let kinds = [
+            crate::ActionKind::Position,
+            crate::ActionKind::Position,
+            crate::ActionKind::Position,
+            crate::ActionKind::Position,
+            crate::ActionKind::Velocity,
+            crate::ActionKind::Velocity,
+            crate::ActionKind::Position,
+        ];
+        let scales = [0.25, 0.25, 0.25, 0.25, 20.0, 20.0, 0.5];
+        let layout = ActionLayout::from_kinds_and_scales(&kinds, &scales, None, None)?;
+        let factors = layout.regression_scale_factors();
+        // Position joints keep factor 1.0 (0.03/0.03); velocity joints scale by 0.03/1.6.
+        assert!((factors[0] - 1.0).abs() < 1e-6);
+        assert!((factors[6] - 1.0).abs() < 1e-6);
+        assert!((factors[4] - (0.03f32 / 1.6)).abs() < 1e-6);
+        assert!((factors[5] - (0.03f32 / 1.6)).abs() < 1e-6);
+
+        let root = Key::seed(7);
+        let actor = Actor::small_for_test_with_spec(spec, root.child(1), d)?;
+        let ema = actor.clone();
+        let critic = Critic::with_spec(spec, root.child(2), d)?;
+        let actor_opt = Optimizer::new(actor.params(), true);
+        let critic_opt = Optimizer::new(critic.net.params(), false);
+        let mut learner = Learner {
+            spec,
+            action_layout: ActionLayout::uniform_position(spec.joints)?,
+            robot: None,
+            actor,
+            ema,
+            critic,
+            actor_opt,
+            critic_opt,
+            seed: 7,
+            key: root.child(0).child(0).child(0),
+            iteration: 0,
+            env_steps: 0,
+            precision: DType::F32,
+        };
+        // Reject mismatched joint count.
+        assert!(
+            learner
+                .set_action_layout(ActionLayout::uniform_position(5)?)
+                .is_err()
+        );
+        learner.set_action_layout(layout)?;
+
+        let batch = WindowBatch {
+            history: Tensor::ones([2, 2, spec.history_dim], d) * 0.1,
+            goal: Tensor::ones([2, 2, spec.goal_dim], d) * 0.2,
+            action: Tensor::zeros([2, 2, spec.joints], d),
+            raw_loss_action_grad: Tensor::from_data(
+                [[[1.0f32, 1.0, 1.0, 1.0, 100.0, 100.0, 1.0]; 2]; 2],
+                d,
+            ),
+            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: Tensor::zeros([2, 2], d),
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let scale = Tensor::from_data([0.25f32, 0.25, 0.25, 0.25, 20.0, 20.0, 0.5], d);
+        let update = learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
+        assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
+        assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
+        assert_eq!(learner.iteration(), 1);
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ pub use model::{
     HFieldData, Joint, JointType, MeshData, Options, Tendon, TendonType,
 };
 pub use profile::{
-    ControlProfile, ExportProfile, JointControl, JointRule, RobotIdentity, RobotProfile,
-    TrackingProfile,
+    ActuatorMode, ControlProfile, ExportProfile, JointControl, JointRule, RobotIdentity,
+    RobotProfile, TrackingProfile,
 };
 pub use robots::{KNOWN_ROBOTS, RobotPreset, export_known_robot, preset};

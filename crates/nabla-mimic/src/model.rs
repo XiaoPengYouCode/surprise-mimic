@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::robot::{FootCapsule, RobotSpec};
+use crate::robot::{ClearanceBox, FootCapsule, RobotSpec};
 use nalgebra::{Quaternion, Unit, UnitQuaternion, Vector3};
 
 pub use crate::robot::{G1_JOINTS as JOINTS, G1_TRACKED_BODIES as BODY_NAMES, Link};
@@ -28,6 +28,15 @@ pub struct Model {
     pub scale: Vec<f64>,
     pub control: [Vec<f64>; 2],
     pub soft: [Vec<f64>; 2],
+    pub velocity_joints: Vec<bool>,
+    /// Optional NablaPO target step size (rad) override for position-controlled joints.
+    pub position_step_delta: Option<f64>,
+    /// Optional NablaPO target step size (rad/s) override for velocity-controlled joints.
+    pub velocity_step_delta: Option<f64>,
+    /// Upper-body / torso collision primitives checked for unwanted floor contact.
+    pub clearance_boxes: Vec<ClearanceBox>,
+    /// Geometric height ratio relative to a full-scale humanoid (`1.0` for G1, `~0.18` for Beni).
+    pub height_scale: f64,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Body {
@@ -83,21 +92,43 @@ impl Model {
         let mut ctrl_hi = vec![0.; nj];
         let mut soft_lo = vec![0.; nj];
         let mut soft_hi = vec![0.; nj];
+        let is_g1 = spec.id == "g1";
         for (i, j) in spec.links[1..].iter().enumerate() {
-            offset[i] = spec.default_pose[i];
+            let is_vel = spec.velocity_joints.get(i).copied().unwrap_or(false);
+            offset[i] = if is_vel { 0.0 } else { spec.default_pose[i] };
             scale[i] = if let Some(scales) = &spec.action_scales {
                 scales[i]
+            } else if j.stiffness > 1e-6 && j.effort > 1e-6 {
+                0.25 * j.effort / j.stiffness
             } else {
                 let arm = j.armature.max(1e-4);
                 0.25 * j.effort / (arm * (10. * std::f64::consts::TAU).powi(2))
             };
-            ctrl_lo[i] = j.limit[0] - 4. * scale[i];
-            ctrl_hi[i] = j.limit[1] + 4. * scale[i];
-            let margin = (j.limit[1] - j.limit[0]) * 0.05;
-            soft_lo[i] = j.limit[0] + margin;
-            soft_hi[i] = j.limit[1] - margin;
+            if is_vel {
+                // Match mjlab actions.py (clip=None): no artificial ctrl clamp; actuator forcerange enforces torque limits.
+                ctrl_lo[i] = -1.0e6;
+                ctrl_hi[i] = 1.0e6;
+                soft_lo[i] = -1.0e6;
+                soft_hi[i] = 1.0e6;
+            } else {
+                if is_g1 {
+                    ctrl_lo[i] = j.limit[0] - 4. * scale[i];
+                    ctrl_hi[i] = j.limit[1] + 4. * scale[i];
+                } else {
+                    ctrl_lo[i] = -1.0e6;
+                    ctrl_hi[i] = 1.0e6;
+                }
+                let margin = (j.limit[1] - j.limit[0]) * 0.05;
+                soft_lo[i] = j.limit[0] + margin;
+                soft_hi[i] = j.limit[1] - margin;
+            }
         }
-        Ok(Self {
+        let velocity_joints = if spec.velocity_joints.len() == nj {
+            spec.velocity_joints.clone()
+        } else {
+            vec![false; nj]
+        };
+        let mut model = Self {
             id: spec.id.clone(),
             links: spec.links.clone(),
             feet: spec.feet.clone(),
@@ -107,7 +138,18 @@ impl Model {
             scale,
             control: [ctrl_lo, ctrl_hi],
             soft: [soft_lo, soft_hi],
-        })
+            velocity_joints,
+            position_step_delta: spec.position_step_delta,
+            velocity_step_delta: spec.velocity_step_delta,
+            clearance_boxes: spec.clearance_boxes.clone(),
+            height_scale: 1.0,
+        };
+        let mut q_ref = vec![0.0; nj + 7];
+        q_ref[3] = 1.0;
+        q_ref[7..].copy_from_slice(&spec.default_pose);
+        let standing_h = (-model.foot_min(&q_ref)).max(0.05);
+        model.height_scale = (standing_h / 0.70).clamp(0.18, 1.0);
+        Ok(model)
     }
 
     /// Number of actuated joints (excluding the free root).

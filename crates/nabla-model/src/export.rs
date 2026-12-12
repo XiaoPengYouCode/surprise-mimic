@@ -903,6 +903,7 @@ fn write_body_xml(
                     let dof = model.dofs.get(joint.dofadr);
                     let armature = dof.map_or(0.0, |d| d.armature);
                     let damping = dof.map_or(0.0, |d| d.damping);
+                    let frictionloss = dof.map_or(0.0, |d| d.frictionloss);
                     let _ = write!(
                         out,
                         "{inner}<joint name=\"{}\" type=\"{kind}\" axis=\"{} {} {}\" armature=\"{}\" damping=\"{}\"",
@@ -913,6 +914,22 @@ fn write_body_xml(
                         FmtG(armature),
                         FmtG(damping),
                     );
+                    if frictionloss > 0.0
+                        && let Some(d) = dof
+                    {
+                        let _ = write!(
+                            out,
+                            " frictionloss=\"{}\" solreffriction=\"{} {}\" solimpfriction=\"{} {} {} {} {}\"",
+                            FmtG(frictionloss),
+                            FmtG(d.solref[0]),
+                            FmtG(d.solref[1]),
+                            FmtG(d.solimp[0]),
+                            FmtG(d.solimp[1]),
+                            FmtG(d.solimp[2]),
+                            FmtG(d.solimp[3]),
+                            FmtG(d.solimp[4]),
+                        );
+                    }
                     if joint.limited {
                         let _ = write!(
                             out,

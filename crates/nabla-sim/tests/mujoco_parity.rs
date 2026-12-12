@@ -28,6 +28,13 @@ fn check_mujoco_step_parity(
     tol_qpos: f64,
     tol_qvel: f64,
 ) {
+    let mut model_owned = model.clone();
+    // Ensure both MuJoCo and nabla-sim converge to the exact constraint optimum
+    // (low runtime caps such as ls_iterations=8 can truncate MuJoCo's line search
+    // on narrow DOF dry-friction sticking kinks).
+    model_owned.options.iterations = model_owned.options.iterations.max(50);
+    model_owned.options.ls_iterations = model_owned.options.ls_iterations.max(50);
+    let model = &model_owned;
     let layout = Layout::from_model(model, com_body).unwrap();
     let xml = model.to_mjcf_xml();
     let mj_model = MjModel::from_xml_string(&xml).expect("OUT.xml must compile in MuJoCo");
@@ -313,4 +320,46 @@ fn vendor_humanoids_dr02_a3_rpo_pm01_match_mujoco_free_and_contact() {
             p.expected_dof
         );
     }
+}
+
+#[test]
+fn beni_7dof_step_matches_mujoco_free_and_contact() {
+    use nabla_model::{export_known_robot, preset};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/robots");
+    let p = preset("beni").expect("beni preset");
+    if !root.join(p.relative_asset).exists() {
+        return;
+    }
+    let model = export_known_robot("beni", &root).expect("export beni");
+    assert_eq!(model.nu(), p.expected_dof);
+
+    let mut qpos_air = model.init_qpos.clone();
+    qpos_air[2] = 0.5;
+    let qvel: Vec<f64> = (0..model.nv())
+        .map(|i| 0.2 * ((i as f64) * 0.5).cos())
+        .collect();
+    // Include non-zero wheel velocity commands (indices 3 = LW, 6 = RW) and leg position targets.
+    let ctrl: Vec<f64> = (0..model.nu())
+        .map(|i| {
+            if i == 3 || i == 6 {
+                5.0 * if i == 3 { 1.0 } else { -0.8 }
+            } else {
+                0.25 * ((i as f64) * 0.4).sin()
+            }
+        })
+        .collect();
+    check_mujoco_step_parity(
+        &model, p.com_body, &qpos_air, &qvel, &ctrl, false, 1e-6, 1e-5,
+    );
+
+    let mut qpos_con = model.init_qpos.clone();
+    qpos_con[2] = 0.106;
+    check_mujoco_step_parity(
+        &model, p.com_body, &qpos_con, &qvel, &ctrl, true, 5e-5, 5e-4,
+    );
+    eprintln!(
+        "  [beni ({} DoF)] nabla-sim CPU == MuJoCo 3.17 (free <1e-6 & active wheel-floor contact <5e-5)",
+        p.expected_dof
+    );
 }

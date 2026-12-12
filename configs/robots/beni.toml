@@ -1,0 +1,108 @@
+[robot]
+id = "beni"
+display_name = "Mondo Robotics Beni"
+relative_asset = "beni/mjcf/beni.xml"
+com_body = "base_link"
+expected_dof = 7
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+foot_geoms = [
+  "LW_collision",
+  "RW_collision",
+]
+
+[control]
+# Mondo Robotics Beni is a ~1.68 kg self-balancing wheel-legged robot (MIT).
+# Gains, effort caps, armatures, and action scales mirror Open-Beni's beni_robot.py.
+default_kp = 0.5
+default_kv = 0.02
+default_action_scale = 0.25
+
+[[joints]]
+match = "L1"
+mode = "position"
+kp = 0.5
+kv = 0.02
+effort = 1.375
+armature = 0.0001625
+action_scale = 0.25
+
+[[joints]]
+match = "R1"
+mode = "position"
+kp = 0.5
+kv = 0.02
+effort = 1.375
+armature = 0.0001625
+action_scale = 0.25
+
+[[joints]]
+match = "L2"
+mode = "position"
+kp = 0.5
+kv = 0.02
+effort = 3.6
+armature = 0.0005375
+action_scale = 0.25
+
+[[joints]]
+match = "R2"
+mode = "position"
+kp = 0.5
+kv = 0.02
+effort = 3.6
+armature = 0.0005375
+action_scale = 0.25
+
+[[joints]]
+match = "LW"
+mode = "velocity"
+kv = 0.004
+effort = 0.6
+armature = 0.0
+action_scale = 20.0
+
+[[joints]]
+match = "RW"
+mode = "velocity"
+kv = 0.004
+effort = 0.6
+armature = 0.0
+action_scale = 20.0
+
+[[joints]]
+match = "head_yaw"
+mode = "position"
+kp = 3.0
+kv = 0.05
+effort = 0.1
+armature = 0.0
+action_scale = 0.5
+
+[tracking]
+tracked_bodies = [
+  "base_link",
+  "head",
+  "L1_Link",
+  "L2_Link",
+  "LW_Link",
+  "R1_Link",
+  "R2_Link",
+  "RW_Link",
+]
+
+[tracking.default_pose]
+L1 = 0.3
+R1 = 0.3
+L2 = 0.5
+R2 = 0.5
+head_yaw_joint = 0.0

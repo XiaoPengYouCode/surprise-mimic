@@ -827,17 +827,40 @@ fn primal_linesearch(
         (d1, d2)
     };
 
+    let mut lo = 0.0;
+    let mut hi = 2.0;
+    let mut has_hi = false;
     let mut alpha = 1.0;
     for _ in 0..ls_iters.max(8) {
         let (d1, d2) = eval_d1_d2(alpha);
-        if d2 <= 1e-18 || d1.abs() < 1e-12 {
+        if d1.abs() < 1e-12 {
             break;
         }
-        let step = d1 / d2;
-        alpha = (alpha - step).clamp(0.0, 2.0);
-        if step.abs() < 1e-12 {
+        if d1 < 0.0 {
+            lo = alpha;
+        } else {
+            hi = alpha;
+            has_hi = true;
+        }
+        let next = if d2 > 1e-18 {
+            let cand = alpha - d1 / d2;
+            if cand > lo && cand < hi {
+                cand
+            } else if has_hi {
+                0.5 * (lo + hi)
+            } else {
+                (alpha * 2.0).min(2.0)
+            }
+        } else if has_hi {
+            0.5 * (lo + hi)
+        } else {
+            (alpha * 2.0).min(2.0)
+        };
+        if (next - alpha).abs() < 1e-12 {
+            alpha = next;
             break;
         }
+        alpha = next;
     }
     alpha
 }

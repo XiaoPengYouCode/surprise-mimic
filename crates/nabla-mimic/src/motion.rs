@@ -230,7 +230,13 @@ fn append_clip(
         let yaw = (2. * (w * z + x * y)).atan2(1. - 2. * (y * y + z * z));
         let heading = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), -yaw)
             * Vector3::from_column_slice(&v[..3]);
-        goals.extend((0..nj).map(|j| (p[7 + j] - model.offset[j]) as f32));
+        goals.extend((0..nj).map(|j| {
+            if model.velocity_joints.get(j).copied().unwrap_or(false) {
+                0.0f32
+            } else {
+                (p[7 + j] - model.offset[j]) as f32
+            }
+        }));
         goals.extend(v[6..6 + nj].iter().map(|x| (x * 0.2) as f32));
         goals.extend(g.iter().map(|&x| x as f32));
         goals.extend(v[3..6].iter().map(|x| (x * 0.5) as f32));

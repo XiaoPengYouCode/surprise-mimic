@@ -6,7 +6,7 @@
 
 use crate::Result;
 use nabla_layout::Layout;
-use nabla_model::{EngineModel, GeomType, JointType, RobotProfile};
+use nabla_model::{ActuatorMode, EngineModel, GeomType, JointType, RobotProfile};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
 
@@ -55,6 +55,10 @@ pub struct Link {
     pub limit: [f64; 2],
     pub effort: f64,
     pub armature: f64,
+    #[serde(default)]
+    pub stiffness: f64,
+    #[serde(default)]
+    pub damping: f64,
 }
 
 /// A foot contact capsule attached to a link.
@@ -63,6 +67,19 @@ pub struct FootCapsule {
     pub body: usize,
     pub radius: f64,
     pub points: [[f64; 3]; 2],
+}
+
+/// Upper-body / torso collision primitive checked for unwanted floor contact.
+#[derive(Clone, Debug)]
+pub struct ClearanceBox {
+    /// Link index in [`RobotSpec::links`] (0 = root/base_link).
+    pub body: usize,
+    /// Geom center in the owning link's local frame.
+    pub center: [f64; 3],
+    /// Scaled half-axes of the oriented box/capsule in the owning link's local frame.
+    pub axes: [[f64; 3]; 3],
+    /// Isotropic radius for spheres/capsules/cylinders (`0.0` for boxes).
+    pub radius: f64,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +116,15 @@ pub struct RobotSpec {
     /// Explicit per-joint action scale overrides (rad per unit policy action).
     /// When `None`, [`crate::Model::from_spec`] falls back to the effort/armature formula.
     pub action_scales: Option<Vec<f64>>,
+    /// Marks continuous velocity-servo joints (e.g. wheels) that track reference velocity
+    /// rather than position and have no joint-angle limits.
+    pub velocity_joints: Vec<bool>,
+    /// Optional NablaPO target step size (rad) override for position-controlled joints.
+    pub position_step_delta: Option<f64>,
+    /// Optional NablaPO target step size (rad/s) override for velocity-controlled joints.
+    pub velocity_step_delta: Option<f64>,
+    /// Upper-body / torso collision primitives that must not contact the floor.
+    pub clearance_boxes: Vec<ClearanceBox>,
     /// Link index used as the torso reference for root-relative observations.
     pub torso: usize,
 }
@@ -154,6 +180,10 @@ impl RobotSpec {
             joint_limits,
             default_pose,
             action_scales: None,
+            velocity_joints: vec![false; joints],
+            position_step_delta: None,
+            velocity_step_delta: None,
+            clearance_boxes: Vec::new(),
             torso,
         })
     }
@@ -174,14 +204,16 @@ impl RobotSpec {
         }
         // Build 0-based links from bodies[1..].
         let mut links = Vec::with_capacity(model.bodies.len() - 1);
+        let mut velocity_joints = Vec::with_capacity(model.bodies.len().saturating_sub(2));
         for b in 1..model.bodies.len() {
             let body = &model.bodies[b];
             let joint = model.joints.get(body.jntadr).ok_or_else(|| {
                 crate::Error::Invalid(format!("body {} missing joint", body.name))
             })?;
             let parent = if body.parent == 0 { 0 } else { body.parent - 1 };
-            let (axis, limit, effort, armature) = if joint.kind == JointType::Free {
-                ([0.0, 0.0, 1.0], [0.0, 0.0], 0.0, 0.0)
+            let (axis, limit, effort, armature, stiffness, damping) = if joint.kind == JointType::Free
+            {
+                ([0.0, 0.0, 1.0], [0.0, 0.0], 0.0, 0.0, 0.0, 0.0)
             } else {
                 let dof = model.dofs.get(joint.dofadr);
                 let armature = dof.map_or(0.01, |d| d.armature.max(1e-4));
@@ -189,6 +221,16 @@ impl RobotSpec {
                     .actuators
                     .iter()
                     .find(|a| a.target == Some(body.jntadr));
+                let stiffness = act
+                    .map_or(0.0, |a| (-a.biasprm.get(1).copied().unwrap_or(0.0)).max(0.0));
+                let damping = act
+                    .map_or(0.0, |a| (-a.biasprm.get(2).copied().unwrap_or(0.0)).max(0.0));
+                let is_vel = act.is_some_and(|a| {
+                    a.biastype == 1
+                        && a.biasprm.get(1).copied().unwrap_or(0.0).abs() < 1e-12
+                        && a.biasprm.get(2).copied().unwrap_or(0.0).abs() > 1e-12
+                });
+                velocity_joints.push(is_vel);
                 let effort = if joint.actfrclimited && joint.actfrcrange[1] > 0.0 {
                     joint.actfrcrange[1]
                 } else if let Some(a) = act
@@ -204,7 +246,7 @@ impl RobotSpec {
                 } else {
                     [-std::f64::consts::PI, std::f64::consts::PI]
                 };
-                (joint.axis, limit, effort, armature)
+                (joint.axis, limit, effort, armature, stiffness, damping)
             };
             links.push(Link {
                 name: body.name.clone(),
@@ -216,6 +258,8 @@ impl RobotSpec {
                 limit,
                 effort,
                 armature,
+                stiffness,
+                damping,
             });
         }
 
@@ -282,6 +326,79 @@ impl RobotSpec {
                         body: link_idx,
                         radius: g.size[0],
                         points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Extract upper-body / torso collision primitives (root, torso, and any non-foot
+        // upper branch such as head) so tracking tasks penalize & terminate torso floor contact.
+        let mut leads_to_foot = vec![false; links.len()];
+        for foot in &feet {
+            let mut cur = foot.body;
+            while cur != 0 && cur != torso {
+                leads_to_foot[cur] = true;
+                let parent = links[cur].parent;
+                if parent == cur {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        let mut clearance_boxes = Vec::new();
+        for g in &model.geoms {
+            if g.body == 0 {
+                continue;
+            }
+            let link_idx = g.body - 1;
+            let body_lower = model.bodies[g.body].name.to_lowercase();
+            let geom_lower = g.name.to_lowercase();
+            let is_foot = model.foot_geoms.iter().any(|f| f == &g.name)
+                || geom_lower.contains("foot")
+                || geom_lower.contains("ankle")
+                || body_lower.contains("foot")
+                || body_lower.contains("ankle_roll")
+                || body_lower.contains("ankle_x");
+            if is_foot {
+                continue;
+            }
+            let is_upper = link_idx == 0
+                || link_idx == torso
+                || (!feet.is_empty() && !leads_to_foot[link_idx]);
+            if !is_upper {
+                continue;
+            }
+            let q = UnitQuaternion::new_normalize(Quaternion::new(
+                g.quat[0], g.quat[1], g.quat[2], g.quat[3],
+            ));
+            match g.kind {
+                GeomType::Box => {
+                    let ax = q * Vector3::new(g.size[0], 0.0, 0.0);
+                    let ay = q * Vector3::new(0.0, g.size[1], 0.0);
+                    let az = q * Vector3::new(0.0, 0.0, g.size[2]);
+                    clearance_boxes.push(ClearanceBox {
+                        body: link_idx,
+                        center: g.pos,
+                        axes: [[ax.x, ax.y, ax.z], [ay.x, ay.y, ay.z], [az.x, az.y, az.z]],
+                        radius: 0.0,
+                    });
+                }
+                GeomType::Sphere => {
+                    clearance_boxes.push(ClearanceBox {
+                        body: link_idx,
+                        center: g.pos,
+                        axes: [[0.0; 3]; 3],
+                        radius: g.size[0],
+                    });
+                }
+                GeomType::Capsule | GeomType::Cylinder => {
+                    let az = q * Vector3::new(0.0, 0.0, g.size[1]);
+                    clearance_boxes.push(ClearanceBox {
+                        body: link_idx,
+                        center: g.pos,
+                        axes: [[az.x, az.y, az.z], [0.0; 3], [0.0; 3]],
+                        radius: g.size[0],
                     });
                 }
                 _ => {}
@@ -361,6 +478,10 @@ impl RobotSpec {
             joint_limits,
             default_pose,
             action_scales: None,
+            velocity_joints,
+            position_step_delta: None,
+            velocity_step_delta: None,
+            clearance_boxes,
             torso,
         })
     }
@@ -403,6 +524,17 @@ impl RobotSpec {
             self.default_pose[idx] = angle;
         }
         self.action_scales = Some(profile.resolve_action_scales(&self.joint_names));
+        self.velocity_joints = profile
+            .resolve_modes(&self.joint_names)
+            .into_iter()
+            .map(|mode| match mode {
+                ActuatorMode::Position => false,
+                ActuatorMode::Velocity => true,
+                _ => false,
+            })
+            .collect();
+        self.position_step_delta = profile.control.position_step_delta;
+        self.velocity_step_delta = profile.control.velocity_step_delta;
         Ok(self)
     }
 }

@@ -1,20 +1,18 @@
 use crate::Result;
 use crate::{
-    Fall, Model, MotionLibrary,
+    BeniOnnxBase, Fall, Model, MotionLibrary,
     geometry::{
-        Kinematics, angle_squared, cat, columns, conjugate, cross, gravity, multiply, part, rotate,
-        yaw,
+        ChainStep, Kinematics, angle_squared, cat, columns, conjugate, cross, gravity, multiply,
+        part, rotate, yaw,
     },
     randomization::{Randomization, sensor_noise},
 };
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation::relu};
 use nabla_random::{Key, Keys};
+use std::sync::Arc;
 
 #[cfg(feature = "metal")]
-use {
-    nabla_engine::{Domain, ForestEngine},
-    std::sync::Arc,
-};
+use nabla_engine::{Domain, ForestEngine};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -36,6 +34,12 @@ pub struct State {
     pub frames: Vec<u32>,
     pub steps: Vec<u32>,
     pub noise_keys: Keys,
+    /// Optional precomputed frozen base-policy setpoint for the current step (`[N, joints]`).
+    pub base_ctrl: Option<Tensor<2>>,
+    /// Optional frozen base-policy recurrent hidden state (`[N, 512]`).
+    pub base_hidden: Option<Tensor<2>>,
+    /// Optional frozen base-policy previous action (`[N, 7]`).
+    pub base_last_action: Option<Tensor<2>>,
 }
 
 /// Actor and critic inputs for the current tracking frame.
@@ -66,7 +70,14 @@ impl Terms {
     }
 }
 
-/// Differentiable G1 tracking task using Burn on the supplied device.
+struct ClearanceTarget {
+    chain: Vec<ChainStep>,
+    center: Tensor<2>,
+    axes: [Tensor<2>; 3],
+    radius: f32,
+}
+
+/// Differentiable tracking task using Burn on the supplied device.
 pub struct TrackingTask {
     library: MotionLibrary,
     model: Model,
@@ -78,6 +89,16 @@ pub struct TrackingTask {
     hi: Tensor<2>,
     soft_lo: Tensor<2>,
     soft_hi: Tensor<2>,
+    pos_mask: Tensor<2>,
+    vel_mask: Tensor<2>,
+    vel_slot0: Tensor<2>,
+    vel_slot1: Tensor<2>,
+    has_vel_joints: bool,
+    /// Per-frame `[total_frames]` indicator (`1.0` during post-jump touchdown & settle phase,
+    /// `0.0` before takeoff and mid-air) used for differentiable soft-landing absorption rewards.
+    settle_mask: Tensor<1>,
+    clearance_targets: Vec<ClearanceTarget>,
+    base_policy: Option<Arc<BeniOnnxBase>>,
     #[cfg(feature = "metal")]
     forest: Option<Arc<ForestEngine>>,
     tracked_ids: Tensor<1, Int>,
@@ -101,6 +122,78 @@ impl TrackingTask {
             .iter()
             .position(|&id| id == model.torso)
             .ok_or_else(|| crate::Error::Invalid("torso link is not tracked".into()))?;
+        let has_vel_joints = model.velocity_joints.iter().any(|&v| v);
+        let pos_mask_vals: Vec<f64> = model
+            .velocity_joints
+            .iter()
+            .map(|&v| if v { 0.0 } else { 1.0 })
+            .collect();
+        let vel_mask_vals: Vec<f64> = model
+            .velocity_joints
+            .iter()
+            .map(|&v| if v { 1.0 } else { 0.0 })
+            .collect();
+        let vel_indices: Vec<usize> = model
+            .velocity_joints
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| v.then_some(i))
+            .collect();
+        let mut vel_slot0_vals = vec![0.0; model.joints()];
+        let mut vel_slot1_vals = vec![0.0; model.joints()];
+        if let Some(&i0) = vel_indices.first() {
+            vel_slot0_vals[i0] = 1.0;
+        }
+        if let Some(&i1) = vel_indices.get(1) {
+            vel_slot1_vals[i1] = 1.0;
+        }
+        let clearance_targets = model
+            .clearance_boxes
+            .iter()
+            .map(|cb| ClearanceTarget {
+                chain: Kinematics::chain(&model, cb.body, d),
+                center: parameter(&cb.center),
+                axes: [
+                    parameter(&cb.axes[0]),
+                    parameter(&cb.axes[1]),
+                    parameter(&cb.axes[2]),
+                ],
+                radius: cb.radius as f32,
+            })
+            .collect();
+        let library = library.into_device(d);
+        let settle_mask = {
+            let total = usize::try_from(library.frames)?;
+            let mut mask = vec![0.0f32; total];
+            if has_vel_joints && total > 0 {
+                let ref_z: Vec<f32> = part(&library.qpos, 2, 1)
+                    .squeeze_dim::<1>(1)
+                    .try_into_data()?
+                    .try_into_vec_as::<f32>()?;
+                for clip in &library.clips {
+                    let start = usize::try_from(clip.start)?;
+                    let end = (start + usize::try_from(clip.frames)?).min(total);
+                    let mut seen_airborne = false;
+                    for f in start..end {
+                        if ref_z[f] > 0.22 {
+                            seen_airborne = true;
+                        }
+                        if !seen_airborne {
+                            continue;
+                        }
+                        let look_end = (f + 15).min(end);
+                        let future_max = ref_z[f..look_end]
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        if ref_z[f] < 0.155 && future_max < 0.165 {
+                            mask[f] = 1.0;
+                        }
+                    }
+                }
+            }
+            data(mask, [total], d)
+        };
         Ok(Self {
             kin: Kinematics::new(&model, d)?,
             offset: parameter(&model.offset),
@@ -109,6 +202,14 @@ impl TrackingTask {
             hi: parameter(&model.control[1]),
             soft_lo: parameter(&model.soft[0]),
             soft_hi: parameter(&model.soft[1]),
+            pos_mask: parameter(&pos_mask_vals),
+            vel_mask: parameter(&vel_mask_vals),
+            vel_slot0: parameter(&vel_slot0_vals),
+            vel_slot1: parameter(&vel_slot1_vals),
+            has_vel_joints,
+            settle_mask,
+            clearance_targets,
+            base_policy: None,
             #[cfg(feature = "metal")]
             forest: None,
             tracked_ids: {
@@ -120,7 +221,7 @@ impl TrackingTask {
                 Tensor::from_data(TensorData::new(ids, [model.tracked.len()]), d)
             },
             model,
-            library: library.into_device(d),
+            library,
             device: d.clone(),
             torso_tracked,
         })
@@ -129,6 +230,12 @@ impl TrackingTask {
     /// Access the robot model metadata & derived observation/action dimensions.
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// Attach a frozen pretrained upright base policy for Residual RL.
+    pub fn with_base_policy(mut self, base: Arc<BeniOnnxBase>) -> Self {
+        self.base_policy = Some(base);
+        self
     }
 
     /// Use the generic multi-robot [`ForestEngine`] Metal kernels for kinematics & rotation error.
@@ -166,10 +273,36 @@ impl TrackingTask {
         qvel: &Tensor<2>,
         bias: &Tensor<2>,
         previous: &Tensor<2>,
+        frames: &[u32],
     ) -> Tensor<2> {
         let joints = self.model.joints();
+        let q_rel = part(qpos, 7, joints) - self.offset.clone() + bias.clone();
+        let q_rel = if self.has_vel_joints {
+            // Repurpose the two unbounded wheel-angle slots to carry torso-frame (dx, dz)
+            // spatial offset to the reference trajectory (giving wall-approach distance
+            // feedback without changing checkpoint tensor shapes or affecting non-wheeled robots).
+            let reference = self
+                .library
+                .bodies
+                .clone()
+                .select(0, self.ids(frames))
+                .slice_dim(1, self.torso_tracked..self.torso_tracked + 1)
+                .squeeze_dim(1);
+            let (position, orientation) = self.kin.torso_pose(qpos);
+            let rel_pos = rotate(
+                &conjugate(&orientation),
+                &(part(&reference, 0, 3) - position),
+            );
+            let dx = (part(&rel_pos, 0, 1) * 2.0).clamp(-2.0, 2.0);
+            let dz = (part(&rel_pos, 2, 1) * 2.0).clamp(-2.0, 2.0);
+            q_rel * self.pos_mask.clone()
+                + dx * self.vel_slot0.clone()
+                + dz * self.vel_slot1.clone()
+        } else {
+            q_rel
+        };
         cat(vec![
-            part(qpos, 7, joints) - self.offset.clone() + bias.clone(),
+            q_rel,
             part(qvel, 6, joints) * 0.2,
             part(qvel, 3, 3) * 0.5,
             gravity(&part(qpos, 3, 4)),
@@ -195,7 +328,14 @@ impl TrackingTask {
         let keys = Keys::root(key, d).split(n)?;
         let (qpos, qvel, friction, com, bias) = match mode {
             Mode::Train => {
-                let r = Randomization::sample(&keys, qpos, qvel, &self.soft_lo, &self.soft_hi)?;
+                let r = Randomization::sample(
+                    &keys,
+                    qpos,
+                    qvel,
+                    &self.soft_lo,
+                    &self.soft_hi,
+                    self.model.height_scale as f32,
+                )?;
                 (r.qpos, r.qvel, r.friction, r.com, r.bias)
             }
             Mode::Eval => (
@@ -207,11 +347,24 @@ impl TrackingTask {
             ),
         };
         let previous = Tensor::zeros([n, joints], d);
-        let mut reading = self.proprio(&qpos, &qvel, &bias, &previous);
+        let mut reading = self.proprio(&qpos, &qvel, &bias, &previous, frames);
         if mode == Mode::Train {
             reading = reading + sensor_noise(&keys.child(4)?, joints)?;
         }
         let noise_keys = keys.child(5)?;
+        let (base_ctrl, base_hidden, base_last_action) = if let Some(bp) = &self.base_policy {
+            let next_frames = self.next(frames)?;
+            let next_ids = self.ids(&next_frames);
+            let ref_qpos = self.library.qpos.clone().select(0, next_ids.clone());
+            let ref_qvel = self.library.qvel.clone().select(0, next_ids);
+            let ref_base = self.base_at(&next_frames);
+            let h0 = Tensor::zeros([n, BeniOnnxBase::HIDDEN_DIM], d);
+            let a0 = Tensor::zeros([n, BeniOnnxBase::ACT_DIM], d);
+            let (bc, bh, ba) = bp.step(&qpos, &qvel, &ref_qpos, &ref_qvel, &ref_base, &h0, &a0);
+            (Some(bc), Some(bh), Some(ba))
+        } else {
+            (None, None, None)
+        };
         Ok(State {
             qpos,
             qvel,
@@ -224,19 +377,41 @@ impl TrackingTask {
             frames: frames.to_owned(),
             steps: vec![0; n],
             noise_keys,
+            base_ctrl,
+            base_hidden,
+            base_last_action,
         })
     }
 
-    fn base(&self, frames: &[u32]) -> Result<Tensor<2>> {
-        Ok(part(
-            &self
-                .library
-                .qpos
-                .clone()
-                .select(0, self.ids(&self.next(frames)?)),
+    fn base_at(&self, frames: &[u32]) -> Tensor<2> {
+        let ids = self.ids(frames);
+        let q = part(
+            &self.library.qpos.clone().select(0, ids.clone()),
             7,
             self.model.joints(),
-        ))
+        );
+        if self.has_vel_joints {
+            let v = part(
+                &self.library.qvel.clone().select(0, ids),
+                6,
+                self.model.joints(),
+            );
+            q * self.pos_mask.clone() + v * self.vel_mask.clone()
+        } else {
+            q
+        }
+    }
+
+    fn base(&self, frames: &[u32]) -> Result<Tensor<2>> {
+        Ok(self.base_at(&self.next(frames)?))
+    }
+
+    fn base_for(&self, state: &State) -> Result<Tensor<2>> {
+        if let Some(bc) = &state.base_ctrl {
+            Ok(bc.clone())
+        } else {
+            self.base(&state.frames)
+        }
     }
 
     fn ctrl(&self, action: &Tensor<2>, base: &Tensor<2>) -> Tensor<2> {
@@ -250,11 +425,11 @@ impl TrackingTask {
     }
 
     pub fn control(&self, state: &State, action: &Tensor<2>) -> Result<Tensor<2>> {
-        Ok(self.ctrl(action, &self.base(&state.frames)?))
+        Ok(self.ctrl(action, &self.base_for(state)?))
     }
 
     pub fn action_bounds(&self, state: &State) -> Result<(Tensor<2>, Tensor<2>)> {
-        let base = self.base(&state.frames)?;
+        let base = self.base_for(state)?;
         Ok((
             (self.lo.clone() - base.clone()) / self.scale.clone(),
             (self.hi.clone() - base) / self.scale.clone(),
@@ -270,15 +445,8 @@ impl TrackingTask {
     ) -> Result<State> {
         let (qpos, qvel, warm) = physics;
         let frames = self.next(&state.frames)?;
-        let applied = self.applied(
-            action,
-            &part(
-                &self.library.qpos.clone().select(0, self.ids(&frames)),
-                7,
-                self.model.joints(),
-            ),
-        );
-        let reading = self.proprio(&qpos, &qvel, &state.bias, &applied);
+        let applied = self.applied(action, &self.base_for(state)?);
+        let reading = self.proprio(&qpos, &qvel, &state.bias, &applied, &frames);
         let reading = match mode {
             Mode::Train => {
                 reading + sensor_noise(&state.noise_keys.child(1)?, self.model.joints())?
@@ -293,6 +461,27 @@ impl TrackingTask {
             ],
             1,
         );
+        let (base_ctrl, base_hidden, base_last_action) = if let Some(bp) = &self.base_policy {
+            let next_frames = self.next(&frames)?;
+            let next_ids = self.ids(&next_frames);
+            let ref_qpos = self.library.qpos.clone().select(0, next_ids.clone());
+            let ref_qvel = self.library.qvel.clone().select(0, next_ids);
+            let ref_base = self.base_at(&next_frames);
+            let [n, _] = qpos.dims();
+            let d = &self.device;
+            let prev_h = state
+                .base_hidden
+                .clone()
+                .unwrap_or_else(|| Tensor::zeros([n, BeniOnnxBase::HIDDEN_DIM], d));
+            let prev_a = state
+                .base_last_action
+                .clone()
+                .unwrap_or_else(|| Tensor::zeros([n, BeniOnnxBase::ACT_DIM], d));
+            let (bc, bh, ba) = bp.step(&qpos, &qvel, &ref_qpos, &ref_qvel, &ref_base, &prev_h, &prev_a);
+            (Some(bc), Some(bh), Some(ba))
+        } else {
+            (None, None, None)
+        };
         Ok(State {
             qpos,
             qvel,
@@ -305,6 +494,9 @@ impl TrackingTask {
             frames,
             steps: state.steps.iter().map(|step| step + 1).collect(),
             noise_keys,
+            base_ctrl,
+            base_hidden,
+            base_last_action,
         })
     }
 
@@ -379,9 +571,13 @@ impl TrackingTask {
 
     fn critic(&self, state: &State, anchor: &Tensor<2>, goal: Tensor<2>) -> Result<Tensor<2>> {
         let reference = self.library.qpos.clone().select(0, self.ids(&state.frames));
-        let prev_frames: Vec<_> = state.frames.iter().map(|f| f.saturating_sub(1)).collect();
-        let applied = self.applied(&state.previous, &self.base(&prev_frames)?);
-        let proprio = self.proprio(&state.qpos, &state.qvel, &state.bias, &applied);
+        let applied = if self.base_policy.is_some() {
+            self.applied(&state.previous, &self.base_for(state)?)
+        } else {
+            let prev_frames: Vec<_> = state.frames.iter().map(|f| f.saturating_sub(1)).collect();
+            self.applied(&state.previous, &self.base(&prev_frames)?)
+        };
+        let proprio = self.proprio(&state.qpos, &state.qvel, &state.bias, &applied, &state.frames);
         let linear = rotate(
             &conjugate(&yaw(&part(&state.qpos, 3, 4))),
             &part(&state.qvel, 0, 3),
@@ -470,17 +666,74 @@ impl TrackingTask {
             .squeeze_dim(1)
     }
 
+    /// Minimum world-Z clearance of all upper-body / torso collision primitives.
+    /// Returns `None` when `clearance_boxes` is empty (e.g. embedded G1 golden model).
+    pub fn torso_clearance(&self, state: &State) -> Option<Tensor<1>> {
+        if self.clearance_targets.is_empty() {
+            return None;
+        }
+        let mut min_z: Option<Tensor<1>> = None;
+        for target in &self.clearance_targets {
+            let (pos, q) = Kinematics::eval_chain(&state.qpos, &target.chain);
+            // Third row of R_body in local coordinates: R^T * [0, 0, +1] = -gravity(q).
+            let rz = -gravity(&q);
+            let cz = (rz.clone() * target.center.clone()).sum_dim(1);
+            let mut ext = ((rz.clone() * target.axes[0].clone()).sum_dim(1).square() + 1e-10).sqrt();
+            ext = ext + ((rz.clone() * target.axes[1].clone()).sum_dim(1).square() + 1e-10).sqrt();
+            ext = ext + ((rz * target.axes[2].clone()).sum_dim(1).square() + 1e-10).sqrt();
+            let z = (part(&pos, 2, 1) + cz - ext - target.radius).squeeze_dim(1);
+            min_z = Some(match min_z {
+                Some(prev) => prev.min_pair(z),
+                None => z,
+            });
+        }
+        min_z
+    }
+
     pub fn penalty(&self, state: &State) -> Result<Tensor<1>> {
         let (z, tilt) = self.term_errors(state);
-        Ok(((relu(z - 0.08) / 0.17).square() + (relu(tilt - 0.10) / 0.70).square()) * -0.04)
+        let mut pen =
+            ((relu(z - 0.08) / 0.17).square() + (relu(tilt - 0.10) / 0.70).square()) * -0.04;
+        if let Some(clear) = self.torso_clearance(state) {
+            let margin = 0.014f64;
+            let violation = relu(clear.mul_scalar(-1.0).add_scalar(margin)) / margin;
+            let clear_pen = (violation.clone() * 0.08 + violation.square() * 0.16) * -1.0;
+            pen = pen + clear_pen;
+        }
+        if self.has_vel_joints {
+            let settle = self.settle_mask.clone().select(0, self.ids(&state.frames));
+            let vz = part(&state.qvel, 2, 1).squeeze_dim::<1>(1);
+            let actual_z = part(&state.qpos, 2, 1).squeeze_dim::<1>(1);
+            // Positive bounded soft-landing absorption bonuses (purely policy-learned via BPTT,
+            // never negative so landing never incentivizes early termination):
+            // 1) Reward zero upward rebound after touchdown (vz <= 0.05 m/s).
+            let soft_rebound = (relu(vz.clone() - 0.05).square() * (-1.0 / (0.25 * 0.25))).exp() * 0.025;
+            // 2) Reward keeping torso level/crouched with zero bounce overshoot (z <= 0.118 m).
+            let soft_overshoot =
+                (relu(actual_z - 0.118).square() * (-1.0 / (0.020 * 0.020))).exp() * 0.020;
+            // 3) Reward calm vertical settling (|vz| -> 0) after landing.
+            let soft_calm = (vz.square() * (-1.0 / (0.35 * 0.35))).exp() * 0.015;
+            // 4) Gentle global speed guard only above realistic leg snap speed (> 28 rad/s).
+            let leg_qv = part(&state.qvel, 6, self.model.joints()) * self.pos_mask.clone();
+            let speed_excess = (relu(leg_qv.abs() - 28.0) / 12.0)
+                .square()
+                .sum_dim(1)
+                .squeeze_dim::<1>(1)
+                * -0.008;
+            pen = pen + (soft_rebound + soft_overshoot + soft_calm) * settle + speed_excess;
+        }
+        Ok(pen)
     }
 
     pub fn ends(&self, state: &State) -> Result<(Tensor<1, Bool>, Tensor<1, Bool>)> {
         let (z, tilt) = self.term_errors(state);
-        let terminated = z
+        let mut terminated = z
             .greater_elem(0.25)
             .bool_or(tilt.greater_elem(0.8))
             .bool_or(self.finite(state).bool_not());
+        if let Some(clear) = self.torso_clearance(state) {
+            terminated = terminated.bool_or(clear.lower_elem(0.002));
+        }
         let truncated = state
             .frames
             .iter()
@@ -497,8 +750,11 @@ impl TrackingTask {
 
     pub fn eval_errors(&self, state: &State) -> Result<(Tensor<2>, Vec<Option<Fall>>)> {
         let (height, tilt) = self.term_errors(state);
-        let height = height
-            .greater_elem(0.25)
+        let mut height_bad = height.greater_elem(0.25);
+        if let Some(clear) = self.torso_clearance(state) {
+            height_bad = height_bad.bool_or(clear.lower_elem(0.002));
+        }
+        let height = height_bad
             .try_into_data()?
             .try_into_vec_as::<bool>()?;
         let tilt = tilt
@@ -523,19 +779,18 @@ impl TrackingTask {
             .collect();
         let reference = self.library.qpos.clone().select(0, self.ids(&state.frames));
         let joints = self.model.joints();
-        Ok((
-            part(&state.qpos, 7, joints) - part(&reference, 7, joints),
-            falls,
-        ))
+        let joint_err = part(&state.qpos, 7, joints) - part(&reference, 7, joints);
+        let joint_err = if self.has_vel_joints {
+            joint_err * self.pos_mask.clone()
+        } else {
+            joint_err
+        };
+        Ok((joint_err, falls))
     }
 
     fn change(&self, state: &State, action: &Tensor<2>) -> Result<Tensor<2>> {
         let base = self.base(&state.frames)?;
-        let now = part(
-            &self.library.qpos.clone().select(0, self.ids(&state.frames)),
-            7,
-            self.model.joints(),
-        );
+        let now = self.base_at(&state.frames);
         let fresh: Vec<_> = state.steps.iter().map(|&step| step == 0).collect();
         let fresh = Tensor::<2, Bool>::from_data(
             TensorData::new(fresh, [state.steps.len(), 1]),
@@ -549,8 +804,22 @@ impl TrackingTask {
             .all_dim(1);
         let rest = state.previous.clone().equal_elem(0.).all_dim(1);
         let reset = fresh.bool_or(same.bool_and(rest));
-        let first = action.clone() + (base.clone() - self.offset.clone()) / self.scale.clone();
-        let running = action.clone() - state.previous.clone() + (base - now) / self.scale.clone();
+        if self.base_policy.is_some() {
+            let running = action.clone() - state.previous.clone();
+            return Ok(running.mask_where(reset.expand(action.dims()), action.clone()));
+        }
+        let delta = if self.has_vel_joints {
+            (base.clone() - now) * self.pos_mask.clone()
+        } else {
+            base.clone() - now
+        };
+        let first_delta = if self.has_vel_joints {
+            (base - self.offset.clone()) * self.pos_mask.clone()
+        } else {
+            base - self.offset.clone()
+        };
+        let first = action.clone() + first_delta / self.scale.clone();
+        let running = action.clone() - state.previous.clone() + delta / self.scale.clone();
         Ok(running.mask_where(reset.expand(action.dims()), first))
     }
 
@@ -600,17 +869,20 @@ impl TrackingTask {
             |a: Tensor<3>, b: Tensor<3>| (a - b).square().sum_dim(2).mean_dim(1).squeeze_dim(2);
         let term = |x: Tensor<2>, std: f64, w: f64| (x * (-1. / (std * std))).exp() * (0.02 * w);
         let q = part(&state.qpos, 7, self.model.joints());
+        let limit_w = if self.has_vel_joints { -0.06 } else { -0.04 };
         let limit = (relu(q.clone() - self.soft_hi.clone()) + relu(self.soft_lo.clone() - q))
             .sum_dim(1)
-            * -0.04;
+            * limit_w;
+        let pos_std = 0.3 * self.model.height_scale.sqrt().max(0.35);
+        let vel_std = 1.0 * self.model.height_scale.sqrt().max(0.45);
         let values = cat(vec![
-            term(err(ap, pos), 0.3, 1.),
+            term(err(ap, pos), pos_std, 1.),
             term(
                 self.rotation_error(&rot, &aq)?.mean_dim(1).squeeze_dim(2),
                 0.4,
                 1.,
             ),
-            term(err(part(&actual, 7, 3), part(&reference, 7, 3)), 1., 1.),
+            term(err(part(&actual, 7, 3), part(&reference, 7, 3)), vel_std, 1.),
             term(
                 err(part(&actual, 10, 3), part(&reference, 10, 3)),
                 314. / 100.,

@@ -152,8 +152,13 @@ impl PolicyLearner for Agent {
         Record(self.run.checkpoint())
     }
     fn load_record(mut self, record: Record) -> Self {
+        let layout = self.run.learner.action_layout().clone();
         self.run = TrainingRun::from_checkpoint(&record.0, &self.device())
             .expect("apply training checkpoint");
+        self.run
+            .learner
+            .set_action_layout(layout)
+            .expect("restore action layout");
         self
     }
     fn device(&self) -> Device {

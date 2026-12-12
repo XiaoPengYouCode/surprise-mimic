@@ -10,7 +10,7 @@ use std::{
 
 const HELP: &str = "Usage: cargo x <prepare|export|codegen|train|evaluate|record>
   prepare   Download missing G1 motion files
-  export    Export known humanoid robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|all)
+  export    Export known robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|beni|all)
   codegen   Emit a standalone per-model CubeCL solver module (.rs)
   train     Train or resume a tracking policy
   evaluate  Score a saved policy on all motion clips
@@ -189,6 +189,9 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             }
             ("codegen" | "train" | "evaluate" | "record", "--robot-config") => {
                 robot.robot_config = Some(Path::new(value));
+            }
+            ("train" | "evaluate" | "record", "--base-policy") => {
+                robot.base_policy = Some(Path::new(value));
             }
             ("evaluate" | "record", "--checkpoint") => checkpoint = Some(Path::new(value)),
             ("record", "--clips") => {

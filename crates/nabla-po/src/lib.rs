@@ -15,7 +15,10 @@ mod window;
 
 pub use learner::{ActorPolicy, Learner, Update, WindowBatch};
 pub use network::ACTOR_HIDDEN;
-pub use window::{clip_cotangents, td_lambda};
+pub use window::{
+    ActionGroup, ActionKind, ActionLayout, DEFAULT_POSITION_DELTA, DEFAULT_VELOCITY_DELTA_FRACTION,
+    clip_cotangents, clip_cotangents_grouped, td_lambda,
+};
 
 pub const HISTORY_DIM: usize = 930;
 pub const GOAL_DIM: usize = 686;

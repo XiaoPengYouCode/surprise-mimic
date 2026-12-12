@@ -1,6 +1,6 @@
-//! Native multi-robot preset catalog and asset exporters for all supported humanoids:
+//! Native multi-robot preset catalog and asset exporters for all supported robots:
 //! G1 (29 DoF), RP1 (28 DoF), RPO (23 DoF), DR02 Std (21 DoF), DR02 Pro (31 DoF),
-//! A3 T2.5 (31 DoF), and PM01 (24 DoF URDF).
+//! A3 T2.5 (31 DoF), PM01 (24 DoF URDF), and Mondo Robotics Beni (7 DoF wheel-legged).
 
 #[cfg(feature = "mujoco")]
 use std::collections::BTreeMap;
@@ -19,7 +19,9 @@ use crate::model::EngineModel;
 use crate::model::{GeomType, JointType};
 
 /// Canonical robot identifiers natively supported by `surprise-mimic`.
-pub const KNOWN_ROBOTS: &[&str] = &["g1", "rp1", "rpo", "dr02_std", "dr02_pro", "a3", "pm01"];
+pub const KNOWN_ROBOTS: &[&str] = &[
+    "g1", "rp1", "rpo", "dr02_std", "dr02_pro", "a3", "pm01", "beni",
+];
 
 /// Metadata describing how a known robot is imported from a vendor asset root.
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +84,13 @@ pub fn preset(id: &str) -> Option<RobotPreset> {
             expected_dof: 24,
             com_body: "LINK_TORSO_YAW",
             relative_asset: "pm01/serial_pm01_edu.urdf",
+        }),
+        "beni" | "open_beni" | "open-beni" => Some(RobotPreset {
+            id: "beni",
+            display_name: "Mondo Robotics Beni",
+            expected_dof: 7,
+            com_body: "base_link",
+            relative_asset: "beni/mjcf/beni.xml",
         }),
         _ => None,
     }
@@ -375,9 +384,91 @@ fn write_urdf_body(
     let _ = writeln!(out, "{pad}</body>");
 }
 
-/// Export any of the 7 natively supported humanoid robots (`g1`, `rp1`, `rpo`,
-/// `dr02_std`, `dr02_pro`, `a3`, `pm01`) from `assets_root` (typically `assets/robots`)
-/// into a validated, ForestEngine-ready [`EngineModel`], driven by `configs/robots/<id>.toml`.
+/// Remove all `<tag ...>...</tag>` blocks from an XML snippet.
+#[cfg(feature = "mujoco")]
+fn strip_xml_block(xml: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(end) = after.find(&close) {
+            rest = &after[end + close.len()..];
+        } else {
+            out.push_str(after);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Remove self-closing tags starting with `prefix` whose contents contain `needle`.
+#[cfg(feature = "mujoco")]
+fn strip_self_closing_tag(xml: &str, prefix: &str, needle: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find(prefix) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find("/>") else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = &after[..end + 2];
+        if !tag.contains(needle) {
+            out.push_str(tag);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Preprocess Open-Beni's vendor MJCF for `ForestEngine` export:
+/// - strips external `<asset>` texture/material tags and visual meshes;
+/// - removes the mechanical `head_roll_joint` (`±0.05 rad`) and renames
+///   `head_intermediate` -> `head` / `head` -> `head_gimbal` so `fusestatic`
+///   merges the `1e-9`-mass intermediate body with the real head inertia;
+/// - zeroes `joint.ref` (`0.3` / `0.5`) to match `beni_robot.py`'s encoder zero;
+/// - names the wheel cylinder collision geoms `LW_collision` / `RW_collision`;
+/// - replaces the 22 overlapping XML actuators with one actuator per controlled joint
+///   (subsequently parameterized as position PD or wheel velocity servos from `beni.toml`).
+#[cfg(feature = "mujoco")]
+fn preprocess_beni_mjcf(path: &Path) -> Result<String> {
+    let xml = preprocess_mjcf_strip_visual_meshes(path)?;
+    let xml = strip_xml_block(&xml, "asset");
+    let xml = strip_xml_block(&xml, "actuator");
+    let xml = strip_self_closing_tag(&xml, "<joint ", "name=\"head_roll_joint\"");
+    let xml = xml
+        .replace("<body name=\"head\" ", "<body name=\"head_gimbal\" ")
+        .replace("<body name=\"head_intermediate\" ", "<body name=\"head\" ")
+        .replace(" ref=\"0.3\"", "")
+        .replace(" ref=\"0.5\"", "");
+    let xml = name_foot_geom_in_body(&xml, "LW_Link", "LW_collision");
+    let xml = name_foot_geom_in_body(&xml, "RW_Link", "RW_collision");
+    let xml = ensure_floor_plane(&xml);
+    let actuators = concat!(
+        "  <actuator>\n",
+        "    <motor name=\"head_yaw_joint_act\" joint=\"head_yaw_joint\" gear=\"1\"/>\n",
+        "    <motor name=\"L1_act\" joint=\"L1\" gear=\"1\"/>\n",
+        "    <motor name=\"L2_act\" joint=\"L2\" gear=\"1\"/>\n",
+        "    <motor name=\"LW_act\" joint=\"LW\" gear=\"1\"/>\n",
+        "    <motor name=\"R1_act\" joint=\"R1\" gear=\"1\"/>\n",
+        "    <motor name=\"R2_act\" joint=\"R2\" gear=\"1\"/>\n",
+        "    <motor name=\"RW_act\" joint=\"RW\" gear=\"1\"/>\n",
+        "  </actuator>\n",
+        "</mujoco>",
+    );
+    Ok(xml.replace("</mujoco>", actuators))
+}
+
+/// Export any of the 8 natively supported robots (`g1`, `rp1`, `rpo`,
+/// `dr02_std`, `dr02_pro`, `a3`, `pm01`, `beni`) from `assets_root` (typically
+/// `assets/robots`) into a validated, ForestEngine-ready [`EngineModel`], driven
+/// by `configs/robots/<id>.toml`.
 #[cfg(feature = "mujoco")]
 pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineModel> {
     let p = preset(robot_id).ok_or_else(|| {
@@ -487,6 +578,23 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 ],
                 0.822,
             )
+        }
+        "beni" => {
+            let path = assets_root.join(&profile.robot.relative_asset);
+            let xml = preprocess_beni_mjcf(&path)?;
+            let mut model = export_mjcf_str(&xml, path.display().to_string(), &opts)?;
+            // Place Beni in its nominal standing pose (base z = 0.112 m, L1/R1 = 0.3, L2/R2 = 0.5).
+            if model.init_qpos.len() > 2 && model.init_qpos[2] < 0.05 {
+                model.init_qpos[2] = 0.112;
+            }
+            for joint in &model.joints {
+                if let Some(&q0) = profile.tracking.default_pose.get(&joint.name)
+                    && joint.qposadr < model.init_qpos.len()
+                {
+                    model.init_qpos[joint.qposadr] = q0;
+                }
+            }
+            Ok(model)
         }
         _ => Err(Error::Invalid(format!("unhandled robot preset {}", p.id))),
     }

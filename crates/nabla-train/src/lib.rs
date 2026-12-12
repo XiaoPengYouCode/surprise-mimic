@@ -19,9 +19,9 @@ pub use training::{Schedule, train};
 use burn::tensor::Device;
 use nabla_engine::ForestEngine;
 use nabla_layout::Layout;
-use nabla_mimic::{Model, MotionLibrary, RobotSpec, TrackingTask};
+use nabla_mimic::{BeniOnnxBase, Model, MotionLibrary, RobotSpec, TrackingTask};
 use nabla_model::{EngineModel, RobotProfile};
-use nabla_po::PolicySpec;
+use nabla_po::{ActionKind, ActionLayout, PolicySpec};
 use std::{fs, path::Path, sync::Arc};
 
 const G1_ENGINE_MODEL_JSON: &str = include_str!("../../nabla-layout/tests/fixtures/g1_model.json");
@@ -35,6 +35,9 @@ pub struct RobotConfig<'a> {
     pub model_json: Option<&'a Path>,
     /// Optional path to a declarative per-robot TOML profile (`configs/robots/<id>.toml`).
     pub robot_config: Option<&'a Path>,
+    /// Optional path to a pretrained upright base policy ONNX file (e.g. Open-Beni `policy.onnx`)
+    /// used for Residual RL.
+    pub base_policy: Option<&'a Path>,
 }
 
 impl RobotConfig<'_> {
@@ -51,6 +54,27 @@ pub(crate) fn policy_spec_for_task(task: &TrackingTask) -> PolicySpec {
         critic_dim: model.critic_dim(),
         joints: model.joints(),
     }
+}
+
+pub(crate) fn action_layout_for_task(task: &TrackingTask) -> Result<ActionLayout> {
+    let model = task.model();
+    let kinds: Vec<ActionKind> = model
+        .velocity_joints
+        .iter()
+        .map(|&is_vel| {
+            if is_vel {
+                ActionKind::Velocity
+            } else {
+                ActionKind::Position
+            }
+        })
+        .collect();
+    Ok(ActionLayout::from_kinds_and_scales(
+        &kinds,
+        &model.scale,
+        model.position_step_delta,
+        model.velocity_step_delta,
+    )?)
 }
 
 const CONTROL_DT: f64 = 0.02;
@@ -250,7 +274,20 @@ pub(crate) fn runtime(
     } else {
         MotionLibrary::load_for_model(data, &model, &device)?
     };
-    let task = TrackingTask::from_model(library, model, &device)?;
+    let base_policy = if let Some(onnx_path) = robot.base_policy {
+        Some(Arc::new(BeniOnnxBase::load(
+            onnx_path,
+            &model,
+            &engine_model,
+            &device,
+        )?))
+    } else {
+        None
+    };
+    let mut task = TrackingTask::from_model(library, model, &device)?;
+    if let Some(bp) = base_policy {
+        task = task.with_base_policy(bp);
+    }
     #[cfg(target_os = "macos")]
     let task = task.with_forest_engine(forest.clone());
     Ok((device, SimEngine::new(forest), task))

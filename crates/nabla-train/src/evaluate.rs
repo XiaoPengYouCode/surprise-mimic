@@ -248,8 +248,11 @@ pub fn record_with_robot(
         },
     )?;
     std::fs::create_dir_all(output)?;
-    for ((clip, actual), score) in clips.iter().zip(poses).zip(scores.finish()?.per_clip) {
-        if !follow && actual.len() != usize::try_from(score.steps)? + 1 {
+    for ((clip, mut actual), score) in clips.iter().zip(poses).zip(scores.finish()?.per_clip) {
+        let clip_frames = usize::try_from(clip.frames)?;
+        if follow {
+            actual.truncate(clip_frames);
+        } else if actual.len() != usize::try_from(score.steps)? + 1 {
             return Err(Error::Invalid("missing recorded pose".into()));
         }
         let start = usize::try_from(clip.start)?;

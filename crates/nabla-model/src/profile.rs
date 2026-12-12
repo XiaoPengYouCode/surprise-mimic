@@ -95,6 +95,12 @@ pub struct ControlProfile {
     pub default_action_scale: f64,
     /// Optional upper bound clamped onto all actuated DOF `frictionloss` values.
     pub max_frictionloss: Option<f64>,
+    /// Optional per-update target step size (rad) for position-controlled actuators in NablaPO.
+    /// Defaults to `0.03` rad when omitted.
+    pub position_step_delta: Option<f64>,
+    /// Optional per-update target step size (rad/s) for velocity-controlled actuators in NablaPO.
+    /// Defaults to `0.08 * rms(velocity_action_scales)` when omitted.
+    pub velocity_step_delta: Option<f64>,
 }
 
 const fn default_kp() -> f64 {
@@ -117,8 +123,22 @@ impl Default for ControlProfile {
             default_kv: default_kv(),
             default_action_scale: default_action_scale(),
             max_frictionloss: None,
+            position_step_delta: None,
+            velocity_step_delta: None,
         }
     }
+}
+
+/// Control law applied to a joint actuator during export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ActuatorMode {
+    /// Affine PD position servo: `tau = kp * (u - q) - kv * qdot`.
+    #[default]
+    Position,
+    /// Affine velocity servo: `tau = kv * (u - qdot)` (used by continuous wheels).
+    Velocity,
 }
 
 /// Substring-matched per-joint control override rule (`[[joints]]`).
@@ -126,6 +146,7 @@ impl Default for ControlProfile {
 pub struct JointRule {
     #[serde(rename = "match")]
     pub pattern: String,
+    pub mode: Option<ActuatorMode>,
     pub kp: Option<f64>,
     pub kv: Option<f64>,
     pub effort: Option<f64>,
@@ -136,6 +157,7 @@ pub struct JointRule {
 /// Resolved per-joint control parameters produced by matching [`JointRule`]s.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointControl {
+    pub mode: ActuatorMode,
     pub kp: f64,
     pub kv: f64,
     pub effort: Option<f64>,
@@ -251,23 +273,44 @@ impl RobotProfile {
         if let Some(cap) = self.control.max_frictionloss {
             validate_non_negative("control.max_frictionloss", cap)?;
         }
+        if let Some(delta) = self.control.position_step_delta {
+            validate_positive("control.position_step_delta", delta)?;
+        }
+        if let Some(delta) = self.control.velocity_step_delta {
+            validate_positive("control.velocity_step_delta", delta)?;
+        }
         for (idx, rule) in self.joints.iter().enumerate() {
             if rule.pattern.trim().is_empty() {
                 return Err(Error::Invalid(format!(
                     "joints[{idx}].match must not be empty"
                 )));
             }
-            if let Some(kp) = rule.kp {
-                validate_positive(&format!("joints[{idx}].kp"), kp)?;
-            }
-            if let Some(kv) = rule.kv {
-                validate_non_negative(&format!("joints[{idx}].kv"), kv)?;
+            match rule.mode.unwrap_or_default() {
+                ActuatorMode::Position => {
+                    if let Some(kp) = rule.kp {
+                        validate_positive(&format!("joints[{idx}].kp"), kp)?;
+                    }
+                    if let Some(kv) = rule.kv {
+                        validate_non_negative(&format!("joints[{idx}].kv"), kv)?;
+                    }
+                }
+                ActuatorMode::Velocity => {
+                    if let Some(kp) = rule.kp
+                        && (!kp.is_finite() || kp != 0.0)
+                    {
+                        return Err(Error::Invalid(format!(
+                            "joints[{idx}].kp must be 0 or omitted for velocity mode, got {kp}"
+                        )));
+                    }
+                    let effective_kv = rule.kv.unwrap_or(self.control.default_kv);
+                    validate_positive(&format!("joints[{idx}].kv"), effective_kv)?;
+                }
             }
             if let Some(eff) = rule.effort {
                 validate_positive(&format!("joints[{idx}].effort"), eff)?;
             }
             if let Some(arm) = rule.armature {
-                validate_positive(&format!("joints[{idx}].armature"), arm)?;
+                validate_non_negative(&format!("joints[{idx}].armature"), arm)?;
             }
             if let Some(scale) = rule.action_scale {
                 validate_positive(&format!("joints[{idx}].action_scale"), scale)?;
@@ -289,6 +332,7 @@ impl RobotProfile {
     pub fn resolve_joint(&self, joint_name: &str) -> JointControl {
         let lower = joint_name.to_ascii_lowercase();
         let mut out = JointControl {
+            mode: ActuatorMode::Position,
             kp: self.control.default_kp,
             kv: self.control.default_kv,
             effort: None,
@@ -297,6 +341,12 @@ impl RobotProfile {
         };
         for rule in &self.joints {
             if lower.contains(&rule.pattern.to_ascii_lowercase()) {
+                if let Some(mode) = rule.mode {
+                    out.mode = mode;
+                    if matches!(mode, ActuatorMode::Velocity) && rule.kp.is_none() {
+                        out.kp = 0.0;
+                    }
+                }
                 if let Some(kp) = rule.kp {
                     out.kp = kp;
                 }
@@ -323,6 +373,15 @@ impl RobotProfile {
         joint_names
             .iter()
             .map(|name| self.resolve_joint(name).action_scale)
+            .collect()
+    }
+
+    /// Resolve explicit per-joint [`ActuatorMode`] values in `joint_names` order.
+    #[must_use]
+    pub fn resolve_modes(&self, joint_names: &[String]) -> Vec<ActuatorMode> {
+        joint_names
+            .iter()
+            .map(|name| self.resolve_joint(name).mode)
             .collect()
     }
 
@@ -372,10 +431,18 @@ impl RobotProfile {
                 act.dyntype = 0;
                 act.gaintype = 0;
                 act.biastype = 1;
-                act.gainprm = vec![ctrl.kp];
-                act.biasprm = vec![0.0, -ctrl.kp, -ctrl.kv];
+                match ctrl.mode {
+                    ActuatorMode::Position => {
+                        act.gainprm = vec![ctrl.kp];
+                        act.biasprm = vec![0.0, -ctrl.kp, -ctrl.kv];
+                    }
+                    ActuatorMode::Velocity => {
+                        act.gainprm = vec![ctrl.kv];
+                        act.biasprm = vec![0.0, 0.0, -ctrl.kv];
+                    }
+                }
                 act.gear = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-                if joint.limited {
+                if matches!(ctrl.mode, ActuatorMode::Position) && joint.limited {
                     act.ctrlrange = joint.range;
                     act.ctrllimited = true;
                 } else {
@@ -414,14 +481,15 @@ mod tests {
     use crate::robots::KNOWN_ROBOTS;
 
     #[test]
-    fn all_seven_robot_toml_profiles_parse_and_validate() -> Result<()> {
+    fn all_known_robot_toml_profiles_parse_and_validate() -> Result<()> {
         for &id in KNOWN_ROBOTS {
             let profile = RobotProfile::load_for_robot(id)?
                 .ok_or_else(|| Error::Invalid(format!("missing configs/robots/{id}.toml")))?;
             assert_eq!(profile.robot.id, id);
+            let min_tracked = if id == "beni" { 4 } else { 12 };
             assert!(
-                profile.tracking.tracked_bodies.len() >= 12,
-                "{id} should declare at least 12 tracked bodies, got {}",
+                profile.tracking.tracked_bodies.len() >= min_tracked,
+                "{id} should declare at least {min_tracked} tracked bodies, got {}",
                 profile.tracking.tracked_bodies.len()
             );
             assert!(
@@ -430,6 +498,97 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn beni_profile_resolves_mixed_position_and_velocity_actuators() -> Result<()> {
+        let profile = RobotProfile::load_for_robot("beni")?
+            .ok_or_else(|| Error::Invalid("missing beni.toml".into()))?;
+        let l1 = profile.resolve_joint("L1");
+        assert_eq!(l1.mode, ActuatorMode::Position);
+        assert_eq!(l1.kp, 0.5);
+        assert_eq!(l1.kv, 0.02);
+        assert_eq!(l1.effort, Some(1.375));
+        let lw = profile.resolve_joint("LW");
+        assert_eq!(lw.mode, ActuatorMode::Velocity);
+        assert_eq!(lw.kp, 0.0);
+        assert_eq!(lw.kv, 0.004);
+        assert_eq!(lw.effort, Some(0.6));
+        assert_eq!(lw.action_scale, 20.0);
+        let joint_names: Vec<String> = ["L1", "L2", "LW", "R1", "R2", "RW", "head_yaw_joint"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let modes = profile.resolve_modes(&joint_names);
+        assert_eq!(
+            modes,
+            vec![
+                ActuatorMode::Position,
+                ActuatorMode::Position,
+                ActuatorMode::Velocity,
+                ActuatorMode::Position,
+                ActuatorMode::Position,
+                ActuatorMode::Velocity,
+                ActuatorMode::Position,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn control_step_deltas_parse_and_validate() -> Result<()> {
+        let valid = r#"
+[robot]
+id = "delta_ok"
+display_name = "Delta OK"
+relative_asset = "ok.xml"
+com_body = "base_link"
+expected_dof = 7
+
+[control]
+position_step_delta = 0.025
+velocity_step_delta = 1.0
+"#;
+        let profile = RobotProfile::from_toml_str(valid)?;
+        assert_eq!(profile.control.position_step_delta, Some(0.025));
+        assert_eq!(profile.control.velocity_step_delta, Some(1.0));
+
+        let bad = r#"
+[robot]
+id = "delta_bad"
+display_name = "Delta Bad"
+relative_asset = "bad.xml"
+com_body = "base_link"
+expected_dof = 7
+
+[control]
+velocity_step_delta = 0.0
+"#;
+        assert!(RobotProfile::from_toml_str(bad).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn velocity_mode_rejects_nonzero_kp() {
+        let bad = r#"
+[robot]
+id = "wheel_bad"
+display_name = "Bad Wheel"
+relative_asset = "bad.xml"
+com_body = "base_link"
+expected_dof = 2
+
+[control]
+default_kp = 1.0
+default_kv = 0.01
+
+[[joints]]
+match = "LW"
+mode = "velocity"
+kp = 0.5
+kv = 0.004
+"#;
+        assert!(RobotProfile::from_toml_str(bad).is_err());
     }
 
     #[test]

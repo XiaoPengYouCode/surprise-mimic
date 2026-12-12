@@ -4,7 +4,7 @@ use crate::{Error, Result, SimEngine, SimTape};
 use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
 use nabla_engine::{Domain, Kinematics, State as Physics};
 use nabla_mimic::{Mode, State, TrackingTask};
-use nabla_po::{Learner, WindowBatch, clip_cotangents};
+use nabla_po::{Learner, WindowBatch, clip_cotangents_grouped};
 use nabla_random::{Key, Keys};
 use std::time::Instant;
 
@@ -53,7 +53,16 @@ fn splice(done: &Tensor<1, Bool>, reset: &State, mut next: State) -> Result<Stat
         .mask_where(done.clone(), reset.friction.clone());
     next.history = next
         .history
-        .mask_where(rows.unsqueeze_dim(2), reset.history.clone());
+        .mask_where(rows.clone().unsqueeze_dim(2), reset.history.clone());
+    if let (Some(n_bc), Some(r_bc)) = (next.base_ctrl.take(), &reset.base_ctrl) {
+        next.base_ctrl = Some(choose(n_bc, r_bc));
+    }
+    if let (Some(n_bh), Some(r_bh)) = (next.base_hidden.take(), &reset.base_hidden) {
+        next.base_hidden = Some(choose(n_bh, r_bh));
+    }
+    if let (Some(n_ba), Some(r_ba)) = (next.base_last_action.take(), &reset.base_last_action) {
+        next.base_last_action = Some(choose(n_ba, r_ba));
+    }
     Ok(next)
 }
 
@@ -392,7 +401,11 @@ impl Window<'_> {
             .clone()
             .reshape([s.frames.len(), self.learner.spec().history_dim]);
         let policy = self.learner.decode(&row.latent, &history, &orient)?;
-        let feedback = dot(policy, clip_cotangents(&ga)?.inner()).backward();
+        let feedback = dot(
+            policy,
+            clip_cotangents_grouped(&ga, self.learner.action_layout())?.inner(),
+        )
+        .backward();
         fn sum<const D: usize>(
             x: &Tensor<D>,
             a: &Gradients,
@@ -486,7 +499,8 @@ mod tests {
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
             crate::RobotConfig::default(),
         )?;
-        let learner = Learner::with_spec(0, crate::policy_spec_for_task(&task), &d)?;
+        let learner = Learner::with_spec(0, crate::policy_spec_for_task(&task), &d)?
+            .with_action_layout(crate::action_layout_for_task(&task)?)?;
         let window = Window {
             engine: &engine,
             task: &task,

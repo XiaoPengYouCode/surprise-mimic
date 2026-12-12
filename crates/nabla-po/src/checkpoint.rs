@@ -239,7 +239,7 @@ impl Learner {
             )));
         }
         if let (Some(expected), Some(actual)) = (&self.robot, checkpoint.robot_metadata()?)
-            && expected != &actual
+            && (expected.robot_id != actual.robot_id || expected.model_hash != actual.model_hash)
         {
             return Err(Error::Invalid(format!(
                 "checkpoint robot metadata mismatch: expected {expected:?}, got {actual:?}"

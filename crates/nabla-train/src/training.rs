@@ -19,7 +19,7 @@ use burn::{
 };
 use env::{TrackingEnv, TrackingWorlds};
 use nabla_mimic::Mode;
-use nabla_po::{HORIZON, Learner, UPDATES, WORLDS};
+use nabla_po::{ActionKind, HORIZON, Learner, UPDATES, WORLDS};
 use nabla_random::Key;
 use serde_json::json;
 use std::{
@@ -92,9 +92,10 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
     }
     let policy_spec = crate::policy_spec_for_task(&task);
+    let action_layout = crate::action_layout_for_task(&task)?;
     let robot_meta = engine.robot_metadata();
     let valid = task.library().valid_frames();
-    let run = if let Some(path) = schedule.resume {
+    let mut run = if let Some(path) = schedule.resume {
         let run = TrainingRun::restore_for_robot(path, policy_spec, Some(&robot_meta), &device)?;
         if schedule.dimensions(run.dimensions)? != run.dimensions {
             return Err(Error::Invalid(
@@ -118,6 +119,7 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
             seconds: 0.,
         }
     };
+    run.learner.set_action_layout(action_layout.clone())?;
     let seed = run.learner.seed();
     let start_update = usize::try_from(run.learner.iteration())?;
     let until = schedule.until_update.unwrap_or(UPDATES);
@@ -137,6 +139,38 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
     fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
     eprintln!("Training run: {}", out.display());
+    let action_groups_json: Vec<_> = action_layout
+        .groups()
+        .iter()
+        .map(|g| {
+            let kind = match g.kind() {
+                ActionKind::Position => "position",
+                ActionKind::Velocity => "velocity",
+                _ => "other",
+            };
+            json!({
+                "kind": kind,
+                "indices": g.indices(),
+                "delta": g.delta(),
+            })
+        })
+        .collect();
+    if action_layout.groups().len() > 1 {
+        let summary = action_layout
+            .groups()
+            .iter()
+            .map(|g| {
+                let kind = match g.kind() {
+                    ActionKind::Position => "position",
+                    ActionKind::Velocity => "velocity",
+                    _ => "other",
+                };
+                format!("{kind}={:?} (delta={:.4})", g.indices(), g.delta())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!("Action groups: {summary}");
+    }
     let config = include_str!("../assets/lafan1.toml")
         .replace(
             "hidden = [2048, 1024, 512, 256]",
@@ -170,7 +204,8 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
             "resume_at_update": start_update,
             "actor_hidden": nabla_po::ACTOR_HIDDEN,
             "linear_frames": cfg!(feature = "linear-frames"),
-            "init_policy": schedule.init_policy
+            "init_policy": schedule.init_policy,
+            "action_groups": action_groups_json
         }),
     )?;
     let agent = Agent {

@@ -29,12 +29,19 @@ impl Randomization {
         v: Tensor<2>,
         lo: &Tensor<2>,
         hi: &Tensor<2>,
+        height_scale: f32,
     ) -> Result<Self> {
         let d = q.device();
         let nj = lo.dims()[1];
+        let s = height_scale;
+        let s_sqrt = height_scale.sqrt();
         let pose = keys.child(0)?;
-        let position = part(&q, 0, 3) + perturb(&pose.child(0)?, limits([0.05, 0.05, 0.01], &d))?;
-        let axis = perturb(&pose.child(1)?, limits([0.1, 0.1, 0.2], &d))?;
+        let position =
+            part(&q, 0, 3) + perturb(&pose.child(0)?, limits([0.05 * s, 0.05 * s, 0.01 * s], &d))?;
+        let axis = perturb(
+            &pose.child(1)?,
+            limits([0.1 * s_sqrt, 0.1 * s_sqrt, 0.2 * s_sqrt], &d),
+        )?;
         let length = axis.clone().square().sum_dim(1).sqrt();
         let half = length.clone() * 0.5;
         let rotation = cat(vec![
@@ -48,7 +55,17 @@ impl Randomization {
         let root_vel = part(&v, 0, 6)
             + perturb(
                 &keys.child(1)?,
-                limits([0.5, 0.5, 0.2, 0.52, 0.52, 0.78], &d),
+                limits(
+                    [
+                        0.5 * s,
+                        0.5 * s,
+                        0.2 * s,
+                        0.52 * s_sqrt,
+                        0.52 * s_sqrt,
+                        0.78 * s_sqrt,
+                    ],
+                    &d,
+                ),
             )?;
         let domain = keys.child(3)?;
         Ok(Self {
@@ -57,7 +74,10 @@ impl Randomization {
             friction: (domain.child(0)?.uniform(1)? * f64::from(1.2f32 - 0.3f32) + 0.3)
                 .squeeze_dim(1),
             bias: domain.child(1)?.uniform(nj)? * 0.02 - 0.01,
-            com: perturb(&domain.child(2)?, limits([0.025, 0.05, 0.05], &d))?,
+            com: perturb(
+                &domain.child(2)?,
+                limits([0.025 * s, 0.05 * s, 0.05 * s], &d),
+            )?,
         })
     }
 }
