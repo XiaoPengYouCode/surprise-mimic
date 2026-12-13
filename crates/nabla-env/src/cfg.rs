@@ -1818,6 +1818,38 @@ impl ManagerBasedRlEnvCfg {
         cfg
     }
 
+    /// Zero-TO rough-terrain running + jumping for SE3 SerialLeg (`Nabla-Jump-SerialLeg-Rough-v0`):
+    /// blind 33-dim proprioceptive + jump-command policy paired with an asymmetric 85-dim
+    /// `HeightScan` critic across random cobbles, smooth waves, 14° slopes, and Gaussian bumps.
+    #[must_use]
+    pub fn jump_serialleg_rough() -> Self {
+        let mut cfg = Self::jump_serialleg();
+        cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG_ROUGH.into();
+        cfg.terrain = TerrainCfg::serialleg_rough();
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "action_smoothness".into(),
+            weight: -0.12,
+            term: RewardTerm::ActionSmoothness,
+        });
+        if let Some(critic) = cfg
+            .observations
+            .groups
+            .iter_mut()
+            .find(|g| g.name == "critic")
+        {
+            critic.terms.push(ObsTermCfg {
+                name: "height_scan".into(),
+                term: ObsTerm::HeightScan {
+                    size: [1.0, 0.6],
+                    resolution: 0.2,
+                    offset: 0.22,
+                },
+                noise: 0.0,
+            });
+        }
+        cfg
+    }
+
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),
     /// stripping interval push events and observation noise (matching Isaac Lab / `mjlab`).
     #[must_use]

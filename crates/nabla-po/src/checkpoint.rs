@@ -229,20 +229,27 @@ impl ActorPolicy {
 
 impl Learner {
     /// Initializes both actors from the EMA in a training checkpoint.
+    ///
+    /// Only actor dimensions (`history_dim`, `goal_dim`, `joints`) and `robot_id` must match,
+    /// allowing flat-ground blind actors to warm-start asymmetric rough-terrain critics.
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let checkpoint = Checkpoint::open(path)?;
         let ckpt_spec = checkpoint.policy_spec()?;
-        if ckpt_spec != self.spec {
+        if ckpt_spec.history_dim != self.spec.history_dim
+            || ckpt_spec.goal_dim != self.spec.goal_dim
+            || ckpt_spec.joints != self.spec.joints
+        {
             return Err(Error::Invalid(format!(
-                "checkpoint policy spec {ckpt_spec:?} does not match learner spec {:?}",
+                "checkpoint actor spec {ckpt_spec:?} does not match learner spec {:?}",
                 self.spec
             )));
         }
         if let (Some(expected), Some(actual)) = (&self.robot, checkpoint.robot_metadata()?)
-            && (expected.robot_id != actual.robot_id || expected.model_hash != actual.model_hash)
+            && expected.robot_id != actual.robot_id
         {
             return Err(Error::Invalid(format!(
-                "checkpoint robot metadata mismatch: expected {expected:?}, got {actual:?}"
+                "checkpoint robot mismatch: expected `{}`, got `{}`",
+                expected.robot_id, actual.robot_id
             )));
         }
         let mut actor = self.actor.clone();

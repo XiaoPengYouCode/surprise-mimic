@@ -21,6 +21,8 @@ pub const TASK_VELOCITY_SERIALLEG: &str = "Nabla-Velocity-SerialLeg-v0";
 pub const TASK_VELOCITY_SERIALLEG_ROUGH: &str = "Nabla-Velocity-SerialLeg-Rough-v0";
 /// Zero-TO differentiable standing & running jump for closed-chain SE3 SerialLeg.
 pub const TASK_JUMP_SERIALLEG: &str = "Nabla-Jump-SerialLeg-v0";
+/// Zero-TO rough-terrain running & jumping for closed-chain SE3 SerialLeg (blind policy + HeightScan critic).
+pub const TASK_JUMP_SERIALLEG_ROUGH: &str = "Nabla-Jump-SerialLeg-Rough-v0";
 
 /// Validated registered task identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -124,9 +126,15 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
     },
     EnvTaskEntry {
         id: TASK_JUMP_SERIALLEG,
-        description: "Zero-TO differentiable standing & running jump for SE3 SerialLeg (horizon=48 BPTT discovers crouch/launch/landing)",
+        description: "Zero-TO differentiable standing & running jump for SE3 SerialLeg (horizon=56 BPTT discovers crouch/launch/landing)",
         default_robot: "serialleg",
         build_cfg: ManagerBasedRlEnvCfg::jump_serialleg,
+    },
+    EnvTaskEntry {
+        id: TASK_JUMP_SERIALLEG_ROUGH,
+        description: "Zero-TO rough-terrain running & jumping for SE3 SerialLeg (cobbles/waves/slopes/bumps + HeightScan critic)",
+        default_robot: "serialleg",
+        build_cfg: ManagerBasedRlEnvCfg::jump_serialleg_rough,
     },
 ];
 

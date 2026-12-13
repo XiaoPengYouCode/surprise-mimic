@@ -911,6 +911,11 @@ impl VelocityTask {
         min_z
     }
 
+    /// Differentiable per-world root Z height above local terrain surface `[N]`.
+    pub fn root_height_above_ground(&self, state: &VelocityState) -> Tensor<1> {
+        self.relative_root_z(&state.qpos)
+    }
+
     /// Differentiable per-world minimum foot/wheel-to-ground clearance `[N]` in meters
     /// (`None` when the robot has no configured foot geoms or the task has no jump command).
     pub fn foot_clearance(&self, state: &VelocityState) -> Option<Tensor<1>> {

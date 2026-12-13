@@ -688,8 +688,11 @@ pub(crate) fn evaluate_velocity(
                 let ctrl = task.control(&st, &act)?;
                 let p = engine.forward(&v_physics(&st), &ctrl, &v_domain(&st))?;
                 let next = task.advance(&st, &act, (p.qpos, p.qvel, p.warm))?;
-                let q = next.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
-                let z = f64::from(q[2]);
+                let rel_z = task
+                    .root_height_above_ground(&next)
+                    .try_into_data()?
+                    .try_into_vec::<f32>()?;
+                let z = f64::from(rel_z[0]);
                 if step >= trigger_step && step < trigger_step + (dur * 2 / 5) {
                     min_crouch_z = min_crouch_z.min(z);
                 }
@@ -762,6 +765,20 @@ pub(crate) fn evaluate_velocity(
     put_json(output, &report)
 }
 
+fn jump_showcase_schedule() -> (Vec<[f32; 3]>, Vec<Option<f32>>) {
+    // 13.9 s continuous standing + running jump choreography ending in a 2.0 s stand tail.
+    let mut cmds = Vec::with_capacity(695);
+    cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 325)); // 0.0..6.5s: stand + 2 jumps
+    cmds.extend(std::iter::repeat_n([0.75, 0.0, 0.0], 160)); // 6.5..9.7s: run + running jump
+    cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 210)); // 9.7..13.9s: brake + jump + 2.0s stand tail
+    let mut triggers = vec![None; cmds.len()];
+    triggers[75] = Some(0.25); // t = 1.5s: standing jump +0.25 m (apex 0.47 m)
+    triggers[200] = Some(0.38); // t = 4.0s: standing high jump +0.38 m (apex 0.60 m)
+    triggers[400] = Some(0.32); // t = 8.0s: running jump +0.32 m (apex 0.54 m)
+    triggers[550] = Some(0.30); // t = 11.0s: standing jump +0.30 m (apex 0.52 m)
+    (cmds, triggers)
+}
+
 fn showcase_schedule(task: &VelocityTask) -> Vec<(&'static str, usize, [f32; 3])> {
     let (vx, _vy, wz) = match task.env_cfg().commands.velocity_2d() {
         Some(CommandTerm::Velocity2D {
@@ -823,17 +840,35 @@ pub(crate) fn record_velocity(
             let triggers = vec![None; cmds.len()];
             sequences.push(("showcase".into(), cmds, Some(13), triggers));
         } else if raw.eq_ignore_ascii_case("jump_showcase") {
-            // 13.9 s continuous standing + running jump choreography ending in a 2.0 s stand tail.
-            let mut cmds = Vec::with_capacity(695);
-            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 325)); // 0.0..6.5s: stand + 2 jumps
-            cmds.extend(std::iter::repeat_n([0.75, 0.0, 0.0], 160)); // 6.5..9.7s: run + running jump
-            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 210)); // 9.7..13.9s: brake + jump + 2.0s stand tail
-            let mut triggers = vec![None; cmds.len()];
-            triggers[75] = Some(0.25); // t = 1.5s: standing jump +0.25 m (apex 0.47 m)
-            triggers[200] = Some(0.38); // t = 4.0s: standing high jump +0.38 m (apex 0.60 m)
-            triggers[400] = Some(0.32); // t = 8.0s: running jump +0.32 m (apex 0.54 m)
-            triggers[550] = Some(0.30); // t = 11.0s: standing jump +0.30 m (apex 0.52 m)
+            let (cmds, triggers) = jump_showcase_schedule();
             sequences.push(("jump_showcase".into(), cmds, None, triggers));
+        } else if raw.eq_ignore_ascii_case("rough_jump_all") {
+            let (cmds, triggers) = jump_showcase_schedule();
+            if let nabla_env::TerrainCfg::Generator(gen_cfg) = &task.env_cfg().terrain {
+                let last_row = gen_cfg.num_rows.saturating_sub(1);
+                let total_prop: f32 = gen_cfg.sub_terrains.iter().map(|s| s.proportion).sum();
+                for col in 0..gen_cfg.num_cols {
+                    let frac = (col as f32 + 0.5) / (gen_cfg.num_cols as f32);
+                    let mut acc = 0.0f32;
+                    let mut label = gen_cfg.sub_terrains[0].name.as_str();
+                    for entry in &gen_cfg.sub_terrains {
+                        acc += entry.proportion / total_prop;
+                        if frac <= acc + 1e-6 {
+                            label = entry.name.as_str();
+                            break;
+                        }
+                    }
+                    let tile_idx = last_row * gen_cfg.num_cols + col;
+                    sequences.push((
+                        format!("{:02}_{label}", col + 1),
+                        cmds.clone(),
+                        Some(tile_idx),
+                        triggers.clone(),
+                    ));
+                }
+            } else {
+                sequences.push(("01_flat".into(), cmds, None, triggers));
+            }
         } else if raw.eq_ignore_ascii_case("rough_all") {
             let mut cmds = Vec::new();
             for (_, len, cmd) in showcase_schedule(&task) {
@@ -871,7 +906,7 @@ pub(crate) fn record_velocity(
             let triggers = vec![None; cmds.len()];
             sequences.push((raw.to_owned(), cmds, None, triggers));
         } else {
-            let available: Vec<&str> = ["showcase", "jump_showcase", "rough_all"]
+            let available: Vec<&str> = ["showcase", "jump_showcase", "rough_all", "rough_jump_all"]
                 .into_iter()
                 .chain(grid.iter().map(|(n, _)| *n))
                 .collect();
