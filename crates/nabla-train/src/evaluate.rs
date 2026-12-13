@@ -215,6 +215,19 @@ pub fn record_with_robot(
     follow: bool,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
+    let resolved = crate::registry::resolve_task(
+        robot.task,
+        robot.task_config,
+        robot.robot_name(),
+        true,
+        false,
+        None,
+    )?;
+    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+        return crate::velocity_train::record_velocity(
+            checkpoint, names, output, follow, robot, resolved,
+        );
+    }
     let (engine, task, policy) = load_policy(data, checkpoint, robot)?;
     let nq = task.model().qpos();
     let mut clips = Vec::new();
