@@ -742,12 +742,10 @@ pub(crate) fn record_velocity(
             }
             sequences.push(("showcase".into(), cmds, Some(13)));
         } else if raw.eq_ignore_ascii_case("rough_all") {
-            let mut cmds = Vec::with_capacity(600);
-            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 75));
-            cmds.extend(std::iter::repeat_n([0.9, 0.0, 0.0], 175));
-            cmds.extend(std::iter::repeat_n([0.75, 0.0, 1.0], 125));
-            cmds.extend(std::iter::repeat_n([-0.75, 0.0, 0.0], 125));
-            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
+            let mut cmds = Vec::new();
+            for (_, len, cmd) in showcase_schedule(&task) {
+                cmds.extend(std::iter::repeat_n(cmd, len));
+            }
             if let nabla_env::TerrainCfg::Generator(gen_cfg) = &task.env_cfg().terrain {
                 let last_row = gen_cfg.num_rows.saturating_sub(1);
                 let total_prop: f32 = gen_cfg.sub_terrains.iter().map(|s| s.proportion).sum();
