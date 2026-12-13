@@ -66,9 +66,13 @@ impl Randomization {
         ]);
         let quat = multiply(&rotation, &part(&q, 3, 4));
         let j_span = f64::from(params.joints);
-        let joints = (part(&q, 7, nj) + (keys.child(2)?.uniform(nj)? * (2. * j_span) - j_span))
-            .max_pair(lo.clone())
-            .min_pair(hi.clone());
+        let joints = if j_span > 0.0 {
+            (part(&q, 7, nj) + (keys.child(2)?.uniform(nj)? * (2. * j_span) - j_span))
+                .max_pair(lo.clone())
+                .min_pair(hi.clone())
+        } else {
+            part(&q, 7, nj)
+        };
         let root_vel = part(&v, 0, 6)
             + perturb(
                 &keys.child(1)?,

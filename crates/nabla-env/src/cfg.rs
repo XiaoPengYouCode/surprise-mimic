@@ -27,13 +27,17 @@ pub enum TaskFamily {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum JointMask {
-    /// All actuated joints.
+    /// All hinge/slide joints (including passive closed-chain joints).
     #[default]
     All,
     /// Only position-controlled joints (excludes continuous velocity wheels).
     PositionOnly,
     /// Only velocity-controlled continuous joints (e.g., wheel drives).
     VelocityOnly,
+    /// Only actuated joints driven by policy motors (excludes passive closed-chain joints).
+    ActuatedAll,
+    /// Only actuated position-controlled joints (excludes both velocity wheels and passive joints).
+    ActuatedPositionOnly,
 }
 
 /// Composable observation building block assembled by `ObsManager` (Isaac Lab `ObsTermCfg`).
@@ -1326,6 +1330,257 @@ impl ManagerBasedRlEnvCfg {
             },
         });
         cfg
+    }
+
+    /// Zero-mocap closed-chain wheel-legged velocity locomotion for SE3 SerialLeg
+    /// (`Nabla-Velocity-SerialLeg-v0`): policy observes only encoder-equipped actuated joints
+    /// + 360-degree wheel `sin/cos`, while critic observes all joints including passive knees/couplers.
+    #[must_use]
+    pub fn velocity_serialleg() -> Self {
+        let sim = SimCfg::default();
+        let policy_terms = vec![
+            ObsTermCfg {
+                name: "projected_gravity".into(),
+                term: ObsTerm::ProjectedGravity,
+                noise: 0.05,
+            },
+            ObsTermCfg {
+                name: "base_ang_vel".into(),
+                term: ObsTerm::BaseAngVel { scale: 0.5 },
+                noise: 0.10,
+            },
+            ObsTermCfg {
+                name: "actuated_leg_pos".into(),
+                term: ObsTerm::JointPosRel {
+                    mask: JointMask::ActuatedPositionOnly,
+                },
+                noise: 0.01,
+            },
+            ObsTermCfg {
+                name: "wheel_pos_sincos".into(),
+                term: ObsTerm::JointPosSinCos {
+                    mask: JointMask::VelocityOnly,
+                },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "actuated_joint_vel".into(),
+                term: ObsTerm::JointVel {
+                    scale: 0.2,
+                    mask: JointMask::ActuatedAll,
+                },
+                noise: 0.10,
+            },
+            ObsTermCfg {
+                name: "last_action".into(),
+                term: ObsTerm::LastAction,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "velocity_command".into(),
+                term: ObsTerm::VelocityCommand2D,
+                noise: 0.0,
+            },
+        ];
+        let critic_terms = vec![
+            ObsTermCfg {
+                name: "projected_gravity".into(),
+                term: ObsTerm::ProjectedGravity,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "base_ang_vel".into(),
+                term: ObsTerm::BaseAngVel { scale: 0.5 },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "all_joint_pos".into(),
+                term: ObsTerm::JointPosRel {
+                    mask: JointMask::All,
+                },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "wheel_pos_sincos".into(),
+                term: ObsTerm::JointPosSinCos {
+                    mask: JointMask::VelocityOnly,
+                },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "all_joint_vel".into(),
+                term: ObsTerm::JointVel {
+                    scale: 0.2,
+                    mask: JointMask::All,
+                },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "last_action".into(),
+                term: ObsTerm::LastAction,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "velocity_command".into(),
+                term: ObsTerm::VelocityCommand2D,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "base_lin_vel".into(),
+                term: ObsTerm::BaseLinVel { scale: 1.0 },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "root_height".into(),
+                term: ObsTerm::RootHeight,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "domain_context".into(),
+                term: ObsTerm::DomainContext,
+                noise: 0.0,
+            },
+        ];
+        let mut events = EventManagerCfg::standard_mimic();
+        events.upsert(EventTermCfg {
+            name: "push_robot".into(),
+            mode: EventMode::Interval {
+                prob_per_step: 0.008,
+            },
+            term: EventTerm::PushRobot {
+                lin_vel: [0.35, 0.35, 0.05],
+                ang_vel: [0.30, 0.30, 0.35],
+                gate: PushGate::UprightGrounded {
+                    min_up_z: 0.80,
+                    min_z: 0.14,
+                    max_z: 0.40,
+                },
+            },
+        });
+        Self {
+            task_id: crate::registry::TASK_VELOCITY_SERIALLEG.into(),
+            family: TaskFamily::VelocityLocomotion,
+            sim,
+            commands: CommandManagerCfg {
+                terms: vec![CommandTermCfg {
+                    name: "base_velocity".into(),
+                    term: CommandTerm::Velocity2D {
+                        lin_vel_x: [-1.5, 1.5],
+                        lin_vel_y: [0.0, 0.0],
+                        ang_vel_z: [-2.0, 2.0],
+                        resample_prob: 0.005,
+                        standing_prob: 0.15,
+                    },
+                }],
+            },
+            observations: ObservationManagerCfg {
+                enable_corruption: true,
+                anchor_ori_noise: 0.0,
+                sensor_noise: SensorNoiseCfg::default(),
+                groups: vec![
+                    ObsGroupCfg {
+                        name: "policy".into(),
+                        history_len: 1,
+                        enable_corruption: true,
+                        terms: policy_terms,
+                    },
+                    ObsGroupCfg {
+                        name: "critic".into(),
+                        history_len: 1,
+                        enable_corruption: false,
+                        terms: critic_terms,
+                    },
+                ],
+            },
+            events,
+            rewards: RewardManagerCfg {
+                terms: vec![
+                    RewardTermCfg {
+                        name: "track_lin_vel_xy".into(),
+                        weight: 2.5,
+                        term: RewardTerm::TrackLinVelXY { std: 0.5 },
+                    },
+                    RewardTermCfg {
+                        name: "track_ang_vel_z".into(),
+                        weight: 1.2,
+                        term: RewardTerm::TrackAngVelZ { std: 0.5 },
+                    },
+                    RewardTermCfg {
+                        name: "base_height".into(),
+                        weight: 1.5,
+                        term: RewardTerm::BaseHeightTarget {
+                            target: 0.0,
+                            std: 0.08,
+                        },
+                    },
+                    RewardTermCfg {
+                        name: "flat_orientation".into(),
+                        weight: -3.0,
+                        term: RewardTerm::FlatOrientation,
+                    },
+                    RewardTermCfg {
+                        name: "lin_vel_z".into(),
+                        weight: -0.5,
+                        term: RewardTerm::LinVelZPenalty,
+                    },
+                    RewardTermCfg {
+                        name: "ang_vel_xy".into(),
+                        weight: -0.08,
+                        term: RewardTerm::AngVelXYPenalty,
+                    },
+                    RewardTermCfg {
+                        name: "joint_posture".into(),
+                        weight: -0.30,
+                        term: RewardTerm::JointPosDefaultPenalty {
+                            mask: JointMask::ActuatedPositionOnly,
+                        },
+                    },
+                    RewardTermCfg {
+                        name: "action_smoothness".into(),
+                        weight: -0.05,
+                        term: RewardTerm::ActionSmoothness,
+                    },
+                    RewardTermCfg {
+                        name: "joint_limit".into(),
+                        weight: -2.0,
+                        term: RewardTerm::JointLimit,
+                    },
+                    RewardTermCfg {
+                        name: "alive".into(),
+                        weight: 0.5,
+                        term: RewardTerm::AliveBonus,
+                    },
+                ],
+            },
+            terminations: TerminationManagerCfg {
+                terms: vec![
+                    TerminationTermCfg {
+                        name: "base_height_below".into(),
+                        kind: TerminationKind::Failure,
+                        term: TerminationTerm::BaseHeightBelow {
+                            min_height_ratio: 0.55,
+                        },
+                    },
+                    TerminationTermCfg {
+                        name: "base_tilt".into(),
+                        kind: TerminationKind::Failure,
+                        term: TerminationTerm::BaseTiltExceeds { max_cos_drop: 0.80 },
+                    },
+                    TerminationTermCfg {
+                        name: "non_finite".into(),
+                        kind: TerminationKind::Failure,
+                        term: TerminationTerm::NonFiniteState,
+                    },
+                    TerminationTermCfg {
+                        name: "time_out".into(),
+                        kind: TerminationKind::TimeOut,
+                        term: TerminationTerm::MaxEpisodeSteps {
+                            max_steps: sim.episode_max_steps,
+                        },
+                    },
+                ],
+            },
+        }
     }
 
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),

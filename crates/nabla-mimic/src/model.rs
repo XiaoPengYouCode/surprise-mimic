@@ -37,6 +37,16 @@ pub struct Model {
     pub clearance_boxes: Vec<ClearanceBox>,
     /// Geometric height ratio relative to a full-scale humanoid (`1.0` for G1, `~0.18` for Beni).
     pub height_scale: f64,
+    /// For each policy action `a in 0..num_actions`, the 0-based joint index it drives.
+    pub actuated_joint_indices: Vec<usize>,
+    /// For each policy action `a in 0..num_actions`, the simulator actuator slot (`0..num_actuators`).
+    pub actuator_slots: Vec<usize>,
+    /// Total simulator actuator slots (`EngineModel::nu()`).
+    pub num_actuators: usize,
+    /// Optional nominal standing root Z height from MJCF keyframe (`init_qpos[2]`).
+    pub init_root_z: Option<f64>,
+    /// True when the robot has closed-chain `<equality>` constraints.
+    pub has_closed_chain: bool,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Body {
@@ -128,6 +138,32 @@ impl Model {
         } else {
             vec![false; nj]
         };
+        let actuated_joint_indices = if spec.actuated_joint_indices.is_empty() {
+            (0..nj).collect()
+        } else {
+            if spec.actuated_joint_indices.iter().any(|&j| j >= nj) {
+                return Err(crate::Error::Invalid(format!(
+                    "actuated_joint_indices out of range for `{}` (joints={nj})",
+                    spec.id
+                )));
+            }
+            spec.actuated_joint_indices.clone()
+        };
+        let actuator_slots = if spec.actuator_slots.is_empty() {
+            (0..actuated_joint_indices.len()).collect()
+        } else {
+            if spec.actuator_slots.len() != actuated_joint_indices.len() {
+                return Err(crate::Error::Invalid(format!(
+                    "actuator_slots len {} != actuated_joint_indices len {}",
+                    spec.actuator_slots.len(),
+                    actuated_joint_indices.len()
+                )));
+            }
+            spec.actuator_slots.clone()
+        };
+        let num_actuators = spec
+            .num_actuators
+            .max(actuator_slots.iter().copied().max().map_or(0, |m| m + 1));
         let mut model = Self {
             id: spec.id.clone(),
             links: spec.links.clone(),
@@ -143,18 +179,56 @@ impl Model {
             velocity_step_delta: spec.velocity_step_delta,
             clearance_boxes: spec.clearance_boxes.clone(),
             height_scale: 1.0,
+            actuated_joint_indices,
+            actuator_slots,
+            num_actuators,
+            init_root_z: spec.init_root_z,
+            has_closed_chain: spec.has_closed_chain,
         };
-        let mut q_ref = vec![0.0; nj + 7];
-        q_ref[3] = 1.0;
-        q_ref[7..].copy_from_slice(&spec.default_pose);
-        let standing_h = (-model.foot_min(&q_ref)).max(0.05);
+        let standing_h = model.nominal_standing_z();
         model.height_scale = (standing_h / 0.70).clamp(0.18, 1.0);
         Ok(model)
     }
 
-    /// Number of actuated joints (excluding the free root).
+    /// Number of hinge/slide joints (excluding the free root).
     pub fn joints(&self) -> usize {
         self.links.len() - 1
+    }
+
+    /// Number of policy-controlled motor actions (`<= joints()`).
+    #[must_use]
+    pub fn num_actions(&self) -> usize {
+        self.actuated_joint_indices.len()
+    }
+
+    /// Total simulator actuator slots (`>= num_actions()`).
+    #[must_use]
+    pub fn num_actuators(&self) -> usize {
+        self.num_actuators
+    }
+
+    /// True if 0-based joint `j` is driven by a policy motor actuator.
+    #[must_use]
+    pub fn is_actuated_joint(&self, j: usize) -> bool {
+        self.actuated_joint_indices.contains(&j)
+    }
+
+    /// Action scales in policy action order (`len == num_actions()`).
+    #[must_use]
+    pub fn action_scales_actuated(&self) -> Vec<f64> {
+        self.actuated_joint_indices
+            .iter()
+            .map(|&j| self.scale[j])
+            .collect()
+    }
+
+    /// Velocity-servo flags in policy action order (`len == num_actions()`).
+    #[must_use]
+    pub fn action_velocity_flags(&self) -> Vec<bool> {
+        self.actuated_joint_indices
+            .iter()
+            .map(|&j| self.velocity_joints[j])
+            .collect()
     }
 
     /// Width of a generalized position vector.
@@ -234,8 +308,12 @@ impl Model {
     }
 
     /// Root Z height at which the robot's lowest foot contact rests on `z = 0` in its default pose.
+    /// Uses `init_root_z` from the MJCF keyframe when available (required for closed-chain links).
     #[must_use]
     pub fn nominal_standing_z(&self) -> f64 {
+        if let Some(z) = self.init_root_z {
+            return z.max(0.05);
+        }
         let mut q = vec![0.0; self.qpos()];
         q[3] = 1.0;
         q[7..].copy_from_slice(&self.offset);

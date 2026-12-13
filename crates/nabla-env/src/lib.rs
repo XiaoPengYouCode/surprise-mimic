@@ -18,8 +18,8 @@ pub use cfg::{
 pub use error::{Error, Result};
 pub use registry::{
     EnvTaskEntry, TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_PUSH, TASK_VELOCITY_FLAT,
-    TASK_VELOCITY_WHEEL_LEGGED, TaskId, default_task_id_for_robot, find_env_task, list_env_tasks,
-    load_env_cfg,
+    TASK_VELOCITY_SERIALLEG, TASK_VELOCITY_WHEEL_LEGGED, TaskId, default_task_id_for_robot,
+    find_env_task, list_env_tasks, load_env_cfg,
 };
 pub use vec_env::{
     ActionSpec, DiffVecEnv, ObsBatch, ObsGroupSpec, ObsGroupsSpec, StepGrads, StepOutput, VecEnv,

@@ -13,6 +13,8 @@ pub const TASK_BENI_STUNTS: &str = "Nabla-Mimic-Beni-Stunts-v0";
 pub const TASK_VELOCITY_FLAT: &str = "Nabla-Velocity-Flat-v0";
 /// Zero-mocap wheel-legged velocity command locomotion with 360-degree `sin/cos` wheel encoding.
 pub const TASK_VELOCITY_WHEEL_LEGGED: &str = "Nabla-Velocity-WheelLegged-v0";
+/// Zero-mocap closed-chain SE3 SerialLeg velocity command locomotion (6 motors + 2 gas springs).
+pub const TASK_VELOCITY_SERIALLEG: &str = "Nabla-Velocity-SerialLeg-v0";
 
 /// Validated registered task identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -96,6 +98,12 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
         default_robot: "beni",
         build_cfg: ManagerBasedRlEnvCfg::velocity_wheel_legged,
     },
+    EnvTaskEntry {
+        id: TASK_VELOCITY_SERIALLEG,
+        description: "Zero-mocap closed-chain SE3 SerialLeg 2D velocity locomotion (6 motors + 4 passive links + 2 gas springs)",
+        default_robot: "serialleg",
+        build_cfg: ManagerBasedRlEnvCfg::velocity_serialleg,
+    },
 ];
 
 /// Return all built-in registered environment tasks.
@@ -121,8 +129,17 @@ pub fn load_env_cfg(id: &str, play: bool) -> Result<ManagerBasedRlEnvCfg> {
 /// Default task ID selected when `--task` is omitted for backwards-compatible CLI invocation.
 #[must_use]
 pub fn default_task_id_for_robot(robot_id: &str) -> &'static str {
-    if robot_id.eq_ignore_ascii_case("beni") {
+    if robot_id.eq_ignore_ascii_case("beni")
+        || robot_id.eq_ignore_ascii_case("open_beni")
+        || robot_id.eq_ignore_ascii_case("open-beni")
+    {
         TASK_BENI_STUNTS
+    } else if robot_id.eq_ignore_ascii_case("serialleg")
+        || robot_id.eq_ignore_ascii_case("se3")
+        || robot_id.eq_ignore_ascii_case("se3_rl")
+        || robot_id.eq_ignore_ascii_case("se3-rl")
+    {
+        TASK_VELOCITY_SERIALLEG
     } else {
         TASK_HUMANOID_FLAT
     }

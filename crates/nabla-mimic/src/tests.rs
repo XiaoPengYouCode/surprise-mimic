@@ -625,6 +625,10 @@ fn non_29dof_robot_spec_drives_tracking_task_end_to_end() -> Result<()> {
     spec.joint_names.pop();
     spec.joint_limits.pop();
     spec.default_pose.pop();
+    spec.velocity_joints.pop();
+    spec.actuated_joint_indices.pop();
+    spec.actuator_slots.pop();
+    spec.num_actuators = 28;
     spec.tracked.retain(|&idx| idx != dropped_idx);
     spec.tracked_bodies
         .retain(|name| name != &dropped_link.name);

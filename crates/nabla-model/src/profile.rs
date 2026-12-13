@@ -486,7 +486,11 @@ mod tests {
             let profile = RobotProfile::load_for_robot(id)?
                 .ok_or_else(|| Error::Invalid(format!("missing configs/robots/{id}.toml")))?;
             assert_eq!(profile.robot.id, id);
-            let min_tracked = if id == "beni" { 4 } else { 12 };
+            let min_tracked = if matches!(id, "beni" | "serialleg") {
+                4
+            } else {
+                12
+            };
             assert!(
                 profile.tracking.tracked_bodies.len() >= min_tracked,
                 "{id} should declare at least {min_tracked} tracked bodies, got {}",

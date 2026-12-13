@@ -51,6 +51,19 @@ impl JointSelection {
                 .filter_map(|(i, &is_vel)| is_vel.then_some(i))
                 .map(|i| i32::try_from(i).map_err(Error::from))
                 .collect::<Result<_>>()?,
+            JointMask::ActuatedAll => model
+                .actuated_joint_indices
+                .iter()
+                .copied()
+                .map(|i| i32::try_from(i).map_err(Error::from))
+                .collect::<Result<_>>()?,
+            JointMask::ActuatedPositionOnly => model
+                .actuated_joint_indices
+                .iter()
+                .copied()
+                .filter(|&i| !model.velocity_joints[i])
+                .map(|i| i32::try_from(i).map_err(Error::from))
+                .collect::<Result<_>>()?,
             _ => {
                 return Err(Error::Invalid(format!(
                     "unsupported JointMask variant: {mask:?}"
@@ -137,6 +150,7 @@ impl ObsManager {
             )));
         }
         let joints = model.joints();
+        let num_actions = model.num_actions();
         let offset = Tensor::from_data(
             TensorData::new(
                 model.offset.iter().map(|&v| v as f32).collect(),
@@ -182,7 +196,7 @@ impl ObsManager {
                         d,
                     )
                 }
-                ObsTerm::LastAction => (CompiledKind::LastAction, joints),
+                ObsTerm::LastAction => (CompiledKind::LastAction, num_actions),
                 ObsTerm::VelocityCommand2D => (CompiledKind::VelocityCommand2D, 3),
                 ObsTerm::RootHeight => (CompiledKind::RootHeight, 1),
                 ObsTerm::DomainContext => (CompiledKind::DomainContext, 4 + joints),

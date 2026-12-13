@@ -364,8 +364,11 @@ pub(crate) fn train_velocity(
         Some(resolved.env_cfg.clone()),
         false,
     )?;
-    let policy_spec =
-        PolicySpec::feed_forward(task.policy_dim(), task.critic_dim(), task.model().joints());
+    let policy_spec = PolicySpec::feed_forward(
+        task.policy_dim(),
+        task.critic_dim(),
+        task.model().num_actions(),
+    );
     let action_layout = crate::action_layout_for_model(task.model())?;
     let robot_meta = engine.robot_metadata();
     let mut learner = if let Some(path) = schedule.resume {
@@ -396,11 +399,13 @@ pub(crate) fn train_velocity(
     let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
     fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
     eprintln!(
-        "Training run: {} (task: {}, family: velocity_locomotion, obs: policy={} critic={})",
+        "Training run: {} (task: {}, family: velocity_locomotion, obs: policy={} critic={}, actions={}/{})",
         out.display(),
         resolved.task_id,
         policy_spec.history_dim,
         policy_spec.critic_dim,
+        policy_spec.joints,
+        task.model().num_actuators(),
     );
     let action_groups_json: Vec<_> = action_layout
         .groups()
@@ -569,8 +574,11 @@ pub(crate) fn evaluate_velocity(
 ) -> Result<()> {
     let (device, engine, task) =
         crate::velocity_runtime_with_env_cfg(robot, Some(resolved.env_cfg), true)?;
-    let spec =
-        PolicySpec::feed_forward(task.policy_dim(), task.critic_dim(), task.model().joints());
+    let spec = PolicySpec::feed_forward(
+        task.policy_dim(),
+        task.critic_dim(),
+        task.model().num_actions(),
+    );
     let mut learner =
         Learner::with_spec(0, spec, &device)?.with_robot_metadata(engine.robot_metadata());
     learner.load_policy(checkpoint)?;

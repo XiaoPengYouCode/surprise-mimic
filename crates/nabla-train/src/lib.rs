@@ -71,8 +71,9 @@ pub(crate) fn action_layout_for_task(task: &TrackingTask) -> Result<ActionLayout
 }
 
 pub(crate) fn action_layout_for_model(model: &Model) -> Result<ActionLayout> {
-    let kinds: Vec<ActionKind> = model
-        .velocity_joints
+    let vel_flags = model.action_velocity_flags();
+    let scales = model.action_scales_actuated();
+    let kinds: Vec<ActionKind> = vel_flags
         .iter()
         .map(|&is_vel| {
             if is_vel {
@@ -84,7 +85,7 @@ pub(crate) fn action_layout_for_model(model: &Model) -> Result<ActionLayout> {
         .collect();
     Ok(ActionLayout::from_kinds_and_scales(
         &kinds,
-        &model.scale,
+        &scales,
         model.position_step_delta,
         model.velocity_step_delta,
     )?)

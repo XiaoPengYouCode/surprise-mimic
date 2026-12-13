@@ -20,7 +20,15 @@ use crate::model::{GeomType, JointType};
 
 /// Canonical robot identifiers natively supported by `surprise-mimic`.
 pub const KNOWN_ROBOTS: &[&str] = &[
-    "g1", "rp1", "rpo", "dr02_std", "dr02_pro", "a3", "pm01", "beni",
+    "g1",
+    "rp1",
+    "rpo",
+    "dr02_std",
+    "dr02_pro",
+    "a3",
+    "pm01",
+    "beni",
+    "serialleg",
 ];
 
 /// Metadata describing how a known robot is imported from a vendor asset root.
@@ -91,6 +99,13 @@ pub fn preset(id: &str) -> Option<RobotPreset> {
             expected_dof: 7,
             com_body: "base_link",
             relative_asset: "beni/mjcf/beni.xml",
+        }),
+        "serialleg" | "se3" | "se3_rl" | "se3-rl" => Some(RobotPreset {
+            id: "serialleg",
+            display_name: "SE3 SerialLeg Closed-Chain Wheel-Legged",
+            expected_dof: 6,
+            com_body: "base_link",
+            relative_asset: "serialleg/mjcf/serialleg_closed_chain_v3_train_obb_trim.xml",
         }),
         _ => None,
     }
@@ -465,6 +480,44 @@ fn preprocess_beni_mjcf(path: &Path) -> Result<String> {
     Ok(xml.replace("</mujoco>", actuators))
 }
 
+/// Preprocess SE3 SerialLeg closed-chain MJCF for flat-ground `ForestEngine` export:
+/// - strips external `<asset>` mesh/texture tags and all `type="mesh"` geoms (all body
+///   inertias are explicitly specified in XML, and flat-ground wheel contacts use analytic
+///   `l_wheel_Link_collision_0` / `r_wheel_Link_collision_0` cylinders);
+/// - removes `material="grid"` on the floor plane after stripping `<asset>`;
+/// - injects the 6 joint motors (`lf0`, `l_drive_bar`, `rf0`, `r_drive_bar`, `l_wheel`,
+///   `r_wheel`) alongside the existing 2 constant-bias 300 N knee gas-spring tendon actuators.
+#[cfg(feature = "mujoco")]
+fn preprocess_serialleg_mjcf(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    let xml = strip_xml_block(&raw, "asset");
+    let mut filtered = String::with_capacity(xml.len());
+    for line in xml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("<geom ") && trimmed.contains("type=\"mesh\"") {
+            continue;
+        }
+        filtered.push_str(&line.replace(" material=\"grid\"", ""));
+        filtered.push('\n');
+    }
+    let xml = ensure_floor_plane(&filtered);
+    let motors = concat!(
+        "    <motor name=\"lf0_Joint_motor\" joint=\"lf0_Joint\" gear=\"1\"/>\n",
+        "    <motor name=\"l_drive_bar_Joint_motor\" joint=\"l_drive_bar_Joint\" gear=\"1\"/>\n",
+        "    <motor name=\"rf0_Joint_motor\" joint=\"rf0_Joint\" gear=\"1\"/>\n",
+        "    <motor name=\"r_drive_bar_Joint_motor\" joint=\"r_drive_bar_Joint\" gear=\"1\"/>\n",
+        "    <motor name=\"l_wheel_Joint_motor\" joint=\"l_wheel_Joint\" gear=\"1\"/>\n",
+        "    <motor name=\"r_wheel_Joint_motor\" joint=\"r_wheel_Joint\" gear=\"1\"/>\n",
+        "  </actuator>",
+    );
+    if !xml.contains("</actuator>") {
+        return Err(Error::Invalid(
+            "serialleg MJCF expected an <actuator> block containing knee gas springs".into(),
+        ));
+    }
+    Ok(xml.replacen("</actuator>", motors, 1))
+}
+
 /// Export any of the 8 natively supported robots (`g1`, `rp1`, `rpo`,
 /// `dr02_std`, `dr02_pro`, `a3`, `pm01`, `beni`) from `assets_root` (typically
 /// `assets/robots`) into a validated, ForestEngine-ready [`EngineModel`], driven
@@ -595,6 +648,11 @@ pub fn export_known_robot(robot_id: &str, assets_root: &Path) -> Result<EngineMo
                 }
             }
             Ok(model)
+        }
+        "serialleg" => {
+            let path = assets_root.join(&profile.robot.relative_asset);
+            let xml = preprocess_serialleg_mjcf(&path)?;
+            export_mjcf_str(&xml, path.display().to_string(), &opts)
         }
         _ => Err(Error::Invalid(format!("unhandled robot preset {}", p.id))),
     }

@@ -122,9 +122,11 @@ pub struct VelocityTask {
     nominal_z: f64,
     nominal_qpos: Tensor<2>,
     offset: Tensor<2>,
-    scale: Tensor<2>,
-    lo: Tensor<2>,
-    hi: Tensor<2>,
+    action_offset: Tensor<2>,
+    action_scale: Tensor<2>,
+    action_lo: Tensor<2>,
+    action_hi: Tensor<2>,
+    action_to_ctrl: Option<Tensor<2>>,
     soft_lo: Tensor<2>,
     soft_hi: Tensor<2>,
     rewards: Vec<CompiledReward>,
@@ -195,7 +197,7 @@ impl VelocityTask {
             groups: vec![policy_obs.spec(), critic_obs.spec()],
         };
         let action_spec = ActionSpec {
-            dim: model.joints(),
+            dim: model.num_actions(),
         };
         let nominal_z = model.nominal_standing_z();
         let nj = model.joints();
@@ -299,9 +301,43 @@ impl VelocityTask {
         let reset_params = env_cfg.events.reset_params();
         let interval_pushes = env_cfg.events.interval_pushes();
         let offset = parameter(&model.offset);
-        let scale = parameter(&model.scale);
-        let lo = parameter(&model.control[0]);
-        let hi = parameter(&model.control[1]);
+        let act_offset_vals: Vec<f64> = model
+            .actuated_joint_indices
+            .iter()
+            .map(|&j| model.offset[j])
+            .collect();
+        let act_scale_vals = model.action_scales_actuated();
+        let act_lo_vals: Vec<f64> = model
+            .actuated_joint_indices
+            .iter()
+            .map(|&j| model.control[0][j])
+            .collect();
+        let act_hi_vals: Vec<f64> = model
+            .actuated_joint_indices
+            .iter()
+            .map(|&j| model.control[1][j])
+            .collect();
+        let action_offset = parameter(&act_offset_vals);
+        let action_scale = parameter(&act_scale_vals);
+        let action_lo = parameter(&act_lo_vals);
+        let action_hi = parameter(&act_hi_vals);
+        let num_actions = model.num_actions();
+        let num_actuators = model.num_actuators();
+        let identity_ctrl = num_actions == num_actuators
+            && model
+                .actuator_slots
+                .iter()
+                .enumerate()
+                .all(|(a, &slot)| a == slot);
+        let action_to_ctrl = if identity_ctrl {
+            None
+        } else {
+            let mut mat = vec![0.0f32; num_actions * num_actuators];
+            for (a, &slot) in model.actuator_slots.iter().enumerate() {
+                mat[a * num_actuators + slot] = 1.0;
+            }
+            Some(data(mat, [num_actions, num_actuators], device))
+        };
         let soft_lo = parameter(&model.soft[0]);
         let soft_hi = parameter(&model.soft[1]);
         debug_assert_eq!(offset.dims(), [1, nj]);
@@ -320,9 +356,11 @@ impl VelocityTask {
             nominal_z,
             nominal_qpos,
             offset,
-            scale,
-            lo,
-            hi,
+            action_offset,
+            action_scale,
+            action_lo,
+            action_hi,
+            action_to_ctrl,
             soft_lo,
             soft_hi,
             rewards,
@@ -380,7 +418,7 @@ impl VelocityTask {
 
     #[must_use]
     pub fn action_scale(&self) -> Tensor<1> {
-        self.scale.clone().squeeze_dim(0)
+        self.action_scale.clone().squeeze_dim(0)
     }
 
     fn sample_commands(&self, keys: &Keys) -> Result<Tensor<2>> {
@@ -422,11 +460,17 @@ impl VelocityTask {
         }
         let d = &self.device;
         let joints = self.model.joints();
+        let num_actions = self.model.num_actions();
         let qpos = self.nominal_qpos.clone().repeat_dim(0, count);
         let qvel = Tensor::zeros([count, self.model.qvel()], d);
         let keys = Keys::root(key, d).split(count)?;
         let (qpos, qvel, friction, com, bias, commands) = match mode {
             Mode::Train => {
+                let mut params = self.reset_params;
+                if self.model.has_closed_chain {
+                    // Preserve exact closed-chain joint closure on reset; root pose/vel/DR still randomize.
+                    params.joints = 0.0;
+                }
                 let r = Randomization::sample(
                     &keys,
                     qpos,
@@ -434,7 +478,7 @@ impl VelocityTask {
                     &self.soft_lo,
                     &self.soft_hi,
                     self.model.height_scale as f32,
-                    &self.reset_params,
+                    &params,
                 )?;
                 let cmd = self.sample_commands(&keys.child(6)?)?;
                 (r.qpos, r.qvel, r.friction, r.com, r.bias, cmd)
@@ -452,7 +496,7 @@ impl VelocityTask {
             qpos,
             qvel,
             warm: Tensor::zeros([count, self.model.qvel()], d),
-            previous: Tensor::zeros([count, joints], d),
+            previous: Tensor::zeros([count, num_actions], d),
             commands,
             friction,
             com,
@@ -480,11 +524,15 @@ impl VelocityTask {
         Ok(state)
     }
 
-    /// Maps normalized policy actions into actuator control setpoints `[N, nu]`.
+    /// Maps normalized policy actions `[N, num_actions]` into simulator actuator controls `[N, nu]`.
     pub fn control(&self, _state: &VelocityState, action: &Tensor<2>) -> Result<Tensor<2>> {
-        Ok((action.clone() * self.scale.clone() + self.offset.clone())
-            .max_pair(self.lo.clone())
-            .min_pair(self.hi.clone()))
+        let cmd = (action.clone() * self.action_scale.clone() + self.action_offset.clone())
+            .max_pair(self.action_lo.clone())
+            .min_pair(self.action_hi.clone());
+        Ok(match &self.action_to_ctrl {
+            Some(map) => cmd.matmul(map.clone()),
+            None => cmd,
+        })
     }
 
     /// Differentiable post-physics state update.
@@ -724,7 +772,7 @@ impl VelocityTask {
                         * (weight * dt)
                 }
                 CompiledReward::ActionRate { weight } => {
-                    ((action.clone() - prev.previous.clone()) * self.scale.clone())
+                    ((action.clone() - prev.previous.clone()) * self.action_scale.clone())
                         .square()
                         .mean_dim(1)
                         .squeeze_dim::<1>(1)
@@ -862,6 +910,11 @@ mod tests {
             position_step_delta: None,
             velocity_step_delta: None,
             clearance_boxes: Vec::new(),
+            actuated_joint_indices: (0..7).collect(),
+            actuator_slots: (0..7).collect(),
+            num_actuators: 7,
+            init_root_z: None,
+            has_closed_chain: false,
         };
         Model::from_spec(&spec).unwrap()
     }
@@ -994,6 +1047,112 @@ mod tests {
                 grad_a[idx]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn underactuated_closed_chain_maps_6_actions_to_8_actuators_and_preserves_reset_pose()
+    -> Result<()> {
+        let d = &Device::flex();
+        let mut links = Vec::with_capacity(11);
+        links.push(Link {
+            name: "base_link".into(),
+            parent: 0,
+            offset: [0.0; 3],
+            rotation: [1.0, 0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            joint: "root".into(),
+            limit: [-1.0, 1.0],
+            stiffness: 0.0,
+            damping: 0.0,
+            effort: 0.0,
+            armature: 0.01,
+        });
+        for i in 1..=10 {
+            links.push(Link {
+                name: format!("link_{i}"),
+                parent: 0,
+                offset: [0.0, 0.0, -0.1],
+                rotation: [1.0, 0.0, 0.0, 0.0],
+                axis: [0.0, 1.0, 0.0],
+                joint: format!("j_{i}"),
+                limit: [-2.0, 2.0],
+                stiffness: 60.0,
+                damping: 3.0,
+                effort: 20.0,
+                armature: 0.01,
+            });
+        }
+        // Mirror serialleg: 10 hinge joints, 6 actuated (0,2,3,5,7,8), 2 velocity wheels (2,7), 8 total actuators (2 gas springs at slots 6,7).
+        let default_pose = vec![-0.17, -1.23, 0.0, -1.47, 1.38, 0.17, 1.23, 0.0, 1.47, -1.38];
+        let mut vel = vec![false; 10];
+        vel[2] = true;
+        vel[7] = true;
+        let spec = RobotSpec {
+            id: "test_serialleg".into(),
+            name: "Test SerialLeg".into(),
+            joints: 10,
+            qpos: 17,
+            qvel: 16,
+            links,
+            feet: Vec::new(),
+            tracked: vec![0],
+            tracked_bodies: vec!["base_link".into()],
+            joint_names: (1..=10).map(|i| format!("j_{i}")).collect(),
+            joint_limits: vec![[-2.0, 2.0]; 10],
+            torso: 0,
+            default_pose: default_pose.clone(),
+            velocity_joints: vel,
+            action_scales: Some(vec![
+                0.25, 0.25, 15.0, 0.25, 0.25, 0.25, 0.25, 15.0, 0.25, 0.25,
+            ]),
+            position_step_delta: None,
+            velocity_step_delta: None,
+            clearance_boxes: Vec::new(),
+            actuated_joint_indices: vec![0, 2, 3, 5, 7, 8],
+            actuator_slots: vec![0, 1, 2, 3, 4, 5],
+            num_actuators: 8,
+            init_root_z: Some(0.22),
+            has_closed_chain: true,
+        };
+        let model = Model::from_spec(&spec)?;
+        let task = VelocityTask::from_model_with_cfg(
+            model,
+            ManagerBasedRlEnvCfg::velocity_serialleg(),
+            d,
+        )?;
+        // policy = grav(3) + ang(3) + act_pos(4) + wheel_sincos(4) + act_vel(6) + last_act(6) + cmd(3) = 29
+        assert_eq!(task.policy_dim(), 29);
+        assert_eq!(task.action_spec().dim, 6);
+        assert!((task.nominal_z() - 0.22).abs() < 1e-6);
+
+        let state = task.reset(2, Mode::Train, Key::seed(11))?;
+        let q = state
+            .qpos
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        // Closed-chain joints must stay bit-exact at default_pose on reset (not torn apart by noise).
+        for (j, &expected) in default_pose.iter().enumerate() {
+            assert!(
+                (f64::from(q[7 + j]) - expected).abs() < 1e-5,
+                "joint {j} perturbed on closed-chain reset: got {}, expected {expected}",
+                q[7 + j]
+            );
+        }
+
+        let act = Tensor::from_data(TensorData::new(vec![1.0f32; 12], [2, 6]), d);
+        let ctrl = task.control(&state, &act)?;
+        assert_eq!(ctrl.dims(), [2, 8]);
+        let c = ctrl.try_into_data()?.try_into_vec_as::<f32>()?;
+        // Slots 6 and 7 (gas springs) must stay 0.0.
+        assert_eq!(c[6], 0.0);
+        assert_eq!(c[7], 0.0);
+        // Wheel slots (1 and 4) must equal 1.0 * 15.0 = 15.0.
+        assert!((c[1] - 15.0).abs() < 1e-5);
+        assert!((c[4] - 15.0).abs() < 1e-5);
+        // Active leg slot 0 must equal -0.17 + 0.25 = 0.08.
+        assert!((c[0] - 0.08).abs() < 1e-5);
         Ok(())
     }
 }

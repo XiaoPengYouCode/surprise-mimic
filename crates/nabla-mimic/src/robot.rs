@@ -127,6 +127,19 @@ pub struct RobotSpec {
     pub clearance_boxes: Vec<ClearanceBox>,
     /// Link index used as the torso reference for root-relative observations.
     pub torso: usize,
+    /// For each policy action `a in 0..num_actions`, the 0-based hinge/slide joint index
+    /// (`0..joints`) driven by that action. Equals `0..joints` for fully actuated robots.
+    pub actuated_joint_indices: Vec<usize>,
+    /// For each policy action `a in 0..num_actions`, the `EngineModel` actuator slot (`0..num_actuators`).
+    pub actuator_slots: Vec<usize>,
+    /// Total actuator slots expected by `EngineModel::nu()` (includes passive tendon actuators
+    /// such as constant-bias knee gas springs whose control input stays `0.0`).
+    pub num_actuators: usize,
+    /// Optional nominal standing root Z height extracted from MJCF keyframe / `init_qpos[2]`.
+    pub init_root_z: Option<f64>,
+    /// True when the robot contains `<equality>` closed-chain constraints (e.g. four-bar legs),
+    /// so reset randomization preserves consistent closed-chain joint geometry.
+    pub has_closed_chain: bool,
 }
 
 impl RobotSpec {
@@ -185,6 +198,11 @@ impl RobotSpec {
             velocity_step_delta: None,
             clearance_boxes: Vec::new(),
             torso,
+            actuated_joint_indices: (0..joints).collect(),
+            actuator_slots: (0..joints).collect(),
+            num_actuators: joints,
+            init_root_z: None,
+            has_closed_chain: false,
         })
     }
 
@@ -211,43 +229,45 @@ impl RobotSpec {
                 crate::Error::Invalid(format!("body {} missing joint", body.name))
             })?;
             let parent = if body.parent == 0 { 0 } else { body.parent - 1 };
-            let (axis, limit, effort, armature, stiffness, damping) = if joint.kind == JointType::Free
-            {
-                ([0.0, 0.0, 1.0], [0.0, 0.0], 0.0, 0.0, 0.0, 0.0)
-            } else {
-                let dof = model.dofs.get(joint.dofadr);
-                let armature = dof.map_or(0.01, |d| d.armature.max(1e-4));
-                let act = model
-                    .actuators
-                    .iter()
-                    .find(|a| a.target == Some(body.jntadr));
-                let stiffness = act
-                    .map_or(0.0, |a| (-a.biasprm.get(1).copied().unwrap_or(0.0)).max(0.0));
-                let damping = act
-                    .map_or(0.0, |a| (-a.biasprm.get(2).copied().unwrap_or(0.0)).max(0.0));
-                let is_vel = act.is_some_and(|a| {
-                    a.biastype == 1
-                        && a.biasprm.get(1).copied().unwrap_or(0.0).abs() < 1e-12
-                        && a.biasprm.get(2).copied().unwrap_or(0.0).abs() > 1e-12
-                });
-                velocity_joints.push(is_vel);
-                let effort = if joint.actfrclimited && joint.actfrcrange[1] > 0.0 {
-                    joint.actfrcrange[1]
-                } else if let Some(a) = act
-                    && a.forcelimited
-                    && a.forcerange[1] > 0.0
-                {
-                    a.forcerange[1]
+            let (axis, limit, effort, armature, stiffness, damping) =
+                if joint.kind == JointType::Free {
+                    ([0.0, 0.0, 1.0], [0.0, 0.0], 0.0, 0.0, 0.0, 0.0)
                 } else {
-                    88.0
+                    let dof = model.dofs.get(joint.dofadr);
+                    let armature = dof.map_or(0.01, |d| d.armature.max(1e-4));
+                    let act = model
+                        .actuators
+                        .iter()
+                        .find(|a| a.target == Some(body.jntadr));
+                    let stiffness = act.map_or(0.0, |a| {
+                        (-a.biasprm.get(1).copied().unwrap_or(0.0)).max(0.0)
+                    });
+                    let damping = act.map_or(0.0, |a| {
+                        (-a.biasprm.get(2).copied().unwrap_or(0.0)).max(0.0)
+                    });
+                    let is_vel = act.is_some_and(|a| {
+                        a.biastype == 1
+                            && a.biasprm.get(1).copied().unwrap_or(0.0).abs() < 1e-12
+                            && a.biasprm.get(2).copied().unwrap_or(0.0).abs() > 1e-12
+                    });
+                    velocity_joints.push(is_vel);
+                    let effort = if joint.actfrclimited && joint.actfrcrange[1] > 0.0 {
+                        joint.actfrcrange[1]
+                    } else if let Some(a) = act
+                        && a.forcelimited
+                        && a.forcerange[1] > 0.0
+                    {
+                        a.forcerange[1]
+                    } else {
+                        88.0
+                    };
+                    let limit = if joint.limited {
+                        joint.range
+                    } else {
+                        [-std::f64::consts::PI, std::f64::consts::PI]
+                    };
+                    (joint.axis, limit, effort, armature, stiffness, damping)
                 };
-                let limit = if joint.limited {
-                    joint.range
-                } else {
-                    [-std::f64::consts::PI, std::f64::consts::PI]
-                };
-                (joint.axis, limit, effort, armature, stiffness, damping)
-            };
             links.push(Link {
                 name: body.name.clone(),
                 parent,
@@ -456,13 +476,39 @@ impl RobotSpec {
             picks
         };
         let tracked_bodies = tracked.iter().map(|&i| links[i].name.clone()).collect();
-        let joint_names = links[1..].iter().map(|l| l.joint.clone()).collect();
+        let joint_names: Vec<String> = links[1..].iter().map(|l| l.joint.clone()).collect();
         let joint_limits = links[1..].iter().map(|l| l.limit).collect();
         let default_pose = if model.init_qpos.len() >= 7 + joints {
             model.init_qpos[7..7 + joints].to_vec()
         } else {
             vec![0.0; joints]
         };
+        let mut actuated_joint_indices = Vec::new();
+        let mut actuator_slots = Vec::new();
+        for (slot, act) in model.actuators.iter().enumerate() {
+            let Some(jnt_id) = act.target else {
+                continue;
+            };
+            let Some(jnt) = model.joints.get(jnt_id) else {
+                continue;
+            };
+            if let Some(j_idx) = joint_names.iter().position(|n| n == &jnt.name) {
+                actuated_joint_indices.push(j_idx);
+                actuator_slots.push(slot);
+            }
+        }
+        let num_actuators = if model.actuators.is_empty() {
+            actuated_joint_indices = (0..joints).collect();
+            actuator_slots = (0..joints).collect();
+            joints
+        } else {
+            model.actuators.len()
+        };
+        let init_root_z = (model.init_qpos.len() > 2
+            && model.init_qpos[2].is_finite()
+            && model.init_qpos[2] > 0.05)
+            .then_some(model.init_qpos[2]);
+        let has_closed_chain = !model.equalities.is_empty();
 
         Ok(Self {
             id: model.robot.clone(),
@@ -483,6 +529,11 @@ impl RobotSpec {
             velocity_step_delta: None,
             clearance_boxes,
             torso,
+            actuated_joint_indices,
+            actuator_slots,
+            num_actuators,
+            init_root_z,
+            has_closed_chain,
         })
     }
 
