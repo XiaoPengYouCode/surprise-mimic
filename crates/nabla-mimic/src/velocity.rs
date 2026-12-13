@@ -1,0 +1,999 @@
+//! Zero-mocap differentiable velocity-command locomotion task (`VelocityTask`).
+//!
+//! Powered entirely by [`nabla_env::ManagerBasedRlEnvCfg`] and [`crate::ObsManager`]:
+//! - Derives the nominal standing pose directly from [`Model::offset`] + [`Model::nominal_standing_z`].
+//! - Generates body-frame 2D velocity commands `[vx, vy, wz]` via [`CommandTerm::Velocity2D`].
+//! - Evaluates composable policy/critic observation groups (including 360-degree `sin/cos`
+//!   wheel encoding) and fully differentiable locomotion rewards & terminations on Burn tensors.
+
+use crate::geometry::{
+    ChainStep, Kinematics, cat, conjugate, gravity, part, rotate, unit_root, yaw,
+};
+use crate::obs_manager::{JointSelection, ObsContext, ObsManager};
+use crate::randomization::Randomization;
+use crate::{Error, Mode, Model, Result};
+use burn::tensor::{Bool, Device, Tensor, TensorData, activation::relu};
+use nabla_env::{
+    ActionSpec, CommandTerm, ManagerBasedRlEnvCfg, ObsGroupsSpec, PushEventSpec, PushGate,
+    ResetRandomizationParams, RewardTerm, TaskFamily, TerminationKind, TerminationTerm,
+};
+use nabla_random::{Key, Keys};
+
+/// Batched simulation state for [`VelocityTask`].
+#[derive(Clone)]
+pub struct VelocityState {
+    pub qpos: Tensor<2>,
+    pub qvel: Tensor<2>,
+    pub warm: Tensor<2>,
+    pub previous: Tensor<2>,
+    pub commands: Tensor<2>,
+    pub friction: Tensor<1>,
+    pub com: Tensor<2>,
+    pub bias: Tensor<2>,
+    pub steps: Vec<u32>,
+    pub noise_keys: Keys,
+}
+
+/// Policy and critic observations emitted by [`VelocityTask::observe`].
+pub struct VelocityObs {
+    pub policy: Tensor<2>,
+    pub critic: Tensor<2>,
+}
+
+struct ClearanceTarget {
+    chain: Vec<ChainStep>,
+    center: Tensor<2>,
+    axes: [Tensor<2>; 3],
+    radius: f32,
+}
+
+enum CompiledReward {
+    TrackLinVelXY {
+        weight: f64,
+        inv_std_sq: f64,
+    },
+    TrackAngVelZ {
+        weight: f64,
+        inv_std_sq: f64,
+    },
+    BaseHeightTarget {
+        weight: f64,
+        target_z: f64,
+        inv_std_sq: f64,
+    },
+    FlatOrientation {
+        weight: f64,
+    },
+    LinVelZPenalty {
+        weight: f64,
+    },
+    AngVelXYPenalty {
+        weight: f64,
+    },
+    JointPosDefaultPenalty {
+        weight: f64,
+        sel: JointSelection,
+    },
+    ActionSmoothness {
+        weight: f64,
+    },
+    ActionRate {
+        weight: f64,
+    },
+    JointLimit {
+        weight: f64,
+    },
+    AliveBonus {
+        weight: f64,
+    },
+    TorsoClearancePenalty {
+        weight: f64,
+        margin: f64,
+        linear: f64,
+        quadratic: f64,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct VelocityCommandSpec {
+    lin_vel_x: [f32; 2],
+    lin_vel_y: [f32; 2],
+    ang_vel_z: [f32; 2],
+    resample_prob: f32,
+    standing_prob: f32,
+}
+
+fn data<const D: usize>(v: Vec<f32>, dims: [usize; D], d: &Device) -> Tensor<D> {
+    Tensor::from_data(TensorData::new(v, dims), d)
+}
+
+/// Differentiable zero-mocap velocity locomotion environment.
+pub struct VelocityTask {
+    env_cfg: ManagerBasedRlEnvCfg,
+    reset_params: ResetRandomizationParams,
+    interval_pushes: Vec<PushEventSpec>,
+    command_spec: VelocityCommandSpec,
+    policy_obs: ObsManager,
+    critic_obs: ObsManager,
+    obs_spec: ObsGroupsSpec,
+    action_spec: ActionSpec,
+    model: Model,
+    device: Device,
+    nominal_z: f64,
+    nominal_qpos: Tensor<2>,
+    offset: Tensor<2>,
+    scale: Tensor<2>,
+    lo: Tensor<2>,
+    hi: Tensor<2>,
+    soft_lo: Tensor<2>,
+    soft_hi: Tensor<2>,
+    rewards: Vec<CompiledReward>,
+    clearance_targets: Vec<ClearanceTarget>,
+}
+
+impl VelocityTask {
+    /// Builds a [`VelocityTask`] for any robot [`Model`] driven by `env_cfg`.
+    pub fn from_model_with_cfg(
+        model: Model,
+        env_cfg: ManagerBasedRlEnvCfg,
+        device: &Device,
+    ) -> Result<Self> {
+        env_cfg
+            .validate()
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        if env_cfg.family != TaskFamily::VelocityLocomotion {
+            return Err(Error::Invalid(format!(
+                "VelocityTask requires TaskFamily::VelocityLocomotion, got {:?} (`{}`)",
+                env_cfg.family, env_cfg.task_id
+            )));
+        }
+        let Some(CommandTerm::Velocity2D {
+            lin_vel_x,
+            lin_vel_y,
+            ang_vel_z,
+            resample_prob,
+            standing_prob,
+        }) = env_cfg.commands.velocity_2d()
+        else {
+            return Err(Error::Invalid(
+                "VelocityTask requires a Velocity2D command term".into(),
+            ));
+        };
+        let command_spec = VelocityCommandSpec {
+            lin_vel_x,
+            lin_vel_y,
+            ang_vel_z,
+            resample_prob,
+            standing_prob,
+        };
+        let policy_group = env_cfg
+            .observations
+            .group("policy")
+            .ok_or_else(|| Error::Invalid("missing `policy` observation group".into()))?;
+        let critic_group = env_cfg
+            .observations
+            .group("critic")
+            .ok_or_else(|| Error::Invalid("missing `critic` observation group".into()))?;
+        if policy_group.history_len != 1 || critic_group.history_len != 1 {
+            return Err(Error::Invalid(
+                "VelocityTask currently supports history_len = 1 observation groups".into(),
+            ));
+        }
+        let policy_obs = ObsManager::compile(
+            policy_group,
+            &model,
+            env_cfg.observations.enable_corruption,
+            device,
+        )?;
+        let critic_obs = ObsManager::compile(
+            critic_group,
+            &model,
+            env_cfg.observations.enable_corruption,
+            device,
+        )?;
+        let obs_spec = ObsGroupsSpec {
+            groups: vec![policy_obs.spec(), critic_obs.spec()],
+        };
+        let action_spec = ActionSpec {
+            dim: model.joints(),
+        };
+        let nominal_z = model.nominal_standing_z();
+        let nj = model.joints();
+        let mut q0 = vec![0.0f32; model.qpos()];
+        q0[2] = nominal_z as f32;
+        q0[3] = 1.0;
+        for (dst, &src) in q0[7..].iter_mut().zip(&model.offset) {
+            *dst = src as f32;
+        }
+        let nominal_qpos = data(q0, [1, model.qpos()], device);
+        let parameter = |xs: &[f64]| {
+            data(
+                xs.iter().map(|&x| x as f32).collect(),
+                [1, xs.len()],
+                device,
+            )
+        };
+
+        let mut rewards = Vec::with_capacity(env_cfg.rewards.terms.len());
+        for entry in &env_cfg.rewards.terms {
+            let compiled = match entry.term {
+                RewardTerm::TrackLinVelXY { std } => CompiledReward::TrackLinVelXY {
+                    weight: entry.weight,
+                    inv_std_sq: 1.0 / (std * std),
+                },
+                RewardTerm::TrackAngVelZ { std } => CompiledReward::TrackAngVelZ {
+                    weight: entry.weight,
+                    inv_std_sq: 1.0 / (std * std),
+                },
+                RewardTerm::BaseHeightTarget { target, std } => CompiledReward::BaseHeightTarget {
+                    weight: entry.weight,
+                    target_z: if target > 0.0 { target } else { nominal_z },
+                    inv_std_sq: 1.0 / (std * std),
+                },
+                RewardTerm::FlatOrientation => CompiledReward::FlatOrientation {
+                    weight: entry.weight,
+                },
+                RewardTerm::LinVelZPenalty => CompiledReward::LinVelZPenalty {
+                    weight: entry.weight,
+                },
+                RewardTerm::AngVelXYPenalty => CompiledReward::AngVelXYPenalty {
+                    weight: entry.weight,
+                },
+                RewardTerm::JointPosDefaultPenalty { mask } => {
+                    CompiledReward::JointPosDefaultPenalty {
+                        weight: entry.weight,
+                        sel: JointSelection::compile(mask, &model, device)?,
+                    }
+                }
+                RewardTerm::ActionSmoothness => CompiledReward::ActionSmoothness {
+                    weight: entry.weight,
+                },
+                RewardTerm::ActionRate => CompiledReward::ActionRate {
+                    weight: entry.weight,
+                },
+                RewardTerm::JointLimit => CompiledReward::JointLimit {
+                    weight: entry.weight,
+                },
+                RewardTerm::AliveBonus => CompiledReward::AliveBonus {
+                    weight: entry.weight,
+                },
+                RewardTerm::TorsoClearancePenalty {
+                    margin,
+                    linear,
+                    quadratic,
+                } => CompiledReward::TorsoClearancePenalty {
+                    weight: entry.weight,
+                    margin,
+                    linear,
+                    quadratic,
+                },
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unsupported VelocityTask reward term `{}`: {other:?}",
+                        entry.name
+                    )));
+                }
+            };
+            rewards.push(compiled);
+        }
+
+        let clearance_targets = if env_cfg.uses_torso_clearance() {
+            model
+                .clearance_boxes
+                .iter()
+                .map(|cb| ClearanceTarget {
+                    chain: Kinematics::chain(&model, cb.body, device),
+                    center: parameter(&cb.center),
+                    axes: [
+                        parameter(&cb.axes[0]),
+                        parameter(&cb.axes[1]),
+                        parameter(&cb.axes[2]),
+                    ],
+                    radius: cb.radius as f32,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let reset_params = env_cfg.events.reset_params();
+        let interval_pushes = env_cfg.events.interval_pushes();
+        let offset = parameter(&model.offset);
+        let scale = parameter(&model.scale);
+        let lo = parameter(&model.control[0]);
+        let hi = parameter(&model.control[1]);
+        let soft_lo = parameter(&model.soft[0]);
+        let soft_hi = parameter(&model.soft[1]);
+        debug_assert_eq!(offset.dims(), [1, nj]);
+
+        Ok(Self {
+            env_cfg,
+            reset_params,
+            interval_pushes,
+            command_spec,
+            policy_obs,
+            critic_obs,
+            obs_spec,
+            action_spec,
+            model,
+            device: device.clone(),
+            nominal_z,
+            nominal_qpos,
+            offset,
+            scale,
+            lo,
+            hi,
+            soft_lo,
+            soft_hi,
+            rewards,
+            clearance_targets,
+        })
+    }
+
+    #[must_use]
+    pub fn env_cfg(&self) -> &ManagerBasedRlEnvCfg {
+        &self.env_cfg
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    #[must_use]
+    pub fn nominal_z(&self) -> f64 {
+        self.nominal_z
+    }
+
+    #[must_use]
+    pub fn obs_spec(&self) -> &ObsGroupsSpec {
+        &self.obs_spec
+    }
+
+    #[must_use]
+    pub fn action_spec(&self) -> &ActionSpec {
+        &self.action_spec
+    }
+
+    #[must_use]
+    pub fn policy_dim(&self) -> usize {
+        self.policy_obs.total_dim()
+    }
+
+    #[must_use]
+    pub fn critic_dim(&self) -> usize {
+        self.critic_obs.total_dim()
+    }
+
+    #[must_use]
+    pub fn max_episode_steps(&self) -> u32 {
+        self.env_cfg
+            .terminations
+            .max_episode_steps()
+            .unwrap_or(self.env_cfg.sim.episode_max_steps)
+    }
+
+    #[must_use]
+    pub fn action_scale(&self) -> Tensor<1> {
+        self.scale.clone().squeeze_dim(0)
+    }
+
+    fn sample_commands(&self, keys: &Keys) -> Result<Tensor<2>> {
+        let spec = self.command_spec;
+        let u = keys.child(0)?.uniform(3)?;
+        let lo = data(
+            vec![spec.lin_vel_x[0], spec.lin_vel_y[0], spec.ang_vel_z[0]],
+            [1, 3],
+            &self.device,
+        );
+        let span = data(
+            vec![
+                spec.lin_vel_x[1] - spec.lin_vel_x[0],
+                spec.lin_vel_y[1] - spec.lin_vel_y[0],
+                spec.ang_vel_z[1] - spec.ang_vel_z[0],
+            ],
+            [1, 3],
+            &self.device,
+        );
+        let cmd = lo + u * span;
+        if spec.standing_prob <= 0.0 {
+            return Ok(cmd);
+        }
+        let stand = keys
+            .child(1)?
+            .uniform(1)?
+            .lower_elem(f64::from(spec.standing_prob))
+            .expand(cmd.dims());
+        Ok(cmd.mask_fill(stand, 0.0))
+    }
+
+    /// Resets `count` environments to nominal standing + optional training domain randomization
+    /// and freshly sampled velocity commands.
+    pub fn reset(&self, count: usize, mode: Mode, key: Key) -> Result<VelocityState> {
+        if count == 0 {
+            return Err(Error::Invalid(
+                "VelocityTask::reset requires count >= 1".into(),
+            ));
+        }
+        let d = &self.device;
+        let joints = self.model.joints();
+        let qpos = self.nominal_qpos.clone().repeat_dim(0, count);
+        let qvel = Tensor::zeros([count, self.model.qvel()], d);
+        let keys = Keys::root(key, d).split(count)?;
+        let (qpos, qvel, friction, com, bias, commands) = match mode {
+            Mode::Train => {
+                let r = Randomization::sample(
+                    &keys,
+                    qpos,
+                    qvel,
+                    &self.soft_lo,
+                    &self.soft_hi,
+                    self.model.height_scale as f32,
+                    &self.reset_params,
+                )?;
+                let cmd = self.sample_commands(&keys.child(6)?)?;
+                (r.qpos, r.qvel, r.friction, r.com, r.bias, cmd)
+            }
+            Mode::Eval => (
+                qpos,
+                qvel,
+                Tensor::ones([count], d) * 0.75,
+                Tensor::zeros([count, 3], d),
+                Tensor::zeros([count, joints], d),
+                Tensor::zeros([count, 3], d),
+            ),
+        };
+        Ok(VelocityState {
+            qpos,
+            qvel,
+            warm: Tensor::zeros([count, self.model.qvel()], d),
+            previous: Tensor::zeros([count, joints], d),
+            commands,
+            friction,
+            com,
+            bias,
+            steps: vec![0; count],
+            noise_keys: keys.child(5)?,
+        })
+    }
+
+    /// Resets environments with an explicit `[N, 3]` command table (`[vx, vy, wz]`).
+    pub fn reset_with_commands(
+        &self,
+        commands: Tensor<2>,
+        mode: Mode,
+        key: Key,
+    ) -> Result<VelocityState> {
+        let [count, cols] = commands.dims();
+        if cols != 3 {
+            return Err(Error::Invalid(format!(
+                "expected commands [N, 3], got [{count}, {cols}]"
+            )));
+        }
+        let mut state = self.reset(count, mode, key)?;
+        state.commands = commands;
+        Ok(state)
+    }
+
+    /// Maps normalized policy actions into actuator control setpoints `[N, nu]`.
+    pub fn control(&self, _state: &VelocityState, action: &Tensor<2>) -> Result<Tensor<2>> {
+        Ok((action.clone() * self.scale.clone() + self.offset.clone())
+            .max_pair(self.lo.clone())
+            .min_pair(self.hi.clone()))
+    }
+
+    /// Differentiable post-physics state update.
+    pub fn advance(
+        &self,
+        state: &VelocityState,
+        action: &Tensor<2>,
+        physics: (Tensor<2>, Tensor<2>, Tensor<2>),
+    ) -> Result<VelocityState> {
+        let (qpos, qvel, warm) = physics;
+        Ok(VelocityState {
+            qpos,
+            qvel,
+            warm,
+            previous: action.clone(),
+            commands: state.commands.clone(),
+            friction: state.friction.clone(),
+            com: state.com.clone(),
+            bias: state.bias.clone(),
+            steps: state.steps.iter().map(|s| s + 1).collect(),
+            noise_keys: state.noise_keys.child(0)?,
+        })
+    }
+
+    /// Stochastically resamples velocity commands for non-reset worlds between steps.
+    pub fn resample_commands(
+        &self,
+        mut state: VelocityState,
+        done: &Tensor<1, Bool>,
+        key: Key,
+    ) -> Result<VelocityState> {
+        let prob = self.command_spec.resample_prob;
+        if prob <= 0.0 {
+            return Ok(state);
+        }
+        let n = state.steps.len();
+        let keys = Keys::root(key.child(81), &self.device).split(n)?;
+        let trigger = keys
+            .child(0)?
+            .uniform(1)?
+            .squeeze_dim::<1>(1)
+            .lower_elem(f64::from(prob))
+            .bool_and(done.clone().bool_not());
+        let fresh = self.sample_commands(&keys.child(1)?)?;
+        let mask = trigger.unsqueeze_dim::<2>(1).expand([n, 3]);
+        state.commands = state.commands.mask_where(mask, fresh);
+        Ok(state)
+    }
+
+    /// Applies configured `EventMode::Interval` pushes between control steps.
+    pub fn apply_interval_events(
+        &self,
+        mut state: VelocityState,
+        done: &Tensor<1, Bool>,
+        key: Key,
+    ) -> Result<VelocityState> {
+        if self.interval_pushes.is_empty() {
+            return Ok(state);
+        }
+        let n = state.steps.len();
+        let [_, nv] = state.qvel.dims();
+        let d = &self.device;
+        let not_done = done.clone().bool_not();
+        let keys = Keys::root(key.child(97), d).split(n)?;
+        for (idx, push) in self.interval_pushes.iter().enumerate() {
+            let push_keys = keys.child(u32::try_from(idx)?)?;
+            let mut active = push_keys
+                .child(0)?
+                .uniform(1)?
+                .squeeze_dim::<1>(1)
+                .lower_elem(f64::from(push.prob_per_step))
+                .bool_and(not_done.clone());
+            if let PushGate::UprightGrounded {
+                min_up_z,
+                min_z,
+                max_z,
+            } = push.gate
+            {
+                let up_z = -part(&gravity(&unit_root(&state.qpos)), 2, 1).squeeze_dim::<1>(1);
+                let root_z = part(&state.qpos, 2, 1).squeeze_dim::<1>(1);
+                let gate = up_z
+                    .greater_elem(f64::from(min_up_z))
+                    .bool_and(root_z.clone().greater_elem(f64::from(min_z)))
+                    .bool_and(root_z.lower_elem(f64::from(max_z)));
+                active = active.bool_and(gate);
+            }
+            let s = self.model.height_scale as f32;
+            let s_sqrt = s.sqrt();
+            let lim = data(
+                vec![
+                    push.lin_vel[0] * s,
+                    push.lin_vel[1] * s,
+                    push.lin_vel[2] * s,
+                    push.ang_vel[0] * s_sqrt,
+                    push.ang_vel[1] * s_sqrt,
+                    push.ang_vel[2] * s_sqrt,
+                ],
+                [1, 6],
+                d,
+            );
+            let impulse = (push_keys.child(1)?.uniform(6)? * 2.0 - 1.0) * lim;
+            let mask = active.unsqueeze_dim::<2>(1).expand([n, 6]);
+            let delta_root = impulse.mask_fill(mask.bool_not(), 0.0);
+            let new_root = part(&state.qvel, 0, 6) + delta_root;
+            state.qvel = cat(vec![new_root, part(&state.qvel, 6, nv - 6)]);
+        }
+        Ok(state)
+    }
+
+    fn context<'a>(&self, state: &'a VelocityState) -> ObsContext<'a> {
+        ObsContext {
+            qpos: &state.qpos,
+            qvel: &state.qvel,
+            previous: &state.previous,
+            commands: &state.commands,
+            friction: &state.friction,
+            com: &state.com,
+            bias: &state.bias,
+        }
+    }
+
+    /// Evaluates the differentiable policy observation vector `[N, policy_dim]`.
+    pub fn policy_obs(&self, state: &VelocityState, mode: Mode, key: Key) -> Result<Tensor<2>> {
+        self.policy_obs
+            .eval_frame(&self.context(state), mode, Some(key.child(11)))
+    }
+
+    /// Evaluates the privileged critic observation vector `[N, critic_dim]`.
+    pub fn critic_obs(&self, state: &VelocityState) -> Result<Tensor<2>> {
+        self.critic_obs
+            .eval_frame(&self.context(state), Mode::Eval, None)
+    }
+
+    /// Evaluates both policy and critic observations.
+    pub fn observe(&self, state: &VelocityState, mode: Mode, key: Key) -> Result<VelocityObs> {
+        Ok(VelocityObs {
+            policy: self.policy_obs(state, mode, key)?,
+            critic: self.critic_obs(state)?,
+        })
+    }
+
+    /// Body-frame horizontal linear velocity `[N, 2]` and body yaw rate `[N]`.
+    pub fn base_velocity_2d(&self, state: &VelocityState) -> (Tensor<2>, Tensor<1>) {
+        let q = unit_root(&state.qpos);
+        let v_body = rotate(&conjugate(&yaw(&q)), &part(&state.qvel, 0, 3));
+        let wz = part(&state.qvel, 5, 1).squeeze_dim::<1>(1);
+        (part(&v_body, 0, 2), wz)
+    }
+
+    fn torso_clearance(&self, state: &VelocityState) -> Option<Tensor<1>> {
+        if self.clearance_targets.is_empty() {
+            return None;
+        }
+        let mut min_z: Option<Tensor<1>> = None;
+        for target in &self.clearance_targets {
+            let (pos, q) = Kinematics::eval_chain(&state.qpos, &target.chain);
+            let rz = -gravity(&q);
+            let cz = (rz.clone() * target.center.clone()).sum_dim(1);
+            let mut ext =
+                ((rz.clone() * target.axes[0].clone()).sum_dim(1).square() + 1e-10).sqrt();
+            ext = ext + ((rz.clone() * target.axes[1].clone()).sum_dim(1).square() + 1e-10).sqrt();
+            ext = ext + ((rz * target.axes[2].clone()).sum_dim(1).square() + 1e-10).sqrt();
+            let z = (part(&pos, 2, 1) + cz - ext - target.radius).squeeze_dim(1);
+            min_z = Some(match min_z {
+                Some(prev) => prev.min_pair(z),
+                None => z,
+            });
+        }
+        min_z
+    }
+
+    /// Fully differentiable per-step reward `[N]` assembled from `env_cfg.rewards`.
+    pub fn reward(
+        &self,
+        prev: &VelocityState,
+        next: &VelocityState,
+        action: &Tensor<2>,
+    ) -> Result<Tensor<1>> {
+        let [n, _] = next.qpos.dims();
+        let dt = self.env_cfg.sim.control_dt;
+        let q_root = unit_root(&next.qpos);
+        let g = gravity(&q_root);
+        let v_body = rotate(&conjugate(&yaw(&q_root)), &part(&next.qvel, 0, 3));
+        let q_joints = part(&next.qpos, 7, self.model.joints());
+        let mut total = Tensor::zeros([n], &next.qpos.device());
+
+        for term in &self.rewards {
+            let contrib: Tensor<1> = match term {
+                CompiledReward::TrackLinVelXY { weight, inv_std_sq } => {
+                    let err_sq = (part(&v_body, 0, 2) - part(&next.commands, 0, 2))
+                        .square()
+                        .sum_dim(1)
+                        .squeeze_dim::<1>(1);
+                    (err_sq * (-inv_std_sq)).exp() * (weight * dt)
+                }
+                CompiledReward::TrackAngVelZ { weight, inv_std_sq } => {
+                    let err_sq = (part(&next.qvel, 5, 1) - part(&next.commands, 2, 1))
+                        .square()
+                        .squeeze_dim::<1>(1);
+                    (err_sq * (-inv_std_sq)).exp() * (weight * dt)
+                }
+                CompiledReward::BaseHeightTarget {
+                    weight,
+                    target_z,
+                    inv_std_sq,
+                } => {
+                    let err_sq = (part(&next.qpos, 2, 1) - *target_z)
+                        .square()
+                        .squeeze_dim::<1>(1);
+                    (err_sq * (-inv_std_sq)).exp() * (weight * dt)
+                }
+                CompiledReward::FlatOrientation { weight } => {
+                    part(&g, 0, 2).square().sum_dim(1).squeeze_dim::<1>(1) * (weight * dt)
+                }
+                CompiledReward::LinVelZPenalty { weight } => {
+                    part(&next.qvel, 2, 1).square().squeeze_dim::<1>(1) * (weight * dt)
+                }
+                CompiledReward::AngVelXYPenalty { weight } => {
+                    part(&next.qvel, 3, 2)
+                        .square()
+                        .sum_dim(1)
+                        .squeeze_dim::<1>(1)
+                        * (weight * dt)
+                }
+                CompiledReward::JointPosDefaultPenalty { weight, sel } => {
+                    let diff = q_joints.clone() - self.offset.clone();
+                    let Some(selected) = sel.apply(&diff) else {
+                        continue;
+                    };
+                    selected.square().mean_dim(1).squeeze_dim::<1>(1) * (weight * dt)
+                }
+                CompiledReward::ActionSmoothness { weight } => {
+                    (action.clone() - prev.previous.clone())
+                        .square()
+                        .mean_dim(1)
+                        .squeeze_dim::<1>(1)
+                        * (weight * dt)
+                }
+                CompiledReward::ActionRate { weight } => {
+                    ((action.clone() - prev.previous.clone()) * self.scale.clone())
+                        .square()
+                        .mean_dim(1)
+                        .squeeze_dim::<1>(1)
+                        * (weight * dt)
+                }
+                CompiledReward::JointLimit { weight } => {
+                    (relu(q_joints.clone() - self.soft_hi.clone())
+                        + relu(self.soft_lo.clone() - q_joints.clone()))
+                    .sum_dim(1)
+                    .squeeze_dim::<1>(1)
+                        * (weight * dt)
+                }
+                CompiledReward::AliveBonus { weight } => {
+                    Tensor::ones([n], &next.qpos.device()) * (weight * dt)
+                }
+                CompiledReward::TorsoClearancePenalty {
+                    weight,
+                    margin,
+                    linear,
+                    quadratic,
+                } => {
+                    let Some(clear) = self.torso_clearance(next) else {
+                        continue;
+                    };
+                    let violation = relu(clear.mul_scalar(-1.0).add_scalar(*margin)) / *margin;
+                    (violation.clone() * *linear + violation.square() * *quadratic) * (weight * dt)
+                }
+            };
+            total = total + contrib;
+        }
+        Ok(total)
+    }
+
+    fn finite(&self, state: &VelocityState) -> Tensor<1, Bool> {
+        cat(vec![state.qpos.clone(), state.qvel.clone()])
+            .is_finite()
+            .all_dim(1)
+            .squeeze_dim(1)
+    }
+
+    /// Evaluates `(terminal, truncated)` masks driven by `env_cfg.terminations`.
+    pub fn ends(&self, state: &VelocityState) -> Result<(Tensor<1, Bool>, Tensor<1, Bool>)> {
+        let n = state.steps.len();
+        let d = &self.device;
+        let mut terminated = Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), d);
+        let mut truncated = Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), d);
+        let up_z = -part(&gravity(&unit_root(&state.qpos)), 2, 1).squeeze_dim::<1>(1);
+        let root_z = part(&state.qpos, 2, 1).squeeze_dim::<1>(1);
+
+        for entry in &self.env_cfg.terminations.terms {
+            let triggered: Option<Tensor<1, Bool>> = match entry.term {
+                TerminationTerm::BaseHeightBelow { min_height_ratio } => {
+                    Some(root_z.clone().lower_elem(min_height_ratio * self.nominal_z))
+                }
+                TerminationTerm::BaseTiltExceeds { max_cos_drop } => {
+                    Some(up_z.clone().lower_elem(1.0 - max_cos_drop))
+                }
+                TerminationTerm::NonFiniteState => Some(self.finite(state).bool_not()),
+                TerminationTerm::TorsoClearance { min_clearance } => self
+                    .torso_clearance(state)
+                    .map(|clear| clear.lower_elem(min_clearance)),
+                TerminationTerm::MaxEpisodeSteps { max_steps } => Some(Tensor::from_data(
+                    TensorData::new(state.steps.iter().map(|&s| s >= max_steps).collect(), [n]),
+                    d,
+                )),
+                _ => None,
+            };
+            if let Some(mask) = triggered {
+                match entry.kind {
+                    TerminationKind::Failure => terminated = terminated.bool_or(mask),
+                    TerminationKind::TimeOut => truncated = truncated.bool_or(mask),
+                    _ => terminated = terminated.bool_or(mask),
+                }
+            }
+        }
+        Ok((terminated, truncated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Link, RobotSpec};
+
+    fn synthetic_wheel_legged_model() -> Model {
+        let mut links = Vec::with_capacity(8);
+        links.push(Link {
+            name: "base".into(),
+            parent: 0,
+            offset: [0.0; 3],
+            rotation: [1.0, 0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            joint: "root".into(),
+            limit: [-1.0, 1.0],
+            stiffness: 0.0,
+            damping: 0.0,
+            effort: 0.0,
+            armature: 0.01,
+        });
+        for i in 1..=7 {
+            links.push(Link {
+                name: format!("link_{i}"),
+                parent: 0,
+                offset: [0.0, if i % 2 == 0 { 0.1 } else { -0.1 }, -0.15],
+                rotation: [1.0, 0.0, 0.0, 0.0],
+                axis: [0.0, 1.0, 0.0],
+                joint: format!("joint_{i}"),
+                limit: [-1.5, 1.5],
+                stiffness: 40.0,
+                damping: 2.0,
+                effort: 20.0,
+                armature: 0.01,
+            });
+        }
+        let spec = RobotSpec {
+            id: "test_wheel_legged".into(),
+            name: "Test Wheel-Legged".into(),
+            joints: 7,
+            qpos: 14,
+            qvel: 13,
+            links,
+            feet: vec![crate::FootCapsule {
+                body: 6,
+                points: [[0.0, 0.0, 0.0], [0.0, 0.0, -0.02]],
+                radius: 0.04,
+            }],
+            tracked: vec![0],
+            tracked_bodies: vec!["base".into()],
+            joint_names: (1..=7).map(|i| format!("joint_{i}")).collect(),
+            joint_limits: vec![[-1.5, 1.5]; 7],
+            torso: 0,
+            default_pose: vec![0.0; 7],
+            velocity_joints: vec![false, false, false, false, false, true, true],
+            action_scales: None,
+            position_step_delta: None,
+            velocity_step_delta: None,
+            clearance_boxes: Vec::new(),
+        };
+        Model::from_spec(&spec).unwrap()
+    }
+
+    #[test]
+    fn obs_manager_compiles_humanoid_and_wheel_legged_sincos() -> Result<()> {
+        let d = &Device::flex();
+        // G1: 29 position joints, 0 velocity joints.
+        let g1 = Model::new()?;
+        let g1_task =
+            VelocityTask::from_model_with_cfg(g1, ManagerBasedRlEnvCfg::velocity_flat(), d)?;
+        // policy = gravity(3) + ang_vel(3) + pos_rel(29) + jvel(29) + last_act(29) + cmd(3) = 96
+        assert_eq!(g1_task.policy_dim(), 96);
+        // critic = 96 + lin_vel(3) + height(1) + domain(4 + 29) = 133
+        assert_eq!(g1_task.critic_dim(), 133);
+        assert!(g1_task.nominal_z() > 0.65 && g1_task.nominal_z() < 0.90);
+
+        // Wheel-legged: 5 position joints, 2 velocity wheel joints.
+        let wl = synthetic_wheel_legged_model();
+        let wl_task = VelocityTask::from_model_with_cfg(
+            wl,
+            ManagerBasedRlEnvCfg::velocity_wheel_legged(),
+            d,
+        )?;
+        // policy = gravity(3) + ang_vel(3) + pos_rel(5) + wheel_sincos(2*2=4) + jvel(7) + last_act(7) + cmd(3) = 32
+        assert_eq!(wl_task.policy_dim(), 32);
+        // critic = 32 + lin_vel(3) + height(1) + domain(4 + 7) = 47
+        assert_eq!(wl_task.critic_dim(), 47);
+
+        let mut state = wl_task.reset(2, Mode::Eval, Key::seed(7))?;
+        let mut q = state
+            .qpos
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        // Set wheel joints to pi and -pi to verify continuous sin/cos encoding.
+        let nq = wl_task.model().qpos();
+        q[7 + 5] = std::f32::consts::PI;
+        q[7 + 6] = -std::f32::consts::PI;
+        q[nq + 7 + 5] = 0.0;
+        q[nq + 7 + 6] = std::f32::consts::FRAC_PI_2;
+        state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), d);
+        let obs = wl_task.observe(&state, Mode::Eval, Key::seed(9))?;
+        let data = obs.policy.try_into_data()?.try_into_vec_as::<f32>()?;
+        // wheel_sincos starts at offset 3 + 3 + 5 = 11: [sin(w0), sin(w1), cos(w0), cos(w1)].
+        let row0 = &data[11..15];
+        assert!(row0[0].abs() < 1e-5);
+        assert!(row0[1].abs() < 1e-5);
+        assert!((row0[2] + 1.0).abs() < 1e-5);
+        assert!((row0[3] + 1.0).abs() < 1e-5);
+        let row1 = &data[32 + 11..32 + 15];
+        assert!((row1[0] * row1[0] + row1[2] * row1[2] - 1.0).abs() < 1e-5);
+        assert!((row1[1] * row1[1] + row1[3] * row1[3] - 1.0).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn velocity_reward_and_obs_autodiff_matches_finite_difference() -> Result<()> {
+        let d = &Device::flex();
+        let model = synthetic_wheel_legged_model();
+        let task = VelocityTask::from_model_with_cfg(
+            model,
+            ManagerBasedRlEnvCfg::velocity_wheel_legged().into_play(),
+            d,
+        )?;
+        let prev = task.reset(2, Mode::Train, Key::seed(3))?;
+        let action_base = Tensor::from_data(
+            TensorData::new((0..14).map(|i| (i as f32 - 6.0) * 0.04).collect(), [2, 7]),
+            d,
+        );
+        let q_leaf = prev.qpos.clone().inner().autodiff().require_grad();
+        let v_leaf = prev.qvel.clone().inner().autodiff().require_grad();
+        let a_leaf = action_base.clone().inner().autodiff().require_grad();
+        let next = task.advance(
+            &prev,
+            &a_leaf,
+            (q_leaf.clone(), v_leaf.clone(), prev.warm.clone()),
+        )?;
+        let rew = task.reward(&prev, &next, &a_leaf)?;
+        let obs = task.policy_obs(&next, Mode::Eval, Key::seed(5))?;
+        let objective = rew.sum() + obs.sum() * 0.1;
+        let grads = objective.backward();
+        let grad_v = v_leaf
+            .grad(&grads)
+            .unwrap()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        let grad_a = a_leaf
+            .grad(&grads)
+            .unwrap()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+
+        let eval_scalar = |v_vec: Vec<f32>, a_vec: Vec<f32>| -> Result<f32> {
+            let v_t = Tensor::from_data(TensorData::new(v_vec, prev.qvel.dims()), d);
+            let a_t = Tensor::from_data(TensorData::new(a_vec, [2, 7]), d);
+            let n = task.advance(&prev, &a_t, (prev.qpos.clone(), v_t, prev.warm.clone()))?;
+            let r = task.reward(&prev, &n, &a_t)?;
+            let o = task.policy_obs(&n, Mode::Eval, Key::seed(5))?;
+            Ok((r.sum() + o.sum() * 0.1).into_scalar::<f32>())
+        };
+        let eps = 1e-3f32;
+        let v0 = prev
+            .qvel
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        let a0 = action_base.try_into_data()?.try_into_vec_as::<f32>()?;
+        for idx in [0usize, 1, 2, 5, 6] {
+            let mut vp = v0.clone();
+            let mut vm = v0.clone();
+            vp[idx] += eps;
+            vm[idx] -= eps;
+            let fd = (eval_scalar(vp, a0.clone())? - eval_scalar(vm, a0.clone())?) / (2.0 * eps);
+            assert!(
+                (grad_v[idx] - fd).abs() < 2e-3,
+                "qvel[{idx}] autodiff={} fd={fd}",
+                grad_v[idx]
+            );
+        }
+        for idx in [0usize, 3, 6] {
+            let mut ap = a0.clone();
+            let mut am = a0.clone();
+            ap[idx] += eps;
+            am[idx] -= eps;
+            let fd = (eval_scalar(v0.clone(), ap)? - eval_scalar(v0.clone(), am)?) / (2.0 * eps);
+            assert!(
+                (grad_a[idx] - fd).abs() < 2e-3,
+                "action[{idx}] autodiff={} fd={fd}",
+                grad_a[idx]
+            );
+        }
+        Ok(())
+    }
+}

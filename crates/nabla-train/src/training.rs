@@ -60,7 +60,7 @@ pub struct Schedule<'a> {
 }
 
 impl Schedule<'_> {
-    fn dimensions(&self, base: Dimensions) -> Result<Dimensions> {
+    pub(crate) fn dimensions(&self, base: Dimensions) -> Result<Dimensions> {
         let dims = Dimensions {
             worlds: self.worlds.unwrap_or(base.worlds),
             horizon: self.horizon.unwrap_or(base.horizon),
@@ -95,6 +95,9 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         schedule.init_policy.is_some(),
         schedule.until_update,
     )?;
+    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+        return crate::velocity_train::train_velocity(output_root, schedule, resolved);
+    }
     let default_dims = Dimensions {
         worlds: resolved.runner_cfg.worlds,
         horizon: resolved.runner_cfg.horizon,

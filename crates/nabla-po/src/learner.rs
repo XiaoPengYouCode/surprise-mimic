@@ -4,7 +4,7 @@ use burn::tensor::{Bool, DType, Device, Tensor, TensorData};
 use crate::network::{Actor, Critic, LATENT, TAIL};
 use crate::optim::{Accumulator, LrScheduleCfg, Optimizer, ema};
 use crate::window::{ActionLayout, action_targets_grouped, indices};
-use crate::{Error, PolicySpec, Result, RobotMetadata, td_lambda};
+use crate::{Error, PolicyArch, PolicySpec, Result, RobotMetadata, td_lambda};
 
 const REGRESSION_ROWS: u32 = 16384;
 const ACTOR_STEPS: u32 = 8;
@@ -66,6 +66,64 @@ impl WindowBatch {
     }
 }
 
+/// A time-major rollout consumed by one feed-forward learner update (non-Mimic tasks).
+pub struct FeedForwardBatch {
+    pub obs: Tensor<3>,
+    pub action: Tensor<3>,
+    pub raw_loss_action_grad: Tensor<3>,
+    pub critic_pre: Tensor<3>,
+    pub critic_post: Tensor<3>,
+    pub reward: Tensor<2>,
+    pub terminal: Tensor<2, Bool>,
+    pub done: Tensor<2, Bool>,
+    pub next_value: Tensor<2>,
+}
+
+impl FeedForwardBatch {
+    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
+        if spec.arch() != PolicyArch::FeedForward {
+            return Err(Error::Invalid(
+                "FeedForwardBatch requires a PolicyArch::FeedForward learner".into(),
+            ));
+        }
+        let [h, n] = self.reward.dims();
+        let rows = h
+            .checked_mul(n)
+            .and_then(|m| u32::try_from(m).ok())
+            .filter(|m| *m > 0 && m.is_multiple_of(CRITIC_MINIBATCHES as u32))
+            .ok_or_else(|| {
+                Error::Invalid("window must contain four equal nonempty critic minibatches".into())
+            })?;
+        for (tensor, width) in [
+            (&self.obs, spec.history_dim),
+            (&self.action, spec.joints),
+            (&self.raw_loss_action_grad, spec.joints),
+            (&self.critic_pre, spec.critic_dim),
+            (&self.critic_post, spec.critic_dim),
+        ] {
+            if tensor.dims() != [h, n, width] {
+                return Err(Error::Invalid(format!(
+                    "expected [{h},{n},{width}], got {:?}",
+                    tensor.dims()
+                )));
+            }
+        }
+        if [
+            self.terminal.dims(),
+            self.done.dims(),
+            self.next_value.dims(),
+        ]
+        .iter()
+        .any(|shape| *shape != [h, n])
+        {
+            return Err(Error::Invalid(
+                "expected scalar per window transition".into(),
+            ));
+        }
+        Ok((h, n, rows))
+    }
+}
+
 /// The TD targets and mean losses for a complete window.
 #[derive(Clone)]
 pub struct Update {
@@ -89,6 +147,11 @@ impl ActorPolicy {
     pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
         Learner::check_actor_inputs_for(self.actor.spec, history, goal)?;
         Ok(self.actor.apply(history, goal, self.precision))
+    }
+
+    pub fn act_obs(&self, obs: &Tensor<2>) -> Result<Tensor<2>> {
+        Learner::check_obs_input_for(self.actor.spec, obs)?;
+        Ok(self.actor.apply_obs(obs, self.precision))
     }
 
     pub fn to_device(mut self, device: &Device) -> Self {
@@ -237,6 +300,12 @@ impl Learner {
         self.iteration
     }
 
+    /// Returns total environment steps accumulated across updates.
+    #[must_use]
+    pub fn env_steps(&self) -> u64 {
+        self.env_steps
+    }
+
     pub fn actor_policy(&self) -> ActorPolicy {
         ActorPolicy {
             actor: self.actor.clone(),
@@ -246,6 +315,34 @@ impl Learner {
 
     pub fn set_actor_policy(&mut self, policy: ActorPolicy) {
         self.actor = policy.actor;
+    }
+
+    fn check_obs_input_for(spec: PolicySpec, obs: &Tensor<2>) -> Result<()> {
+        if spec.arch() != PolicyArch::FeedForward {
+            return Err(Error::Invalid(
+                "act_obs requires a PolicyArch::FeedForward learner".into(),
+            ));
+        }
+        if obs.dims()[1] != spec.history_dim {
+            return Err(Error::Invalid(format!(
+                "expected obs [B,{}], got {:?}",
+                spec.history_dim,
+                obs.dims()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Forward pass for a single-stream [`PolicyArch::FeedForward`] actor (training / BPTT).
+    pub fn act_obs(&self, obs: &Tensor<2>) -> Result<Tensor<2>> {
+        Self::check_obs_input_for(self.spec, obs)?;
+        Ok(self.actor.apply_obs(obs, self.precision))
+    }
+
+    /// Evaluation forward pass for a single-stream [`PolicyArch::FeedForward`] EMA actor.
+    pub fn eval_act_obs(&self, obs: &Tensor<2>) -> Result<Tensor<2>> {
+        Self::check_obs_input_for(self.spec, obs)?;
+        Ok(self.ema.apply_obs(obs, DType::F32))
     }
 
     fn check_actor_inputs_for(
@@ -326,6 +423,23 @@ impl Learner {
         Ok(self.actor.decode(latent, history, tail, self.precision))
     }
 
+    /// Returns the action cotangent projected into the observation input for a
+    /// [`PolicyArch::FeedForward`] actor.
+    pub fn actor_vjp_obs(&self, obs: &Tensor<2>, cotangent: &Tensor<2>) -> Result<Tensor<2>> {
+        if cotangent.dims() != [obs.dims()[0], self.spec.joints] {
+            return Err(Error::Invalid(format!(
+                "expected actor cotangent [B,{}]",
+                self.spec.joints
+            )));
+        }
+        let x = obs.clone().without_autodiff().autodiff().require_grad();
+        let mut grads = (self.act_obs(&x)? * cotangent.clone().without_autodiff())
+            .sum()
+            .backward();
+        x.grad_remove(&mut grads)
+            .ok_or_else(|| Error::MissingGradient("actor obs".into()))
+    }
+
     /// Returns the action cotangent projected into both actor observation inputs.
     pub fn actor_vjp(
         &self,
@@ -362,6 +476,176 @@ impl Learner {
         chunk_rows: usize,
     ) -> Result<Update> {
         self.update_with_regression_rows(batch, action_scale, chunk_rows, REGRESSION_ROWS)
+    }
+
+    /// Performs one Muon/Adam actor + TD(λ) critic update for a [`PolicyArch::FeedForward`] learner.
+    pub fn update_feedforward(
+        &mut self,
+        batch: &FeedForwardBatch,
+        action_scale: &Tensor<1>,
+        chunk_rows: usize,
+        regression_rows: u32,
+    ) -> Result<Update> {
+        let mut candidate = self.clone();
+        let update =
+            candidate.fit_feedforward_window(batch, action_scale, chunk_rows, regression_rows)?;
+        *self = candidate;
+        Ok(update)
+    }
+
+    fn fit_feedforward_window(
+        &mut self,
+        batch: &FeedForwardBatch,
+        action_scale: &Tensor<1>,
+        chunk_rows: usize,
+        regression_rows: u32,
+    ) -> Result<Update> {
+        let spec = self.spec;
+        let (history, worlds, rows) = batch.shape(spec)?;
+        if chunk_rows == 0 || regression_rows == 0 {
+            return Err(Error::Invalid(
+                "optimizer chunk and regression rows must be positive".into(),
+            ));
+        }
+        if self.iteration >= u32::MAX / (CRITIC_EPOCHS * CRITIC_MINIBATCHES as u32) {
+            return Err(Error::Invalid("learner step count exhausted".into()));
+        }
+        let env_steps = self
+            .env_steps
+            .checked_add(u64::from(rows))
+            .ok_or_else(|| Error::Invalid("environment step count exhausted".into()))?;
+        let m = history * worlds;
+        let t =
+            u32::try_from(history).map_err(|_| Error::Invalid("too many rollout frames".into()))?;
+        let w =
+            u32::try_from(worlds).map_err(|_| Error::Invalid("too many rollout worlds".into()))?;
+        let device = batch.action.device().without_autodiff();
+        let scale = action_scale.clone().without_autodiff();
+        let (target, live) = action_targets_grouped(
+            &batch
+                .action
+                .clone()
+                .without_autodiff()
+                .reshape([m, spec.joints]),
+            &batch
+                .raw_loss_action_grad
+                .clone()
+                .without_autodiff()
+                .reshape([m, spec.joints]),
+            &scale,
+            self.iteration,
+            &self.action_layout,
+            &self.lr_schedule,
+        )?;
+        let reg_weight = if self.action_layout.is_single_default_position() {
+            scale.clone()
+        } else {
+            let factors = Tensor::from_data(
+                TensorData::new(self.action_layout.regression_scale_factors(), [spec.joints]),
+                &device,
+            );
+            scale.clone() * factors
+        };
+        let obs = batch
+            .obs
+            .clone()
+            .without_autodiff()
+            .reshape([m, spec.history_dim])
+            .cast(self.precision);
+        let reg_key = self.key.child(1).child(2);
+        let mut losses = Vec::new();
+        for step in 0..ACTOR_STEPS {
+            let model = self.actor.trainable(self.precision);
+            let ids = reg_key
+                .child(step)
+                .regression_indices(regression_rows, t, w);
+            let mask = live.clone().select(0, indices(&ids, &device));
+            let divisor = mask.clone().sum().clamp_min(1.);
+            let mut gradients = Accumulator::default();
+            for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
+                let ix = indices(subset, &device);
+                let x = obs.clone().select(0, ix.clone()).cast(DType::F32);
+                let y = target.clone().select(0, ix);
+                let err = ((model.apply_obs(&x, self.precision) - y)
+                    * reg_weight.clone().unsqueeze_dim(0))
+                .square()
+                .mean_dim(1)
+                .squeeze_dim::<1>(1);
+                let row = chunk * chunk_rows;
+                let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
+                    / divisor.clone();
+                gradients.add(&loss, model.params())?;
+                losses.push(loss.without_autodiff());
+            }
+            self.actor_opt
+                .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
+        }
+        let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
+        let decay =
+            0.999f64.min((1. + f64::from(self.iteration)) / (10. + f64::from(self.iteration)));
+        for (old, new) in self.ema.params_mut().zip(self.actor.params()) {
+            old.value = ema(&old.value, &new.value, decay);
+        }
+
+        let targets = td_lambda(
+            &batch.reward.clone().without_autodiff(),
+            &batch.terminal.clone().without_autodiff(),
+            &batch.done.clone().without_autodiff(),
+            &batch.next_value.clone().without_autodiff(),
+        )?;
+        let y = targets.clone().reshape([m]);
+        let pre = batch
+            .critic_pre
+            .clone()
+            .without_autodiff()
+            .reshape([m, spec.critic_dim]);
+        let post = batch
+            .critic_post
+            .clone()
+            .without_autodiff()
+            .reshape([m, spec.critic_dim]);
+        let critic_key = self.key.child(2);
+        let mini = m / CRITIC_MINIBATCHES;
+        let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
+        let mut losses = Vec::new();
+        for epoch in 0..CRITIC_EPOCHS {
+            let perm = critic_key.child(epoch).permutation(rows);
+            for ids in perm.chunks_exact(mini) {
+                let model = self.critic.trainable(self.precision);
+                let mut gradients = Accumulator::default();
+                for subset in ids.chunks(chunk_rows) {
+                    let ix = indices(subset, &device);
+                    let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
+                    let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
+                    gradients.add(&loss, model.net.params())?;
+                    losses.push(loss.without_autodiff());
+                }
+                self.critic_opt
+                    .step(self.critic.net.params_mut(), gradients, &self.lr_schedule)?;
+            }
+        }
+        let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
+        let mut mean = self.critic.mean.zeros_like();
+        let mut square = mean.clone();
+        for offset in (0..m).step_by(chunk_rows) {
+            let values = post
+                .clone()
+                .slice_dim(0, offset..offset + chunk_rows.min(m - offset));
+            mean = mean + values.clone().sum_dim(0).squeeze_dim(0);
+            square = square + values.square().sum_dim(0).squeeze_dim(0);
+        }
+        let mean = mean / f64::from(rows);
+        let var = (square / f64::from(rows) - mean.clone().square()).clamp_min(1e-6);
+        self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
+        self.critic.var = ema(&self.critic.var, &var, 0.99);
+        self.key = self.key.child(0);
+        self.iteration += 1;
+        self.env_steps = env_steps;
+        Ok(Update {
+            targets,
+            actor_loss,
+            critic_loss,
+        })
     }
 
     /// Fits the actor and critic with a caller-selected actor sample count.
@@ -703,6 +987,54 @@ mod tests {
         assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
         assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
         assert_eq!(learner.iteration(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn feedforward_update_vjp_and_checkpoint_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ff_learner.bpk");
+        let d = &Device::flex();
+        let spec = PolicySpec::feed_forward(36, 48, 7);
+        assert_eq!(spec.arch(), PolicyArch::FeedForward);
+        let mut learner = Learner::with_spec(17, spec, d)?;
+        let batch = FeedForwardBatch {
+            obs: Tensor::ones([2, 2, spec.history_dim], d) * 0.15,
+            action: Tensor::zeros([2, 2, spec.joints], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, spec.joints], d),
+            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: Tensor::zeros([2, 2], d),
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let scale = Tensor::ones([spec.joints], d);
+        let update = learner.update_feedforward(&batch, &scale, 2, 4)?;
+        assert!(update.actor_loss.is_finite());
+        assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
+        assert_eq!(learner.iteration(), 1);
+        assert_eq!(learner.env_steps, 4);
+
+        let x = batch.obs.reshape([4, spec.history_dim]);
+        let act = learner.act_obs(&x)?;
+        let eval = learner.eval_act_obs(&x)?;
+        assert_eq!(act.dims(), [4, spec.joints]);
+        assert_eq!(eval.dims(), [4, spec.joints]);
+        let grad_x = learner.actor_vjp_obs(&x, &Tensor::ones([4, spec.joints], d))?;
+        assert_eq!(grad_x.dims(), [4, spec.history_dim]);
+        assert!(grad_x.abs().max().into_scalar::<f32>() > 0.);
+
+        learner.save(&path)?;
+        let restored = Learner::load(&path, d)?;
+        assert_eq!(restored.spec(), spec);
+        assert_eq!(restored.iteration(), 1);
+        let expected = eval.into_data();
+        assert_eq!(restored.eval_act_obs(&x)?.into_data(), expected);
+
+        let mut fresh = Learner::with_spec(99, spec, d)?;
+        fresh.load_policy(&path)?;
+        assert_eq!(fresh.eval_act_obs(&x)?.into_data(), expected);
         Ok(())
     }
 }

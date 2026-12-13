@@ -1,0 +1,677 @@
+//! Differentiable BPTT training and deterministic command-grid evaluation for
+//! zero-mocap [`nabla_env::TaskFamily::VelocityLocomotion`] tasks (`VelocityTask` +
+//! `PolicyArch::FeedForward`).
+
+use crate::checkpoint::put_json;
+use crate::registry::ResolvedTask;
+use crate::rollout::{flags, noise};
+use crate::training::{Dimensions, Schedule};
+use crate::{Error, Result, RobotConfig, SimEngine, SimTape};
+use burn::tensor::{Bool, FloatDType, Gradients, Tensor, TensorData};
+use nabla_engine::{Domain, State as Physics};
+use nabla_env::CommandTerm;
+use nabla_mimic::{Mode, VelocityState, VelocityTask};
+use nabla_po::{
+    ActionKind, FeedForwardBatch, Learner, PolicySpec, UPDATES, clip_cotangents_grouped,
+};
+use nabla_random::Key;
+use serde_json::json;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+fn v_physics(s: &VelocityState) -> Physics {
+    Physics {
+        qpos: s.qpos.clone(),
+        qvel: s.qvel.clone(),
+        warm: s.warm.clone(),
+    }
+}
+
+fn v_domain(s: &VelocityState) -> Domain {
+    Domain {
+        friction: s.friction.clone(),
+        com: s.com.clone(),
+    }
+}
+
+fn sanitize(t: Tensor<1>) -> Tensor<1> {
+    let invalid = t.clone().is_finite().bool_not();
+    t.mask_fill(invalid, 0.0)
+}
+
+fn leaf<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+    t.clone().inner().autodiff().require_grad()
+}
+
+fn gradient<const D: usize>(t: &Tensor<D>, g: &Gradients) -> Tensor<D> {
+    t.grad(g).unwrap_or_else(|| t.zeros_like().inner())
+}
+
+fn dot<const D: usize>(lhs: Tensor<D>, rhs: Tensor<D>) -> Tensor<1> {
+    (lhs * rhs).sum()
+}
+
+fn splice_velocity(
+    done: &Tensor<1, Bool>,
+    reset: &VelocityState,
+    mut next: VelocityState,
+) -> Result<VelocityState> {
+    let ended = flags(done)?;
+    if !ended.iter().any(|v| *v) {
+        return Ok(next);
+    }
+    for (i, _) in ended.into_iter().enumerate().filter(|(_, done)| *done) {
+        next.steps[i] = reset.steps[i];
+    }
+    next.noise_keys = next.noise_keys.replace(done.clone(), &reset.noise_keys);
+    let rows = done.clone().unsqueeze_dim::<2>(1);
+    let choose = |no: Tensor<2>, yes: &Tensor<2>| no.mask_where(rows.clone(), yes.clone());
+    next.qpos = choose(next.qpos, &reset.qpos);
+    next.qvel = choose(next.qvel, &reset.qvel);
+    next.warm = choose(next.warm, &reset.warm);
+    next.previous = choose(next.previous, &reset.previous);
+    next.commands = choose(next.commands, &reset.commands);
+    next.com = choose(next.com, &reset.com);
+    next.bias = choose(next.bias, &reset.bias);
+    next.friction = next
+        .friction
+        .mask_where(done.clone(), reset.friction.clone());
+    Ok(next)
+}
+
+struct VelocityCotangent {
+    qpos: Tensor<2>,
+    qvel: Tensor<2>,
+    previous: Tensor<2>,
+}
+
+impl VelocityCotangent {
+    fn leaves(s: &VelocityState) -> VelocityState {
+        VelocityState {
+            qpos: leaf(&s.qpos),
+            qvel: leaf(&s.qvel),
+            previous: leaf(&s.previous),
+            ..s.clone()
+        }
+    }
+
+    fn contribute(&self, s: &VelocityState, done: Tensor<1, Bool>) -> Tensor<1> {
+        let rows = done.unsqueeze_dim::<2>(1);
+        dot(
+            s.qpos.clone(),
+            self.qpos.clone().mask_fill(rows.clone(), 0.0),
+        ) + dot(
+            s.qvel.clone(),
+            self.qvel.clone().mask_fill(rows.clone(), 0.0),
+        ) + dot(
+            s.previous.clone(),
+            self.previous.clone().mask_fill(rows, 0.0),
+        )
+    }
+}
+
+struct VelocityStep {
+    state: VelocityState,
+    reached: Physics,
+    tape: SimTape,
+    actual: Tensor<2>,
+    discount: Tensor<1>,
+    term: Tensor<1, Bool>,
+    done: Tensor<1, Bool>,
+    key: Key,
+}
+
+struct VelocityRollout {
+    loss: f32,
+    forward_s: f64,
+    backward_s: f64,
+    state: VelocityState,
+    batch: FeedForwardBatch,
+    mean_lin_err: f32,
+    done_frac: f32,
+}
+
+struct VelocityWindow<'a> {
+    engine: &'a SimEngine,
+    task: &'a VelocityTask,
+    learner: &'a Learner,
+}
+
+impl VelocityWindow<'_> {
+    fn run(
+        &self,
+        mut state: VelocityState,
+        reset: &VelocityState,
+        horizon: usize,
+        window_key: Key,
+    ) -> Result<VelocityRollout> {
+        if horizon == 0 {
+            return Err(Error::Invalid("empty rollout window".into()));
+        }
+        let n = state.steps.len();
+        let d = state.qpos.device();
+        let storage = if d.supports_dtype(FloatDType::BF16) {
+            FloatDType::BF16
+        } else {
+            FloatDType::F32
+        };
+        let mut discount = Tensor::ones([n], &d);
+        let mut returns = discount.zeros_like();
+        let mut tape = Vec::with_capacity(horizon);
+        let mut policy_obs_seq = Vec::with_capacity(horizon);
+        let mut actions = Vec::with_capacity(horizon);
+        let mut critic_pre = Vec::with_capacity(horizon);
+        let mut critic_post = Vec::with_capacity(horizon);
+        let mut rewards = Vec::with_capacity(horizon);
+        let mut terminals = Vec::with_capacity(horizon);
+        let mut dones = Vec::with_capacity(horizon);
+        let mut next_values = Vec::with_capacity(horizon);
+        let mut lin_err_sum = 0.0f32;
+        let mut done_sum = 0.0f32;
+        let timer = Instant::now();
+        for t in 0..horizon {
+            let key = window_key.child(u32::try_from(t)?);
+            let obs = self.task.observe(&state, Mode::Train, key)?;
+            let action = self.learner.act_obs(&obs.policy)?.inner();
+            let actual = action.clone() + noise(action.dims(), &d, key)?;
+            let ctrl = self.task.control(&state, &actual)?;
+            let (reached, physics_tape) =
+                self.engine
+                    .step(&v_physics(&state), &ctrl, &v_domain(&state))?;
+            let next = self.task.advance(
+                &state,
+                &actual,
+                (
+                    reached.qpos.clone(),
+                    reached.qvel.clone(),
+                    reached.warm.clone(),
+                ),
+            )?;
+            let reward = sanitize(self.task.reward(&state, &next, &actual)?);
+            let (term, trunc) = self.task.ends(&next)?;
+            let done = term.clone().bool_or(trunc);
+            let (v_xy, _) = self.task.base_velocity_2d(&next);
+            let cmd_xy = next.commands.clone().slice_dim(1, 0..2);
+            lin_err_sum += (v_xy - cmd_xy)
+                .square()
+                .sum_dim(1)
+                .sqrt()
+                .mean()
+                .into_scalar::<f32>();
+            done_sum += done.clone().float().mean().into_scalar::<f32>();
+
+            let post = self.task.critic_obs(&next)?;
+            let value = sanitize(self.learner.value(&post)?.inner());
+            let bootstrap = done.clone().bool_and(term.clone().bool_not());
+            let boot = (value.clone() * 0.99).mask_fill(bootstrap.bool_not(), 0.0);
+            returns = returns + discount.clone() * (reward.clone() + boot);
+            policy_obs_seq.push(obs.policy.cast(storage));
+            actions.push(action);
+            critic_pre.push(obs.critic);
+            critic_post.push(post);
+            rewards.push(reward);
+            terminals.push(term.clone());
+            dones.push(done.clone());
+            next_values.push(value);
+            let new_discount = (discount.clone() * 0.99).mask_fill(done.clone(), 1.0);
+            let next = splice_velocity(&done, reset, next)?;
+            let next = if t + 1 < horizon {
+                let next = self.task.resample_commands(next, &done, key)?;
+                self.task.apply_interval_events(next, &done, key)?
+            } else {
+                next
+            };
+            tape.push(VelocityStep {
+                state,
+                reached,
+                tape: physics_tape,
+                actual,
+                discount,
+                term,
+                done,
+                key,
+            });
+            state = next;
+            discount = new_discount;
+        }
+        let tail_value = sanitize(self.learner.value(&self.task.critic_obs(&state)?)?.inner());
+        let loss = (returns + discount * tail_value)
+            .mean()
+            .neg()
+            .into_scalar::<f32>();
+        let forward_s = timer.elapsed().as_secs_f64();
+        let timer = Instant::now();
+        let mut raw = Vec::with_capacity(horizon);
+        let mut carry = None;
+        for (t, row) in tape.into_iter().enumerate().rev() {
+            let (prev, ga) = self.backward(row, carry.as_ref(), t)?;
+            carry = prev;
+            raw.push(ga);
+        }
+        raw.reverse();
+        let batch = FeedForwardBatch {
+            obs: Tensor::stack(policy_obs_seq, 0),
+            action: Tensor::stack(actions, 0),
+            raw_loss_action_grad: Tensor::stack(raw, 0),
+            critic_pre: Tensor::stack(critic_pre, 0),
+            critic_post: Tensor::stack(critic_post, 0),
+            reward: Tensor::stack(rewards, 0),
+            terminal: Tensor::stack(terminals, 0),
+            done: Tensor::stack(dones, 0),
+            next_value: Tensor::stack(next_values, 0),
+        };
+        d.sync()?;
+        Ok(VelocityRollout {
+            loss,
+            forward_s,
+            backward_s: timer.elapsed().as_secs_f64(),
+            state,
+            batch,
+            mean_lin_err: lin_err_sum / horizon as f32,
+            done_frac: done_sum / horizon as f32,
+        })
+    }
+
+    fn backward(
+        &self,
+        row: VelocityStep,
+        carry: Option<&VelocityCotangent>,
+        t: usize,
+    ) -> Result<(Option<VelocityCotangent>, Tensor<2>)> {
+        let s = VelocityCotangent::leaves(&row.state);
+        let a = leaf(&row.actual);
+        let q = leaf(&row.reached.qpos);
+        let v = leaf(&row.reached.qvel);
+        let next = self
+            .task
+            .advance(&s, &a, (q.clone(), v.clone(), row.reached.warm.clone()))?;
+        let domain = v_domain(&row.state);
+        let mut target = sanitize(self.task.reward(&s, &next, &a)?);
+        let max_steps = self.task.max_episode_steps();
+        let timeout = next.steps.iter().any(|&age| age >= max_steps);
+        let last = carry.is_none();
+        if last || timeout {
+            let skip = if last {
+                row.term.clone()
+            } else {
+                row.term.clone().bool_or(row.done.clone().bool_not())
+            };
+            let value = sanitize(self.learner.value(&self.task.critic_obs(&next)?)?);
+            target = target + (value * 0.99).mask_fill(skip, 0.0);
+        }
+        let mut objective = (row.discount * target).mean().neg();
+        if let Some(carry) = carry {
+            objective = objective + carry.contribute(&next, row.done);
+        }
+        let direct = objective.backward();
+        let (dq, dv, du) = self.engine.vjp(
+            &row.tape,
+            &domain,
+            &gradient(&q, &direct),
+            &gradient(&v, &direct),
+        )?;
+        let control = dot(self.task.control(&s, &a)?, du.inner()).backward();
+        let ga = gradient(&a, &direct) + gradient(&a, &control);
+        if t == 0 {
+            return Ok((None, ga));
+        }
+        let policy_obs = self.task.policy_obs(&s, Mode::Train, row.key)?;
+        let policy = self.learner.act_obs(&policy_obs)?;
+        let feedback = dot(
+            policy,
+            clip_cotangents_grouped(&ga, self.learner.action_layout())?.inner(),
+        )
+        .backward();
+        fn sum<const D: usize>(
+            x: &Tensor<D>,
+            a: &Gradients,
+            b: &Gradients,
+            c: &Gradients,
+        ) -> Tensor<D> {
+            gradient(x, a) + gradient(x, b) + gradient(x, c)
+        }
+        Ok((
+            Some(VelocityCotangent {
+                qpos: sum(&s.qpos, &direct, &control, &feedback) + dq,
+                qvel: sum(&s.qvel, &direct, &control, &feedback) + dv,
+                previous: sum(&s.previous, &direct, &control, &feedback),
+            }),
+            ga,
+        ))
+    }
+}
+
+/// Trains a zero-mocap velocity locomotion policy on Metal via differentiable BPTT.
+pub(crate) fn train_velocity(
+    output_root: &Path,
+    schedule: Schedule<'_>,
+    resolved: ResolvedTask,
+) -> Result<()> {
+    let started = chrono::Local::now();
+    if !(1..=16384).contains(&schedule.chunk_rows) {
+        return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
+    }
+    let default_dims = Dimensions {
+        worlds: resolved.runner_cfg.worlds,
+        horizon: resolved.runner_cfg.horizon,
+        regression_rows: resolved.runner_cfg.regression_rows,
+    };
+    let dims = schedule.dimensions(default_dims)?;
+    let (device, engine, task) = crate::velocity_runtime_with_env_cfg(
+        schedule.robot,
+        Some(resolved.env_cfg.clone()),
+        false,
+    )?;
+    let policy_spec =
+        PolicySpec::feed_forward(task.policy_dim(), task.critic_dim(), task.model().joints());
+    let action_layout = crate::action_layout_for_model(task.model())?;
+    let robot_meta = engine.robot_metadata();
+    let mut learner = if let Some(path) = schedule.resume {
+        Learner::load_for_robot(path, policy_spec, Some(&robot_meta), &device)?
+    } else {
+        let mut learner = Learner::with_spec(schedule.seed, policy_spec, &device)?
+            .with_robot_metadata(robot_meta.clone());
+        if let Some(policy) = schedule.init_policy {
+            learner
+                .load_policy(policy)
+                .map_err(|source| Error::file("loading initial policy", policy, source))?;
+        }
+        learner
+    };
+    learner.set_action_layout(action_layout.clone())?;
+    learner.set_lr_schedule(resolved.runner_cfg.lr_schedule)?;
+    let seed = learner.seed();
+    let start_update = usize::try_from(learner.iteration())?;
+    let until = schedule.until_update.unwrap_or(resolved.runner_cfg.updates);
+    if until <= start_update || until > UPDATES {
+        return Err(Error::Invalid(format!(
+            "last update must follow the checkpoint and be at most {UPDATES}"
+        )));
+    }
+
+    let checkpoints = output_root.join("ckpt");
+    fs::create_dir_all(&checkpoints)?;
+    let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
+    fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
+    eprintln!(
+        "Training run: {} (task: {}, family: velocity_locomotion, obs: policy={} critic={})",
+        out.display(),
+        resolved.task_id,
+        policy_spec.history_dim,
+        policy_spec.critic_dim,
+    );
+    let action_groups_json: Vec<_> = action_layout
+        .groups()
+        .iter()
+        .map(|g| {
+            let kind = match g.kind() {
+                ActionKind::Position => "position",
+                ActionKind::Velocity => "velocity",
+                _ => "other",
+            };
+            json!({
+                "kind": kind,
+                "indices": g.indices(),
+                "delta": g.delta(),
+            })
+        })
+        .collect();
+    fs::write(
+        out.join("env_cfg.resolved.toml"),
+        resolved.env_cfg.to_toml_string()?,
+    )?;
+    put_json(
+        &out.join("run.json"),
+        &json!({
+            "seed": seed,
+            "task_id": resolved.task_id,
+            "family": "velocity_locomotion",
+            "policy_arch": "feed_forward",
+            "robot_id": robot_meta.robot_id,
+            "model_hash": robot_meta.model_hash,
+            "layout_hash": robot_meta.layout_hash,
+            "substeps": robot_meta.substeps,
+            "joints": policy_spec.joints,
+            "policy_obs_dim": policy_spec.history_dim,
+            "critic_obs_dim": policy_spec.critic_dim,
+            "nominal_z": task.nominal_z(),
+            "training_physics": engine.backend_label(),
+            "learner": "Burn",
+            "updates": until,
+            "worlds": dims.worlds,
+            "horizon": dims.horizon,
+            "regression_rows": dims.regression_rows,
+            "chunk_rows": schedule.chunk_rows,
+            "resume_at_update": start_update,
+            "init_policy": schedule.init_policy,
+            "lr_schedule": resolved.runner_cfg.lr_schedule,
+            "action_groups": action_groups_json
+        }),
+    )?;
+
+    let kr = Key::seed(seed).child(0).child(0).child(1);
+    let mut state = task.reset(dims.worlds, Mode::Train, kr.child(1))?;
+    let max_steps = task.max_episode_steps();
+    state.steps = kr
+        .child(1)
+        .randints(u32::try_from(dims.worlds)?, max_steps)
+        .collect();
+    let scale = task.action_scale();
+    let mut log = File::create(out.join("training.jsonl"))?;
+    let mut seconds = 0.0f64;
+
+    for it in start_update..until {
+        let start = Instant::now();
+        let key = learner.actor_step_key();
+        let reset = task.reset(dims.worlds, Mode::Train, key.child(0).child(1))?;
+        let window = VelocityWindow {
+            engine: &engine,
+            task: &task,
+            learner: &learner,
+        };
+        let rollout = window.run(state, &reset, dims.horizon, key.child(1))?;
+        let opt_start = Instant::now();
+        let rewards = rollout.batch.reward.clone();
+        let update = learner.update_feedforward(
+            &rollout.batch,
+            &scale,
+            schedule.chunk_rows,
+            dims.regression_rows,
+        )?;
+        device.sync()?;
+        let optimizer_s = opt_start.elapsed().as_secs_f64();
+        let reward = rewards.mean().into_scalar::<f32>();
+        if [rollout.loss, update.actor_loss, update.critic_loss, reward]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(Error::Invalid(format!(
+                "non-finite training metric at update {it}"
+            )));
+        }
+        let step_s = start.elapsed().as_secs_f64();
+        seconds += step_s;
+        state = rollout.state;
+
+        let record = json!({
+            "update": it,
+            "env_steps": learner.env_steps(),
+            "loss": rollout.loss,
+            "reward": reward,
+            "lin_vel_err": rollout.mean_lin_err,
+            "done_frac": rollout.done_frac,
+            "actor_loss": update.actor_loss,
+            "critic_loss": update.critic_loss,
+            "forward_s": rollout.forward_s,
+            "backward_s": rollout.backward_s,
+            "optimizer_s": optimizer_s,
+            "step_s": step_s,
+            "elapsed_s": seconds,
+        });
+        writeln!(log, "{record}")?;
+        log.flush()?;
+        if it == start_update || (it + 1).is_multiple_of(10) || it + 1 == until {
+            eprintln!(
+                "upd {:4}/{:<4} rew={:+.4} v_err={:.3} done={:.3} act_l={:.4} crit_l={:.4} ({:.2}s)",
+                it + 1,
+                until,
+                reward,
+                rollout.mean_lin_err,
+                rollout.done_frac,
+                update.actor_loss,
+                update.critic_loss,
+                step_s,
+            );
+        }
+        if it == 0 || (it + 1).is_multiple_of(500) || it + 1 == until {
+            let ckpt_path = out.join(format!("model_{it}.bpk"));
+            learner.save(&ckpt_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn eval_command_grid(task: &VelocityTask) -> Vec<(&'static str, [f32; 3])> {
+    let (vx, vy, wz) = match task.env_cfg().commands.velocity_2d() {
+        Some(CommandTerm::Velocity2D {
+            lin_vel_x,
+            lin_vel_y,
+            ang_vel_z,
+            ..
+        }) => (lin_vel_x, lin_vel_y, ang_vel_z),
+        _ => ([-0.8, 1.0], [-0.3, 0.3], [-1.0, 1.0]),
+    };
+    let mut cmds = vec![
+        ("stand", [0.0, 0.0, 0.0]),
+        ("fwd_slow", [vx[1] * 0.4, 0.0, 0.0]),
+        ("fwd_fast", [vx[1] * 0.75, 0.0, 0.0]),
+        ("backward", [vx[0] * 0.5, 0.0, 0.0]),
+        ("turn_left", [0.0, 0.0, wz[1] * 0.6]),
+        ("turn_right", [0.0, 0.0, wz[0] * 0.6]),
+        ("arc_left", [vx[1] * 0.5, 0.0, wz[1] * 0.5]),
+        ("arc_right", [vx[1] * 0.5, 0.0, wz[0] * 0.5]),
+    ];
+    if (vy[1] - vy[0]).abs() > 1e-3 {
+        cmds.push(("strafe_left", [0.0, vy[1] * 0.6, 0.0]));
+        cmds.push(("strafe_right", [0.0, vy[0] * 0.6, 0.0]));
+    }
+    cmds
+}
+
+/// Evaluates a saved velocity locomotion policy on a deterministic command grid.
+pub(crate) fn evaluate_velocity(
+    checkpoint: &Path,
+    output: &Path,
+    robot: RobotConfig<'_>,
+    resolved: ResolvedTask,
+) -> Result<()> {
+    let (device, engine, task) =
+        crate::velocity_runtime_with_env_cfg(robot, Some(resolved.env_cfg), true)?;
+    let spec =
+        PolicySpec::feed_forward(task.policy_dim(), task.critic_dim(), task.model().joints());
+    let mut learner =
+        Learner::with_spec(0, spec, &device)?.with_robot_metadata(engine.robot_metadata());
+    learner.load_policy(checkpoint)?;
+
+    let grid = eval_command_grid(&task);
+    let n = grid.len();
+    let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
+    let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
+    let mut state = task.reset_with_commands(cmd_tensor, Mode::Eval, Key::seed(1))?;
+
+    let horizon = 250usize;
+    let mut live = vec![true; n];
+    let mut steps = vec![0usize; n];
+    let mut fell = vec![false; n];
+    let mut reward_sum = vec![0.0f64; n];
+    let mut lin_sq_sum = vec![0.0f64; n];
+    let mut ang_sq_sum = vec![0.0f64; n];
+
+    for step in 0..horizon {
+        let obs = task.policy_obs(&state, Mode::Eval, Key::seed(step as u64))?;
+        let action = learner.eval_act_obs(&obs)?;
+        let ctrl = task.control(&state, &action)?;
+        let p = engine.forward(&v_physics(&state), &ctrl, &v_domain(&state))?;
+        let next = task.advance(&state, &action, (p.qpos, p.qvel, p.warm))?;
+        let rew = task
+            .reward(&state, &next, &action)?
+            .try_into_data()?
+            .try_into_vec::<f32>()?;
+        let (v_xy, wz) = task.base_velocity_2d(&next);
+        let v_xy = v_xy.try_into_data()?.try_into_vec::<f32>()?;
+        let wz = wz.try_into_data()?.try_into_vec::<f32>()?;
+        let (term, trunc) = task.ends(&next)?;
+        let term = flags(&term)?;
+        let trunc = flags(&trunc)?;
+
+        for i in 0..n {
+            if !live[i] {
+                continue;
+            }
+            steps[i] += 1;
+            reward_sum[i] += f64::from(rew[i]);
+            let cmd = grid[i].1;
+            let dx = f64::from(v_xy[2 * i] - cmd[0]);
+            let dy = f64::from(v_xy[2 * i + 1] - cmd[1]);
+            let dw = f64::from(wz[i] - cmd[2]);
+            lin_sq_sum[i] += dx * dx + dy * dy;
+            ang_sq_sum[i] += dw * dw;
+            if term[i] {
+                fell[i] = true;
+                live[i] = false;
+            } else if trunc[i] {
+                live[i] = false;
+            }
+        }
+        state = next;
+        if !live.iter().any(|&v| v) {
+            break;
+        }
+    }
+
+    let per_command: Vec<_> = (0..n)
+        .map(|i| {
+            let denom = steps[i].max(1) as f64;
+            json!({
+                "name": grid[i].0,
+                "command": grid[i].1,
+                "steps": steps[i],
+                "fell": fell[i],
+                "mean_step_reward": reward_sum[i] / denom,
+                "lin_vel_rmse": (lin_sq_sum[i] / denom).sqrt(),
+                "ang_vel_rmse": (ang_sq_sum[i] / denom).sqrt(),
+            })
+        })
+        .collect();
+    let survived = fell.iter().filter(|&&f| !f).count();
+    let total_steps: usize = steps.iter().sum();
+    let denom = total_steps.max(1) as f64;
+    let meta = engine.robot_metadata();
+    put_json(
+        output,
+        &json!({
+            "backend": engine.backend_label(),
+            "device": "metal",
+            "task_id": task.env_cfg().task_id,
+            "family": "velocity_locomotion",
+            "robot_id": meta.robot_id,
+            "model_hash": meta.model_hash,
+            "layout_hash": meta.layout_hash,
+            "substeps": meta.substeps,
+            "horizon": horizon,
+            "checkpoint": checkpoint.file_name().and_then(|p| p.to_str()),
+            "summary": {
+                "commands": n,
+                "survived": survived,
+                "alive_frac": survived as f64 / n as f64,
+                "mean_steps": total_steps as f64 / n as f64,
+                "mean_step_reward": reward_sum.iter().sum::<f64>() / denom,
+                "lin_vel_rmse": (lin_sq_sum.iter().sum::<f64>() / denom).sqrt(),
+                "ang_vel_rmse": (ang_sq_sum.iter().sum::<f64>() / denom).sqrt(),
+            },
+            "per_command": per_command,
+        }),
+    )
+}

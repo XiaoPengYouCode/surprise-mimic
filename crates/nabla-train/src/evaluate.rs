@@ -132,6 +132,17 @@ pub fn evaluate_with_robot(
     output: &Path,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
+    let resolved = crate::registry::resolve_task(
+        robot.task,
+        robot.task_config,
+        robot.robot_name(),
+        true,
+        false,
+        None,
+    )?;
+    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+        return crate::velocity_train::evaluate_velocity(checkpoint, output, robot, resolved);
+    }
     let (engine, task, learner) = load_policy(data, checkpoint, robot)?;
     let scores = all(&engine, &task, &learner)?;
     let meta = engine.robot_metadata();

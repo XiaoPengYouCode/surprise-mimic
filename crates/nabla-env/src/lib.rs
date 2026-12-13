@@ -9,15 +9,17 @@ mod registry;
 mod vec_env;
 
 pub use cfg::{
-    EventManagerCfg, EventMode, EventTerm, EventTermCfg, ManagerBasedRlEnvCfg,
+    CommandManagerCfg, CommandTerm, CommandTermCfg, EventManagerCfg, EventMode, EventTerm,
+    EventTermCfg, JointMask, ManagerBasedRlEnvCfg, ObsGroupCfg, ObsTerm, ObsTermCfg,
     ObservationManagerCfg, PushEventSpec, PushGate, ResetRandomizationParams, RewardManagerCfg,
-    RewardTerm, RewardTermCfg, SensorNoiseCfg, SimCfg, TerminationKind, TerminationManagerCfg,
-    TerminationTerm, TerminationTermCfg,
+    RewardTerm, RewardTermCfg, SensorNoiseCfg, SimCfg, TaskFamily, TerminationKind,
+    TerminationManagerCfg, TerminationTerm, TerminationTermCfg,
 };
 pub use error::{Error, Result};
 pub use registry::{
-    EnvTaskEntry, TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_PUSH, TaskId,
-    default_task_id_for_robot, find_env_task, list_env_tasks, load_env_cfg,
+    EnvTaskEntry, TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_PUSH, TASK_VELOCITY_FLAT,
+    TASK_VELOCITY_WHEEL_LEGGED, TaskId, default_task_id_for_robot, find_env_task, list_env_tasks,
+    load_env_cfg,
 };
 pub use vec_env::{
     ActionSpec, DiffVecEnv, ObsBatch, ObsGroupSpec, ObsGroupsSpec, StepGrads, StepOutput, VecEnv,

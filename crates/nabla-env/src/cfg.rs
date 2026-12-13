@@ -10,6 +10,162 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// High-level task family selecting which environment engine executes [`ManagerBasedRlEnvCfg`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TaskFamily {
+    /// Reference motion-capture tracking (`TrackingTask` + dual-stream policy).
+    #[default]
+    MotionTracking,
+    /// Zero-mocap body-frame velocity command locomotion (`VelocityTask` + `ObsManager` + MLP policy).
+    VelocityLocomotion,
+}
+
+/// Joint subset selector for composable [`ObsTerm`] and [`RewardTerm`] blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum JointMask {
+    /// All actuated joints.
+    #[default]
+    All,
+    /// Only position-controlled joints (excludes continuous velocity wheels).
+    PositionOnly,
+    /// Only velocity-controlled continuous joints (e.g., wheel drives).
+    VelocityOnly,
+}
+
+/// Composable observation building block assembled by `ObsManager` (Isaac Lab `ObsTermCfg`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ObsTerm {
+    /// Gravity unit vector projected into the robot root frame (3 dims).
+    ProjectedGravity,
+    /// Root angular velocity in body frame scaled by `scale` (3 dims).
+    BaseAngVel { scale: f32 },
+    /// Privileged root linear velocity in body heading frame scaled by `scale` (3 dims).
+    BaseLinVel { scale: f32 },
+    /// Joint positions relative to default pose (`q - q_default`) on masked joints.
+    JointPosRel { mask: JointMask },
+    /// Continuous 360-degree joint encoding `[sin(q), cos(q)]` on masked joints (2 * K dims).
+    JointPosSinCos { mask: JointMask },
+    /// Joint velocities scaled by `scale` on masked joints.
+    JointVel { scale: f32, mask: JointMask },
+    /// Previous normalized action vector (`nu` dims).
+    LastAction,
+    /// Active 2D body-frame velocity command `[vx_cmd, vy_cmd, wz_cmd]` (3 dims).
+    VelocityCommand2D,
+    /// World-frame root height `qpos.z` (1 dim).
+    RootHeight,
+    /// Privileged domain-randomization context `[friction_norm(1), com*20(3), bias*100(nu)]`.
+    DomainContext,
+}
+
+/// Named observation term entry with optional uniform corruption half-width.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObsTermCfg {
+    pub name: String,
+    pub term: ObsTerm,
+    #[serde(default)]
+    pub noise: f32,
+}
+
+/// Named observation group (e.g., `"policy"`, `"critic"`) with optional frame stacking.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObsGroupCfg {
+    pub name: String,
+    pub history_len: usize,
+    pub enable_corruption: bool,
+    pub terms: Vec<ObsTermCfg>,
+}
+
+/// Command generator term (`CommandManagerCfg`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CommandTerm {
+    /// Body-frame 2D velocity command `[vx, vy, wz]` with periodic resampling and standing fraction.
+    Velocity2D {
+        lin_vel_x: [f32; 2],
+        lin_vel_y: [f32; 2],
+        ang_vel_z: [f32; 2],
+        resample_prob: f32,
+        standing_prob: f32,
+    },
+}
+
+/// Named command entry inside [`CommandManagerCfg`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandTermCfg {
+    pub name: String,
+    pub term: CommandTerm,
+}
+
+/// Command manager configuration (`CommandManagerCfg`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommandManagerCfg {
+    #[serde(default)]
+    pub terms: Vec<CommandTermCfg>,
+}
+
+impl CommandManagerCfg {
+    #[must_use]
+    pub fn velocity_2d(&self) -> Option<CommandTerm> {
+        self.terms
+            .iter()
+            .find(|t| matches!(t.term, CommandTerm::Velocity2D { .. }))
+            .map(|t| t.term)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for entry in &self.terms {
+            if entry.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "commands.name",
+                    reason: "command term name must be non-empty".into(),
+                });
+            }
+            match entry.term {
+                CommandTerm::Velocity2D {
+                    lin_vel_x,
+                    lin_vel_y,
+                    ang_vel_z,
+                    resample_prob,
+                    standing_prob,
+                } => {
+                    for (field, pair) in [
+                        ("commands.lin_vel_x", lin_vel_x),
+                        ("commands.lin_vel_y", lin_vel_y),
+                        ("commands.ang_vel_z", ang_vel_z),
+                    ] {
+                        if !pair[0].is_finite() || !pair[1].is_finite() || pair[0] > pair[1] {
+                            return Err(Error::InvalidConfig {
+                                field,
+                                reason: format!("invalid range [{}, {}]", pair[0], pair[1]),
+                            });
+                        }
+                    }
+                    if !resample_prob.is_finite() || !(0.0..=1.0).contains(&resample_prob) {
+                        return Err(Error::InvalidConfig {
+                            field: "commands.resample_prob",
+                            reason: format!("expected [0, 1], got {resample_prob}"),
+                        });
+                    }
+                    if !standing_prob.is_finite() || !(0.0..=1.0).contains(&standing_prob) {
+                        return Err(Error::InvalidConfig {
+                            field: "commands.standing_prob",
+                            reason: format!("expected [0, 1], got {standing_prob}"),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Simulation timing and episode budget parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SimCfg {
@@ -67,14 +223,17 @@ impl Default for SensorNoiseCfg {
 }
 
 /// Observation manager configuration (`ObservationManagerCfg`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObservationManagerCfg {
     /// Whether observation noise is enabled (automatically `false` in `play` mode).
     pub enable_corruption: bool,
-    /// Half-width of uniform noise added to the actor's 6D torso anchor orientation.
+    /// Half-width of uniform noise added to the actor's 6D torso anchor orientation (Mimic).
     pub anchor_ori_noise: f32,
-    /// Proprioceptive channel noise half-widths.
+    /// Proprioceptive channel noise half-widths (Mimic).
     pub sensor_noise: SensorNoiseCfg,
+    /// Composable observation groups assembled by `ObsManager` (used by non-Mimic tasks).
+    #[serde(default)]
+    pub groups: Vec<ObsGroupCfg>,
 }
 
 impl Default for ObservationManagerCfg {
@@ -83,11 +242,17 @@ impl Default for ObservationManagerCfg {
             enable_corruption: true,
             anchor_ori_noise: 0.05,
             sensor_noise: SensorNoiseCfg::default(),
+            groups: Vec::new(),
         }
     }
 }
 
 impl ObservationManagerCfg {
+    #[must_use]
+    pub fn group(&self, name: &str) -> Option<&ObsGroupCfg> {
+        self.groups.iter().find(|g| g.name == name)
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (field, val) in [
             ("observations.anchor_ori_noise", self.anchor_ori_noise),
@@ -113,6 +278,34 @@ impl ObservationManagerCfg {
                     field,
                     reason: format!("expected finite value >= 0, got {val}"),
                 });
+            }
+        }
+        for group in &self.groups {
+            if group.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "observations.groups.name",
+                    reason: "observation group name must be non-empty".into(),
+                });
+            }
+            if group.history_len == 0 {
+                return Err(Error::InvalidConfig {
+                    field: "observations.groups.history_len",
+                    reason: format!("history_len must be >= 1 for `{}`", group.name),
+                });
+            }
+            if group.terms.is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "observations.groups.terms",
+                    reason: format!("group `{}` must contain at least one ObsTerm", group.name),
+                });
+            }
+            for term in &group.terms {
+                if !term.noise.is_finite() || term.noise < 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups.terms.noise",
+                        reason: format!("noise must be finite and >= 0 for `{}`", term.name),
+                    });
+                }
             }
         }
         Ok(())
@@ -456,6 +649,25 @@ pub enum RewardTerm {
         leg_speed_scale: f64,
         leg_speed_w: f64,
     },
+    /// Exponential horizontal linear velocity tracking in body heading frame:
+    /// `weight * exp(-((vx - vx_cmd)^2 + (vy - vy_cmd)^2) / std^2)`.
+    TrackLinVelXY { std: f64 },
+    /// Exponential yaw angular velocity tracking: `weight * exp(-(wz - wz_cmd)^2 / std^2)`.
+    TrackAngVelZ { std: f64 },
+    /// Penalize roll/pitch tilt away from upright: `weight * (g_x^2 + g_y^2)`.
+    FlatOrientation,
+    /// Penalize vertical root velocity bouncing: `weight * vz^2`.
+    LinVelZPenalty,
+    /// Penalize roll/pitch root angular velocity: `weight * (wx^2 + wy^2)`.
+    AngVelXYPenalty,
+    /// Exponential root height target (`target <= 0.0` auto-uses robot nominal standing height).
+    BaseHeightTarget { target: f64, std: f64 },
+    /// Mean squared deviation from default joint pose on masked joints.
+    JointPosDefaultPenalty { mask: JointMask },
+    /// L2 step-to-step action smoothness penalty: `weight * mean((a_t - a_{t-1})^2)`.
+    ActionSmoothness,
+    /// Constant survival reward per alive step (`weight * dt`).
+    AliveBonus,
 }
 
 /// Named weighted reward term inside [`RewardManagerCfg`].
@@ -575,6 +787,9 @@ impl RewardManagerCfg {
                 | RewardTerm::BodyAngVel { std }
                 | RewardTerm::RootPos { std }
                 | RewardTerm::RootOri { std }
+                | RewardTerm::TrackLinVelXY { std }
+                | RewardTerm::TrackAngVelZ { std }
+                | RewardTerm::BaseHeightTarget { std, .. }
                     if !std.is_finite() || std <= 0.0 =>
                 {
                     return Err(Error::InvalidConfig {
@@ -625,6 +840,10 @@ pub enum TerminationTerm {
     ClipEnd,
     /// Truncate once episode age reaches `max_steps`.
     MaxEpisodeSteps { max_steps: u32 },
+    /// Failure when root height drops below `min_height_ratio * nominal_z` (non-Mimic locomotion).
+    BaseHeightBelow { min_height_ratio: f64 },
+    /// Failure when upright cosine drop `1 - up_z > max_cos_drop` (e.g., `0.5` ≈ 60° tilt).
+    BaseTiltExceeds { max_cos_drop: f64 },
 }
 
 /// Named termination entry inside [`TerminationManagerCfg`].
@@ -717,8 +936,12 @@ impl TerminationManagerCfg {
             match entry.term {
                 TerminationTerm::HeightError { threshold }
                 | TerminationTerm::TiltError { threshold }
-                    if !threshold.is_finite() || threshold <= 0.0 =>
-                {
+                | TerminationTerm::BaseHeightBelow {
+                    min_height_ratio: threshold,
+                }
+                | TerminationTerm::BaseTiltExceeds {
+                    max_cos_drop: threshold,
+                } if !threshold.is_finite() || threshold <= 0.0 => {
                     return Err(Error::InvalidConfig {
                         field: "terminations.threshold",
                         reason: format!("threshold must be finite and > 0 for `{}`", entry.name),
@@ -751,7 +974,11 @@ impl TerminationManagerCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManagerBasedRlEnvCfg {
     pub task_id: String,
+    #[serde(default)]
+    pub family: TaskFamily,
     pub sim: SimCfg,
+    #[serde(default)]
+    pub commands: CommandManagerCfg,
     pub observations: ObservationManagerCfg,
     pub events: EventManagerCfg,
     pub rewards: RewardManagerCfg,
@@ -765,7 +992,9 @@ impl ManagerBasedRlEnvCfg {
         let sim = SimCfg::default();
         Self {
             task_id: crate::registry::TASK_HUMANOID_FLAT.into(),
+            family: TaskFamily::MotionTracking,
             sim,
+            commands: CommandManagerCfg::default(),
             observations: ObservationManagerCfg::default(),
             events: EventManagerCfg::standard_mimic(),
             rewards: RewardManagerCfg::standard_mimic(),
@@ -844,11 +1073,269 @@ impl ManagerBasedRlEnvCfg {
         cfg
     }
 
+    /// Zero-mocap body-frame velocity command locomotion on flat ground for any humanoid
+    /// (`Nabla-Velocity-Flat-v0`).
+    #[must_use]
+    pub fn velocity_flat() -> Self {
+        let sim = SimCfg::default();
+        let policy_terms = vec![
+            ObsTermCfg {
+                name: "projected_gravity".into(),
+                term: ObsTerm::ProjectedGravity,
+                noise: 0.05,
+            },
+            ObsTermCfg {
+                name: "base_ang_vel".into(),
+                term: ObsTerm::BaseAngVel { scale: 0.5 },
+                noise: 0.10,
+            },
+            ObsTermCfg {
+                name: "joint_pos".into(),
+                term: ObsTerm::JointPosRel {
+                    mask: JointMask::PositionOnly,
+                },
+                noise: 0.01,
+            },
+            ObsTermCfg {
+                name: "joint_vel".into(),
+                term: ObsTerm::JointVel {
+                    scale: 0.2,
+                    mask: JointMask::All,
+                },
+                noise: 0.10,
+            },
+            ObsTermCfg {
+                name: "last_action".into(),
+                term: ObsTerm::LastAction,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "velocity_command".into(),
+                term: ObsTerm::VelocityCommand2D,
+                noise: 0.0,
+            },
+        ];
+        let mut critic_terms = policy_terms.clone();
+        for t in &mut critic_terms {
+            t.noise = 0.0;
+        }
+        critic_terms.extend([
+            ObsTermCfg {
+                name: "base_lin_vel".into(),
+                term: ObsTerm::BaseLinVel { scale: 1.0 },
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "root_height".into(),
+                term: ObsTerm::RootHeight,
+                noise: 0.0,
+            },
+            ObsTermCfg {
+                name: "domain_context".into(),
+                term: ObsTerm::DomainContext,
+                noise: 0.0,
+            },
+        ]);
+        let mut events = EventManagerCfg::standard_mimic();
+        events.upsert(EventTermCfg {
+            name: "push_robot".into(),
+            mode: EventMode::Interval {
+                prob_per_step: 0.008,
+            },
+            term: EventTerm::PushRobot {
+                lin_vel: [0.40, 0.40, 0.08],
+                ang_vel: [0.35, 0.35, 0.40],
+                gate: PushGate::UprightGrounded {
+                    min_up_z: 0.80,
+                    min_z: 0.10,
+                    max_z: 1.50,
+                },
+            },
+        });
+        Self {
+            task_id: crate::registry::TASK_VELOCITY_FLAT.into(),
+            family: TaskFamily::VelocityLocomotion,
+            sim,
+            commands: CommandManagerCfg {
+                terms: vec![CommandTermCfg {
+                    name: "base_velocity".into(),
+                    term: CommandTerm::Velocity2D {
+                        lin_vel_x: [-0.8, 1.2],
+                        lin_vel_y: [-0.4, 0.4],
+                        ang_vel_z: [-1.0, 1.0],
+                        resample_prob: 0.005,
+                        standing_prob: 0.15,
+                    },
+                }],
+            },
+            observations: ObservationManagerCfg {
+                enable_corruption: true,
+                anchor_ori_noise: 0.0,
+                sensor_noise: SensorNoiseCfg::default(),
+                groups: vec![
+                    ObsGroupCfg {
+                        name: "policy".into(),
+                        history_len: 1,
+                        enable_corruption: true,
+                        terms: policy_terms,
+                    },
+                    ObsGroupCfg {
+                        name: "critic".into(),
+                        history_len: 1,
+                        enable_corruption: false,
+                        terms: critic_terms,
+                    },
+                ],
+            },
+            events,
+            rewards: RewardManagerCfg {
+                terms: vec![
+                    RewardTermCfg {
+                        name: "track_lin_vel_xy".into(),
+                        weight: 2.0,
+                        term: RewardTerm::TrackLinVelXY { std: 0.5 },
+                    },
+                    RewardTermCfg {
+                        name: "track_ang_vel_z".into(),
+                        weight: 1.0,
+                        term: RewardTerm::TrackAngVelZ { std: 0.5 },
+                    },
+                    RewardTermCfg {
+                        name: "base_height".into(),
+                        weight: 1.0,
+                        term: RewardTerm::BaseHeightTarget {
+                            target: 0.0,
+                            std: 0.15,
+                        },
+                    },
+                    RewardTermCfg {
+                        name: "flat_orientation".into(),
+                        weight: -2.0,
+                        term: RewardTerm::FlatOrientation,
+                    },
+                    RewardTermCfg {
+                        name: "lin_vel_z".into(),
+                        weight: -0.5,
+                        term: RewardTerm::LinVelZPenalty,
+                    },
+                    RewardTermCfg {
+                        name: "ang_vel_xy".into(),
+                        weight: -0.05,
+                        term: RewardTerm::AngVelXYPenalty,
+                    },
+                    RewardTermCfg {
+                        name: "joint_posture".into(),
+                        weight: -0.25,
+                        term: RewardTerm::JointPosDefaultPenalty {
+                            mask: JointMask::PositionOnly,
+                        },
+                    },
+                    RewardTermCfg {
+                        name: "action_smoothness".into(),
+                        weight: -0.05,
+                        term: RewardTerm::ActionSmoothness,
+                    },
+                    RewardTermCfg {
+                        name: "joint_limit".into(),
+                        weight: -2.0,
+                        term: RewardTerm::JointLimit,
+                    },
+                    RewardTermCfg {
+                        name: "alive".into(),
+                        weight: 0.5,
+                        term: RewardTerm::AliveBonus,
+                    },
+                ],
+            },
+            terminations: TerminationManagerCfg {
+                terms: vec![
+                    TerminationTermCfg {
+                        name: "base_height_below".into(),
+                        kind: TerminationKind::Failure,
+                        term: TerminationTerm::BaseHeightBelow {
+                            min_height_ratio: 0.55,
+                        },
+                    },
+                    TerminationTermCfg {
+                        name: "base_tilt".into(),
+                        kind: TerminationKind::Failure,
+                        term: TerminationTerm::BaseTiltExceeds { max_cos_drop: 0.6 },
+                    },
+                    TerminationTermCfg {
+                        name: "non_finite".into(),
+                        kind: TerminationKind::Failure,
+                        term: TerminationTerm::NonFiniteState,
+                    },
+                    TerminationTermCfg {
+                        name: "time_out".into(),
+                        kind: TerminationKind::TimeOut,
+                        term: TerminationTerm::MaxEpisodeSteps {
+                            max_steps: sim.episode_max_steps,
+                        },
+                    },
+                ],
+            },
+        }
+    }
+
+    /// Zero-mocap wheel-legged velocity locomotion with 360-degree `sin/cos` wheel joint encoding
+    /// and upper-body floor clearance guard (`Nabla-Velocity-WheelLegged-v0`).
+    #[must_use]
+    pub fn velocity_wheel_legged() -> Self {
+        let mut cfg = Self::velocity_flat();
+        cfg.task_id = crate::registry::TASK_VELOCITY_WHEEL_LEGGED.into();
+        cfg.commands = CommandManagerCfg {
+            terms: vec![CommandTermCfg {
+                name: "base_velocity".into(),
+                term: CommandTerm::Velocity2D {
+                    lin_vel_x: [-1.5, 1.5],
+                    lin_vel_y: [0.0, 0.0],
+                    ang_vel_z: [-2.0, 2.0],
+                    resample_prob: 0.005,
+                    standing_prob: 0.15,
+                },
+            }],
+        };
+        // Insert 360-degree continuous sin/cos encoding for wheel joints into both policy and critic.
+        for group in &mut cfg.observations.groups {
+            group.terms.insert(
+                3,
+                ObsTermCfg {
+                    name: "wheel_pos_sincos".into(),
+                    term: ObsTerm::JointPosSinCos {
+                        mask: JointMask::VelocityOnly,
+                    },
+                    noise: 0.0,
+                },
+            );
+        }
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "torso_clearance".into(),
+            weight: -1.0,
+            term: RewardTerm::TorsoClearancePenalty {
+                margin: 0.014,
+                linear: 0.08,
+                quadratic: 0.16,
+            },
+        });
+        cfg.terminations.upsert(TerminationTermCfg {
+            name: "torso_clearance".into(),
+            kind: TerminationKind::Failure,
+            term: TerminationTerm::TorsoClearance {
+                min_clearance: 0.002,
+            },
+        });
+        cfg
+    }
+
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),
     /// stripping interval push events and observation noise (matching Isaac Lab / `mjlab`).
     #[must_use]
     pub fn into_play(mut self) -> Self {
         self.observations.enable_corruption = false;
+        for group in &mut self.observations.groups {
+            group.enable_corruption = false;
+        }
         self.events.strip_interval_events();
         self
     }
@@ -868,10 +1355,28 @@ impl ManagerBasedRlEnvCfg {
             });
         }
         self.sim.validate()?;
+        self.commands.validate()?;
         self.observations.validate()?;
         self.events.validate()?;
         self.rewards.validate()?;
         self.terminations.validate()?;
+        if self.family == TaskFamily::VelocityLocomotion {
+            if self.commands.velocity_2d().is_none() {
+                return Err(Error::InvalidConfig {
+                    field: "commands",
+                    reason: "VelocityLocomotion requires a Velocity2D command term".into(),
+                });
+            }
+            if self.observations.group("policy").is_none()
+                || self.observations.group("critic").is_none()
+            {
+                return Err(Error::InvalidConfig {
+                    field: "observations.groups",
+                    reason: "VelocityLocomotion requires `policy` and `critic` observation groups"
+                        .into(),
+                });
+            }
+        }
         Ok(())
     }
 

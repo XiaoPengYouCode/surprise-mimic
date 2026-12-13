@@ -2,8 +2,9 @@
 
 use crate::Result;
 use nabla_env::{
-    EventMode, ManagerBasedRlEnvCfg, RewardTerm, TASK_BENI_STUNTS, default_task_id_for_robot,
-    list_env_tasks, load_env_cfg,
+    EventMode, ManagerBasedRlEnvCfg, RewardTerm, TASK_BENI_STUNTS, TASK_VELOCITY_FLAT,
+    TASK_VELOCITY_WHEEL_LEGGED, TaskFamily, default_task_id_for_robot, list_env_tasks,
+    load_env_cfg,
 };
 use nabla_po::{HORIZON, LrScheduleCfg, UPDATES, WORLDS};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,30 @@ impl RunnerCfg {
             lr_schedule: LrScheduleCfg::from_scratch(),
         }
     }
+
+    #[must_use]
+    pub fn velocity_flat() -> Self {
+        Self {
+            worlds: 512,
+            horizon: 32,
+            regression_rows: 4096,
+            chunk_rows: 1024,
+            updates: 2000,
+            lr_schedule: LrScheduleCfg::from_scratch(),
+        }
+    }
+
+    #[must_use]
+    pub fn velocity_wheel_legged() -> Self {
+        Self {
+            worlds: 256,
+            horizon: 32,
+            regression_rows: 2048,
+            chunk_rows: 1024,
+            updates: 2000,
+            lr_schedule: LrScheduleCfg::from_scratch(),
+        }
+    }
 }
 
 /// Resolved task bundle consumed by `train`, `evaluate`, and `record`.
@@ -59,8 +84,10 @@ pub struct ResolvedTask {
 #[derive(Clone, Debug)]
 pub struct TaskSummary {
     pub id: String,
+    pub family: TaskFamily,
     pub default_robot: String,
     pub description: String,
+    pub obs_groups: Vec<String>,
     pub interval_events: Vec<String>,
     pub extra_rewards: Vec<String>,
     pub runner: RunnerCfg,
@@ -69,6 +96,10 @@ pub struct TaskSummary {
 fn default_runner_for_task(task_id: &str) -> RunnerCfg {
     if task_id.eq_ignore_ascii_case(TASK_BENI_STUNTS) {
         RunnerCfg::beni_default()
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_WHEEL_LEGGED) {
+        RunnerCfg::velocity_wheel_legged()
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_FLAT) {
+        RunnerCfg::velocity_flat()
     } else {
         RunnerCfg::humanoid_default()
     }
@@ -101,10 +132,21 @@ pub fn list_tasks() -> Vec<TaskSummary> {
                 })
                 .map(|t| t.name.clone())
                 .collect();
+            let obs_groups = if cfg.observations.groups.is_empty() {
+                vec!["history(10)".into(), "goal(10)".into(), "critic(1)".into()]
+            } else {
+                cfg.observations
+                    .groups
+                    .iter()
+                    .map(|g| format!("{}({} terms)", g.name, g.terms.len()))
+                    .collect()
+            };
             Some(TaskSummary {
                 id: entry.id.to_owned(),
+                family: cfg.family,
                 default_robot: entry.default_robot.to_owned(),
                 description: entry.description.to_owned(),
+                obs_groups,
                 interval_events,
                 extra_rewards,
                 runner: default_runner_for_task(entry.id),

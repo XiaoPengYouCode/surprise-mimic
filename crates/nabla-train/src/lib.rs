@@ -12,9 +12,10 @@ mod rollout;
 pub mod sampler;
 mod sim_engine;
 mod training;
+mod velocity_train;
 
 pub use evaluate::{evaluate, evaluate_with_robot, record, record_with_robot};
-pub use nabla_env::ManagerBasedRlEnvCfg;
+pub use nabla_env::{ManagerBasedRlEnvCfg, TaskFamily};
 pub use registry::{ResolvedTask, RunnerCfg, TaskSummary, list_tasks, resolve_task};
 pub use sim_engine::{SimEngine, SimTape};
 pub use training::{Schedule, train};
@@ -22,7 +23,7 @@ pub use training::{Schedule, train};
 use burn::tensor::Device;
 use nabla_engine::ForestEngine;
 use nabla_layout::Layout;
-use nabla_mimic::{BeniOnnxBase, Model, MotionLibrary, RobotSpec, TrackingTask};
+use nabla_mimic::{BeniOnnxBase, Model, MotionLibrary, RobotSpec, TrackingTask, VelocityTask};
 use nabla_model::{EngineModel, RobotProfile};
 use nabla_po::{ActionKind, ActionLayout, PolicySpec};
 use std::{fs, path::Path, sync::Arc};
@@ -66,7 +67,10 @@ pub(crate) fn policy_spec_for_task(task: &TrackingTask) -> PolicySpec {
 }
 
 pub(crate) fn action_layout_for_task(task: &TrackingTask) -> Result<ActionLayout> {
-    let model = task.model();
+    action_layout_for_model(task.model())
+}
+
+pub(crate) fn action_layout_for_model(model: &Model) -> Result<ActionLayout> {
     let kinds: Vec<ActionKind> = model
         .velocity_joints
         .iter()
@@ -323,5 +327,56 @@ pub(crate) fn runtime_with_env_cfg(
     }
     #[cfg(target_os = "macos")]
     let task = task.with_forest_engine(forest.clone());
+    Ok((device, SimEngine::new(forest), task))
+}
+
+pub(crate) fn velocity_runtime_with_env_cfg(
+    robot: RobotConfig<'_>,
+    env_cfg: Option<ManagerBasedRlEnvCfg>,
+    play: bool,
+) -> Result<(Device, SimEngine, VelocityTask)> {
+    if !cfg!(target_os = "macos") {
+        return Err(Error::Invalid(
+            "Differentiable physics requires an Apple Metal GPU".into(),
+        ));
+    }
+    let device = ForestEngine::default_device()?;
+    let engine_model = load_engine_model(robot)?;
+    let profile = load_robot_profile(robot, &engine_model)?;
+    let env_cfg = match env_cfg {
+        Some(cfg) => cfg,
+        None => {
+            registry::resolve_task(
+                robot.task,
+                robot.task_config,
+                &engine_model.robot,
+                play,
+                false,
+                None,
+            )?
+            .env_cfg
+        }
+    };
+    let com_body = if let Some(p) = &profile {
+        p.robot.com_body.as_str()
+    } else {
+        default_com_body(&engine_model)?
+    };
+    let layout = Layout::from_model(&engine_model, com_body)?;
+    let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
+    let is_g1 =
+        engine_model.robot == "g1" && robot.model_json.is_none() && robot.robot_config.is_none();
+    let spec = if is_g1 {
+        RobotSpec::g1()?
+    } else {
+        let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
+        if let Some(p) = &profile {
+            base.with_profile(p)?
+        } else {
+            base
+        }
+    };
+    let model = Model::from_spec(&spec)?;
+    let task = VelocityTask::from_model_with_cfg(model, env_cfg, &device)?;
     Ok((device, SimEngine::new(forest), task))
 }

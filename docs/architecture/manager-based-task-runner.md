@@ -7,8 +7,8 @@ Inspired by **NVIDIA Isaac Lab 3.0 / 4.0** and **`mjlab`**, `surprise-mimic` dec
 | Layer | Owner | Responsibility |
 | --- | --- | --- |
 | **Robot Body** | `configs/robots/<id>.toml` + `nabla-model` / `nabla-layout` | Physical URDF/MJCF, actuators, default pose, tracked links, action scales — **never** task rewards or terminations. |
-| **Environment & Managers** | `crates/nabla-env` (`ManagerBasedRlEnvCfg`) | Declarative task blueprint: `SimCfg`, `ObservationManagerCfg`, `EventManagerCfg` (`Startup`/`Reset`/`Interval`), `RewardManagerCfg`, `TerminationManagerCfg` (`Failure` vs `TimeOut`), plus engine-agnostic `VecEnv` / `DiffVecEnv` traits and `EnvRegistry`. |
-| **Algorithm & Runner** | `crates/nabla-po` (`LrScheduleCfg`, `Learner`) + `crates/nabla-train` (`RunnerCfg`, `registry`) | Optimizer schedule (`from_scratch` vs `finetune(N)`), world count, horizon, regression batching, and task-ID dispatch (`cargo x tasks`, `--task`, `--task-config`). |
+| **Environment & Managers** | `crates/nabla-env` (`ManagerBasedRlEnvCfg`) + `crates/nabla-mimic` (`ObsManager`, `TrackingTask`, `VelocityTask`) | Declarative task blueprint: `TaskFamily`, `SimCfg`, `CommandManagerCfg` (`Velocity2D`), composable `ObservationManagerCfg` (`ObsGroupCfg` / `ObsTerm`, including `JointPosSinCos` for continuous 360° wheel joints), `EventManagerCfg` (`Startup`/`Reset`/`Interval`), `RewardManagerCfg`, `TerminationManagerCfg` (`Failure` vs `TimeOut`), plus engine-agnostic `VecEnv` / `DiffVecEnv` traits and `EnvRegistry`. |
+| **Algorithm & Runner** | `crates/nabla-po` (`PolicyArch`, `LrScheduleCfg`, `Learner`) + `crates/nabla-train` (`RunnerCfg`, `registry`, `velocity_train`) | Dual-stream (`MimicDualStream`) and general single-stream (`FeedForward`) MLP actor + asymmetric critic, Muon/Adam + TD(λ), grouped Position/Velocity action targets, `LrScheduleCfg` (`from_scratch` vs `finetune(N)`), and task-ID dispatch (`cargo x tasks`, `--task`, `--task-config`). |
 
 ## Built-in Registered Tasks
 
@@ -18,11 +18,13 @@ Inspect all tasks at any time with:
 cargo x tasks
 ```
 
-| Task ID | Default Robot | Key Managers |
-| --- | --- | --- |
-| `Nabla-Mimic-Humanoid-Flat-v0` | `g1` | Standard tracking rewards/terminations + reset DR. Clean humanoid baseline (no torso-clearance kill). |
-| `Nabla-Mimic-Humanoid-Push-v0` | `g1` | Inherits Flat + `EventMode::Interval` `PushRobot` (`UprightGrounded` gate, mean 2.0 s interval, `±0.45 m/s` horizontal impulse). Stripped automatically when `play = true` (eval/record). |
-| `Nabla-Mimic-Beni-Stunts-v0` | `beni` | Inherits Flat + `TorsoClearancePenalty`, `SoftLandingAbsorption`, `TorsoClearance` failure termination, `joint_limit = -3.0`, and `256w x 32h` runner defaults. |
+| Task ID | Family | Policy Arch | Default Robot | Key Managers |
+| --- | --- | --- | --- | --- |
+| `Nabla-Mimic-Humanoid-Flat-v0` | `motion_tracking` | `MimicDualStream` | `g1` | Standard tracking rewards/terminations + reset DR. Clean humanoid baseline (no torso-clearance kill). |
+| `Nabla-Mimic-Humanoid-Push-v0` | `motion_tracking` | `MimicDualStream` | `g1` | Inherits Flat + `EventMode::Interval` `PushRobot` (`UprightGrounded` gate, mean 2.0 s interval, `±0.45 m/s` horizontal impulse). Stripped automatically when `play = true` (eval/record). |
+| `Nabla-Mimic-Beni-Stunts-v0` | `motion_tracking` | `MimicDualStream` | `beni` | Inherits Flat + `TorsoClearancePenalty`, `SoftLandingAbsorption`, `TorsoClearance` failure termination, `joint_limit = -3.0`, and `256w x 32h` runner defaults. |
+| `Nabla-Velocity-Flat-v0` | `velocity_locomotion` | `FeedForward` | `g1` | **Zero-mocap** body-frame 2D velocity command locomotion (`CommandTerm::Velocity2D`) with composable `ObsManager` (`policy` + asymmetric privileged `critic`), automatic nominal standing height from foot kinematics, and upright interval pushes. |
+| `Nabla-Velocity-WheelLegged-v0` | `velocity_locomotion` | `FeedForward` | `beni` | **Zero-mocap** wheel-legged velocity locomotion adding continuous 360° `ObsTerm::JointPosSinCos { mask: VelocityOnly }` wheel encoding, grouped Position/Velocity `ActionLayout`, and `TorsoClearance` guard. |
 
 ## Usage
 
@@ -37,16 +39,31 @@ cargo x train \
   --init-policy logs/ckpt/20261208_014758/model_9999.bpk \
   --until-update 3000
 
-# 2. Evaluate on clean play=true env (interval pushes & sensor noise automatically stripped)
-cargo x evaluate \
-  --task Nabla-Mimic-Humanoid-Push-v0 \
+# 2. Train zero-mocap humanoid velocity locomotion (no --data required)
+cargo x train \
+  --task Nabla-Velocity-Flat-v0 \
   --robot g1 \
   --model runs/models/g1.json \
   --robot-config configs/robots/g1.toml \
-  --data runs/data_omni14_only \
-  --checkpoint runs/omni14_push_3000up/ckpt/20261212_224056/model_2999.bpk \
-  --output runs/omni14_push_3000up/eval_check.json
+  --until-update 2000
 
-# 3. Override with any custom ManagerBasedRlEnvCfg TOML file (every run writes env_cfg.resolved.toml)
-cargo x train --task-config my_custom_env.toml --robot g1 --data ...
+# 3. Train zero-mocap wheel-legged velocity locomotion (360-degree wheel sin/cos obs + grouped actions)
+cargo x train \
+  --task Nabla-Velocity-WheelLegged-v0 \
+  --robot beni \
+  --model runs/models/beni.json \
+  --robot-config configs/robots/beni.toml \
+  --until-update 2000
+
+# 4. Evaluate a velocity policy on a deterministic command grid (clean play=true env)
+cargo x evaluate \
+  --task Nabla-Velocity-WheelLegged-v0 \
+  --robot beni \
+  --model runs/models/beni.json \
+  --robot-config configs/robots/beni.toml \
+  --checkpoint logs/ckpt/<run>/model_1999.bpk \
+  --output runs/eval_beni_vel.json
+
+# 5. Override with any custom ManagerBasedRlEnvCfg TOML file (every run writes env_cfg.resolved.toml)
+cargo x train --task-config my_custom_env.toml --robot g1
 ```

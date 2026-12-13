@@ -13,7 +13,7 @@ mod optim;
 pub use nabla_random as random;
 mod window;
 
-pub use learner::{ActorPolicy, Learner, Update, WindowBatch};
+pub use learner::{ActorPolicy, FeedForwardBatch, Learner, Update, WindowBatch};
 pub use network::ACTOR_HIDDEN;
 pub use optim::LrScheduleCfg;
 pub use window::{
@@ -29,7 +29,17 @@ pub const HORIZON: usize = 64;
 pub const WORLDS: usize = 2048;
 pub const UPDATES: usize = 24000;
 
-/// Policy input/output dimensions derived from the active tracking task and robot.
+/// Policy network topology selected by [`PolicySpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PolicyArch {
+    /// Two-stream Mimic encoder (`10` ref frames -> latent) + decoder (`latent + 10 hist frames + 6 ori`).
+    MimicDualStream,
+    /// General single-stream feed-forward MLP (`obs_dim -> [512, 256, 128] -> actions`) for non-Mimic tasks.
+    FeedForward,
+}
+
+/// Policy input/output dimensions derived from the active task and robot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicySpec {
     pub history_dim: usize,
@@ -59,6 +69,28 @@ impl PolicySpec {
         }
     }
 
+    /// General single-stream feed-forward policy dimensions for non-Mimic RL tasks
+    /// (e.g., velocity locomotion, balancing, wheel-legged control).
+    #[must_use]
+    pub const fn feed_forward(obs_dim: usize, critic_dim: usize, actions: usize) -> Self {
+        Self {
+            history_dim: obs_dim,
+            goal_dim: 0,
+            critic_dim,
+            joints: actions,
+        }
+    }
+
+    /// Returns the policy topology implied by this specification.
+    #[must_use]
+    pub const fn arch(self) -> PolicyArch {
+        if self.goal_dim == 0 {
+            PolicyArch::FeedForward
+        } else {
+            PolicyArch::MimicDualStream
+        }
+    }
+
     /// Width of the static 10-frame reference portion of the actor goal.
     pub const fn static_goal_dim(self) -> usize {
         self.goal_dim.saturating_sub(network::TAIL)
@@ -75,17 +107,29 @@ impl PolicySpec {
     }
 
     pub(crate) fn validate(self) -> Result<()> {
-        if self.joints == 0
-            || self.history_dim == 0
-            || self.critic_dim == 0
-            || self.goal_dim <= network::TAIL
-            || !self.history_dim.is_multiple_of(10)
-            || !self.static_goal_dim().is_multiple_of(10)
-        {
-            return Err(Error::Invalid(format!(
-                "invalid policy spec: history_dim={}, goal_dim={}, critic_dim={}, joints={}",
-                self.history_dim, self.goal_dim, self.critic_dim, self.joints
-            )));
+        match self.arch() {
+            PolicyArch::FeedForward => {
+                if self.joints == 0 || self.history_dim == 0 || self.critic_dim == 0 {
+                    return Err(Error::Invalid(format!(
+                        "invalid feed-forward policy spec: obs_dim={}, critic_dim={}, actions={}",
+                        self.history_dim, self.critic_dim, self.joints
+                    )));
+                }
+            }
+            PolicyArch::MimicDualStream => {
+                if self.joints == 0
+                    || self.history_dim == 0
+                    || self.critic_dim == 0
+                    || self.goal_dim <= network::TAIL
+                    || !self.history_dim.is_multiple_of(10)
+                    || !self.static_goal_dim().is_multiple_of(10)
+                {
+                    return Err(Error::Invalid(format!(
+                        "invalid policy spec: history_dim={}, goal_dim={}, critic_dim={}, joints={}",
+                        self.history_dim, self.goal_dim, self.critic_dim, self.joints
+                    )));
+                }
+            }
         }
         Ok(())
     }

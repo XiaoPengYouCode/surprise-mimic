@@ -9,6 +9,10 @@ pub const TASK_HUMANOID_FLAT: &str = "Nabla-Mimic-Humanoid-Flat-v0";
 pub const TASK_HUMANOID_PUSH: &str = "Nabla-Mimic-Humanoid-Push-v0";
 /// Wheeled-legged Beni stunt tracking with upper-body clearance guard & soft-landing bonuses.
 pub const TASK_BENI_STUNTS: &str = "Nabla-Mimic-Beni-Stunts-v0";
+/// Zero-mocap body-frame velocity command locomotion on flat ground for any humanoid.
+pub const TASK_VELOCITY_FLAT: &str = "Nabla-Velocity-Flat-v0";
+/// Zero-mocap wheel-legged velocity command locomotion with 360-degree `sin/cos` wheel encoding.
+pub const TASK_VELOCITY_WHEEL_LEGGED: &str = "Nabla-Velocity-WheelLegged-v0";
 
 /// Validated registered task identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +83,18 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
         description: "Wheeled-legged Beni stunt tracking with upper-body floor clearance guard and soft-landing absorption",
         default_robot: "beni",
         build_cfg: ManagerBasedRlEnvCfg::beni_stunts,
+    },
+    EnvTaskEntry {
+        id: TASK_VELOCITY_FLAT,
+        description: "Zero-mocap body-frame 2D velocity locomotion on flat ground (ObsManager + FeedForward BPTT)",
+        default_robot: "g1",
+        build_cfg: ManagerBasedRlEnvCfg::velocity_flat,
+    },
+    EnvTaskEntry {
+        id: TASK_VELOCITY_WHEEL_LEGGED,
+        description: "Zero-mocap wheel-legged 2D velocity locomotion with 360-deg sin/cos wheel obs and torso clearance",
+        default_robot: "beni",
+        build_cfg: ManagerBasedRlEnvCfg::velocity_wheel_legged,
     },
 ];
 

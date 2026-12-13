@@ -232,4 +232,13 @@ impl Model {
             })
             .fold(f64::INFINITY, f64::min)
     }
+
+    /// Root Z height at which the robot's lowest foot contact rests on `z = 0` in its default pose.
+    #[must_use]
+    pub fn nominal_standing_z(&self) -> f64 {
+        let mut q = vec![0.0; self.qpos()];
+        q[3] = 1.0;
+        q[7..].copy_from_slice(&self.offset);
+        (-self.foot_min(&q)).max(0.05)
+    }
 }

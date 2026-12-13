@@ -30,7 +30,7 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]"
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]\n\n--data is optional/unused for zero-mocap VelocityLocomotion tasks."
         }
         "record" => {
             "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]"
@@ -43,7 +43,7 @@ fn usage(task: &str) -> Option<&'static str> {
   [--worlds N] [--horizon N] [--regression-rows N]
 
 Defaults: task auto (Beni->Nabla-Mimic-Beni-Stunts-v0, others->Nabla-Mimic-Humanoid-Flat-v0),
-data directory data, output root logs, robot g1, seed 0, chunk rows 1024.
+data directory data (unused for zero-mocap VelocityLocomotion tasks), output root logs, robot g1, seed 0, chunk rows 1024.
 Use `cargo x tasks` to inspect registered tasks and their default runner settings.
 --until-update is an absolute update number."
         }
@@ -266,6 +266,11 @@ impl Task<'_> {
             Self::Version => println!("cargo x {}", env!("CARGO_PKG_VERSION")),
             Self::ListTasks => {
                 for t in nabla_train::list_tasks() {
+                    let family = match t.family {
+                        nabla_train::TaskFamily::MotionTracking => "motion_tracking",
+                        nabla_train::TaskFamily::VelocityLocomotion => "velocity_locomotion",
+                        _ => "other",
+                    };
                     let pushes = if t.interval_events.is_empty() {
                         "none".to_owned()
                     } else {
@@ -277,12 +282,13 @@ impl Task<'_> {
                         format!("standard + {}", t.extra_rewards.join(", "))
                     };
                     println!(
-                        "{}\n  robot: {} | worlds={} horizon={} reg_rows={}\n  events(interval): {} | rewards: {}\n  {}\n",
+                        "{}  [{family}]\n  robot: {} | worlds={} horizon={} reg_rows={}\n  obs: {} | events(interval): {} | rewards: {}\n  {}\n",
                         t.id,
                         t.default_robot,
                         t.runner.worlds,
                         t.runner.horizon,
                         t.runner.regression_rows,
+                        t.obs_groups.join(", "),
                         pushes,
                         rewards,
                         t.description,
@@ -403,6 +409,26 @@ mod tests {
             "evaluate",
             "--task-config",
             "custom_task.toml",
+            "--checkpoint",
+            "model.bpk",
+            "--output",
+            "eval.json"
+        ]));
+        assert!(valid(&[
+            "train",
+            "--task",
+            "Nabla-Velocity-Flat-v0",
+            "--robot",
+            "g1",
+            "--output",
+            "run"
+        ]));
+        assert!(valid(&[
+            "evaluate",
+            "--task",
+            "Nabla-Velocity-WheelLegged-v0",
+            "--robot",
+            "beni",
             "--checkpoint",
             "model.bpk",
             "--output",

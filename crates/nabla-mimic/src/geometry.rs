@@ -264,7 +264,7 @@ impl Kinematics {
     }
 }
 
-fn unit_root(qpos: &Tensor<2>) -> Tensor<2> {
+pub(crate) fn unit_root(qpos: &Tensor<2>) -> Tensor<2> {
     let root = part(qpos, 3, 4);
     root.clone() / root.square().sum_dim(1).clamp_min(1e-40).sqrt()
 }
