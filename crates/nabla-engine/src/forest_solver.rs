@@ -3815,6 +3815,63 @@ fn detect_and_build_constraints(
                                     }
                                     ci += 1;
                                 }
+                            } else if k1 == GEOM_CYLINDER {
+                                // Smooth rolling-rim contact: project terrain normal perpendicular
+                                // to cylinder axis so contact tracks tire bottom at any spin angle.
+                                let axis = mat3_col(work, m1_at, 2);
+                                let loc_c = mat3_tmul_vec(work, m2_at, p1.sub(p2));
+                                let hq0 =
+                                    sample_hfield_gpu(model_u, model_f, hf_id, loc_c.x, loc_c.y, d);
+                                if hq0.z > 0.0f32 {
+                                    let n0 =
+                                        mat3_mul_vec(work, m2_at, Vec3::new(hq0.x, hq0.y, hq0.z));
+                                    let radial = n0.sub(axis.scale(n0.dot(axis)));
+                                    let r_norm = radial.dot(radial).sqrt();
+                                    let fb = mat3_col(work, m1_at, 0);
+                                    let mut dx = -fb.x;
+                                    let mut dy = -fb.y;
+                                    let mut dz = -fb.z;
+                                    if r_norm > 1e-6f32 {
+                                        let inv_r = -1.0f32 / r_norm;
+                                        dx = radial.x * inv_r;
+                                        dy = radial.y * inv_r;
+                                        dz = radial.z * inv_r;
+                                    }
+                                    let down_dir = Vec3::new(dx, dy, dz);
+                                    let mut si = 0usize;
+                                    while si < 2 {
+                                        let sz = if si == 0 { -s1.y } else { s1.y };
+                                        let pt = p1.add(axis.scale(sz)).add(down_dir.scale(s1.x));
+                                        let loc = mat3_tmul_vec(work, m2_at, pt.sub(p2));
+                                        let hq = sample_hfield_gpu(
+                                            model_u, model_f, hf_id, loc.x, loc.y, d,
+                                        );
+                                        if hq.z > 0.0f32 && loc.z >= base_z {
+                                            let dist = (loc.z - hq.w) * hq.z;
+                                            if dist < margin {
+                                                let n_hf = mat3_mul_vec(
+                                                    work,
+                                                    m2_at,
+                                                    Vec3::new(hq.x, hq.y, hq.z),
+                                                );
+                                                let pos = pt.sub(n_hf.scale(0.5f32 * dist));
+                                                ncon = emit_contact(
+                                                    work,
+                                                    base,
+                                                    ncon,
+                                                    p,
+                                                    out_b1,
+                                                    out_b2,
+                                                    pos,
+                                                    n_hf.scale(-n_sign),
+                                                    dist,
+                                                    d,
+                                                );
+                                            }
+                                        }
+                                        si += 1;
+                                    }
+                                }
                             } else if k1 == GEOM_ELLIPSOID {
                                 let loc_c = mat3_tmul_vec(work, m2_at, p1.sub(p2));
                                 let hq0 =

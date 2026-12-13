@@ -11,10 +11,14 @@ pub const TASK_HUMANOID_PUSH: &str = "Nabla-Mimic-Humanoid-Push-v0";
 pub const TASK_BENI_STUNTS: &str = "Nabla-Mimic-Beni-Stunts-v0";
 /// Zero-mocap body-frame velocity command locomotion on flat ground for any humanoid.
 pub const TASK_VELOCITY_FLAT: &str = "Nabla-Velocity-Flat-v0";
+/// Zero-mocap rough-terrain velocity locomotion for any humanoid (Isaac Lab TerrainGeneratorCfg).
+pub const TASK_VELOCITY_ROUGH: &str = "Nabla-Velocity-Rough-v0";
 /// Zero-mocap wheel-legged velocity command locomotion with 360-degree `sin/cos` wheel encoding.
 pub const TASK_VELOCITY_WHEEL_LEGGED: &str = "Nabla-Velocity-WheelLegged-v0";
 /// Zero-mocap closed-chain SE3 SerialLeg velocity command locomotion (6 motors + 2 gas springs).
 pub const TASK_VELOCITY_SERIALLEG: &str = "Nabla-Velocity-SerialLeg-v0";
+/// Zero-mocap rough-terrain closed-chain SE3 SerialLeg velocity locomotion (cobbles/waves/slopes/boxes).
+pub const TASK_VELOCITY_SERIALLEG_ROUGH: &str = "Nabla-Velocity-SerialLeg-Rough-v0";
 
 /// Validated registered task identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +97,12 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
         build_cfg: ManagerBasedRlEnvCfg::velocity_flat,
     },
     EnvTaskEntry {
+        id: TASK_VELOCITY_ROUGH,
+        description: "Zero-mocap rough-terrain 2D velocity locomotion (Isaac Lab curriculum heightfield + HeightScan critic)",
+        default_robot: "g1",
+        build_cfg: ManagerBasedRlEnvCfg::velocity_rough,
+    },
+    EnvTaskEntry {
         id: TASK_VELOCITY_WHEEL_LEGGED,
         description: "Zero-mocap wheel-legged 2D velocity locomotion with 360-deg sin/cos wheel obs and torso clearance",
         default_robot: "beni",
@@ -103,6 +113,12 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
         description: "Zero-mocap closed-chain SE3 SerialLeg 2D velocity locomotion (6 motors + 4 passive links + 2 gas springs)",
         default_robot: "serialleg",
         build_cfg: ManagerBasedRlEnvCfg::velocity_serialleg,
+    },
+    EnvTaskEntry {
+        id: TASK_VELOCITY_SERIALLEG_ROUGH,
+        description: "Zero-mocap rough-terrain closed-chain SE3 SerialLeg velocity locomotion (cobbles/waves/slopes/boxes + HeightScan)",
+        default_robot: "serialleg",
+        build_cfg: ManagerBasedRlEnvCfg::velocity_serialleg_rough,
     },
 ];
 

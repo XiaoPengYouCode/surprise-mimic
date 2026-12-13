@@ -24,7 +24,10 @@ cargo x tasks
 | `Nabla-Mimic-Humanoid-Push-v0` | `motion_tracking` | `MimicDualStream` | `g1` | Inherits Flat + `EventMode::Interval` `PushRobot` (`UprightGrounded` gate, mean 2.0 s interval, `±0.45 m/s` horizontal impulse). Stripped automatically when `play = true` (eval/record). |
 | `Nabla-Mimic-Beni-Stunts-v0` | `motion_tracking` | `MimicDualStream` | `beni` | Inherits Flat + `TorsoClearancePenalty`, `SoftLandingAbsorption`, `TorsoClearance` failure termination, `joint_limit = -3.0`, and `256w x 32h` runner defaults. |
 | `Nabla-Velocity-Flat-v0` | `velocity_locomotion` | `FeedForward` | `g1` | **Zero-mocap** body-frame 2D velocity command locomotion (`CommandTerm::Velocity2D`) with composable `ObsManager` (`policy` + asymmetric privileged `critic`), automatic nominal standing height from foot kinematics, and upright interval pushes. |
+| `Nabla-Velocity-Rough-v0` | `velocity_locomotion` | `FeedForward` | `g1` | **Zero-mocap** rough-terrain locomotion using Isaac Lab-aligned `TerrainCfg::Generator` (multi-tile curriculum heightfield: cobbles/waves/slopes/discrete boxes) + asymmetric `ObsTerm::HeightScan` critic. |
 | `Nabla-Velocity-WheelLegged-v0` | `velocity_locomotion` | `FeedForward` | `beni` | **Zero-mocap** wheel-legged velocity locomotion adding continuous 360° `ObsTerm::JointPosSinCos { mask: VelocityOnly }` wheel encoding, grouped Position/Velocity `ActionLayout`, and `TorsoClearance` guard. |
+| `Nabla-Velocity-SerialLeg-v0` | `velocity_locomotion` | `FeedForward` | `serialleg` | **Zero-mocap** closed-chain wheel-legged velocity locomotion (6 motors + 4 passive links + 2× 300 N gas springs) with underactuated `[N, 6] → [N, 8]` control mapping and `ActuatedPositionOnly` / `ActuatedAll` masks. |
+| `Nabla-Velocity-SerialLeg-Rough-v0` | `velocity_locomotion` | `FeedForward` | `serialleg` | **Zero-mocap** blind rough-terrain closed-chain locomotion (`29`-dim real-hardware actor + `81`-dim asymmetric `HeightScan` critic) over multi-tile procedural heightfield. |
 
 ## Usage
 

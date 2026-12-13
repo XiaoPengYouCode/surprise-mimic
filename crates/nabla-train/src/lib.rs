@@ -24,7 +24,7 @@ use burn::tensor::Device;
 use nabla_engine::ForestEngine;
 use nabla_layout::Layout;
 use nabla_mimic::{BeniOnnxBase, Model, MotionLibrary, RobotSpec, TrackingTask, VelocityTask};
-use nabla_model::{EngineModel, RobotProfile};
+use nabla_model::{EngineModel, GeomType, HFieldData, RobotProfile};
 use nabla_po::{ActionKind, ActionLayout, PolicySpec};
 use std::{fs, path::Path, sync::Arc};
 
@@ -271,7 +271,7 @@ pub(crate) fn runtime_with_env_cfg(
         ));
     }
     let device = ForestEngine::default_device()?;
-    let engine_model = load_engine_model(robot)?;
+    let mut engine_model = load_engine_model(robot)?;
     let profile = load_robot_profile(robot, &engine_model)?;
     let env_cfg = match env_cfg {
         Some(cfg) => cfg,
@@ -287,6 +287,9 @@ pub(crate) fn runtime_with_env_cfg(
             .env_cfg
         }
     };
+    if let Some(terrain) = env_cfg.terrain.generate()? {
+        inject_hfield_terrain(&mut engine_model, &terrain)?;
+    }
     let com_body = if let Some(p) = &profile {
         p.robot.com_body.as_str()
     } else {
@@ -342,7 +345,7 @@ pub(crate) fn velocity_runtime_with_env_cfg(
         ));
     }
     let device = ForestEngine::default_device()?;
-    let engine_model = load_engine_model(robot)?;
+    let mut engine_model = load_engine_model(robot)?;
     let profile = load_robot_profile(robot, &engine_model)?;
     let env_cfg = match env_cfg {
         Some(cfg) => cfg,
@@ -358,6 +361,9 @@ pub(crate) fn velocity_runtime_with_env_cfg(
             .env_cfg
         }
     };
+    if let Some(terrain) = env_cfg.terrain.generate()? {
+        inject_hfield_terrain(&mut engine_model, &terrain)?;
+    }
     let com_body = if let Some(p) = &profile {
         p.robot.com_body.as_str()
     } else {
@@ -380,4 +386,33 @@ pub(crate) fn velocity_runtime_with_env_cfg(
     let model = Model::from_spec(&spec)?;
     let task = VelocityTask::from_model_with_cfg(model, env_cfg, &device)?;
     Ok((device, SimEngine::new(forest), task))
+}
+
+fn inject_hfield_terrain(
+    model: &mut EngineModel,
+    terrain: &nabla_env::GeneratedTerrain,
+) -> Result<()> {
+    let floor = model
+        .geoms
+        .iter_mut()
+        .find(|g| g.body == 0 && g.kind == GeomType::Plane)
+        .ok_or_else(|| {
+            Error::Invalid(
+                "cannot inject heightfield terrain: model has no world Plane floor".into(),
+            )
+        })?;
+    let hf_id = model.hfields.len();
+    model.hfields.push(HFieldData {
+        name: "terrain_hfield".into(),
+        nrow: terrain.nrow,
+        ncol: terrain.ncol,
+        size: terrain.size,
+        data: terrain.data.iter().map(|&v| f64::from(v)).collect(),
+    });
+    floor.kind = GeomType::Hfield;
+    floor.dataid = i32::try_from(hf_id)?;
+    floor.pos = terrain.pos;
+    floor.quat = [1.0, 0.0, 0.0, 0.0];
+    floor.size = [terrain.size[0], terrain.size[1], terrain.size[2]];
+    Ok(())
 }

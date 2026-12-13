@@ -8,8 +8,82 @@
 use crate::geometry::{cat, conjugate, gravity, part, rotate, unit_root, yaw};
 use crate::{Error, Mode, Model, Result};
 use burn::tensor::{Device, Int, Tensor, TensorData};
-use nabla_env::{JointMask, ObsGroupCfg, ObsGroupSpec, ObsTerm};
+use nabla_env::{GeneratedTerrain, JointMask, ObsGroupCfg, ObsGroupSpec, ObsTerm};
 use nabla_random::{Key, Keys};
+
+/// On-device differentiable heightfield sampler (`[N, P]` world `(x, y)` -> `[N, P]` surface Z).
+#[derive(Clone)]
+pub struct TerrainSampler {
+    flat_z: Tensor<1>,
+    nrow: usize,
+    ncol: usize,
+    rx: f64,
+    ry: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+}
+
+impl TerrainSampler {
+    pub fn from_generated(terrain: &GeneratedTerrain, device: &Device) -> Self {
+        let min_z = terrain.pos[2];
+        let elev_z = terrain.size[2];
+        let world_z: Vec<f32> = terrain
+            .data
+            .iter()
+            .map(|&v| (min_z + f64::from(v) * elev_z) as f32)
+            .collect();
+        let rx = terrain.size[0].max(1e-12);
+        let ry = terrain.size[1].max(1e-12);
+        let inv_dx = ((terrain.ncol.saturating_sub(1)) as f64) / (2.0 * rx);
+        let inv_dy = ((terrain.nrow.saturating_sub(1)) as f64) / (2.0 * ry);
+        let len = world_z.len();
+        Self {
+            flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
+            nrow: terrain.nrow,
+            ncol: terrain.ncol,
+            rx,
+            ry,
+            inv_dx,
+            inv_dy,
+        }
+    }
+
+    /// Samples world surface Z at batched `(x, y)` coordinates of shape `[N, P]` on-device.
+    pub fn sample_xy(&self, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+        let [n, p] = x.dims();
+        let m = n * p;
+        let max_c = (self.ncol.saturating_sub(1)) as f64 - 1e-4;
+        let max_r = (self.nrow.saturating_sub(1)) as f64 - 1e-4;
+        let fx =
+            ((x.reshape([m]).clamp(-self.rx, self.rx) + self.rx) * self.inv_dx).clamp(0.0, max_c);
+        let fy =
+            ((y.reshape([m]).clamp(-self.ry, self.ry) + self.ry) * self.inv_dy).clamp(0.0, max_r);
+        let c = fx
+            .clone()
+            .int()
+            .clamp(0, i64::try_from(self.ncol.saturating_sub(2)).unwrap_or(0));
+        let r = fy
+            .clone()
+            .int()
+            .clamp(0, i64::try_from(self.nrow.saturating_sub(2)).unwrap_or(0));
+        let u = fx - c.clone().float();
+        let v = fy - r.clone().float();
+        let ncol_i = i64::try_from(self.ncol).unwrap_or(1);
+        let idx00 = r * ncol_i + c;
+        let z00 = self.flat_z.clone().select(0, idx00.clone());
+        let z10 = self.flat_z.clone().select(0, idx00.clone() + 1);
+        let z01 = self.flat_z.clone().select(0, idx00.clone() + ncol_i);
+        let z11 = self.flat_z.clone().select(0, idx00 + (ncol_i + 1));
+        let hx0 = z00.clone() + u.clone() * (z10 - z00);
+        let hx1 = z01.clone() + u * (z11 - z01);
+        (hx0.clone() + v * (hx1 - hx0)).reshape([n, p])
+    }
+
+    /// Samples world surface Z directly underneath each robot root `[N, 1]`.
+    pub fn root_ground_z(&self, qpos: &Tensor<2>) -> Tensor<2> {
+        self.sample_xy(part(qpos, 0, 1), part(qpos, 1, 1))
+    }
+}
 
 /// Batched environment signals consumed by [`ObsManager::eval_frame`].
 pub struct ObsContext<'a> {
@@ -20,6 +94,7 @@ pub struct ObsContext<'a> {
     pub friction: &'a Tensor<1>,
     pub com: &'a Tensor<2>,
     pub bias: &'a Tensor<2>,
+    pub terrain: Option<&'a TerrainSampler>,
 }
 
 #[derive(Clone)]
@@ -105,15 +180,31 @@ impl JointSelection {
 #[derive(Clone)]
 enum CompiledKind {
     ProjectedGravity,
-    BaseAngVel { scale: f64 },
-    BaseLinVel { scale: f64 },
-    JointPosRel { sel: JointSelection },
-    JointPosSinCos { sel: JointSelection },
-    JointVel { scale: f64, sel: JointSelection },
+    BaseAngVel {
+        scale: f64,
+    },
+    BaseLinVel {
+        scale: f64,
+    },
+    JointPosRel {
+        sel: JointSelection,
+    },
+    JointPosSinCos {
+        sel: JointSelection,
+    },
+    JointVel {
+        scale: f64,
+        sel: JointSelection,
+    },
     LastAction,
     VelocityCommand2D,
     RootHeight,
     DomainContext,
+    HeightScan {
+        dx: Box<Tensor<2>>,
+        dy: Box<Tensor<2>>,
+        offset: f64,
+    },
 }
 
 #[derive(Clone)]
@@ -200,6 +291,36 @@ impl ObsManager {
                 ObsTerm::VelocityCommand2D => (CompiledKind::VelocityCommand2D, 3),
                 ObsTerm::RootHeight => (CompiledKind::RootHeight, 1),
                 ObsTerm::DomainContext => (CompiledKind::DomainContext, 4 + joints),
+                ObsTerm::HeightScan {
+                    size,
+                    resolution,
+                    offset,
+                } => {
+                    let nx = ((size[0] / resolution).round() as usize).max(1) + 1;
+                    let ny = ((size[1] / resolution).round() as usize).max(1) + 1;
+                    let mut dxs = Vec::with_capacity(nx * ny);
+                    let mut dys = Vec::with_capacity(nx * ny);
+                    for ix in 0..nx {
+                        let x = -0.5 * size[0] + (ix as f32) * size[0] / ((nx - 1).max(1) as f32);
+                        for iy in 0..ny {
+                            let y =
+                                -0.5 * size[1] + (iy as f32) * size[1] / ((ny - 1).max(1) as f32);
+                            dxs.push(x);
+                            dys.push(y);
+                        }
+                    }
+                    let count = nx * ny;
+                    let dx = Box::new(Tensor::from_data(TensorData::new(dxs, [1, count]), device));
+                    let dy = Box::new(Tensor::from_data(TensorData::new(dys, [1, count]), device));
+                    (
+                        CompiledKind::HeightScan {
+                            dx,
+                            dy,
+                            offset: f64::from(offset),
+                        },
+                        count,
+                    )
+                }
                 other => {
                     return Err(Error::Invalid(format!(
                         "unsupported ObsTerm `{}`: {other:?}",
@@ -311,10 +432,35 @@ impl ObsManager {
                 }
                 CompiledKind::LastAction => ctx.previous.clone(),
                 CompiledKind::VelocityCommand2D => ctx.commands.clone(),
-                CompiledKind::RootHeight => part(ctx.qpos, 2, 1),
+                CompiledKind::RootHeight => {
+                    let z = part(ctx.qpos, 2, 1);
+                    match ctx.terrain {
+                        Some(t) => z - t.root_ground_z(ctx.qpos),
+                        None => z,
+                    }
+                }
                 CompiledKind::DomainContext => {
                     let fric = ((ctx.friction.clone() - 0.75) / 0.25).unsqueeze_dim::<2>(1);
                     cat(vec![fric, ctx.com.clone() * 20.0, ctx.bias.clone() * 100.0])
+                }
+                CompiledKind::HeightScan { dx, dy, offset } => {
+                    let root_z = part(ctx.qpos, 2, 1);
+                    let z_surf = if let Some(t) = ctx.terrain {
+                        let qy = yaw(&q_root);
+                        let w = part(&qy, 0, 1);
+                        let qz = part(&qy, 3, 1);
+                        let cos_yaw = w.clone().square() - qz.clone().square();
+                        let sin_yaw = w * qz * 2.0;
+                        let px = part(ctx.qpos, 0, 1);
+                        let py = part(ctx.qpos, 1, 1);
+                        let wx = px + cos_yaw.clone() * (**dx).clone()
+                            - sin_yaw.clone() * (**dy).clone();
+                        let wy = py + sin_yaw * (**dx).clone() + cos_yaw * (**dy).clone();
+                        t.sample_xy(wx, wy)
+                    } else {
+                        Tensor::zeros([n, term.dim], &d)
+                    };
+                    root_z.repeat_dim(1, term.dim) - z_surf - *offset
                 }
             };
             let block = if let Some(keys) = &split_keys

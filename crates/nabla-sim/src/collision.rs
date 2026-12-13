@@ -772,11 +772,23 @@ fn hfield_geom(
             }
         }
         GeomType::Cylinder => {
+            // Smooth rolling-rim contact: project terrain normal perpendicular to cylinder axis
+            // so contact points track the true tire bottom regardless of wheel spin angle.
             let r = g2.size[0];
             let h = g2.size[1];
-            for &sz in &[-h, h] {
-                for &(cx, cy) in &[(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
-                    let pt = p2 + r2 * Vector3::new(cx, cy, sz);
+            let axis = r2.column(2).into_owned();
+            let loc_c = r_hf_t * (p2 - p_hf);
+            if let Some((_, n_loc)) = sample_hfield(hf, loc_c.x, loc_c.y) {
+                let n_world = r_hf * n_loc;
+                let radial = n_world - axis * n_world.dot(&axis);
+                let r_norm = radial.norm();
+                let down_dir = if r_norm > 1e-6 {
+                    -radial / r_norm
+                } else {
+                    -r2.column(0).into_owned()
+                };
+                for &sz in &[-h, h] {
+                    let pt = p2 + axis * sz + down_dir * r;
                     if let Some(c) = eval_point(pt, 0.0) {
                         candidates.push(c);
                     }

@@ -3,8 +3,9 @@
 use crate::Result;
 use nabla_env::{
     EventMode, ManagerBasedRlEnvCfg, RewardTerm, TASK_BENI_STUNTS, TASK_VELOCITY_FLAT,
-    TASK_VELOCITY_SERIALLEG, TASK_VELOCITY_WHEEL_LEGGED, TaskFamily, default_task_id_for_robot,
-    list_env_tasks, load_env_cfg,
+    TASK_VELOCITY_ROUGH, TASK_VELOCITY_SERIALLEG, TASK_VELOCITY_SERIALLEG_ROUGH,
+    TASK_VELOCITY_WHEEL_LEGGED, TaskFamily, default_task_id_for_robot, list_env_tasks,
+    load_env_cfg,
 };
 use nabla_po::{HORIZON, LrScheduleCfg, UPDATES, WORLDS};
 use serde::{Deserialize, Serialize};
@@ -98,9 +99,12 @@ fn default_runner_for_task(task_id: &str) -> RunnerCfg {
         RunnerCfg::beni_default()
     } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_WHEEL_LEGGED)
         || task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG)
+        || task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG_ROUGH)
     {
         RunnerCfg::velocity_wheel_legged()
-    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_FLAT) {
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_FLAT)
+        || task_id.eq_ignore_ascii_case(TASK_VELOCITY_ROUGH)
+    {
         RunnerCfg::velocity_flat()
     } else {
         RunnerCfg::humanoid_default()

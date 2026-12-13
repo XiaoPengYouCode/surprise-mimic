@@ -9,13 +9,13 @@
 use crate::geometry::{
     ChainStep, Kinematics, cat, conjugate, gravity, part, rotate, unit_root, yaw,
 };
-use crate::obs_manager::{JointSelection, ObsContext, ObsManager};
+use crate::obs_manager::{JointSelection, ObsContext, ObsManager, TerrainSampler};
 use crate::randomization::Randomization;
 use crate::{Error, Mode, Model, Result};
 use burn::tensor::{Bool, Device, Tensor, TensorData, activation::relu};
 use nabla_env::{
-    ActionSpec, CommandTerm, ManagerBasedRlEnvCfg, ObsGroupsSpec, PushEventSpec, PushGate,
-    ResetRandomizationParams, RewardTerm, TaskFamily, TerminationKind, TerminationTerm,
+    ActionSpec, CommandTerm, GeneratedTerrain, ManagerBasedRlEnvCfg, ObsGroupsSpec, PushEventSpec,
+    PushGate, ResetRandomizationParams, RewardTerm, TaskFamily, TerminationKind, TerminationTerm,
 };
 use nabla_random::{Key, Keys};
 
@@ -131,6 +131,8 @@ pub struct VelocityTask {
     soft_hi: Tensor<2>,
     rewards: Vec<CompiledReward>,
     clearance_targets: Vec<ClearanceTarget>,
+    terrain: Option<GeneratedTerrain>,
+    terrain_sampler: Option<TerrainSampler>,
 }
 
 impl VelocityTask {
@@ -342,6 +344,14 @@ impl VelocityTask {
         let soft_hi = parameter(&model.soft[1]);
         debug_assert_eq!(offset.dims(), [1, nj]);
 
+        let terrain = env_cfg
+            .terrain
+            .generate()
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let terrain_sampler = terrain
+            .as_ref()
+            .map(|t| TerrainSampler::from_generated(t, device));
+
         Ok(Self {
             env_cfg,
             reset_params,
@@ -365,6 +375,8 @@ impl VelocityTask {
             soft_hi,
             rewards,
             clearance_targets,
+            terrain,
+            terrain_sampler,
         })
     }
 
@@ -386,6 +398,11 @@ impl VelocityTask {
     #[must_use]
     pub fn nominal_z(&self) -> f64 {
         self.nominal_z
+    }
+
+    #[must_use]
+    pub fn generated_terrain(&self) -> Option<&GeneratedTerrain> {
+        self.terrain.as_ref()
     }
 
     #[must_use]
@@ -461,7 +478,29 @@ impl VelocityTask {
         let d = &self.device;
         let joints = self.model.joints();
         let num_actions = self.model.num_actions();
-        let qpos = self.nominal_qpos.clone().repeat_dim(0, count);
+        let qpos = if let Some(terrain) = &self.terrain
+            && !terrain.spawns.is_empty()
+        {
+            let nq = self.model.qpos();
+            let mut rows = Vec::with_capacity(count * nq);
+            let n_spawns = terrain.spawns.len();
+            for i in 0..count {
+                let sp = terrain.spawns[i % n_spawns];
+                rows.push(sp[0] as f32);
+                rows.push(sp[1] as f32);
+                rows.push((sp[2] + self.nominal_z) as f32);
+                rows.push(1.0);
+                rows.push(0.0);
+                rows.push(0.0);
+                rows.push(0.0);
+                for &v in &self.model.offset {
+                    rows.push(v as f32);
+                }
+            }
+            data(rows, [count, nq], d)
+        } else {
+            self.nominal_qpos.clone().repeat_dim(0, count)
+        };
         let qvel = Tensor::zeros([count, self.model.qvel()], d);
         let keys = Keys::root(key, d).split(count)?;
         let (qpos, qvel, friction, com, bias, commands) = match mode {
@@ -612,11 +651,11 @@ impl VelocityTask {
             } = push.gate
             {
                 let up_z = -part(&gravity(&unit_root(&state.qpos)), 2, 1).squeeze_dim::<1>(1);
-                let root_z = part(&state.qpos, 2, 1).squeeze_dim::<1>(1);
+                let rel_z = self.relative_root_z(&state.qpos);
                 let gate = up_z
                     .greater_elem(f64::from(min_up_z))
-                    .bool_and(root_z.clone().greater_elem(f64::from(min_z)))
-                    .bool_and(root_z.lower_elem(f64::from(max_z)));
+                    .bool_and(rel_z.clone().greater_elem(f64::from(min_z)))
+                    .bool_and(rel_z.lower_elem(f64::from(max_z)));
                 active = active.bool_and(gate);
             }
             let s = self.model.height_scale as f32;
@@ -642,7 +681,15 @@ impl VelocityTask {
         Ok(state)
     }
 
-    fn context<'a>(&self, state: &'a VelocityState) -> ObsContext<'a> {
+    fn relative_root_z(&self, qpos: &Tensor<2>) -> Tensor<1> {
+        let z = part(qpos, 2, 1);
+        match &self.terrain_sampler {
+            Some(t) => (z - t.root_ground_z(qpos)).squeeze_dim::<1>(1),
+            None => z.squeeze_dim::<1>(1),
+        }
+    }
+
+    fn context<'a>(&'a self, state: &'a VelocityState) -> ObsContext<'a> {
         ObsContext {
             qpos: &state.qpos,
             qvel: &state.qvel,
@@ -651,6 +698,7 @@ impl VelocityTask {
             friction: &state.friction,
             com: &state.com,
             bias: &state.bias,
+            terrain: self.terrain_sampler.as_ref(),
         }
     }
 
@@ -739,9 +787,7 @@ impl VelocityTask {
                     target_z,
                     inv_std_sq,
                 } => {
-                    let err_sq = (part(&next.qpos, 2, 1) - *target_z)
-                        .square()
-                        .squeeze_dim::<1>(1);
+                    let err_sq = (self.relative_root_z(&next.qpos) - *target_z).square();
                     (err_sq * (-inv_std_sq)).exp() * (weight * dt)
                 }
                 CompiledReward::FlatOrientation { weight } => {
@@ -820,7 +866,7 @@ impl VelocityTask {
         let mut terminated = Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), d);
         let mut truncated = Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), d);
         let up_z = -part(&gravity(&unit_root(&state.qpos)), 2, 1).squeeze_dim::<1>(1);
-        let root_z = part(&state.qpos, 2, 1).squeeze_dim::<1>(1);
+        let root_z = self.relative_root_z(&state.qpos);
 
         for entry in &self.env_cfg.terminations.terms {
             let triggered: Option<Tensor<1, Bool>> = match entry.term {
@@ -1153,6 +1199,20 @@ mod tests {
         assert!((c[4] - 15.0).abs() < 1e-5);
         // Active leg slot 0 must equal -0.17 + 0.25 = 0.08.
         assert!((c[0] - 0.08).abs() < 1e-5);
+
+        // Verify rough terrain task compiles HeightScan and spawns above local terrain surface.
+        let rough_cfg = ManagerBasedRlEnvCfg::velocity_serialleg_rough();
+        let rough_task = VelocityTask::from_model_with_cfg(Model::from_spec(&spec)?, rough_cfg, d)?;
+        assert!(rough_task.generated_terrain().is_some());
+        // policy stays blind (29 dims), critic gains 6x4=24 HeightScan dims (57 + 24 = 81).
+        assert_eq!(rough_task.policy_dim(), 29);
+        assert_eq!(rough_task.critic_dim(), 81);
+        let rough_state = rough_task.reset(4, Mode::Eval, Key::seed(13))?;
+        let rough_obs = rough_task.observe(&rough_state, Mode::Eval, Key::seed(15))?;
+        assert_eq!(rough_obs.policy.dims(), [4, 29]);
+        assert_eq!(rough_obs.critic.dims(), [4, 81]);
+        let crit_vals = rough_obs.critic.try_into_data()?.try_into_vec_as::<f32>()?;
+        assert!(crit_vals.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

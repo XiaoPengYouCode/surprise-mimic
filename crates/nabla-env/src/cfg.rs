@@ -6,7 +6,7 @@
 //! task logic (rewards, terminations, perturbations) lives here so different tasks
 //! never leak into one another.
 
-use crate::{Error, Result};
+use crate::{Error, Result, TerrainCfg};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -61,10 +61,17 @@ pub enum ObsTerm {
     LastAction,
     /// Active 2D body-frame velocity command `[vx_cmd, vy_cmd, wz_cmd]` (3 dims).
     VelocityCommand2D,
-    /// World-frame root height `qpos.z` (1 dim).
+    /// World-frame root height relative to local terrain surface `qpos.z - z_ground(x, y)` (1 dim).
     RootHeight,
     /// Privileged domain-randomization context `[friction_norm(1), com*20(3), bias*100(nu)]`.
     DomainContext,
+    /// Isaac Lab `height_scan` grid in body heading frame: `root_z - z_ground(p_ij) - offset`
+    /// over `(nx * ny)` points spanning `[-size[0]/2, +size[0]/2] × [-size[1]/2, +size[1]/2]`.
+    HeightScan {
+        size: [f32; 2],
+        resolution: f32,
+        offset: f32,
+    },
 }
 
 /// Named observation term entry with optional uniform corruption half-width.
@@ -308,6 +315,27 @@ impl ObservationManagerCfg {
                     return Err(Error::InvalidConfig {
                         field: "observations.groups.terms.noise",
                         reason: format!("noise must be finite and >= 0 for `{}`", term.name),
+                    });
+                }
+                if let ObsTerm::HeightScan {
+                    size,
+                    resolution,
+                    offset,
+                } = term.term
+                    && (!size[0].is_finite()
+                        || !size[1].is_finite()
+                        || size[0] <= 0.0
+                        || size[1] <= 0.0
+                        || !resolution.is_finite()
+                        || resolution <= 0.0
+                        || !offset.is_finite())
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups.terms.height_scan",
+                        reason: format!(
+                            "invalid HeightScan params for `{}`: size={size:?} resolution={resolution} offset={offset}",
+                            term.name
+                        ),
                     });
                 }
             }
@@ -982,6 +1010,8 @@ pub struct ManagerBasedRlEnvCfg {
     pub family: TaskFamily,
     pub sim: SimCfg,
     #[serde(default)]
+    pub terrain: TerrainCfg,
+    #[serde(default)]
     pub commands: CommandManagerCfg,
     pub observations: ObservationManagerCfg,
     pub events: EventManagerCfg,
@@ -998,6 +1028,7 @@ impl ManagerBasedRlEnvCfg {
             task_id: crate::registry::TASK_HUMANOID_FLAT.into(),
             family: TaskFamily::MotionTracking,
             sim,
+            terrain: TerrainCfg::Plane,
             commands: CommandManagerCfg::default(),
             observations: ObservationManagerCfg::default(),
             events: EventManagerCfg::standard_mimic(),
@@ -1160,6 +1191,7 @@ impl ManagerBasedRlEnvCfg {
             task_id: crate::registry::TASK_VELOCITY_FLAT.into(),
             family: TaskFamily::VelocityLocomotion,
             sim,
+            terrain: TerrainCfg::Plane,
             commands: CommandManagerCfg {
                 terms: vec![CommandTermCfg {
                     name: "base_velocity".into(),
@@ -1461,6 +1493,7 @@ impl ManagerBasedRlEnvCfg {
             task_id: crate::registry::TASK_VELOCITY_SERIALLEG.into(),
             family: TaskFamily::VelocityLocomotion,
             sim,
+            terrain: TerrainCfg::Plane,
             commands: CommandManagerCfg {
                 terms: vec![CommandTermCfg {
                     name: "base_velocity".into(),
@@ -1583,6 +1616,59 @@ impl ManagerBasedRlEnvCfg {
         }
     }
 
+    /// Zero-mocap rough-terrain velocity locomotion for humanoids (`Nabla-Velocity-Rough-v0`):
+    /// uses Isaac Lab-style multi-tile curriculum heightfield + asymmetric `HeightScan` critic.
+    #[must_use]
+    pub fn velocity_rough() -> Self {
+        let mut cfg = Self::velocity_flat();
+        cfg.task_id = crate::registry::TASK_VELOCITY_ROUGH.into();
+        cfg.terrain = TerrainCfg::rough_locomotion();
+        if let Some(critic) = cfg
+            .observations
+            .groups
+            .iter_mut()
+            .find(|g| g.name == "critic")
+        {
+            critic.terms.push(ObsTermCfg {
+                name: "height_scan".into(),
+                term: ObsTerm::HeightScan {
+                    size: [1.2, 0.8],
+                    resolution: 0.2,
+                    offset: 0.75,
+                },
+                noise: 0.0,
+            });
+        }
+        cfg
+    }
+
+    /// Zero-mocap rough-terrain closed-chain velocity locomotion for SE3 SerialLeg
+    /// (`Nabla-Velocity-SerialLeg-Rough-v0`): blind 29-dim proprioceptive policy +
+    /// asymmetric `HeightScan` critic across random cobbles, waves, 14° slopes, and bumps.
+    #[must_use]
+    pub fn velocity_serialleg_rough() -> Self {
+        let mut cfg = Self::velocity_serialleg();
+        cfg.task_id = crate::registry::TASK_VELOCITY_SERIALLEG_ROUGH.into();
+        cfg.terrain = TerrainCfg::serialleg_rough();
+        if let Some(critic) = cfg
+            .observations
+            .groups
+            .iter_mut()
+            .find(|g| g.name == "critic")
+        {
+            critic.terms.push(ObsTermCfg {
+                name: "height_scan".into(),
+                term: ObsTerm::HeightScan {
+                    size: [1.0, 0.6],
+                    resolution: 0.2,
+                    offset: 0.22,
+                },
+                noise: 0.0,
+            });
+        }
+        cfg
+    }
+
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),
     /// stripping interval push events and observation noise (matching Isaac Lab / `mjlab`).
     #[must_use]
@@ -1610,6 +1696,7 @@ impl ManagerBasedRlEnvCfg {
             });
         }
         self.sim.validate()?;
+        self.terrain.validate()?;
         self.commands.validate()?;
         self.observations.validate()?;
         self.events.validate()?;
