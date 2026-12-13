@@ -1,6 +1,6 @@
 use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData};
 
-use crate::optim::fraction;
+use crate::optim::LrScheduleCfg;
 use crate::{Error, Result};
 
 /// Default per-update target step size (rad) for position-controlled actuators.
@@ -46,7 +46,9 @@ impl ActionGroup {
         }
         let indices_u32 = indices
             .iter()
-            .map(|&idx| u32::try_from(idx).map_err(|_| Error::Invalid("joint index overflow".into())))
+            .map(|&idx| {
+                u32::try_from(idx).map_err(|_| Error::Invalid("joint index overflow".into()))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             kind,
@@ -87,7 +89,9 @@ impl ActionLayout {
     /// Default single-group layout treating all joints as position actuators with `delta = 0.03 rad`.
     pub fn uniform_position(joints: usize) -> Result<Self> {
         if joints == 0 {
-            return Err(Error::Invalid("action layout must have at least one joint".into()));
+            return Err(Error::Invalid(
+                "action layout must have at least one joint".into(),
+            ));
         }
         let group = ActionGroup::new(
             ActionKind::Position,
@@ -100,7 +104,9 @@ impl ActionLayout {
     /// Construct a validated layout from an explicit disjoint partition of `0..joints`.
     pub fn new(joints: usize, groups: Vec<ActionGroup>) -> Result<Self> {
         if joints == 0 {
-            return Err(Error::Invalid("action layout must have at least one joint".into()));
+            return Err(Error::Invalid(
+                "action layout must have at least one joint".into(),
+            ));
         }
         if groups.is_empty() {
             return Err(Error::Invalid(
@@ -354,7 +360,14 @@ pub(crate) fn action_targets(
     scale: &Tensor<1>,
     update: u32,
 ) -> Result<(Tensor<2>, Tensor<1>)> {
-    action_targets_with_delta(actions, grads, scale, update, DEFAULT_POSITION_DELTA)
+    action_targets_with_delta(
+        actions,
+        grads,
+        scale,
+        update,
+        DEFAULT_POSITION_DELTA,
+        &LrScheduleCfg::from_scratch(),
+    )
 }
 
 fn action_targets_with_delta(
@@ -363,6 +376,7 @@ fn action_targets_with_delta(
     scale: &Tensor<1>,
     update: u32,
     base_delta: f64,
+    schedule: &LrScheduleCfg,
 ) -> Result<(Tensor<2>, Tensor<1>)> {
     let [_, joints] = actions.dims();
     if grads.dims() != actions.dims() || scale.dims() != [joints] {
@@ -383,7 +397,7 @@ fn action_targets_with_delta(
         * f64::from(u32::try_from(joints).map_err(|_| Error::Invalid("too many joints".into()))?);
     let sum_square = (g.clone() * scale.clone().unsqueeze_dim(0)).square().sum();
     let rms = (sum_square / n + 1e-30).sqrt().unsqueeze_dim(0);
-    let delta = base_delta * fraction(f64::from(update), 0.3);
+    let delta = base_delta * schedule.decay_fraction(f64::from(update), schedule.trust_step_floor);
     Ok((actions.clone() + g / rms * delta, live))
 }
 
@@ -393,13 +407,21 @@ pub(crate) fn action_targets_grouped(
     scale: &Tensor<1>,
     update: u32,
     layout: &ActionLayout,
+    schedule: &LrScheduleCfg,
 ) -> Result<(Tensor<2>, Tensor<1>)> {
     let [_, joints] = actions.dims();
     if joints != layout.joints() || grads.dims() != actions.dims() || scale.dims() != [joints] {
         return Err(Error::Invalid("invalid action-target dimensions".into()));
     }
     if layout.groups().len() == 1 {
-        return action_targets_with_delta(actions, grads, scale, update, layout.groups()[0].delta);
+        return action_targets_with_delta(
+            actions,
+            grads,
+            scale,
+            update,
+            layout.groups()[0].delta,
+            schedule,
+        );
     }
     let device = actions.device();
     let g = grads.clone().neg();
@@ -412,7 +434,7 @@ pub(crate) fn action_targets_grouped(
         .greater_scalar(0.)
         .float()
         .cast(DType::F32);
-    let decay = fraction(f64::from(update), 0.3);
+    let decay = schedule.decay_fraction(f64::from(update), schedule.trust_step_floor);
     let mut steps = Vec::with_capacity(layout.groups().len());
     for group in layout.groups() {
         let col_ix = indices(&group.indices_u32, &device);
@@ -523,7 +545,9 @@ mod tests {
         assert_eq!(legacy_clip, grouped_clip);
 
         let (legacy_t, legacy_l) = action_targets(&action, &grad, &scale, 123)?;
-        let (grouped_t, grouped_l) = action_targets_grouped(&action, &grad, &scale, 123, &layout)?;
+        let sched = LrScheduleCfg::from_scratch();
+        let (grouped_t, grouped_l) =
+            action_targets_grouped(&action, &grad, &scale, 123, &layout, &sched)?;
         assert_eq!(
             legacy_t.into_data().try_into_vec::<f32>().unwrap(),
             grouped_t.into_data().try_into_vec::<f32>().unwrap()
@@ -605,7 +629,8 @@ mod tests {
             d,
         );
         let scale_t = Tensor::from_data([0.25f32, 0.25, 0.25, 0.25, 20.0, 20.0, 0.5], d);
-        let (target, live) = action_targets_grouped(&action, &grad, &scale_t, 0, &layout)?;
+        let sched = LrScheduleCfg::from_scratch();
+        let (target, live) = action_targets_grouped(&action, &grad, &scale_t, 0, &layout, &sched)?;
         assert_eq!(
             live.into_data().try_into_vec::<f32>().unwrap(),
             [1., 1., 1., 1.]

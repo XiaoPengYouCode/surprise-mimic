@@ -4047,6 +4047,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nabla-env"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "nabla-layout"
 version = "0.1.0"
 dependencies = [
@@ -4062,6 +4072,7 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "nabla-engine",
+ "nabla-env",
  "nabla-layout",
  "nabla-model",
  "nabla-random",
@@ -4092,6 +4103,7 @@ dependencies = [
  "burn-dispatch",
  "cubecl",
  "nabla-random",
+ "serde",
  "tempfile",
 ]
 
@@ -4125,11 +4137,13 @@ dependencies = [
  "chrono",
  "nabla-codegen",
  "nabla-engine",
+ "nabla-env",
  "nabla-layout",
  "nabla-mimic",
  "nabla-model",
  "nabla-po",
  "nabla-random",
+ "serde",
  "serde_json",
  "tempfile",
 ]

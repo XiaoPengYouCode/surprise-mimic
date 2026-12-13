@@ -2,7 +2,7 @@ use crate::random::Key;
 use burn::tensor::{Bool, DType, Device, Tensor, TensorData};
 
 use crate::network::{Actor, Critic, LATENT, TAIL};
-use crate::optim::{Accumulator, Optimizer, ema};
+use crate::optim::{Accumulator, LrScheduleCfg, Optimizer, ema};
 use crate::window::{ActionLayout, action_targets_grouped, indices};
 use crate::{Error, PolicySpec, Result, RobotMetadata, td_lambda};
 
@@ -114,6 +114,7 @@ fn rollout_precision(device: &Device) -> DType {
 pub struct Learner {
     pub(crate) spec: PolicySpec,
     pub(crate) action_layout: ActionLayout,
+    pub(crate) lr_schedule: LrScheduleCfg,
     pub(crate) robot: Option<RobotMetadata>,
     pub(crate) actor: Actor,
     pub(crate) ema: Actor,
@@ -148,6 +149,7 @@ impl Learner {
         Ok(Self {
             spec,
             action_layout,
+            lr_schedule: LrScheduleCfg::from_scratch(),
             robot: None,
             actor,
             ema,
@@ -193,6 +195,24 @@ impl Learner {
     #[must_use]
     pub fn action_layout(&self) -> &ActionLayout {
         &self.action_layout
+    }
+
+    /// Configures the learning-rate and policy trust-region schedule.
+    pub fn with_lr_schedule(mut self, schedule: LrScheduleCfg) -> Result<Self> {
+        self.set_lr_schedule(schedule)?;
+        Ok(self)
+    }
+
+    /// Replaces the active [`LrScheduleCfg`] after validating its bounds.
+    pub fn set_lr_schedule(&mut self, schedule: LrScheduleCfg) -> Result<()> {
+        schedule.validate()?;
+        self.lr_schedule = schedule;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn lr_schedule(&self) -> &LrScheduleCfg {
+        &self.lr_schedule
     }
 
     pub fn spec(&self) -> PolicySpec {
@@ -400,6 +420,7 @@ impl Learner {
             &scale,
             self.iteration,
             &self.action_layout,
+            &self.lr_schedule,
         )?;
         let reg_weight = if self.action_layout.is_single_default_position() {
             scale.clone()
@@ -448,7 +469,8 @@ impl Learner {
                 gradients.add(&loss, model.params())?;
                 losses.push(loss.without_autodiff());
             }
-            self.actor_opt.step(self.actor.params_mut(), gradients)?;
+            self.actor_opt
+                .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
         }
         let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
         let decay =
@@ -491,7 +513,7 @@ impl Learner {
                     losses.push(loss.without_autodiff());
                 }
                 self.critic_opt
-                    .step(self.critic.net.params_mut(), gradients)?;
+                    .step(self.critic.net.params_mut(), gradients, &self.lr_schedule)?;
             }
         }
         let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
@@ -553,6 +575,7 @@ mod tests {
         let mut learner = Learner {
             spec,
             action_layout: ActionLayout::uniform_position(spec.joints)?,
+            lr_schedule: LrScheduleCfg::from_scratch(),
             robot: None,
             actor,
             ema,
@@ -639,6 +662,7 @@ mod tests {
         let mut learner = Learner {
             spec,
             action_layout: ActionLayout::uniform_position(spec.joints)?,
+            lr_schedule: LrScheduleCfg::from_scratch(),
             robot: None,
             actor,
             ema,

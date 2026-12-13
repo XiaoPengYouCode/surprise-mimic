@@ -8,6 +8,7 @@ license.workspace = true
 metal = ["nabla-random/metal", "burn/metal", "burn/autodiff", "dep:nabla-engine"]
 
 [dependencies]
+nabla-env.workspace = true
 nabla-layout = { path = "../nabla-layout" }
 nabla-model = { path = "../nabla-model" }
 nabla-random.workspace = true

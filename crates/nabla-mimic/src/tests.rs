@@ -693,3 +693,99 @@ fn non_29dof_robot_spec_drives_tracking_task_end_to_end() -> Result<()> {
     assert_eq!(trunc.dims(), [2]);
     Ok(())
 }
+
+#[test]
+fn env_cfg_isolates_torso_clearance_and_gates_upright_pushes() -> Result<()> {
+    let device = Device::flex();
+    let mut spec = crate::RobotSpec::g1()?;
+    // Populate a synthetic upper-body clearance sphere directly at torso origin.
+    spec.clearance_boxes.push(crate::ClearanceBox {
+        body: spec.torso,
+        center: [0.0, 0.0, 0.0],
+        axes: [[0.0; 3]; 3],
+        radius: 0.90, // guarantees negative floor clearance when standing at z ~ 0.78 m
+    });
+    let model_flat = crate::Model::from_spec(&spec)?;
+    let model_beni = crate::Model::from_spec(&spec)?;
+
+    let mut poses = Vec::new();
+    for step in 0..12 {
+        let mut q = vec![0.0; model_flat.qpos()];
+        q[0] = step as f64 * 0.01;
+        q[2] = 0.78;
+        q[3] = 1.0;
+        poses.push(q);
+    }
+    let lib_flat = MotionLibrary::from_poses(&[("stand", poses.clone())], &model_flat, &device)?;
+    let lib_beni = MotionLibrary::from_poses(&[("stand", poses)], &model_beni, &device)?;
+
+    // 1. Humanoid flat config MUST NOT enable torso_clearance even if the robot has clearance boxes.
+    let task_flat = TrackingTask::from_model_with_cfg(
+        lib_flat,
+        model_flat,
+        crate::ManagerBasedRlEnvCfg::humanoid_mimic_flat(),
+        &device,
+    )?;
+    let state_flat = task_flat.reset(&[0], Mode::Eval, Key::seed(1))?;
+    assert!(task_flat.torso_clearance(&state_flat).is_none());
+    let (term_flat, _) = task_flat.ends(&state_flat)?;
+    assert!(!term_flat.into_data().try_into_vec_as::<bool>().unwrap()[0]);
+
+    // 2. Beni stunts config MUST enforce torso_clearance termination and penalty.
+    let task_beni = TrackingTask::from_model_with_cfg(
+        lib_beni,
+        model_beni,
+        crate::ManagerBasedRlEnvCfg::beni_stunts(),
+        &device,
+    )?;
+    let state_beni = task_beni.reset(&[0], Mode::Eval, Key::seed(1))?;
+    assert!(task_beni.torso_clearance(&state_beni).is_some());
+    let (term_beni, _) = task_beni.ends(&state_beni)?;
+    assert!(term_beni.into_data().try_into_vec_as::<bool>().unwrap()[0]);
+
+    // 3. Push config perturbs upright grounded worlds and skips inverted worlds.
+    let mut push_cfg = crate::ManagerBasedRlEnvCfg::humanoid_mimic_push();
+    push_cfg.events.upsert(nabla_env::EventTermCfg {
+        name: "push_robot".into(),
+        mode: nabla_env::EventMode::Interval { prob_per_step: 1.0 },
+        term: nabla_env::EventTerm::PushRobot {
+            lin_vel: [0.45, 0.45, 0.10],
+            ang_vel: [0.40, 0.40, 0.50],
+            gate: nabla_env::PushGate::UprightGrounded {
+                min_up_z: 0.85,
+                min_z: 0.58,
+                max_z: 0.92,
+            },
+        },
+    });
+    let model_push = crate::Model::from_spec(&crate::RobotSpec::g1()?)?;
+    let mut two_poses = Vec::new();
+    for step in 0..12 {
+        let mut q = vec![0.0; model_push.qpos()];
+        q[0] = step as f64 * 0.01;
+        q[2] = 0.78;
+        q[3] = 1.0;
+        two_poses.push(q);
+    }
+    let lib_push = MotionLibrary::from_poses(&[("stand", two_poses)], &model_push, &device)?;
+    let task_push = TrackingTask::from_model_with_cfg(lib_push, model_push, push_cfg, &device)?;
+    let mut st = task_push.reset(&[0, 0], Mode::Eval, Key::seed(2))?;
+    // Invert world 1 (180-deg roll: qw=0, qx=1) so UprightGrounded must NOT push world 1.
+    let mut q_vec = st.qpos.clone().into_data().try_into_vec::<f32>().unwrap();
+    let nq = task_push.model().qpos();
+    q_vec[nq + 3] = 0.0;
+    q_vec[nq + 4] = 1.0;
+    st.qpos = Tensor::from_data(TensorData::new(q_vec, [2, nq]), &device);
+    let v_before = st.qvel.clone().into_data().try_into_vec::<f32>().unwrap();
+    let done = Tensor::from_data(TensorData::new(vec![false, false], [2]), &device);
+    let pushed = task_push.apply_interval_events(st, &done, Key::seed(99))?;
+    let v_after = pushed.qvel.into_data().try_into_vec::<f32>().unwrap();
+    let nv = task_push.model().qvel();
+    let delta_w0: f32 = (0..6).map(|i| (v_after[i] - v_before[i]).abs()).sum();
+    let delta_w1: f32 = (0..6)
+        .map(|i| (v_after[nv + i] - v_before[nv + i]).abs())
+        .sum();
+    assert!(delta_w0 > 1e-4, "upright world 0 should be pushed");
+    assert!(delta_w1 == 0.0, "inverted world 1 must NOT be pushed");
+    Ok(())
+}

@@ -1,0 +1,899 @@
+//! Declarative, Isaac Lab-inspired manager-based RL environment configuration.
+//!
+//! Each task composes modular manager configurations ([`EventManagerCfg`],
+//! [`RewardManagerCfg`], [`TerminationManagerCfg`], [`ObservationManagerCfg`])
+//! on top of [`SimCfg`]. Robot-body properties stay in `configs/robots/<id>.toml`;
+//! task logic (rewards, terminations, perturbations) lives here so different tasks
+//! never leak into one another.
+
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Simulation timing and episode budget parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SimCfg {
+    /// Control step period in seconds (default `0.02` s = 50 Hz).
+    pub control_dt: f64,
+    /// Maximum control steps per episode before a `TimeOut` truncation.
+    pub episode_max_steps: u32,
+}
+
+impl Default for SimCfg {
+    fn default() -> Self {
+        Self {
+            control_dt: 0.02,
+            episode_max_steps: 500,
+        }
+    }
+}
+
+impl SimCfg {
+    pub fn validate(&self) -> Result<()> {
+        if !self.control_dt.is_finite() || self.control_dt <= 0.0 {
+            return Err(Error::InvalidConfig {
+                field: "sim.control_dt",
+                reason: format!("expected finite positive seconds, got {}", self.control_dt),
+            });
+        }
+        if self.episode_max_steps == 0 {
+            return Err(Error::InvalidConfig {
+                field: "sim.episode_max_steps",
+                reason: "must be >= 1".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Uniform half-widths for proprioceptive sensor corruption during training.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorNoiseCfg {
+    pub joint_pos: f32,
+    pub joint_vel_and_ang_vel: f32,
+    pub gravity: f32,
+    pub previous_action: f32,
+}
+
+impl Default for SensorNoiseCfg {
+    fn default() -> Self {
+        Self {
+            joint_pos: 0.01,
+            joint_vel_and_ang_vel: 0.10,
+            gravity: 0.05,
+            previous_action: 0.0,
+        }
+    }
+}
+
+/// Observation manager configuration (`ObservationManagerCfg`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObservationManagerCfg {
+    /// Whether observation noise is enabled (automatically `false` in `play` mode).
+    pub enable_corruption: bool,
+    /// Half-width of uniform noise added to the actor's 6D torso anchor orientation.
+    pub anchor_ori_noise: f32,
+    /// Proprioceptive channel noise half-widths.
+    pub sensor_noise: SensorNoiseCfg,
+}
+
+impl Default for ObservationManagerCfg {
+    fn default() -> Self {
+        Self {
+            enable_corruption: true,
+            anchor_ori_noise: 0.05,
+            sensor_noise: SensorNoiseCfg::default(),
+        }
+    }
+}
+
+impl ObservationManagerCfg {
+    pub fn validate(&self) -> Result<()> {
+        for (field, val) in [
+            ("observations.anchor_ori_noise", self.anchor_ori_noise),
+            (
+                "observations.sensor_noise.joint_pos",
+                self.sensor_noise.joint_pos,
+            ),
+            (
+                "observations.sensor_noise.joint_vel_and_ang_vel",
+                self.sensor_noise.joint_vel_and_ang_vel,
+            ),
+            (
+                "observations.sensor_noise.gravity",
+                self.sensor_noise.gravity,
+            ),
+            (
+                "observations.sensor_noise.previous_action",
+                self.sensor_noise.previous_action,
+            ),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(Error::InvalidConfig {
+                    field,
+                    reason: format!("expected finite value >= 0, got {val}"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Execution lifecycle trigger for an event term (mirrors Isaac Lab `EventTermCfg.mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EventMode {
+    /// Applied once when environments are initialized.
+    Startup,
+    /// Applied whenever an environment resets.
+    Reset,
+    /// Applied stochastically between control steps during training rollouts.
+    Interval {
+        /// Per-step trigger probability in `(0.0, 1.0]` (e.g., `0.01` at 50 Hz = 2.0 s mean interval).
+        prob_per_step: f32,
+    },
+}
+
+/// Physical gating condition for [`EventTerm::PushRobot`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PushGate {
+    /// Apply regardless of robot pose.
+    Always,
+    /// Only push when upright and within grounded standing/locomotion root height,
+    /// leaving mid-air flips, rolls, and handstands undisturbed.
+    UprightGrounded {
+        min_up_z: f32,
+        min_z: f32,
+        max_z: f32,
+    },
+}
+
+/// Concrete event operation managed by [`EventManagerCfg`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EventTerm {
+    /// Uniform pose perturbation on reset (root position, axis-angle orientation, joint positions).
+    ResetPoseNoise {
+        pos: [f32; 3],
+        rot_axis: [f32; 3],
+        joints: f32,
+    },
+    /// Uniform root linear/angular velocity perturbation on reset.
+    ResetVelocityNoise { linear: [f32; 3], angular: [f32; 3] },
+    /// Uniform ground/foot friction randomization.
+    RandomizeFriction { min: f32, max: f32 },
+    /// Uniform torso center-of-mass offset randomization.
+    RandomizeComOffset { range: [f32; 3] },
+    /// Uniform joint encoder bias randomization.
+    RandomizeEncoderBias { range: f32 },
+    /// BeyondMimic-style additive 6-DoF root velocity impulse (`push_by_setting_velocity`).
+    PushRobot {
+        lin_vel: [f32; 3],
+        ang_vel: [f32; 3],
+        gate: PushGate,
+    },
+}
+
+/// Named event entry inside [`EventManagerCfg`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventTermCfg {
+    pub name: String,
+    pub mode: EventMode,
+    pub term: EventTerm,
+}
+
+/// Event manager configuration (`EventManagerCfg`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventManagerCfg {
+    pub terms: Vec<EventTermCfg>,
+}
+
+/// Resolved reset-time randomization parameters extracted from [`EventManagerCfg`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResetRandomizationParams {
+    pub pos: [f32; 3],
+    pub rot_axis: [f32; 3],
+    pub joints: f32,
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub friction: (f32, f32),
+    pub com: [f32; 3],
+    pub encoder_bias: f32,
+}
+
+impl Default for ResetRandomizationParams {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            rot_axis: [0.0; 3],
+            joints: 0.0,
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            friction: (0.75, 0.75),
+            com: [0.0; 3],
+            encoder_bias: 0.0,
+        }
+    }
+}
+
+/// Resolved interval push specification extracted from [`EventManagerCfg`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PushEventSpec {
+    pub prob_per_step: f32,
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub gate: PushGate,
+}
+
+impl EventManagerCfg {
+    /// Standard BeyondMimic/NablaPO reset & domain randomization events (no interval push).
+    #[must_use]
+    pub fn standard_mimic() -> Self {
+        Self {
+            terms: vec![
+                EventTermCfg {
+                    name: "reset_pose".into(),
+                    mode: EventMode::Reset,
+                    term: EventTerm::ResetPoseNoise {
+                        pos: [0.05, 0.05, 0.01],
+                        rot_axis: [0.1, 0.1, 0.2],
+                        joints: 0.1,
+                    },
+                },
+                EventTermCfg {
+                    name: "reset_velocity".into(),
+                    mode: EventMode::Reset,
+                    term: EventTerm::ResetVelocityNoise {
+                        linear: [0.5, 0.5, 0.2],
+                        angular: [0.52, 0.52, 0.78],
+                    },
+                },
+                EventTermCfg {
+                    name: "foot_friction".into(),
+                    mode: EventMode::Reset,
+                    term: EventTerm::RandomizeFriction { min: 0.3, max: 1.2 },
+                },
+                EventTermCfg {
+                    name: "base_com".into(),
+                    mode: EventMode::Reset,
+                    term: EventTerm::RandomizeComOffset {
+                        range: [0.025, 0.05, 0.05],
+                    },
+                },
+                EventTermCfg {
+                    name: "encoder_bias".into(),
+                    mode: EventMode::Reset,
+                    term: EventTerm::RandomizeEncoderBias { range: 0.01 },
+                },
+            ],
+        }
+    }
+
+    /// Insert or replace an event term by name.
+    pub fn upsert(&mut self, cfg: EventTermCfg) {
+        if let Some(slot) = self.terms.iter_mut().find(|t| t.name == cfg.name) {
+            *slot = cfg;
+        } else {
+            self.terms.push(cfg);
+        }
+    }
+
+    /// Remove an event term by name, returning whether one existed.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.terms.len();
+        self.terms.retain(|t| t.name != name);
+        self.terms.len() != before
+    }
+
+    /// Strip interval perturbation events for clean evaluation / playback (`play = true`).
+    pub fn strip_interval_events(&mut self) {
+        self.terms
+            .retain(|t| !matches!(t.mode, EventMode::Interval { .. }));
+    }
+
+    /// Resolve reset-time DR parameters from registered terms.
+    #[must_use]
+    pub fn reset_params(&self) -> ResetRandomizationParams {
+        let mut p = ResetRandomizationParams::default();
+        for entry in &self.terms {
+            match entry.term {
+                EventTerm::ResetPoseNoise {
+                    pos,
+                    rot_axis,
+                    joints,
+                } => {
+                    p.pos = pos;
+                    p.rot_axis = rot_axis;
+                    p.joints = joints;
+                }
+                EventTerm::ResetVelocityNoise { linear, angular } => {
+                    p.lin_vel = linear;
+                    p.ang_vel = angular;
+                }
+                EventTerm::RandomizeFriction { min, max } => {
+                    p.friction = (min, max);
+                }
+                EventTerm::RandomizeComOffset { range } => {
+                    p.com = range;
+                }
+                EventTerm::RandomizeEncoderBias { range } => {
+                    p.encoder_bias = range;
+                }
+                EventTerm::PushRobot { .. } => {}
+            }
+        }
+        p
+    }
+
+    /// Collect active interval push events.
+    #[must_use]
+    pub fn interval_pushes(&self) -> Vec<PushEventSpec> {
+        self.terms
+            .iter()
+            .filter_map(|entry| match (entry.mode, entry.term) {
+                (
+                    EventMode::Interval { prob_per_step },
+                    EventTerm::PushRobot {
+                        lin_vel,
+                        ang_vel,
+                        gate,
+                    },
+                ) => Some(PushEventSpec {
+                    prob_per_step,
+                    lin_vel,
+                    ang_vel,
+                    gate,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for entry in &self.terms {
+            if entry.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "events.name",
+                    reason: "event name must be non-empty".into(),
+                });
+            }
+            if let EventMode::Interval { prob_per_step } = entry.mode
+                && (!prob_per_step.is_finite() || prob_per_step <= 0.0 || prob_per_step > 1.0)
+            {
+                return Err(Error::InvalidConfig {
+                    field: "events.mode.prob_per_step",
+                    reason: format!("expected value in (0, 1], got {prob_per_step}"),
+                });
+            }
+            match entry.term {
+                EventTerm::RandomizeFriction { min, max }
+                    if !min.is_finite() || !max.is_finite() || min <= 0.0 || min > max =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "events.foot_friction",
+                        reason: format!("invalid friction range [{min}, {max}]"),
+                    });
+                }
+                EventTerm::PushRobot {
+                    gate:
+                        PushGate::UprightGrounded {
+                            min_up_z,
+                            min_z,
+                            max_z,
+                        },
+                    ..
+                } if !min_up_z.is_finite()
+                    || !min_z.is_finite()
+                    || !max_z.is_finite()
+                    || !(-1.0..=1.0).contains(&min_up_z)
+                    || min_z >= max_z =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "events.push_robot.gate",
+                        reason: format!(
+                            "invalid upright_grounded bounds min_up_z={min_up_z}, z=[{min_z}, {max_z}]"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Differentiable reward / shaping term managed by [`RewardManagerCfg`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RewardTerm {
+    /// Re-anchored tracked body positions: `weight * exp(-mse / std^2)`.
+    BodyPos { std: f64 },
+    /// Re-anchored tracked body orientations: `weight * exp(-rot_err / std^2)`.
+    BodyOri { std: f64 },
+    /// Tracked body linear velocities: `weight * exp(-mse / std^2)`.
+    BodyLinVel { std: f64 },
+    /// Tracked body angular velocities: `weight * exp(-mse / std^2)`.
+    BodyAngVel { std: f64 },
+    /// Global root/torso position: `weight * exp(-sq_err / std^2)`.
+    RootPos { std: f64 },
+    /// Global root/torso orientation: `weight * exp(-rot_err / std^2)`.
+    RootOri { std: f64 },
+    /// L2 setpoint action rate penalty.
+    ActionRate,
+    /// Soft joint limit excess penalty.
+    JointLimit,
+    /// Smooth quadratic barrier approaching height/tilt termination thresholds.
+    TermBarrier {
+        height_margin: f64,
+        height_scale: f64,
+        tilt_margin: f64,
+        tilt_scale: f64,
+    },
+    /// Penalize upper-body / torso collision primitives approaching the floor
+    /// (used by wheeled-legged tasks like Beni; omitted for acrobatic humanoids).
+    TorsoClearancePenalty {
+        margin: f64,
+        linear: f64,
+        quadratic: f64,
+    },
+    /// Post-jump touchdown & soft-landing absorption bonuses + high-speed leg guard
+    /// (used by wheel-legged stunt tasks like Beni).
+    SoftLandingAbsorption {
+        rebound_v: f64,
+        rebound_std: f64,
+        rebound_w: f64,
+        overshoot_z: f64,
+        overshoot_std: f64,
+        overshoot_w: f64,
+        calm_std: f64,
+        calm_w: f64,
+        leg_speed_limit: f64,
+        leg_speed_scale: f64,
+        leg_speed_w: f64,
+    },
+}
+
+/// Named weighted reward term inside [`RewardManagerCfg`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RewardTermCfg {
+    pub name: String,
+    pub weight: f64,
+    pub term: RewardTerm,
+}
+
+/// Reward manager configuration (`RewardManagerCfg`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RewardManagerCfg {
+    pub terms: Vec<RewardTermCfg>,
+}
+
+impl RewardManagerCfg {
+    /// Standard BeyondMimic / NablaPO tracking rewards + soft termination barrier.
+    #[must_use]
+    pub fn standard_mimic() -> Self {
+        Self {
+            terms: vec![
+                RewardTermCfg {
+                    name: "body_pos".into(),
+                    weight: 1.0,
+                    term: RewardTerm::BodyPos { std: 0.3 },
+                },
+                RewardTermCfg {
+                    name: "body_ori".into(),
+                    weight: 1.0,
+                    term: RewardTerm::BodyOri { std: 0.4 },
+                },
+                RewardTermCfg {
+                    name: "body_lin_vel".into(),
+                    weight: 1.0,
+                    term: RewardTerm::BodyLinVel { std: 1.0 },
+                },
+                RewardTermCfg {
+                    name: "body_ang_vel".into(),
+                    weight: 1.0,
+                    term: RewardTerm::BodyAngVel { std: 314.0 / 100.0 },
+                },
+                RewardTermCfg {
+                    name: "root_pos".into(),
+                    weight: 0.5,
+                    term: RewardTerm::RootPos { std: 0.3 },
+                },
+                RewardTermCfg {
+                    name: "root_ori".into(),
+                    weight: 0.5,
+                    term: RewardTerm::RootOri { std: 0.4 },
+                },
+                RewardTermCfg {
+                    name: "action_rate".into(),
+                    weight: -0.1,
+                    term: RewardTerm::ActionRate,
+                },
+                RewardTermCfg {
+                    name: "joint_limit".into(),
+                    weight: -2.0,
+                    term: RewardTerm::JointLimit,
+                },
+                RewardTermCfg {
+                    name: "term_barrier".into(),
+                    weight: -2.0,
+                    term: RewardTerm::TermBarrier {
+                        height_margin: 0.08,
+                        height_scale: 0.17,
+                        tilt_margin: 0.10,
+                        tilt_scale: 0.70,
+                    },
+                },
+            ],
+        }
+    }
+
+    pub fn upsert(&mut self, cfg: RewardTermCfg) {
+        if let Some(slot) = self.terms.iter_mut().find(|t| t.name == cfg.name) {
+            *slot = cfg;
+        } else {
+            self.terms.push(cfg);
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.terms.len();
+        self.terms.retain(|t| t.name != name);
+        self.terms.len() != before
+    }
+
+    /// True if any registered reward term requires upper-body floor clearance kinematics.
+    #[must_use]
+    pub fn uses_torso_clearance(&self) -> bool {
+        self.terms
+            .iter()
+            .any(|t| matches!(t.term, RewardTerm::TorsoClearancePenalty { .. }))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for entry in &self.terms {
+            if entry.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "rewards.name",
+                    reason: "reward term name must be non-empty".into(),
+                });
+            }
+            if !entry.weight.is_finite() {
+                return Err(Error::InvalidConfig {
+                    field: "rewards.weight",
+                    reason: format!("non-finite weight for `{}`", entry.name),
+                });
+            }
+            match entry.term {
+                RewardTerm::BodyPos { std }
+                | RewardTerm::BodyOri { std }
+                | RewardTerm::BodyLinVel { std }
+                | RewardTerm::BodyAngVel { std }
+                | RewardTerm::RootPos { std }
+                | RewardTerm::RootOri { std }
+                    if !std.is_finite() || std <= 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.std",
+                        reason: format!("std must be finite and > 0 for `{}`", entry.name),
+                    });
+                }
+                RewardTerm::TorsoClearancePenalty { margin, .. }
+                    if !margin.is_finite() || margin <= 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.torso_clearance.margin",
+                        reason: format!("margin must be finite and > 0, got {margin}"),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a termination condition represents an episode failure or a bootstrap-preserving timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TerminationKind {
+    /// Physical fall / illegal contact / numerical divergence (`terminal = true`, no bootstrap).
+    Failure,
+    /// Clip end / step horizon reached (`truncated = true`, value bootstrapped).
+    TimeOut,
+}
+
+/// Concrete termination condition managed by [`TerminationManagerCfg`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TerminationTerm {
+    /// Terminate when `|root_z - ref_z| > threshold`.
+    HeightError { threshold: f64 },
+    /// Terminate when `|g_z - ref_g_z| > threshold`.
+    TiltError { threshold: f64 },
+    /// Terminate when any state coordinate or velocity becomes NaN/Inf.
+    NonFiniteState,
+    /// Terminate when minimum upper-body/torso collision clearance drops below `min_clearance`.
+    TorsoClearance { min_clearance: f64 },
+    /// Truncate at the last frame of the active reference clip.
+    ClipEnd,
+    /// Truncate once episode age reaches `max_steps`.
+    MaxEpisodeSteps { max_steps: u32 },
+}
+
+/// Named termination entry inside [`TerminationManagerCfg`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminationTermCfg {
+    pub name: String,
+    pub kind: TerminationKind,
+    pub term: TerminationTerm,
+}
+
+/// Termination manager configuration (`TerminationManagerCfg`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TerminationManagerCfg {
+    pub terms: Vec<TerminationTermCfg>,
+}
+
+impl TerminationManagerCfg {
+    /// Standard BeyondMimic / NablaPO humanoid tracking terminations (no torso clearance check).
+    #[must_use]
+    pub fn standard_mimic(max_steps: u32) -> Self {
+        Self {
+            terms: vec![
+                TerminationTermCfg {
+                    name: "height_error".into(),
+                    kind: TerminationKind::Failure,
+                    term: TerminationTerm::HeightError { threshold: 0.25 },
+                },
+                TerminationTermCfg {
+                    name: "tilt_error".into(),
+                    kind: TerminationKind::Failure,
+                    term: TerminationTerm::TiltError { threshold: 0.8 },
+                },
+                TerminationTermCfg {
+                    name: "non_finite".into(),
+                    kind: TerminationKind::Failure,
+                    term: TerminationTerm::NonFiniteState,
+                },
+                TerminationTermCfg {
+                    name: "clip_end".into(),
+                    kind: TerminationKind::TimeOut,
+                    term: TerminationTerm::ClipEnd,
+                },
+                TerminationTermCfg {
+                    name: "time_out".into(),
+                    kind: TerminationKind::TimeOut,
+                    term: TerminationTerm::MaxEpisodeSteps { max_steps },
+                },
+            ],
+        }
+    }
+
+    pub fn upsert(&mut self, cfg: TerminationTermCfg) {
+        if let Some(slot) = self.terms.iter_mut().find(|t| t.name == cfg.name) {
+            *slot = cfg;
+        } else {
+            self.terms.push(cfg);
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.terms.len();
+        self.terms.retain(|t| t.name != name);
+        self.terms.len() != before
+    }
+
+    /// True if any registered termination requires upper-body floor clearance kinematics.
+    #[must_use]
+    pub fn uses_torso_clearance(&self) -> bool {
+        self.terms
+            .iter()
+            .any(|t| matches!(t.term, TerminationTerm::TorsoClearance { .. }))
+    }
+
+    #[must_use]
+    pub fn max_episode_steps(&self) -> Option<u32> {
+        self.terms.iter().find_map(|t| match t.term {
+            TerminationTerm::MaxEpisodeSteps { max_steps } => Some(max_steps),
+            _ => None,
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for entry in &self.terms {
+            if entry.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "terminations.name",
+                    reason: "termination term name must be non-empty".into(),
+                });
+            }
+            match entry.term {
+                TerminationTerm::HeightError { threshold }
+                | TerminationTerm::TiltError { threshold }
+                    if !threshold.is_finite() || threshold <= 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "terminations.threshold",
+                        reason: format!("threshold must be finite and > 0 for `{}`", entry.name),
+                    });
+                }
+                TerminationTerm::TorsoClearance { min_clearance }
+                    if !min_clearance.is_finite() || min_clearance < 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "terminations.torso_clearance",
+                        reason: format!(
+                            "min_clearance must be finite and >= 0, got {min_clearance}"
+                        ),
+                    });
+                }
+                TerminationTerm::MaxEpisodeSteps { max_steps: 0 } => {
+                    return Err(Error::InvalidConfig {
+                        field: "terminations.max_steps",
+                        reason: "max_steps must be >= 1".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Complete Isaac Lab-style manager-based RL environment configuration (`ManagerBasedRlEnvCfg`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagerBasedRlEnvCfg {
+    pub task_id: String,
+    pub sim: SimCfg,
+    pub observations: ObservationManagerCfg,
+    pub events: EventManagerCfg,
+    pub rewards: RewardManagerCfg,
+    pub terminations: TerminationManagerCfg,
+}
+
+impl ManagerBasedRlEnvCfg {
+    /// Clean humanoid whole-body motion tracking (`Nabla-Mimic-Humanoid-Flat-v0`).
+    #[must_use]
+    pub fn humanoid_mimic_flat() -> Self {
+        let sim = SimCfg::default();
+        Self {
+            task_id: crate::registry::TASK_HUMANOID_FLAT.into(),
+            sim,
+            observations: ObservationManagerCfg::default(),
+            events: EventManagerCfg::standard_mimic(),
+            rewards: RewardManagerCfg::standard_mimic(),
+            terminations: TerminationManagerCfg::standard_mimic(sim.episode_max_steps),
+        }
+    }
+
+    /// Humanoid motion tracking + BeyondMimic-style upright periodic push recovery
+    /// (`Nabla-Mimic-Humanoid-Push-v0`).
+    #[must_use]
+    pub fn humanoid_mimic_push() -> Self {
+        let mut cfg = Self::humanoid_mimic_flat();
+        cfg.task_id = crate::registry::TASK_HUMANOID_PUSH.into();
+        cfg.events.upsert(EventTermCfg {
+            name: "push_robot".into(),
+            mode: EventMode::Interval {
+                prob_per_step: 0.01,
+            },
+            term: EventTerm::PushRobot {
+                lin_vel: [0.45, 0.45, 0.10],
+                ang_vel: [0.40, 0.40, 0.50],
+                gate: PushGate::UprightGrounded {
+                    min_up_z: 0.85,
+                    min_z: 0.58,
+                    max_z: 0.92,
+                },
+            },
+        });
+        cfg
+    }
+
+    /// Wheeled-legged Beni stunt tracking with upper-body clearance guard & soft-landing bonuses
+    /// (`Nabla-Mimic-Beni-Stunts-v0`).
+    #[must_use]
+    pub fn beni_stunts() -> Self {
+        let mut cfg = Self::humanoid_mimic_flat();
+        cfg.task_id = crate::registry::TASK_BENI_STUNTS.into();
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "joint_limit".into(),
+            weight: -3.0,
+            term: RewardTerm::JointLimit,
+        });
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "torso_clearance".into(),
+            weight: -1.0,
+            term: RewardTerm::TorsoClearancePenalty {
+                margin: 0.014,
+                linear: 0.08,
+                quadratic: 0.16,
+            },
+        });
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "soft_landing".into(),
+            weight: 1.0,
+            term: RewardTerm::SoftLandingAbsorption {
+                rebound_v: 0.05,
+                rebound_std: 0.25,
+                rebound_w: 0.025,
+                overshoot_z: 0.118,
+                overshoot_std: 0.020,
+                overshoot_w: 0.020,
+                calm_std: 0.35,
+                calm_w: 0.015,
+                leg_speed_limit: 28.0,
+                leg_speed_scale: 12.0,
+                leg_speed_w: -0.008,
+            },
+        });
+        cfg.terminations.upsert(TerminationTermCfg {
+            name: "torso_clearance".into(),
+            kind: TerminationKind::Failure,
+            term: TerminationTerm::TorsoClearance {
+                min_clearance: 0.002,
+            },
+        });
+        cfg
+    }
+
+    /// Transform a training env config into a clean evaluation / playback config (`play = true`),
+    /// stripping interval push events and observation noise (matching Isaac Lab / `mjlab`).
+    #[must_use]
+    pub fn into_play(mut self) -> Self {
+        self.observations.enable_corruption = false;
+        self.events.strip_interval_events();
+        self
+    }
+
+    /// True when either rewards or terminations require computing upper-body floor clearance.
+    #[must_use]
+    pub fn uses_torso_clearance(&self) -> bool {
+        self.rewards.uses_torso_clearance() || self.terminations.uses_torso_clearance()
+    }
+
+    /// Validate all manager configurations at the boundary.
+    pub fn validate(&self) -> Result<()> {
+        if self.task_id.trim().is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "task_id",
+                reason: "task_id must be non-empty".into(),
+            });
+        }
+        self.sim.validate()?;
+        self.observations.validate()?;
+        self.events.validate()?;
+        self.rewards.validate()?;
+        self.terminations.validate()?;
+        Ok(())
+    }
+
+    /// Serialize this environment configuration to a human-readable TOML document.
+    pub fn to_toml_string(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Parse and validate an environment configuration from TOML text.
+    pub fn from_toml_str(text: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Load and validate an environment configuration from a TOML file on disk.
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::from_toml_str(&text)
+    }
+}

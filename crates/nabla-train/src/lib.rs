@@ -7,12 +7,15 @@ pub mod checkpoint;
 mod continuation;
 mod evaluate;
 mod probe_random;
+pub mod registry;
 mod rollout;
 pub mod sampler;
 mod sim_engine;
 mod training;
 
 pub use evaluate::{evaluate, evaluate_with_robot, record, record_with_robot};
+pub use nabla_env::ManagerBasedRlEnvCfg;
+pub use registry::{ResolvedTask, RunnerCfg, TaskSummary, list_tasks, resolve_task};
 pub use sim_engine::{SimEngine, SimTape};
 pub use training::{Schedule, train};
 
@@ -26,9 +29,15 @@ use std::{fs, path::Path, sync::Arc};
 
 const G1_ENGINE_MODEL_JSON: &str = include_str!("../../nabla-layout/tests/fixtures/g1_model.json");
 
-/// Robot selection for training, evaluation, and recording.
+/// Robot and task selection for training, evaluation, and recording.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RobotConfig<'a> {
+    /// Registered Isaac Lab-style task ID (e.g., `Nabla-Mimic-Humanoid-Push-v0`).
+    /// When omitted, defaults to `Nabla-Mimic-Beni-Stunts-v0` for `beni` and
+    /// `Nabla-Mimic-Humanoid-Flat-v0` otherwise.
+    pub task: Option<&'a str>,
+    /// Optional path to a custom [`ManagerBasedRlEnvCfg`] TOML file overriding the registry.
+    pub task_config: Option<&'a Path>,
     /// Robot identifier (`"g1"` by default, or any robot id matching `model_json`).
     pub robot: Option<&'a str>,
     /// Optional path to an exported [`EngineModel`] JSON file (`OUT.json`).
@@ -237,9 +246,19 @@ fn default_com_body(model: &EngineModel) -> Result<&str> {
         .ok_or_else(|| Error::Invalid("EngineModel has no movable root body".into()))
 }
 
+#[cfg(test)]
 pub(crate) fn runtime(
     data: &Path,
     robot: RobotConfig<'_>,
+) -> Result<(Device, SimEngine, TrackingTask)> {
+    runtime_with_env_cfg(data, robot, None, false)
+}
+
+pub(crate) fn runtime_with_env_cfg(
+    data: &Path,
+    robot: RobotConfig<'_>,
+    env_cfg: Option<ManagerBasedRlEnvCfg>,
+    play: bool,
 ) -> Result<(Device, SimEngine, TrackingTask)> {
     if !cfg!(target_os = "macos") {
         return Err(Error::Invalid(
@@ -249,6 +268,20 @@ pub(crate) fn runtime(
     let device = ForestEngine::default_device()?;
     let engine_model = load_engine_model(robot)?;
     let profile = load_robot_profile(robot, &engine_model)?;
+    let env_cfg = match env_cfg {
+        Some(cfg) => cfg,
+        None => {
+            registry::resolve_task(
+                robot.task,
+                robot.task_config,
+                &engine_model.robot,
+                play,
+                false,
+                None,
+            )?
+            .env_cfg
+        }
+    };
     let com_body = if let Some(p) = &profile {
         p.robot.com_body.as_str()
     } else {
@@ -284,7 +317,7 @@ pub(crate) fn runtime(
     } else {
         None
     };
-    let mut task = TrackingTask::from_model(library, model, &device)?;
+    let mut task = TrackingTask::from_model_with_cfg(library, model, env_cfg, &device)?;
     if let Some(bp) = base_policy {
         task = task.with_base_policy(bp);
     }

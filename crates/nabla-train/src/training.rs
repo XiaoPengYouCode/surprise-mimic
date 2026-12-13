@@ -87,7 +87,21 @@ impl Schedule<'_> {
 /// Train or resume the tracking policy in a new output directory.
 pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<()> {
     let started = chrono::Local::now();
-    let (device, engine, task) = crate::runtime(data, schedule.robot)?;
+    let resolved = crate::registry::resolve_task(
+        schedule.robot.task,
+        schedule.robot.task_config,
+        schedule.robot.robot_name(),
+        false,
+        schedule.init_policy.is_some(),
+        schedule.until_update,
+    )?;
+    let default_dims = Dimensions {
+        worlds: resolved.runner_cfg.worlds,
+        horizon: resolved.runner_cfg.horizon,
+        regression_rows: resolved.runner_cfg.regression_rows,
+    };
+    let (device, engine, task) =
+        crate::runtime_with_env_cfg(data, schedule.robot, Some(resolved.env_cfg.clone()), false)?;
     if !(1..=16384).contains(&schedule.chunk_rows) {
         return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
     }
@@ -104,7 +118,7 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         }
         run
     } else {
-        let dimensions = schedule.dimensions(Dimensions::default())?;
+        let dimensions = schedule.dimensions(default_dims)?;
         let mut learner = Learner::with_spec(schedule.seed, policy_spec, &device)?
             .with_robot_metadata(robot_meta.clone());
         if let Some(policy) = schedule.init_policy {
@@ -120,6 +134,8 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         }
     };
     run.learner.set_action_layout(action_layout.clone())?;
+    run.learner
+        .set_lr_schedule(resolved.runner_cfg.lr_schedule)?;
     let seed = run.learner.seed();
     let start_update = usize::try_from(run.learner.iteration())?;
     let until = schedule.until_update.unwrap_or(UPDATES);
@@ -138,7 +154,11 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     fs::create_dir_all(&checkpoints)?;
     let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
     fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
-    eprintln!("Training run: {}", out.display());
+    eprintln!(
+        "Training run: {} (task: {})",
+        out.display(),
+        resolved.task_id
+    );
     let action_groups_json: Vec<_> = action_layout
         .groups()
         .iter()
@@ -181,10 +201,15 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         .replace("horizon = 64\n", &format!("horizon = {horizon}\n"))
         .replace("batch = 16384\n", &format!("batch = {regression_rows}\n"));
     fs::write(out.join("config.resolved.toml"), config)?;
+    fs::write(
+        out.join("env_cfg.resolved.toml"),
+        resolved.env_cfg.to_toml_string()?,
+    )?;
     put_json(
         &out.join("run.json"),
         &json!({
             "seed": seed,
+            "task_id": resolved.task_id,
             "robot_id": robot_meta.robot_id,
             "model_hash": robot_meta.model_hash,
             "layout_hash": robot_meta.layout_hash,
@@ -205,6 +230,7 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
             "actor_hidden": nabla_po::ACTOR_HIDDEN,
             "linear_frames": cfg!(feature = "linear-frames"),
             "init_policy": schedule.init_policy,
+            "lr_schedule": resolved.runner_cfg.lr_schedule,
             "action_groups": action_groups_json
         }),
     )?;

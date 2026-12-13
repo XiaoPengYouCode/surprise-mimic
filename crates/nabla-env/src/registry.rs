@@ -1,0 +1,113 @@
+//! Isaac Lab-style global task registry mapping task IDs to [`ManagerBasedRlEnvCfg`] blueprints.
+
+use crate::{Error, ManagerBasedRlEnvCfg, Result};
+use std::fmt;
+
+/// Default clean humanoid whole-body motion tracking task (flat ground, no torso-clearance kill).
+pub const TASK_HUMANOID_FLAT: &str = "Nabla-Mimic-Humanoid-Flat-v0";
+/// Humanoid motion tracking with BeyondMimic-style upright periodic push recovery.
+pub const TASK_HUMANOID_PUSH: &str = "Nabla-Mimic-Humanoid-Push-v0";
+/// Wheeled-legged Beni stunt tracking with upper-body clearance guard & soft-landing bonuses.
+pub const TASK_BENI_STUNTS: &str = "Nabla-Mimic-Beni-Stunts-v0";
+
+/// Validated registered task identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TaskId(String);
+
+impl TaskId {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for TaskId {
+    type Error = Error;
+
+    fn try_from(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "task_id",
+                reason: "task ID must be non-empty".into(),
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Metadata and constructor entry inside [`EnvRegistry`].
+pub struct EnvTaskEntry {
+    pub id: &'static str,
+    pub description: &'static str,
+    pub default_robot: &'static str,
+    build_cfg: fn() -> ManagerBasedRlEnvCfg,
+}
+
+impl EnvTaskEntry {
+    /// Build the validated [`ManagerBasedRlEnvCfg`] for training (`play = false`)
+    /// or evaluation/playback (`play = true`).
+    pub fn build(&self, play: bool) -> Result<ManagerBasedRlEnvCfg> {
+        let cfg = (self.build_cfg)();
+        let cfg = if play { cfg.into_play() } else { cfg };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+static BUILTIN_TASKS: &[EnvTaskEntry] = &[
+    EnvTaskEntry {
+        id: TASK_HUMANOID_FLAT,
+        description: "Humanoid whole-body motion tracking on flat ground (clean tracking rewards, no torso-clearance kill)",
+        default_robot: "g1",
+        build_cfg: ManagerBasedRlEnvCfg::humanoid_mimic_flat,
+    },
+    EnvTaskEntry {
+        id: TASK_HUMANOID_PUSH,
+        description: "Humanoid whole-body tracking with BeyondMimic-style upright periodic push_robot recovery",
+        default_robot: "g1",
+        build_cfg: ManagerBasedRlEnvCfg::humanoid_mimic_push,
+    },
+    EnvTaskEntry {
+        id: TASK_BENI_STUNTS,
+        description: "Wheeled-legged Beni stunt tracking with upper-body floor clearance guard and soft-landing absorption",
+        default_robot: "beni",
+        build_cfg: ManagerBasedRlEnvCfg::beni_stunts,
+    },
+];
+
+/// Return all built-in registered environment tasks.
+#[must_use]
+pub fn list_env_tasks() -> &'static [EnvTaskEntry] {
+    BUILTIN_TASKS
+}
+
+/// Look up a registered environment task by ID (case-insensitive convenience match).
+#[must_use]
+pub fn find_env_task(id: &str) -> Option<&'static EnvTaskEntry> {
+    BUILTIN_TASKS
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(id.trim()))
+}
+
+/// Resolve a registered task ID into a validated [`ManagerBasedRlEnvCfg`].
+pub fn load_env_cfg(id: &str, play: bool) -> Result<ManagerBasedRlEnvCfg> {
+    let entry = find_env_task(id).ok_or_else(|| Error::UnknownTask(id.to_owned()))?;
+    entry.build(play)
+}
+
+/// Default task ID selected when `--task` is omitted for backwards-compatible CLI invocation.
+#[must_use]
+pub fn default_task_id_for_robot(robot_id: &str) -> &'static str {
+    if robot_id.eq_ignore_ascii_case("beni") {
+        TASK_BENI_STUNTS
+    } else {
+        TASK_HUMANOID_FLAT
+    }
+}

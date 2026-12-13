@@ -8,18 +8,20 @@ use std::{
     str::FromStr,
 };
 
-const HELP: &str = "Usage: cargo x <prepare|export|codegen|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <tasks|prepare|export|codegen|train|evaluate|record>
+  tasks     List registered Isaac Lab-style RL tasks and manager presets
   prepare   Download missing G1 motion files
   export    Export known robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|beni|all)
   codegen   Emit a standalone per-model CubeCL solver module (.rs)
-  train     Train or resume a tracking policy
-  evaluate  Score a saved policy on all motion clips
+  train     Train or resume a policy on any registered task
+  evaluate  Score a saved policy on a task's motion clips
   record    Record reference and policy poses for selected clips
 
 Use -h, --help for task options or -V, --version for the version.";
 
 fn usage(task: &str) -> Option<&'static str> {
     Some(match task {
+        "tasks" => "Usage: cargo x tasks",
         "prepare" => "Usage: cargo x prepare [--data DIR]",
         "export" => {
             "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
@@ -28,20 +30,21 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--robot ID] [--model JSON] [--robot-config TOML]"
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]"
         }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--robot ID] [--model JSON] [--robot-config TOML]"
+            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]"
         }
         "train" => {
-            "Usage: cargo x train [--output DIR] [--data DIR]
-  [--robot ID] [--model JSON] [--robot-config TOML]
+            "Usage: cargo x train [--task ID] [--task-config TOML] [--output DIR] [--data DIR]
+  [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
 
-Defaults: data directory data, output root logs, robot g1, seed 0, chunk rows 1024.
-Fresh runs use 2048 worlds, horizon 64 and 16384 regression rows.
+Defaults: task auto (Beni->Nabla-Mimic-Beni-Stunts-v0, others->Nabla-Mimic-Humanoid-Flat-v0),
+data directory data, output root logs, robot g1, seed 0, chunk rows 1024.
+Use `cargo x tasks` to inspect registered tasks and their default runner settings.
 --until-update is an absolute update number."
         }
         _ => return None,
@@ -60,6 +63,7 @@ fn number<T: FromStr>(flag: &str, value: &OsStr) -> ArgsResult<T> {
 enum Task<'a> {
     Help(&'static str),
     Version,
+    ListTasks,
     Prepare {
         data: &'a Path,
     },
@@ -184,6 +188,12 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             ("export" | "codegen" | "train" | "evaluate" | "record", "--robot") => {
                 robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
             }
+            ("train" | "evaluate" | "record", "--task") => {
+                robot.task = Some(value.to_str().ok_or("--task requires UTF-8 text")?);
+            }
+            ("train" | "evaluate" | "record", "--task-config") => {
+                robot.task_config = Some(Path::new(value));
+            }
             ("codegen" | "train" | "evaluate" | "record", "--model") => {
                 robot.model_json = Some(Path::new(value));
             }
@@ -210,6 +220,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     }
     schedule.robot = robot;
     match command {
+        "tasks" => Ok(Task::ListTasks),
         "prepare" => Ok(Task::Prepare { data }),
         "export" => Ok(Task::Export {
             robot: robot.robot.unwrap_or("all"),
@@ -253,6 +264,31 @@ impl Task<'_> {
         match self {
             Self::Help(text) => println!("{text}"),
             Self::Version => println!("cargo x {}", env!("CARGO_PKG_VERSION")),
+            Self::ListTasks => {
+                for t in nabla_train::list_tasks() {
+                    let pushes = if t.interval_events.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        t.interval_events.join(", ")
+                    };
+                    let rewards = if t.extra_rewards.is_empty() {
+                        "standard".to_owned()
+                    } else {
+                        format!("standard + {}", t.extra_rewards.join(", "))
+                    };
+                    println!(
+                        "{}\n  robot: {} | worlds={} horizon={} reg_rows={}\n  events(interval): {} | rewards: {}\n  {}\n",
+                        t.id,
+                        t.default_robot,
+                        t.runner.worlds,
+                        t.runner.horizon,
+                        t.runner.regression_rows,
+                        pushes,
+                        rewards,
+                        t.description,
+                    );
+                }
+            }
             Self::Prepare { data } => {
                 nabla_train::assets::prepare(data, true)?;
                 println!("All 40 G1 LAFAN1 motion files are present");
@@ -352,6 +388,25 @@ mod tests {
             "assets/robots",
             "--output",
             "runs/models"
+        ]));
+        assert!(valid(&["tasks"]));
+        assert!(valid(&[
+            "train",
+            "--task",
+            "Nabla-Mimic-Humanoid-Push-v0",
+            "--robot",
+            "g1",
+            "--output",
+            "run"
+        ]));
+        assert!(valid(&[
+            "evaluate",
+            "--task-config",
+            "custom_task.toml",
+            "--checkpoint",
+            "model.bpk",
+            "--output",
+            "eval.json"
         ]));
         assert!(valid(&[
             "codegen",

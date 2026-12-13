@@ -17,10 +17,12 @@ nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store", "train", "rl"] }
 nabla-codegen.workspace = true
 nabla-engine.workspace = true
+nabla-env.workspace = true
 nabla-layout.workspace = true
 nabla-mimic.workspace = true
 nabla-model.workspace = true
 nabla-po.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

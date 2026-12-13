@@ -1,7 +1,9 @@
-//! Tracking reset and observation distributions from NablaPO's TrackingEnv.
+//! Tracking reset and observation distributions driven by `nabla_env::EventManagerCfg`
+//! and `nabla_env::ObservationManagerCfg`.
 use crate::Result;
 use crate::geometry::{cat, multiply, part};
 use burn::tensor::{Device, Tensor, TensorData};
+use nabla_env::{ResetRandomizationParams, SensorNoiseCfg};
 use nabla_random::Keys;
 
 fn limits<const N: usize>(values: [f32; N], device: &Device) -> Tensor<2> {
@@ -30,17 +32,31 @@ impl Randomization {
         lo: &Tensor<2>,
         hi: &Tensor<2>,
         height_scale: f32,
+        params: &ResetRandomizationParams,
     ) -> Result<Self> {
         let d = q.device();
         let nj = lo.dims()[1];
         let s = height_scale;
         let s_sqrt = height_scale.sqrt();
         let pose = keys.child(0)?;
-        let position =
-            part(&q, 0, 3) + perturb(&pose.child(0)?, limits([0.05 * s, 0.05 * s, 0.01 * s], &d))?;
+        let position = part(&q, 0, 3)
+            + perturb(
+                &pose.child(0)?,
+                limits(
+                    [params.pos[0] * s, params.pos[1] * s, params.pos[2] * s],
+                    &d,
+                ),
+            )?;
         let axis = perturb(
             &pose.child(1)?,
-            limits([0.1 * s_sqrt, 0.1 * s_sqrt, 0.2 * s_sqrt], &d),
+            limits(
+                [
+                    params.rot_axis[0] * s_sqrt,
+                    params.rot_axis[1] * s_sqrt,
+                    params.rot_axis[2] * s_sqrt,
+                ],
+                &d,
+            ),
         )?;
         let length = axis.clone().square().sum_dim(1).sqrt();
         let half = length.clone() * 0.5;
@@ -49,7 +65,8 @@ impl Randomization {
             axis / (length + 1e-9) * half.sin(),
         ]);
         let quat = multiply(&rotation, &part(&q, 3, 4));
-        let joints = (part(&q, 7, nj) + (keys.child(2)?.uniform(nj)? * 0.2 - 0.1))
+        let j_span = f64::from(params.joints);
+        let joints = (part(&q, 7, nj) + (keys.child(2)?.uniform(nj)? * (2. * j_span) - j_span))
             .max_pair(lo.clone())
             .min_pair(hi.clone());
         let root_vel = part(&v, 0, 6)
@@ -57,38 +74,43 @@ impl Randomization {
                 &keys.child(1)?,
                 limits(
                     [
-                        0.5 * s,
-                        0.5 * s,
-                        0.2 * s,
-                        0.52 * s_sqrt,
-                        0.52 * s_sqrt,
-                        0.78 * s_sqrt,
+                        params.lin_vel[0] * s,
+                        params.lin_vel[1] * s,
+                        params.lin_vel[2] * s,
+                        params.ang_vel[0] * s_sqrt,
+                        params.ang_vel[1] * s_sqrt,
+                        params.ang_vel[2] * s_sqrt,
                     ],
                     &d,
                 ),
             )?;
         let domain = keys.child(3)?;
+        let (f_min, f_max) = params.friction;
+        let b_span = f64::from(params.encoder_bias);
         Ok(Self {
             qpos: cat(vec![position, quat, joints]),
             qvel: cat(vec![root_vel, part(&v, 6, nj)]),
-            friction: (domain.child(0)?.uniform(1)? * f64::from(1.2f32 - 0.3f32) + 0.3)
+            friction: (domain.child(0)?.uniform(1)? * f64::from(f_max - f_min) + f64::from(f_min))
                 .squeeze_dim(1),
-            bias: domain.child(1)?.uniform(nj)? * 0.02 - 0.01,
+            bias: domain.child(1)?.uniform(nj)? * (2. * b_span) - b_span,
             com: perturb(
                 &domain.child(2)?,
-                limits([0.025 * s, 0.05 * s, 0.05 * s], &d),
+                limits(
+                    [params.com[0] * s, params.com[1] * s, params.com[2] * s],
+                    &d,
+                ),
             )?,
         })
     }
 }
 
-pub(crate) fn sensor_noise(keys: &Keys, joints: usize) -> Result<Tensor<2>> {
+pub(crate) fn sensor_noise(keys: &Keys, joints: usize, cfg: &SensorNoiseCfg) -> Result<Tensor<2>> {
     let width = 3 * joints + 6;
     let u = keys.uniform(width)? * 2. - 1.;
     Ok(cat(vec![
-        part(&u, 0, joints) * 0.01,
-        part(&u, joints, joints + 3) * 0.1,
-        part(&u, 2 * joints + 3, 3) * 0.05,
-        part(&u, 2 * joints + 6, joints) * 0.,
+        part(&u, 0, joints) * f64::from(cfg.joint_pos),
+        part(&u, joints, joints + 3) * f64::from(cfg.joint_vel_and_ang_vel),
+        part(&u, 2 * joints + 3, 3) * f64::from(cfg.gravity),
+        part(&u, 2 * joints + 6, joints) * f64::from(cfg.previous_action),
     ]))
 }

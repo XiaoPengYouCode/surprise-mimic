@@ -19,6 +19,7 @@ pub enum Error {
     Json(serde_json::Error),
     Burnpack(burn::store::burn_pack::Error),
     Engine(nabla_engine::Error),
+    Env(nabla_env::Error),
     Model(nabla_model::Error),
     Layout(nabla_layout::LayoutError),
     Random(nabla_random::Error),
@@ -44,6 +45,7 @@ impl fmt::Display for Error {
             Self::Json(e) => e.fmt(f),
             Self::Burnpack(e) => e.fmt(f),
             Self::Engine(e) => e.fmt(f),
+            Self::Env(e) => e.fmt(f),
             Self::Model(e) => e.fmt(f),
             Self::Layout(e) => e.fmt(f),
             Self::Random(e) => e.fmt(f),
@@ -65,6 +67,7 @@ impl std::error::Error for Error {
             Self::Json(e) => Some(e),
             Self::Burnpack(e) => Some(e),
             Self::Engine(e) => Some(e),
+            Self::Env(e) => Some(e),
             Self::Model(e) => Some(e),
             Self::Layout(e) => Some(e),
             Self::Random(e) => Some(e),
@@ -120,6 +123,12 @@ impl From<serde_json::Error> for Error {
 impl From<nabla_engine::Error> for Error {
     fn from(source: nabla_engine::Error) -> Self {
         Self::Engine(source)
+    }
+}
+
+impl From<nabla_env::Error> for Error {
+    fn from(source: nabla_env::Error) -> Self {
+        Self::Env(source)
     }
 }
 

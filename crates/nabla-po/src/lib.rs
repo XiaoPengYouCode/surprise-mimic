@@ -15,6 +15,7 @@ mod window;
 
 pub use learner::{ActorPolicy, Learner, Update, WindowBatch};
 pub use network::ACTOR_HIDDEN;
+pub use optim::LrScheduleCfg;
 pub use window::{
     ActionGroup, ActionKind, ActionLayout, DEFAULT_POSITION_DELTA, DEFAULT_VELOCITY_DELTA_FRACTION,
     clip_cotangents, clip_cotangents_grouped, td_lambda,

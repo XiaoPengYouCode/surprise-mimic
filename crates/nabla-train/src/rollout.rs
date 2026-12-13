@@ -179,9 +179,10 @@ pub(crate) fn tracking_step(
     )?;
     let reward = sanitize(task.reward(state, &next, action)?.total()? + task.penalty(&next)?);
     let (terminal, truncated) = task.ends(&next)?;
+    let max_steps = task.max_episode_steps();
     let timeout = Tensor::from_data(
         TensorData::new(
-            next.steps.iter().map(|s| *s >= 500).collect(),
+            next.steps.iter().map(|s| *s >= max_steps).collect(),
             [next.steps.len()],
         ),
         &next.qpos.device(),
@@ -270,6 +271,11 @@ impl Window<'_> {
             next_values.push(value);
             let new_discount = (discount.clone() * 0.99).mask_fill(done.clone(), 1.);
             let next = splice(&done, reset, next)?;
+            let next = if t + 1 < horizon {
+                self.task.apply_interval_events(next, &done, key)?
+            } else {
+                next
+            };
             tape.push(Step {
                 state,
                 reached,
@@ -353,7 +359,8 @@ impl Window<'_> {
                 .total()?
                 + self.task.penalty(&next)?,
         );
-        let timeout = next.steps.iter().any(|age| *age >= 500);
+        let max_steps = self.task.max_episode_steps();
+        let timeout = next.steps.iter().any(|age| *age >= max_steps);
         let clip_end = next.frames.iter().try_fold(false, |end, &f| {
             Ok::<_, Error>(end || f == self.task.library().clip_end(f)?)
         })?;

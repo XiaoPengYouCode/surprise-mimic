@@ -2,6 +2,7 @@
 members = [
     "crates/nabla-codegen",
     "crates/nabla-engine",
+    "crates/nabla-env",
     "crates/nabla-mimic",
     "crates/nabla-layout",
     "crates/nabla-model",
@@ -28,6 +29,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cubecl = { version = "=0.11.4", default-features = false }
 nabla-codegen = { path = "crates/nabla-codegen" }
 nabla-engine = { path = "crates/nabla-engine" }
+nabla-env = { path = "crates/nabla-env" }
 nabla-layout = { path = "crates/nabla-layout" }
 nabla-mimic = { path = "crates/nabla-mimic" }
 nabla-model = { path = "crates/nabla-model" }

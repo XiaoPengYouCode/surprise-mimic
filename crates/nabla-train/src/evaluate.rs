@@ -112,7 +112,7 @@ fn load_policy(
     checkpoint: &Path,
     robot: RobotConfig<'_>,
 ) -> Result<(SimEngine, TrackingTask, Learner)> {
-    let (device, engine, task) = crate::runtime(data, robot)?;
+    let (device, engine, task) = crate::runtime_with_env_cfg(data, robot, None, true)?;
     let spec = crate::policy_spec_for_task(&task);
     let mut policy =
         Learner::with_spec(0, spec, &device)?.with_robot_metadata(engine.robot_metadata());
@@ -140,6 +140,7 @@ pub fn evaluate_with_robot(
         &serde_json::json!({
             "backend": engine.backend_label(),
             "device": "metal",
+            "task_id": task.env_cfg().task_id,
             "robot_id": meta.robot_id,
             "model_hash": meta.model_hash,
             "layout_hash": meta.layout_hash,
