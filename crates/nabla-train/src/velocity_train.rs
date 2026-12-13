@@ -733,20 +733,52 @@ pub(crate) fn record_velocity(
     learner.load_policy(checkpoint)?;
 
     let grid = eval_command_grid(&task);
-    let mut sequences: Vec<(String, Vec<[f32; 3]>)> = Vec::new();
+    let mut sequences: Vec<(String, Vec<[f32; 3]>, Option<usize>)> = Vec::new();
     for raw in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("showcase") {
             let mut cmds = Vec::new();
             for (_, len, cmd) in showcase_schedule(&task) {
                 cmds.extend(std::iter::repeat_n(cmd, len));
             }
-            sequences.push(("showcase".into(), cmds));
+            sequences.push(("showcase".into(), cmds, Some(13)));
+        } else if raw.eq_ignore_ascii_case("rough_all") {
+            let mut cmds = Vec::with_capacity(600);
+            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 75));
+            cmds.extend(std::iter::repeat_n([0.9, 0.0, 0.0], 175));
+            cmds.extend(std::iter::repeat_n([0.75, 0.0, 1.0], 125));
+            cmds.extend(std::iter::repeat_n([-0.75, 0.0, 0.0], 125));
+            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
+            if let nabla_env::TerrainCfg::Generator(gen_cfg) = &task.env_cfg().terrain {
+                let last_row = gen_cfg.num_rows.saturating_sub(1);
+                let total_prop: f32 = gen_cfg.sub_terrains.iter().map(|s| s.proportion).sum();
+                for col in 0..gen_cfg.num_cols {
+                    let frac = (col as f32 + 0.5) / (gen_cfg.num_cols as f32);
+                    let mut acc = 0.0f32;
+                    let mut label = gen_cfg.sub_terrains[0].name.as_str();
+                    for entry in &gen_cfg.sub_terrains {
+                        acc += entry.proportion / total_prop;
+                        if frac <= acc + 1e-6 {
+                            label = entry.name.as_str();
+                            break;
+                        }
+                    }
+                    let tile_idx = last_row * gen_cfg.num_cols + col;
+                    sequences.push((
+                        format!("{:02}_{label}", col + 1),
+                        cmds.clone(),
+                        Some(tile_idx),
+                    ));
+                }
+            } else {
+                sequences.push(("01_flat".into(), cmds, None));
+            }
         } else if let Some((_, cmd)) = grid.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
             let mut cmds = vec![*cmd; 150];
             cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
-            sequences.push((raw.to_owned(), cmds));
+            sequences.push((raw.to_owned(), cmds, None));
         } else {
-            let available: Vec<&str> = std::iter::once("showcase")
+            let available: Vec<&str> = ["showcase", "rough_all"]
+                .into_iter()
                 .chain(grid.iter().map(|(n, _)| *n))
                 .collect();
             return Err(Error::Invalid(format!(
@@ -773,16 +805,15 @@ pub(crate) fn record_velocity(
         )?;
     }
     let meta = engine.robot_metadata();
-    for (clip_name, cmds) in sequences {
+    for (clip_name, cmds, tile_override) in sequences {
         let horizon = cmds.len();
         let init_cmd = Tensor::from_data(TensorData::new(cmds[0].to_vec(), [1, 3]), &device);
         let mut state = task.reset_with_commands(init_cmd, Mode::Eval, Key::seed(1))?;
-        // On rough terrain, place showcase on row 3 wave tile (adjacent to pyramid ramp) for vivid 3D relief.
-        if clip_name == "showcase"
+        if let Some(tile_idx) = tile_override
             && let Some(terrain) = task.generated_terrain()
             && !terrain.spawns.is_empty()
         {
-            let sp = terrain.spawns[13.min(terrain.spawns.len() - 1)];
+            let sp = terrain.spawns[tile_idx.min(terrain.spawns.len() - 1)];
             let mut q = state.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
             q[0] = sp[0] as f32;
             q[1] = sp[1] as f32;
