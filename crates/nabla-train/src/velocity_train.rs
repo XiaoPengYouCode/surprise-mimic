@@ -777,12 +777,12 @@ pub(crate) fn record_velocity(
         let horizon = cmds.len();
         let init_cmd = Tensor::from_data(TensorData::new(cmds[0].to_vec(), [1, 3]), &device);
         let mut state = task.reset_with_commands(init_cmd, Mode::Eval, Key::seed(1))?;
-        // On rough terrain, place showcase on an engaging mid-high difficulty tile (row 2, col 1: wave/cobbles).
+        // On rough terrain, place showcase on row 3 wave tile (adjacent to pyramid ramp) for vivid 3D relief.
         if clip_name == "showcase"
             && let Some(terrain) = task.generated_terrain()
-            && terrain.spawns.len() > 9
+            && !terrain.spawns.is_empty()
         {
-            let sp = terrain.spawns[9];
+            let sp = terrain.spawns[13.min(terrain.spawns.len() - 1)];
             let mut q = state.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
             q[0] = sp[0] as f32;
             q[1] = sp[1] as f32;

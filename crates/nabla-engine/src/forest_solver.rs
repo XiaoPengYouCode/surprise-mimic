@@ -7695,15 +7695,17 @@ fn run_forest_substep_vjp(
                             let old_x = Vec3::load_mut(work, base + d.w_bar_xpos + b2 * 3);
                             let old_t = Vec3::load_mut(work, base + d.w_bar_trq + b2 * 3);
                             let mut lever2 = cpos.sub(xb2);
-                            if d.has_plane_cylinder || d.has_sphere_cylinder {
+                            if d.has_plane_cylinder || d.has_sphere_cylinder || d.has_hfield {
                                 let g1 = model_u[d.u_pair_g1 + p] as usize;
                                 let g2 = model_u[d.u_pair_g2 + p] as usize;
                                 let k1 = model_u[d.u_geom_kind + g1];
                                 let k2 = model_u[d.u_geom_kind + g2];
-                                if (k1 == GEOM_PLANE || k1 == GEOM_SPHERE) && k2 == GEOM_CYLINDER {
-                                    // For a rolling cylinder on a plane or sphere, the radial offset
-                                    // to the contact rim tracks the surface normal rather than
-                                    // spinning rigidly around the cylinder symmetry axis.
+                                if (k1 == GEOM_PLANE || k1 == GEOM_SPHERE || k1 == GEOM_HFIELD)
+                                    && k2 == GEOM_CYLINDER
+                                {
+                                    // For a rolling cylinder on a plane, sphere, or heightfield,
+                                    // the radial offset to the contact rim tracks the surface normal
+                                    // rather than spinning rigidly around the cylinder symmetry axis.
                                     let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
                                     let cyl_ax = mat3_col(work, base + d.w_gmat + g2 * 9, 2);
                                     let rel = cpos.sub(p2);
@@ -7724,7 +7726,7 @@ fn run_forest_substep_vjp(
                             let old_x = Vec3::load_mut(work, base + d.w_bar_xpos + b1 * 3);
                             let old_t = Vec3::load_mut(work, base + d.w_bar_trq + b1 * 3);
                             let mut lever1 = cpos.sub(xb1);
-                            if d.has_sphere_cylinder {
+                            if d.has_sphere_cylinder || d.has_hfield {
                                 let g1 = model_u[d.u_pair_g1 + p] as usize;
                                 let g2 = model_u[d.u_pair_g2 + p] as usize;
                                 let k1 = model_u[d.u_geom_kind + g1];
@@ -7733,7 +7735,9 @@ fn run_forest_substep_vjp(
                                     // Rotating a sphere around its center leaves its surface invariant.
                                     let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                     lever1 = p1.sub(xb1);
-                                } else if k1 == GEOM_CYLINDER && k2 == GEOM_SPHERE {
+                                } else if k1 == GEOM_CYLINDER
+                                    && (k2 == GEOM_SPHERE || k2 == GEOM_HFIELD)
+                                {
                                     let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                     let cyl_ax = mat3_col(work, base + d.w_gmat + g1 * 9, 2);
                                     let rel = cpos.sub(p1);

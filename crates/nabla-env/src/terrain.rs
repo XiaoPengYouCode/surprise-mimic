@@ -142,7 +142,7 @@ impl TerrainCfg {
     }
 
     /// Rough terrain mix tuned for SE3 SerialLeg's 6 cm wheels and 22 cm standing height:
-    /// smooth rolling undulations, random cobbles, ramps up to ~14°, and low discrete bumps.
+    /// pronounced rolling hills, random cobbles, 14° pyramid ramps, and crisp discrete step blocks.
     #[must_use]
     pub fn serialleg_rough() -> Self {
         Self::Generator(TerrainGeneratorCfg {
@@ -156,39 +156,39 @@ impl TerrainCfg {
             sub_terrains: vec![
                 SubTerrainEntry {
                     name: "random_rough".into(),
-                    proportion: 0.30,
+                    proportion: 0.25,
                     cfg: SubTerrainCfg::RandomUniform {
-                        min_height: -0.030,
-                        max_height: 0.030,
+                        min_height: -0.038,
+                        max_height: 0.038,
                         step: 0.004,
-                        downsampled_scale: 0.32,
+                        downsampled_scale: 0.28,
                     },
                 },
                 SubTerrainEntry {
                     name: "wave".into(),
-                    proportion: 0.30,
+                    proportion: 0.25,
                     cfg: SubTerrainCfg::Wave {
-                        amplitude: 0.060,
-                        num_waves: 2.0,
+                        amplitude: 0.115,
+                        num_waves: 3.5,
                     },
                 },
                 SubTerrainEntry {
                     name: "pyramid_slope".into(),
-                    proportion: 0.20,
+                    proportion: 0.25,
                     cfg: SubTerrainCfg::PyramidSloped {
-                        slope_range: [0.06, 0.24],
-                        platform_width: 2.0,
+                        slope_range: [0.08, 0.24],
+                        platform_width: 1.6,
                         inverted: false,
                     },
                 },
                 SubTerrainEntry {
                     name: "discrete_boxes".into(),
-                    proportion: 0.20,
+                    proportion: 0.25,
                     cfg: SubTerrainCfg::DiscreteObstacles {
-                        max_height: 0.038,
-                        obstacle_size: [0.45, 1.1],
-                        num_obstacles: 24,
-                        platform_width: 2.0,
+                        max_height: 0.048,
+                        obstacle_size: [0.40, 1.00],
+                        num_obstacles: 36,
+                        platform_width: 1.6,
                     },
                 },
             ],

@@ -1650,6 +1650,11 @@ impl ManagerBasedRlEnvCfg {
         let mut cfg = Self::velocity_serialleg();
         cfg.task_id = crate::registry::TASK_VELOCITY_SERIALLEG_ROUGH.into();
         cfg.terrain = TerrainCfg::serialleg_rough();
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "action_smoothness".into(),
+            weight: -0.15,
+            term: RewardTerm::ActionSmoothness,
+        });
         if let Some(critic) = cfg
             .observations
             .groups
