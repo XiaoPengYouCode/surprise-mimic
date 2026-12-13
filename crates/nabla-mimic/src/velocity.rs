@@ -1034,15 +1034,11 @@ impl VelocityTask {
                         * (weight * dt)
                 }
                 CompiledReward::JointLimit { weight } => {
-                    let raw = (relu(q_joints.clone() - self.soft_hi.clone())
+                    (relu(q_joints.clone() - self.soft_hi.clone())
                         + relu(self.soft_lo.clone() - q_joints.clone()))
                     .sum_dim(1)
                     .squeeze_dim::<1>(1)
-                        * (weight * dt);
-                    match &keep_loco {
-                        Some(mask) => raw * mask.clone(),
-                        None => raw,
-                    }
+                        * (weight * dt)
                 }
                 CompiledReward::AliveBonus { weight } => {
                     Tensor::ones([n], &next.qpos.device()) * (weight * dt)
