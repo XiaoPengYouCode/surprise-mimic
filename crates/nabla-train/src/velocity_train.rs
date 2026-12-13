@@ -73,6 +73,7 @@ fn splice_velocity(
     next.warm = choose(next.warm, &reset.warm);
     next.previous = choose(next.previous, &reset.previous);
     next.commands = choose(next.commands, &reset.commands);
+    next.jump_state = choose(next.jump_state, &reset.jump_state);
     next.com = choose(next.com, &reset.com);
     next.bias = choose(next.bias, &reset.bias);
     next.friction = next
@@ -656,32 +657,109 @@ pub(crate) fn evaluate_velocity(
     let survived = fell.iter().filter(|&&f| !f).count();
     let total_steps: usize = steps.iter().sum();
     let denom = total_steps.max(1) as f64;
+    let jump_eval = if task.has_jump() {
+        let scenarios: [(&str, [f32; 3], usize, f32, usize); 4] = [
+            ("stand_jump_025", [0.0, 0.0, 0.0], 25, 0.25, 120),
+            ("stand_jump_038", [0.0, 0.0, 0.0], 25, 0.38, 120),
+            ("run_jump_032", [0.70, 0.0, 0.0], 40, 0.32, 140),
+            ("back_jump_025", [-0.50, 0.0, 0.0], 40, 0.25, 140),
+        ];
+        let mut results = Vec::with_capacity(scenarios.len());
+        let dur = task.jump_duration_steps().unwrap_or(50) as usize;
+        for (name, cmd, trigger_step, target_h, total_h) in scenarios {
+            let cmd_t = Tensor::from_data(TensorData::new(cmd.to_vec(), [1, 3]), &device);
+            let mut st = task.reset_with_commands(cmd_t, Mode::Eval, Key::seed(7))?;
+            let mut min_crouch_z = f64::INFINITY;
+            let mut peak_z = f64::NEG_INFINITY;
+            let mut max_foot_clear = f64::NEG_INFINITY;
+            let mut airborne_steps = 0usize;
+            let mut post_z_sum = 0.0f64;
+            let mut post_z_cnt = 0usize;
+            let mut did_fall = false;
+            for step in 0..total_h {
+                if step == trigger_step {
+                    st.jump_state = Tensor::from_data(
+                        TensorData::new(vec![1.0f32, target_h, 0.0], [1, 3]),
+                        &device,
+                    );
+                }
+                let obs = task.policy_obs(&st, Mode::Eval, Key::seed(step as u64))?;
+                let act = learner.eval_act_obs(&obs)?;
+                let ctrl = task.control(&st, &act)?;
+                let p = engine.forward(&v_physics(&st), &ctrl, &v_domain(&st))?;
+                let next = task.advance(&st, &act, (p.qpos, p.qvel, p.warm))?;
+                let q = next.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
+                let z = f64::from(q[2]);
+                if step >= trigger_step && step < trigger_step + (dur * 2 / 5) {
+                    min_crouch_z = min_crouch_z.min(z);
+                }
+                if step >= trigger_step && step < trigger_step + dur {
+                    peak_z = peak_z.max(z);
+                    if let Some(clear_t) = task.foot_clearance(&next) {
+                        let c = f64::from(clear_t.try_into_data()?.try_into_vec::<f32>()?[0]);
+                        max_foot_clear = max_foot_clear.max(c);
+                        if c > 0.015 {
+                            airborne_steps += 1;
+                        }
+                    }
+                }
+                if step >= trigger_step + dur + 15 {
+                    post_z_sum += z;
+                    post_z_cnt += 1;
+                }
+                let (term, _) = task.ends(&next)?;
+                if flags(&term)?[0] {
+                    did_fall = true;
+                    break;
+                }
+                st = next;
+            }
+            let target_z = task.nominal_z() + f64::from(target_h);
+            results.push(json!({
+                "name": name,
+                "command": cmd,
+                "target_height": target_h,
+                "target_z": target_z,
+                "pre_crouch_min_z": if min_crouch_z.is_finite() { min_crouch_z } else { 0.0 },
+                "peak_z": if peak_z.is_finite() { peak_z } else { 0.0 },
+                "max_foot_clearance_m": if max_foot_clear.is_finite() { max_foot_clear } else { 0.0 },
+                "airborne_steps": airborne_steps,
+                "apex_z_err": if peak_z.is_finite() { (peak_z - target_z).abs() } else { target_z },
+                "post_land_z": if post_z_cnt > 0 { post_z_sum / post_z_cnt as f64 } else { 0.0 },
+                "fell": did_fall,
+            }));
+        }
+        Some(results)
+    } else {
+        None
+    };
     let meta = engine.robot_metadata();
-    put_json(
-        output,
-        &json!({
-            "backend": engine.backend_label(),
-            "device": "metal",
-            "task_id": task.env_cfg().task_id,
-            "family": "velocity_locomotion",
-            "robot_id": meta.robot_id,
-            "model_hash": meta.model_hash,
-            "layout_hash": meta.layout_hash,
-            "substeps": meta.substeps,
-            "horizon": horizon,
-            "checkpoint": checkpoint.file_name().and_then(|p| p.to_str()),
-            "summary": {
-                "commands": n,
-                "survived": survived,
-                "alive_frac": survived as f64 / n as f64,
-                "mean_steps": total_steps as f64 / n as f64,
-                "mean_step_reward": reward_sum.iter().sum::<f64>() / denom,
-                "lin_vel_rmse": (lin_sq_sum.iter().sum::<f64>() / denom).sqrt(),
-                "ang_vel_rmse": (ang_sq_sum.iter().sum::<f64>() / denom).sqrt(),
-            },
-            "per_command": per_command,
-        }),
-    )
+    let mut report = json!({
+        "backend": engine.backend_label(),
+        "device": "metal",
+        "task_id": task.env_cfg().task_id,
+        "family": "velocity_locomotion",
+        "robot_id": meta.robot_id,
+        "model_hash": meta.model_hash,
+        "layout_hash": meta.layout_hash,
+        "substeps": meta.substeps,
+        "horizon": horizon,
+        "checkpoint": checkpoint.file_name().and_then(|p| p.to_str()),
+        "summary": {
+            "commands": n,
+            "survived": survived,
+            "alive_frac": survived as f64 / n as f64,
+            "mean_steps": total_steps as f64 / n as f64,
+            "mean_step_reward": reward_sum.iter().sum::<f64>() / denom,
+            "lin_vel_rmse": (lin_sq_sum.iter().sum::<f64>() / denom).sqrt(),
+            "ang_vel_rmse": (ang_sq_sum.iter().sum::<f64>() / denom).sqrt(),
+        },
+        "per_command": per_command,
+    });
+    if let Some(jumps) = jump_eval {
+        report["jump_eval"] = json!(jumps);
+    }
+    put_json(output, &report)
 }
 
 fn showcase_schedule(task: &VelocityTask) -> Vec<(&'static str, usize, [f32; 3])> {
@@ -733,19 +811,35 @@ pub(crate) fn record_velocity(
     learner.load_policy(checkpoint)?;
 
     let grid = eval_command_grid(&task);
-    let mut sequences: Vec<(String, Vec<[f32; 3]>, Option<usize>)> = Vec::new();
+    // (clip_name, per_step_vel_cmds, tile_override, per_step_jump_triggers: Option<target_h>)
+    type RecordSeq = (String, Vec<[f32; 3]>, Option<usize>, Vec<Option<f32>>);
+    let mut sequences: Vec<RecordSeq> = Vec::new();
     for raw in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("showcase") {
             let mut cmds = Vec::new();
             for (_, len, cmd) in showcase_schedule(&task) {
                 cmds.extend(std::iter::repeat_n(cmd, len));
             }
-            sequences.push(("showcase".into(), cmds, Some(13)));
+            let triggers = vec![None; cmds.len()];
+            sequences.push(("showcase".into(), cmds, Some(13), triggers));
+        } else if raw.eq_ignore_ascii_case("jump_showcase") {
+            // 13.9 s continuous standing + running jump choreography ending in a 2.0 s stand tail.
+            let mut cmds = Vec::with_capacity(695);
+            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 325)); // 0.0..6.5s: stand + 2 jumps
+            cmds.extend(std::iter::repeat_n([0.75, 0.0, 0.0], 160)); // 6.5..9.7s: run + running jump
+            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 210)); // 9.7..13.9s: brake + jump + 2.0s stand tail
+            let mut triggers = vec![None; cmds.len()];
+            triggers[75] = Some(0.25); // t = 1.5s: standing jump +0.25 m (apex 0.47 m)
+            triggers[200] = Some(0.38); // t = 4.0s: standing high jump +0.38 m (apex 0.60 m)
+            triggers[400] = Some(0.32); // t = 8.0s: running jump +0.32 m (apex 0.54 m)
+            triggers[550] = Some(0.30); // t = 11.0s: standing jump +0.30 m (apex 0.52 m)
+            sequences.push(("jump_showcase".into(), cmds, None, triggers));
         } else if raw.eq_ignore_ascii_case("rough_all") {
             let mut cmds = Vec::new();
             for (_, len, cmd) in showcase_schedule(&task) {
                 cmds.extend(std::iter::repeat_n(cmd, len));
             }
+            let triggers = vec![None; cmds.len()];
             if let nabla_env::TerrainCfg::Generator(gen_cfg) = &task.env_cfg().terrain {
                 let last_row = gen_cfg.num_rows.saturating_sub(1);
                 let total_prop: f32 = gen_cfg.sub_terrains.iter().map(|s| s.proportion).sum();
@@ -765,17 +859,19 @@ pub(crate) fn record_velocity(
                         format!("{:02}_{label}", col + 1),
                         cmds.clone(),
                         Some(tile_idx),
+                        triggers.clone(),
                     ));
                 }
             } else {
-                sequences.push(("01_flat".into(), cmds, None));
+                sequences.push(("01_flat".into(), cmds, None, triggers));
             }
         } else if let Some((_, cmd)) = grid.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
             let mut cmds = vec![*cmd; 150];
             cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
-            sequences.push((raw.to_owned(), cmds, None));
+            let triggers = vec![None; cmds.len()];
+            sequences.push((raw.to_owned(), cmds, None, triggers));
         } else {
-            let available: Vec<&str> = ["showcase", "rough_all"]
+            let available: Vec<&str> = ["showcase", "jump_showcase", "rough_all"]
                 .into_iter()
                 .chain(grid.iter().map(|(n, _)| *n))
                 .collect();
@@ -803,7 +899,7 @@ pub(crate) fn record_velocity(
         )?;
     }
     let meta = engine.robot_metadata();
-    for (clip_name, cmds, tile_override) in sequences {
+    for (clip_name, cmds, tile_override, triggers) in sequences {
         let horizon = cmds.len();
         let init_cmd = Tensor::from_data(TensorData::new(cmds[0].to_vec(), [1, 3]), &device);
         let mut state = task.reset_with_commands(init_cmd, Mode::Eval, Key::seed(1))?;
@@ -822,19 +918,27 @@ pub(crate) fn record_velocity(
         let mut actual_poses = Vec::with_capacity(horizon + 1);
         let mut recorded_cmds = Vec::with_capacity(horizon + 1);
         let mut recorded_vels = Vec::with_capacity(horizon + 1);
+        let mut recorded_jumps = Vec::with_capacity(horizon + 1);
         let push_frame = |s: &VelocityState,
                           cmd: [f32; 3],
                           poses: &mut Vec<Vec<f32>>,
                           cs: &mut Vec<[f32; 3]>,
-                          vs: &mut Vec<[f32; 3]>|
+                          vs: &mut Vec<[f32; 3]>,
+                          js: &mut Vec<[f32; 3]>|
          -> Result<()> {
             let q = s.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
             let (v_xy, wz) = task.base_velocity_2d(s);
             let v_xy = v_xy.try_into_data()?.try_into_vec::<f32>()?;
             let wz = wz.try_into_data()?.try_into_vec::<f32>()?;
+            let j = s
+                .jump_state
+                .clone()
+                .try_into_data()?
+                .try_into_vec::<f32>()?;
             poses.push(q);
             cs.push(cmd);
             vs.push([v_xy[0], v_xy[1], wz[0]]);
+            js.push([j[0], j[1], j[2]]);
             Ok(())
         };
         push_frame(
@@ -843,6 +947,7 @@ pub(crate) fn record_velocity(
             &mut actual_poses,
             &mut recorded_cmds,
             &mut recorded_vels,
+            &mut recorded_jumps,
         )?;
         let mut fell = false;
         let mut steps_completed = 0usize;
@@ -852,6 +957,12 @@ pub(crate) fn record_velocity(
 
         for (step, &cmd) in cmds.iter().enumerate() {
             state.commands = Tensor::from_data(TensorData::new(cmd.to_vec(), [1, 3]), &device);
+            if let Some(target_h) = triggers[step] {
+                state.jump_state = Tensor::from_data(
+                    TensorData::new(vec![1.0f32, target_h, 0.0], [1, 3]),
+                    &device,
+                );
+            }
             let obs = task.policy_obs(&state, Mode::Eval, Key::seed(step as u64))?;
             let action = learner.eval_act_obs(&obs)?;
             let ctrl = task.control(&state, &action)?;
@@ -869,6 +980,7 @@ pub(crate) fn record_velocity(
                 &mut actual_poses,
                 &mut recorded_cmds,
                 &mut recorded_vels,
+                &mut recorded_jumps,
             )?;
             let v = recorded_vels.last().copied().unwrap_or([0.0; 3]);
             steps_completed += 1;
@@ -887,24 +999,26 @@ pub(crate) fn record_velocity(
             }
         }
         let denom = steps_completed.max(1) as f64;
-        put_json(
-            &output.join(format!("{clip_name}.json")),
-            &json!({
-                "hz": 50,
-                "task_id": task.env_cfg().task_id,
-                "robot_id": meta.robot_id,
-                "summary": {
-                    "steps": steps_completed,
-                    "fell": fell,
-                    "mean_step_reward": reward_sum / denom,
-                    "lin_vel_rmse": (lin_sq_sum / denom).sqrt(),
-                    "ang_vel_rmse": (ang_sq_sum / denom).sqrt(),
-                },
-                "commands": recorded_cmds,
-                "velocity": recorded_vels,
-                "actual": actual_poses,
-            }),
-        )?;
+        let mut payload = json!({
+            "hz": 50,
+            "task_id": task.env_cfg().task_id,
+            "robot_id": meta.robot_id,
+            "nominal_z": task.nominal_z(),
+            "summary": {
+                "steps": steps_completed,
+                "fell": fell,
+                "mean_step_reward": reward_sum / denom,
+                "lin_vel_rmse": (lin_sq_sum / denom).sqrt(),
+                "ang_vel_rmse": (ang_sq_sum / denom).sqrt(),
+            },
+            "commands": recorded_cmds,
+            "velocity": recorded_vels,
+            "actual": actual_poses,
+        });
+        if task.has_jump() {
+            payload["jump_state"] = json!(recorded_jumps);
+        }
+        put_json(&output.join(format!("{clip_name}.json")), &payload)?;
     }
     Ok(())
 }

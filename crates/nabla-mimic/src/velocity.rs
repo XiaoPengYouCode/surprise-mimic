@@ -27,6 +27,8 @@ pub struct VelocityState {
     pub warm: Tensor<2>,
     pub previous: Tensor<2>,
     pub commands: Tensor<2>,
+    /// Optional per-world jump command state `[N, 3]`: `[active, target_height, phase]`.
+    pub jump_state: Tensor<2>,
     pub friction: Tensor<1>,
     pub com: Tensor<2>,
     pub bias: Tensor<2>,
@@ -45,6 +47,12 @@ struct ClearanceTarget {
     center: Tensor<2>,
     axes: [Tensor<2>; 3],
     radius: f32,
+}
+
+struct FootTarget {
+    chain: Vec<ChainStep>,
+    mid: Tensor<2>,
+    radius: f64,
 }
 
 enum CompiledReward {
@@ -92,6 +100,11 @@ enum CompiledReward {
         linear: f64,
         quadratic: f64,
     },
+    JumpApexHeight {
+        weight: f64,
+        inv_broad_sq: f64,
+        inv_sharp_sq: f64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +114,15 @@ struct VelocityCommandSpec {
     ang_vel_z: [f32; 2],
     resample_prob: f32,
     standing_prob: f32,
+}
+
+#[derive(Clone, Copy)]
+struct JumpCommandSpec {
+    height_range: [f32; 2],
+    duration_steps: u32,
+    trigger_prob: f32,
+    apex_phase: f64,
+    apex_phase_std: f64,
 }
 
 fn data<const D: usize>(v: Vec<f32>, dims: [usize; D], d: &Device) -> Tensor<D> {
@@ -113,6 +135,7 @@ pub struct VelocityTask {
     reset_params: ResetRandomizationParams,
     interval_pushes: Vec<PushEventSpec>,
     command_spec: VelocityCommandSpec,
+    jump_spec: Option<JumpCommandSpec>,
     policy_obs: ObsManager,
     critic_obs: ObsManager,
     obs_spec: ObsGroupsSpec,
@@ -131,6 +154,7 @@ pub struct VelocityTask {
     soft_hi: Tensor<2>,
     rewards: Vec<CompiledReward>,
     clearance_targets: Vec<ClearanceTarget>,
+    foot_targets: Vec<FootTarget>,
     terrain: Option<GeneratedTerrain>,
     terrain_sampler: Option<TerrainSampler>,
 }
@@ -169,6 +193,22 @@ impl VelocityTask {
             ang_vel_z,
             resample_prob,
             standing_prob,
+        };
+        let jump_spec = match env_cfg.commands.jump() {
+            Some(CommandTerm::Jump {
+                height_range,
+                duration_steps,
+                trigger_prob,
+                apex_phase,
+                apex_phase_std,
+            }) => Some(JumpCommandSpec {
+                height_range,
+                duration_steps,
+                trigger_prob,
+                apex_phase: f64::from(apex_phase),
+                apex_phase_std: f64::from(apex_phase_std),
+            }),
+            _ => None,
         };
         let policy_group = env_cfg
             .observations
@@ -271,6 +311,22 @@ impl VelocityTask {
                     linear,
                     quadratic,
                 },
+                RewardTerm::JumpApexHeight {
+                    broad_std,
+                    sharp_std,
+                } => {
+                    if jump_spec.is_none() {
+                        return Err(Error::Invalid(format!(
+                            "reward `{}` requires a CommandTerm::Jump command",
+                            entry.name
+                        )));
+                    }
+                    CompiledReward::JumpApexHeight {
+                        weight: entry.weight,
+                        inv_broad_sq: 1.0 / (broad_std * broad_std),
+                        inv_sharp_sq: 1.0 / (sharp_std * sharp_std),
+                    }
+                }
                 other => {
                     return Err(Error::Invalid(format!(
                         "unsupported VelocityTask reward term `{}`: {other:?}",
@@ -294,6 +350,26 @@ impl VelocityTask {
                         parameter(&cb.axes[2]),
                     ],
                     radius: cb.radius as f32,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let foot_targets = if jump_spec.is_some() {
+            model
+                .feet()
+                .iter()
+                .map(|foot| {
+                    let mid = [
+                        0.5 * (foot.points[0][0] + foot.points[1][0]),
+                        0.5 * (foot.points[0][1] + foot.points[1][1]),
+                        0.5 * (foot.points[0][2] + foot.points[1][2]),
+                    ];
+                    FootTarget {
+                        chain: Kinematics::chain(&model, foot.body, device),
+                        mid: parameter(&mid),
+                        radius: foot.radius,
+                    }
                 })
                 .collect()
         } else {
@@ -357,6 +433,7 @@ impl VelocityTask {
             reset_params,
             interval_pushes,
             command_spec,
+            jump_spec,
             policy_obs,
             critic_obs,
             obs_spec,
@@ -375,6 +452,7 @@ impl VelocityTask {
             soft_hi,
             rewards,
             clearance_targets,
+            foot_targets,
             terrain,
             terrain_sampler,
         })
@@ -403,6 +481,16 @@ impl VelocityTask {
     #[must_use]
     pub fn generated_terrain(&self) -> Option<&GeneratedTerrain> {
         self.terrain.as_ref()
+    }
+
+    #[must_use]
+    pub fn has_jump(&self) -> bool {
+        self.jump_spec.is_some()
+    }
+
+    #[must_use]
+    pub fn jump_duration_steps(&self) -> Option<u32> {
+        self.jump_spec.map(|s| s.duration_steps)
     }
 
     #[must_use]
@@ -537,6 +625,7 @@ impl VelocityTask {
             warm: Tensor::zeros([count, self.model.qvel()], d),
             previous: Tensor::zeros([count, num_actions], d),
             commands,
+            jump_state: Tensor::zeros([count, 3], d),
             friction,
             com,
             bias,
@@ -582,12 +671,27 @@ impl VelocityTask {
         physics: (Tensor<2>, Tensor<2>, Tensor<2>),
     ) -> Result<VelocityState> {
         let (qpos, qvel, warm) = physics;
+        let jump_state = if let Some(spec) = self.jump_spec {
+            let [n, _] = state.jump_state.dims();
+            let active = part(&state.jump_state, 0, 1);
+            let target_h = part(&state.jump_state, 1, 1);
+            let phase = part(&state.jump_state, 2, 1);
+            let next_phase = phase + active.clone() * (1.0 / f64::from(spec.duration_steps));
+            let keep = active
+                .clone()
+                .greater_elem(0.5)
+                .bool_and(next_phase.clone().lower_elem(1.0));
+            cat(vec![active, target_h, next_phase]).mask_fill(keep.bool_not().expand([n, 3]), 0.0)
+        } else {
+            state.jump_state.clone()
+        };
         Ok(VelocityState {
             qpos,
             qvel,
             warm,
             previous: action.clone(),
             commands: state.commands.clone(),
+            jump_state,
             friction: state.friction.clone(),
             com: state.com.clone(),
             bias: state.bias.clone(),
@@ -596,28 +700,54 @@ impl VelocityTask {
         })
     }
 
-    /// Stochastically resamples velocity commands for non-reset worlds between steps.
+    /// Stochastically resamples velocity and jump commands for non-reset worlds between steps.
     pub fn resample_commands(
         &self,
         mut state: VelocityState,
         done: &Tensor<1, Bool>,
         key: Key,
     ) -> Result<VelocityState> {
-        let prob = self.command_spec.resample_prob;
-        if prob <= 0.0 {
-            return Ok(state);
-        }
         let n = state.steps.len();
-        let keys = Keys::root(key.child(81), &self.device).split(n)?;
-        let trigger = keys
-            .child(0)?
-            .uniform(1)?
-            .squeeze_dim::<1>(1)
-            .lower_elem(f64::from(prob))
-            .bool_and(done.clone().bool_not());
-        let fresh = self.sample_commands(&keys.child(1)?)?;
-        let mask = trigger.unsqueeze_dim::<2>(1).expand([n, 3]);
-        state.commands = state.commands.mask_where(mask, fresh);
+        let not_done = done.clone().bool_not();
+        let prob = self.command_spec.resample_prob;
+        if prob > 0.0 {
+            let keys = Keys::root(key.child(81), &self.device).split(n)?;
+            let trigger = keys
+                .child(0)?
+                .uniform(1)?
+                .squeeze_dim::<1>(1)
+                .lower_elem(f64::from(prob))
+                .bool_and(not_done.clone());
+            let fresh = self.sample_commands(&keys.child(1)?)?;
+            let mask = trigger.unsqueeze_dim::<2>(1).expand([n, 3]);
+            state.commands = state.commands.mask_where(mask, fresh);
+        }
+        if let Some(spec) = self.jump_spec
+            && spec.trigger_prob > 0.0
+        {
+            let keys = Keys::root(key.child(83), &self.device).split(n)?;
+            let active = part(&state.jump_state, 0, 1)
+                .squeeze_dim::<1>(1)
+                .greater_elem(0.5);
+            let can_trigger = not_done.bool_and(active.bool_not());
+            let fire = keys
+                .child(0)?
+                .uniform(1)?
+                .squeeze_dim::<1>(1)
+                .lower_elem(f64::from(spec.trigger_prob))
+                .bool_and(can_trigger);
+            let u = keys.child(1)?.uniform(1)?;
+            let lo = f64::from(spec.height_range[0]);
+            let span = f64::from(spec.height_range[1] - spec.height_range[0]);
+            let target_h = u * span + lo;
+            let fresh = cat(vec![
+                Tensor::ones([n, 1], &self.device),
+                target_h,
+                Tensor::zeros([n, 1], &self.device),
+            ]);
+            let mask = fire.unsqueeze_dim::<2>(1).expand([n, 3]);
+            state.jump_state = state.jump_state.mask_where(mask, fresh);
+        }
         Ok(state)
     }
 
@@ -689,12 +819,30 @@ impl VelocityTask {
         }
     }
 
-    fn context<'a>(&'a self, state: &'a VelocityState) -> ObsContext<'a> {
+    fn jump_obs_features(&self, state: &VelocityState) -> Tensor<2> {
+        let active = part(&state.jump_state, 0, 1);
+        let target_h = part(&state.jump_state, 1, 1);
+        let phase = part(&state.jump_state, 2, 1);
+        let angle = phase * std::f64::consts::PI;
+        cat(vec![
+            active.clone(),
+            target_h,
+            angle.clone().sin() * active.clone(),
+            angle.cos() * active,
+        ])
+    }
+
+    fn context<'a>(
+        &'a self,
+        state: &'a VelocityState,
+        jump_cmd: Option<&'a Tensor<2>>,
+    ) -> ObsContext<'a> {
         ObsContext {
             qpos: &state.qpos,
             qvel: &state.qvel,
             previous: &state.previous,
             commands: &state.commands,
+            jump_cmd,
             friction: &state.friction,
             com: &state.com,
             bias: &state.bias,
@@ -704,21 +852,30 @@ impl VelocityTask {
 
     /// Evaluates the differentiable policy observation vector `[N, policy_dim]`.
     pub fn policy_obs(&self, state: &VelocityState, mode: Mode, key: Key) -> Result<Tensor<2>> {
-        self.policy_obs
-            .eval_frame(&self.context(state), mode, Some(key.child(11)))
+        let jump_obs = self.jump_spec.map(|_| self.jump_obs_features(state));
+        self.policy_obs.eval_frame(
+            &self.context(state, jump_obs.as_ref()),
+            mode,
+            Some(key.child(11)),
+        )
     }
 
     /// Evaluates the privileged critic observation vector `[N, critic_dim]`.
     pub fn critic_obs(&self, state: &VelocityState) -> Result<Tensor<2>> {
+        let jump_obs = self.jump_spec.map(|_| self.jump_obs_features(state));
         self.critic_obs
-            .eval_frame(&self.context(state), Mode::Eval, None)
+            .eval_frame(&self.context(state, jump_obs.as_ref()), Mode::Eval, None)
     }
 
     /// Evaluates both policy and critic observations.
     pub fn observe(&self, state: &VelocityState, mode: Mode, key: Key) -> Result<VelocityObs> {
+        let jump_obs = self.jump_spec.map(|_| self.jump_obs_features(state));
+        let ctx = self.context(state, jump_obs.as_ref());
         Ok(VelocityObs {
-            policy: self.policy_obs(state, mode, key)?,
-            critic: self.critic_obs(state)?,
+            policy: self
+                .policy_obs
+                .eval_frame(&ctx, mode, Some(key.child(11)))?,
+            critic: self.critic_obs.eval_frame(&ctx, Mode::Eval, None)?,
         })
     }
 
@@ -728,6 +885,36 @@ impl VelocityTask {
         let v_body = rotate(&conjugate(&yaw(&q)), &part(&state.qvel, 0, 3));
         let wz = part(&state.qvel, 5, 1).squeeze_dim::<1>(1);
         (part(&v_body, 0, 2), wz)
+    }
+
+    fn min_foot_clearance(&self, qpos: &Tensor<2>) -> Option<Tensor<1>> {
+        if self.foot_targets.is_empty() {
+            return None;
+        }
+        let ground_z = self
+            .terrain_sampler
+            .as_ref()
+            .map(|t| t.root_ground_z(qpos).squeeze_dim::<1>(1));
+        let mut min_z: Option<Tensor<1>> = None;
+        for foot in &self.foot_targets {
+            let (pos, q) = Kinematics::eval_chain(qpos, &foot.chain);
+            let world_pt = pos + rotate(&q, &foot.mid);
+            let mut clear = part(&world_pt, 2, 1).squeeze_dim::<1>(1) - foot.radius;
+            if let Some(gz) = &ground_z {
+                clear = clear - gz.clone();
+            }
+            min_z = Some(match min_z {
+                Some(prev) => prev.min_pair(clear),
+                None => clear,
+            });
+        }
+        min_z
+    }
+
+    /// Differentiable per-world minimum foot/wheel-to-ground clearance `[N]` in meters
+    /// (`None` when the robot has no configured foot geoms or the task has no jump command).
+    pub fn foot_clearance(&self, state: &VelocityState) -> Option<Tensor<1>> {
+        self.min_foot_clearance(&state.qpos)
     }
 
     fn torso_clearance(&self, state: &VelocityState) -> Option<Tensor<1>> {
@@ -765,6 +952,12 @@ impl VelocityTask {
         let g = gravity(&q_root);
         let v_body = rotate(&conjugate(&yaw(&q_root)), &part(&next.qvel, 0, 3));
         let q_joints = part(&next.qpos, 7, self.model.joints());
+        let keep_loco = self.jump_spec.map(|_| {
+            let active = part(&next.jump_state, 0, 1).squeeze_dim::<1>(1);
+            let phase = part(&next.jump_state, 2, 1).squeeze_dim::<1>(1);
+            let in_jump_flight = active.greater_elem(0.5).bool_and(phase.lower_elem(0.80));
+            in_jump_flight.bool_not().float()
+        });
         let mut total = Tensor::zeros([n], &next.qpos.device());
 
         for term in &self.rewards {
@@ -788,13 +981,21 @@ impl VelocityTask {
                     inv_std_sq,
                 } => {
                     let err_sq = (self.relative_root_z(&next.qpos) - *target_z).square();
-                    (err_sq * (-inv_std_sq)).exp() * (weight * dt)
+                    let raw = (err_sq * (-inv_std_sq)).exp() * (weight * dt);
+                    match &keep_loco {
+                        Some(mask) => raw * mask.clone(),
+                        None => raw,
+                    }
                 }
                 CompiledReward::FlatOrientation { weight } => {
                     part(&g, 0, 2).square().sum_dim(1).squeeze_dim::<1>(1) * (weight * dt)
                 }
                 CompiledReward::LinVelZPenalty { weight } => {
-                    part(&next.qvel, 2, 1).square().squeeze_dim::<1>(1) * (weight * dt)
+                    let raw = part(&next.qvel, 2, 1).square().squeeze_dim::<1>(1) * (weight * dt);
+                    match &keep_loco {
+                        Some(mask) => raw * mask.clone(),
+                        None => raw,
+                    }
                 }
                 CompiledReward::AngVelXYPenalty { weight } => {
                     part(&next.qvel, 3, 2)
@@ -808,14 +1009,22 @@ impl VelocityTask {
                     let Some(selected) = sel.apply(&diff) else {
                         continue;
                     };
-                    selected.square().mean_dim(1).squeeze_dim::<1>(1) * (weight * dt)
+                    let raw = selected.square().mean_dim(1).squeeze_dim::<1>(1) * (weight * dt);
+                    match &keep_loco {
+                        Some(mask) => raw * mask.clone(),
+                        None => raw,
+                    }
                 }
                 CompiledReward::ActionSmoothness { weight } => {
-                    (action.clone() - prev.previous.clone())
+                    let raw = (action.clone() - prev.previous.clone())
                         .square()
                         .mean_dim(1)
                         .squeeze_dim::<1>(1)
-                        * (weight * dt)
+                        * (weight * dt);
+                    match &keep_loco {
+                        Some(mask) => raw * (mask.clone() * 0.85 + 0.15),
+                        None => raw,
+                    }
                 }
                 CompiledReward::ActionRate { weight } => {
                     ((action.clone() - prev.previous.clone()) * self.action_scale.clone())
@@ -825,11 +1034,15 @@ impl VelocityTask {
                         * (weight * dt)
                 }
                 CompiledReward::JointLimit { weight } => {
-                    (relu(q_joints.clone() - self.soft_hi.clone())
+                    let raw = (relu(q_joints.clone() - self.soft_hi.clone())
                         + relu(self.soft_lo.clone() - q_joints.clone()))
                     .sum_dim(1)
                     .squeeze_dim::<1>(1)
-                        * (weight * dt)
+                        * (weight * dt);
+                    match &keep_loco {
+                        Some(mask) => raw * mask.clone(),
+                        None => raw,
+                    }
                 }
                 CompiledReward::AliveBonus { weight } => {
                     Tensor::ones([n], &next.qpos.device()) * (weight * dt)
@@ -845,6 +1058,44 @@ impl VelocityTask {
                     };
                     let violation = relu(clear.mul_scalar(-1.0).add_scalar(*margin)) / *margin;
                     (violation.clone() * *linear + violation.square() * *quadratic) * (weight * dt)
+                }
+                CompiledReward::JumpApexHeight {
+                    weight,
+                    inv_broad_sq,
+                    inv_sharp_sq,
+                } => {
+                    let Some(spec) = self.jump_spec else {
+                        continue;
+                    };
+                    let active = part(&next.jump_state, 0, 1).squeeze_dim::<1>(1);
+                    let target_h = part(&next.jump_state, 1, 1).squeeze_dim::<1>(1);
+                    let phase = part(&next.jump_state, 2, 1).squeeze_dim::<1>(1);
+                    let w_apex = ((phase.clone() - spec.apex_phase) / spec.apex_phase_std)
+                        .square()
+                        .neg()
+                        .exp();
+                    let z_goal = target_h.clone() + self.nominal_z;
+                    let err_sq = (self.relative_root_z(&next.qpos) - z_goal).square();
+                    let apex_score = (err_sq.clone() * (-inv_broad_sq)).exp() * 0.5
+                        + (err_sq * (-inv_sharp_sq)).exp() * 0.5;
+                    let clear_score = if let Some(clear) = self.min_foot_clearance(&next.qpos) {
+                        let target_clear = relu(target_h.clone() - 0.16) + 0.06;
+                        let ratio = relu(clear) / target_clear;
+                        (ratio * (-2.5)).exp().neg() + 1.0
+                    } else {
+                        Tensor::zeros([n], &next.qpos.device())
+                    };
+                    let launch_phase = (spec.apex_phase - 0.18).max(0.20);
+                    let w_launch = ((phase - launch_phase) / 0.08).square().neg().exp();
+                    let vz = part(&next.qvel, 2, 1).squeeze_dim::<1>(1);
+                    let v_goal = (relu(target_h - 0.12) * (2.0 * 9.81) + 0.5).sqrt();
+                    let raw_launch = ((vz - v_goal.clone()) / 1.1).square().neg().exp();
+                    let base_launch = (v_goal / 1.1).square().neg().exp();
+                    let launch_score = relu(raw_launch - base_launch);
+                    active
+                        * (w_apex * (apex_score * 0.40 + clear_score * 0.35)
+                            + w_launch * launch_score * 0.35)
+                        * (weight * dt)
                 }
             };
             total = total + contrib;
@@ -1213,6 +1464,75 @@ mod tests {
         assert_eq!(rough_obs.critic.dims(), [4, 81]);
         let crit_vals = rough_obs.critic.try_into_data()?.try_into_vec_as::<f32>()?;
         assert!(crit_vals.iter().all(|v| v.is_finite()));
+
+        // Verify jump_serialleg compiles JumpCommand (33 policy, 61 critic), ticks phase,
+        // and delivers positive upward height gradient ∂r/∂z at apex_phase.
+        let jump_task = VelocityTask::from_model_with_cfg(
+            Model::from_spec(&spec)?,
+            ManagerBasedRlEnvCfg::jump_serialleg().into_play(),
+            d,
+        )?;
+        assert!(jump_task.has_jump());
+        assert_eq!(jump_task.jump_duration_steps(), Some(50));
+        assert_eq!(jump_task.policy_dim(), 33);
+        assert_eq!(jump_task.critic_dim(), 61);
+        let mut jump_state = jump_task.reset(2, Mode::Eval, Key::seed(19))?;
+        // World 0: active jump at phase=0.54 (next phase = 0.56, right at apex_phase=0.56)
+        // World 1: idle (no jump active)
+        jump_state.jump_state = Tensor::from_data(
+            TensorData::new(vec![1.0f32, 0.35, 0.54, 0.0, 0.0, 0.0], [2, 3]),
+            d,
+        );
+        let q_leaf = jump_state.qpos.clone().inner().autodiff().require_grad();
+        let a_zero = Tensor::zeros([2, 6], d);
+        let next = jump_task.advance(
+            &jump_state,
+            &a_zero,
+            (
+                q_leaf.clone(),
+                jump_state.qvel.clone(),
+                jump_state.warm.clone(),
+            ),
+        )?;
+        let rew = jump_task.reward(&jump_state, &next, &a_zero)?;
+        let grads = rew.sum().backward();
+        let grad_q = q_leaf
+            .grad(&grads)
+            .unwrap()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        // World 0 at z=0.22 with z_goal=0.57 must have strong positive ∂r/∂z (> 0.1).
+        assert!(
+            grad_q[2] > 0.1,
+            "expected positive upward jump gradient ∂r/∂z, got {}",
+            grad_q[2]
+        );
+        // World 1 (idle at nominal_z=0.22) must have ~0 height gradient.
+        let nq = jump_task.model().qpos();
+        assert!(
+            grad_q[nq + 2].abs() < 1e-4,
+            "idle world at nominal_z should have ~0 ∂r/∂z, got {}",
+            grad_q[nq + 2]
+        );
+        // Verify phase resets cleanly to 0 when crossing 1.0.
+        jump_state.jump_state = Tensor::from_data(
+            TensorData::new(vec![1.0f32, 0.35, 0.99, 0.0, 0.0, 0.0], [2, 3]),
+            d,
+        );
+        let finished = jump_task.advance(
+            &jump_state,
+            &a_zero,
+            (
+                jump_state.qpos.clone(),
+                jump_state.qvel.clone(),
+                jump_state.warm.clone(),
+            ),
+        )?;
+        let js = finished
+            .jump_state
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        assert_eq!(js, vec![0.0; 6]);
         Ok(())
     }
 }

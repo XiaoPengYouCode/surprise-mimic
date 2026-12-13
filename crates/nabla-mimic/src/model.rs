@@ -290,6 +290,11 @@ impl Model {
         out
     }
 
+    #[must_use]
+    pub fn feet(&self) -> &[FootCapsule] {
+        &self.feet
+    }
+
     pub fn foot_min(&self, q: &[f64]) -> f64 {
         let zeros = vec![0.; self.qvel()];
         let state = self.bodies(q, &zeros);

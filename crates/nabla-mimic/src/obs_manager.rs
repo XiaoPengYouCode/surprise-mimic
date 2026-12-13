@@ -91,6 +91,7 @@ pub struct ObsContext<'a> {
     pub qvel: &'a Tensor<2>,
     pub previous: &'a Tensor<2>,
     pub commands: &'a Tensor<2>,
+    pub jump_cmd: Option<&'a Tensor<2>>,
     pub friction: &'a Tensor<1>,
     pub com: &'a Tensor<2>,
     pub bias: &'a Tensor<2>,
@@ -198,6 +199,7 @@ enum CompiledKind {
     },
     LastAction,
     VelocityCommand2D,
+    JumpCommand,
     RootHeight,
     DomainContext,
     HeightScan {
@@ -289,6 +291,7 @@ impl ObsManager {
                 }
                 ObsTerm::LastAction => (CompiledKind::LastAction, num_actions),
                 ObsTerm::VelocityCommand2D => (CompiledKind::VelocityCommand2D, 3),
+                ObsTerm::JumpCommand => (CompiledKind::JumpCommand, 4),
                 ObsTerm::RootHeight => (CompiledKind::RootHeight, 1),
                 ObsTerm::DomainContext => (CompiledKind::DomainContext, 4 + joints),
                 ObsTerm::HeightScan {
@@ -432,6 +435,9 @@ impl ObsManager {
                 }
                 CompiledKind::LastAction => ctx.previous.clone(),
                 CompiledKind::VelocityCommand2D => ctx.commands.clone(),
+                CompiledKind::JumpCommand => ctx.jump_cmd.cloned().ok_or_else(|| {
+                    Error::Invalid("ObsTerm::JumpCommand requires `jump_cmd` in ObsContext".into())
+                })?,
                 CompiledKind::RootHeight => {
                     let z = part(ctx.qpos, 2, 1);
                     match ctx.terrain {

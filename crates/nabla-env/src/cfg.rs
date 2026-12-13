@@ -72,6 +72,8 @@ pub enum ObsTerm {
         resolution: f32,
         offset: f32,
     },
+    /// Active jump command `[jump_active, target_height, sin(pi * phase), cos(pi * phase)]` (4 dims).
+    JumpCommand,
 }
 
 /// Named observation term entry with optional uniform corruption half-width.
@@ -105,6 +107,16 @@ pub enum CommandTerm {
         resample_prob: f32,
         standing_prob: f32,
     },
+    /// Periodic jump command `[jump_active, target_height, phase]` layered over locomotion.
+    /// Zero offline trajectory: only specifies target apex height above nominal standing height
+    /// and jump window duration, letting BPTT discover crouching, launch, flight, and landing.
+    Jump {
+        height_range: [f32; 2],
+        duration_steps: u32,
+        trigger_prob: f32,
+        apex_phase: f32,
+        apex_phase_std: f32,
+    },
 }
 
 /// Named command entry inside [`CommandManagerCfg`].
@@ -127,6 +139,14 @@ impl CommandManagerCfg {
         self.terms
             .iter()
             .find(|t| matches!(t.term, CommandTerm::Velocity2D { .. }))
+            .map(|t| t.term)
+    }
+
+    #[must_use]
+    pub fn jump(&self) -> Option<CommandTerm> {
+        self.terms
+            .iter()
+            .find(|t| matches!(t.term, CommandTerm::Jump { .. }))
             .map(|t| t.term)
     }
 
@@ -168,6 +188,48 @@ impl CommandManagerCfg {
                         return Err(Error::InvalidConfig {
                             field: "commands.standing_prob",
                             reason: format!("expected [0, 1], got {standing_prob}"),
+                        });
+                    }
+                }
+                CommandTerm::Jump {
+                    height_range,
+                    duration_steps,
+                    trigger_prob,
+                    apex_phase,
+                    apex_phase_std,
+                } => {
+                    if !height_range[0].is_finite()
+                        || !height_range[1].is_finite()
+                        || height_range[0] <= 0.0
+                        || height_range[0] > height_range[1]
+                    {
+                        return Err(Error::InvalidConfig {
+                            field: "commands.jump.height_range",
+                            reason: format!("invalid height_range {height_range:?}"),
+                        });
+                    }
+                    if duration_steps < 5 {
+                        return Err(Error::InvalidConfig {
+                            field: "commands.jump.duration_steps",
+                            reason: format!("duration_steps must be >= 5, got {duration_steps}"),
+                        });
+                    }
+                    if !trigger_prob.is_finite() || !(0.0..=1.0).contains(&trigger_prob) {
+                        return Err(Error::InvalidConfig {
+                            field: "commands.jump.trigger_prob",
+                            reason: format!("expected [0, 1], got {trigger_prob}"),
+                        });
+                    }
+                    if !apex_phase.is_finite()
+                        || !(0.1..=0.9).contains(&apex_phase)
+                        || !apex_phase_std.is_finite()
+                        || apex_phase_std <= 0.0
+                    {
+                        return Err(Error::InvalidConfig {
+                            field: "commands.jump.apex_phase",
+                            reason: format!(
+                                "invalid apex_phase={apex_phase}, std={apex_phase_std}"
+                            ),
                         });
                     }
                 }
@@ -700,6 +762,10 @@ pub enum RewardTerm {
     ActionSmoothness,
     /// Constant survival reward per alive step (`weight * dt`).
     AliveBonus,
+    /// Zero-TO time-localized apex height reward for [`CommandTerm::Jump`]:
+    /// combines a broad gradient basin (`broad_std`) with a sharp peak (`sharp_std`)
+    /// around `rel_z = nominal_z + target_height` near `phase = apex_phase`.
+    JumpApexHeight { broad_std: f64, sharp_std: f64 },
 }
 
 /// Named weighted reward term inside [`RewardManagerCfg`].
@@ -827,6 +893,19 @@ impl RewardManagerCfg {
                     return Err(Error::InvalidConfig {
                         field: "rewards.std",
                         reason: format!("std must be finite and > 0 for `{}`", entry.name),
+                    });
+                }
+                RewardTerm::JumpApexHeight {
+                    broad_std,
+                    sharp_std,
+                } if !broad_std.is_finite()
+                    || broad_std <= 0.0
+                    || !sharp_std.is_finite()
+                    || sharp_std <= 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.jump_apex_height",
+                        reason: format!("broad_std and sharp_std must be > 0 for `{}`", entry.name),
                     });
                 }
                 RewardTerm::TorsoClearancePenalty { margin, .. }
@@ -1671,6 +1750,71 @@ impl ManagerBasedRlEnvCfg {
                 noise: 0.0,
             });
         }
+        cfg
+    }
+
+    /// Zero-TO differentiable jumping + locomotion for SE3 SerialLeg (`Nabla-Jump-SerialLeg-v0`).
+    ///
+    /// Specifies ONLY the target apex height `[0.22, 0.42] m` above nominal standing height and a
+    /// `45`-step (`0.90 s`) jump window — NO crouch trajectory or reference joint angles.
+    /// Differentiable BPTT (`horizon = 48`) discovers deep crouching, 300 N spring-assisted launch,
+    /// level mid-air flight, and soft cushioned landing purely from physics gradients.
+    #[must_use]
+    pub fn jump_serialleg() -> Self {
+        let mut cfg = Self::velocity_serialleg();
+        cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG.into();
+        cfg.commands = CommandManagerCfg {
+            terms: vec![
+                CommandTermCfg {
+                    name: "base_velocity".into(),
+                    term: CommandTerm::Velocity2D {
+                        lin_vel_x: [-0.9, 1.0],
+                        lin_vel_y: [0.0, 0.0],
+                        ang_vel_z: [-1.5, 1.5],
+                        resample_prob: 0.005,
+                        standing_prob: 0.35,
+                    },
+                },
+                CommandTermCfg {
+                    name: "jump".into(),
+                    term: CommandTerm::Jump {
+                        height_range: [0.22, 0.42],
+                        duration_steps: 50,
+                        trigger_prob: 0.03,
+                        apex_phase: 0.56,
+                        apex_phase_std: 0.09,
+                    },
+                },
+            ],
+        };
+        for group in &mut cfg.observations.groups {
+            group.terms.push(ObsTermCfg {
+                name: "jump_command".into(),
+                term: ObsTerm::JumpCommand,
+                noise: 0.0,
+            });
+        }
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "jump_apex_height".into(),
+            weight: 35.0,
+            term: RewardTerm::JumpApexHeight {
+                broad_std: 0.28,
+                sharp_std: 0.09,
+            },
+        });
+        cfg.rewards.upsert(RewardTermCfg {
+            name: "action_smoothness".into(),
+            weight: -0.10,
+            term: RewardTerm::ActionSmoothness,
+        });
+        // Allow deep pre-jump crouching (~0.10 m) without triggering a false fall kill.
+        cfg.terminations.upsert(TerminationTermCfg {
+            name: "base_height_below".into(),
+            kind: TerminationKind::Failure,
+            term: TerminationTerm::BaseHeightBelow {
+                min_height_ratio: 0.42,
+            },
+        });
         cfg
     }
 

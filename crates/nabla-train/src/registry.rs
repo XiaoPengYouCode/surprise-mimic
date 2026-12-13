@@ -2,10 +2,10 @@
 
 use crate::Result;
 use nabla_env::{
-    EventMode, ManagerBasedRlEnvCfg, RewardTerm, TASK_BENI_STUNTS, TASK_VELOCITY_FLAT,
-    TASK_VELOCITY_ROUGH, TASK_VELOCITY_SERIALLEG, TASK_VELOCITY_SERIALLEG_ROUGH,
-    TASK_VELOCITY_WHEEL_LEGGED, TaskFamily, default_task_id_for_robot, list_env_tasks,
-    load_env_cfg,
+    EventMode, ManagerBasedRlEnvCfg, RewardTerm, TASK_BENI_STUNTS, TASK_JUMP_SERIALLEG,
+    TASK_VELOCITY_FLAT, TASK_VELOCITY_ROUGH, TASK_VELOCITY_SERIALLEG,
+    TASK_VELOCITY_SERIALLEG_ROUGH, TASK_VELOCITY_WHEEL_LEGGED, TaskFamily,
+    default_task_id_for_robot, list_env_tasks, load_env_cfg,
 };
 use nabla_po::{HORIZON, LrScheduleCfg, UPDATES, WORLDS};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,18 @@ impl RunnerCfg {
             lr_schedule: LrScheduleCfg::from_scratch(),
         }
     }
+
+    #[must_use]
+    pub fn jump_serialleg() -> Self {
+        Self {
+            worlds: 256,
+            horizon: 56,
+            regression_rows: 2048,
+            chunk_rows: 1024,
+            updates: 2000,
+            lr_schedule: LrScheduleCfg::from_scratch(),
+        }
+    }
 }
 
 /// Resolved task bundle consumed by `train`, `evaluate`, and `record`.
@@ -97,6 +109,8 @@ pub struct TaskSummary {
 fn default_runner_for_task(task_id: &str) -> RunnerCfg {
     if task_id.eq_ignore_ascii_case(TASK_BENI_STUNTS) {
         RunnerCfg::beni_default()
+    } else if task_id.eq_ignore_ascii_case(TASK_JUMP_SERIALLEG) {
+        RunnerCfg::jump_serialleg()
     } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_WHEEL_LEGGED)
         || task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG)
         || task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG_ROUGH)
@@ -134,6 +148,7 @@ pub fn list_tasks() -> Vec<TaskSummary> {
                         t.term,
                         RewardTerm::TorsoClearancePenalty { .. }
                             | RewardTerm::SoftLandingAbsorption { .. }
+                            | RewardTerm::JumpApexHeight { .. }
                     )
                 })
                 .map(|t| t.name.clone())
