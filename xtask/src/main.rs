@@ -191,9 +191,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             ("train" | "evaluate" | "record", "--task") => {
                 robot.task = Some(value.to_str().ok_or("--task requires UTF-8 text")?);
             }
-            ("train" | "evaluate" | "record", "--task-config") => {
-                robot.task_config = Some(Path::new(value));
-            }
             ("codegen" | "train" | "evaluate" | "record", "--model") => {
                 robot.model_json = Some(Path::new(value));
             }
@@ -407,8 +404,8 @@ mod tests {
         ]));
         assert!(valid(&[
             "evaluate",
-            "--task-config",
-            "custom_task.toml",
+            "--task",
+            "Nabla-Jump-SerialLeg-Rough-v0",
             "--checkpoint",
             "model.bpk",
             "--output",

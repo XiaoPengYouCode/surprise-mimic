@@ -10,4 +10,3 @@ description = "Isaac Lab-inspired manager-based RL environment configuration, tr
 burn = { workspace = true, features = ["autodiff", "std"] }
 serde = { workspace = true }
 thiserror = "2"
-toml = { workspace = true }

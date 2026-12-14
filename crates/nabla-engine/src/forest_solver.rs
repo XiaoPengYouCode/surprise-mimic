@@ -254,6 +254,7 @@ pub(crate) struct ForestDims {
     pub w_ec_j: usize,         // max_ec * 3 * nv
     pub w_ec_meta: usize,      // max_ec * 6 ([aref0, aref1, aref2, d0, mu1, mu2])
     pub w_ec_aux: usize,       // max_ec * 6 ([rb0..2, dr0..2])
+    pub w_ec_ci: usize,        // max_ec (contact index ci for elliptic contacts)
     pub w_t_j: usize,          // nv (scratch tendon Jacobian)
     pub w_mat_fallback: usize, // only allocated when !use_shared
     // Extra adjoint scratch (reuses same work buffer in VJP kernel):
@@ -1036,6 +1037,7 @@ impl PackedForestModel {
         let w_ec_j = alloc((max_ec * 3 * nv).max(1));
         let w_ec_meta = alloc((max_ec * 6).max(1));
         let w_ec_aux = alloc((max_ec * 6).max(1));
+        let w_ec_ci = alloc(max_ec.max(1));
         let w_t_j = alloc(if has_tendon { nv } else { 1 });
         let w_mat_fallback = alloc(if use_shared { 1 } else { ms });
         let w_lam1 = alloc(nv);
@@ -1240,6 +1242,7 @@ impl PackedForestModel {
             w_ec_j,
             w_ec_meta,
             w_ec_aux,
+            w_ec_ci,
             w_t_j,
             w_mat_fallback,
             w_lam1,
@@ -2557,6 +2560,7 @@ fn compute_kin_and_dyn(
     model_f: &[f32],
     com: &[f32],
     com_off: usize,
+    mass_scale: f32,
     work: &mut [f32],
     base: usize,
     mat: &mut [f32],
@@ -2793,10 +2797,10 @@ fn compute_kin_and_dyn(
         let q_inert = qb.mul(Quat::load(model_f, d.f_iquat + b * 4));
         store_mat3_from_quat(q_inert, work, base + d.w_ximat + b * 9);
 
-        let mass = model_f[d.f_mass + b];
-        let in0 = model_f[d.f_inert + b * 3];
-        let in1 = model_f[d.f_inert + b * 3 + 1];
-        let in2 = model_f[d.f_inert + b * 3 + 2];
+        let mass = model_f[d.f_mass + b] * mass_scale;
+        let in0 = model_f[d.f_inert + b * 3] * mass_scale;
+        let in1 = model_f[d.f_inert + b * 3 + 1] * mass_scale;
+        let in2 = model_f[d.f_inert + b * 3 + 2] * mass_scale;
         let r_at = base + d.w_ximat + b * 9;
         let ci_at = base + d.w_cinert + b * 10;
         let crb_at = base + d.w_crb + b * 10;
@@ -3170,6 +3174,7 @@ fn detect_and_build_constraints(
     model_u: &[u32],
     model_f: &[f32],
     friction_scale: f32,
+    restitution: f32,
     work: &mut [f32],
     base: usize,
     mat: &mut [f32],
@@ -4530,9 +4535,16 @@ fn detect_and_build_constraints(
             let cn = Vec3::load_mut(work, base + d.w_con_norm + ci * 3);
             let ct1 = Vec3::load_mut(work, base + d.w_con_t1 + ci * 3);
             let ct2 = Vec3::load_mut(work, base + d.w_con_t2 + ci * 3);
+            let sr0 = model_f[d.f_pair_solref + p * 2];
+            let sr1_raw = model_f[d.f_pair_solref + p * 2 + 1];
+            let mut sr1 = 0.0f32;
+            sr1 = sr1_raw;
+            if sr1_raw > 0.0f32 && restitution != 0.0f32 {
+                sr1 = max(sr1_raw * (1.0f32 - 0.5f32 * restitution), 0.1f32);
+            }
             let kbi = eval_kbimp_gpu(
-                model_f[d.f_pair_solref + p * 2],
-                model_f[d.f_pair_solref + p * 2 + 1],
+                sr0,
+                sr1,
                 model_f[d.f_pair_solimp + p * 5],
                 model_f[d.f_pair_solimp + p * 5 + 1],
                 model_f[d.f_pair_solimp + p * 5 + 2],
@@ -4666,6 +4678,7 @@ fn detect_and_build_constraints(
                     work[ec_m + 3] = 1.0f32 / r0;
                     work[ec_m + 4] = mu1;
                     work[ec_m + 5] = mu2;
+                    work[base + d.w_ec_ci + ec_i] = ci as f32;
                 }
             } else if row_cnt == 1usize {
                 let r0 = nrow + row_off;
@@ -4917,10 +4930,12 @@ fn run_forest_substep(
     ctrl: &[f32],
     friction: &[f32],
     com: &[f32],
+    dr_params: &[f32],
     work: &mut [f32],
     mat: &mut [f32],
     mat_base: usize,
     tape_buf: &mut [f32],
+    contact_forces: &mut [f32],
     w: usize,
     lane: usize,
     substep: u32,
@@ -4932,6 +4947,13 @@ fn run_forest_substep(
     let v_off = mat_base + d.m_v_cur;
     let u_off = w * d.nu;
     let com_off = w * 3;
+    let dr_off = w * 6;
+    let mass_scale = dr_params[dr_off];
+    let kp_scale = dr_params[dr_off + 1];
+    let kv_scale = dr_params[dr_off + 2];
+    let motor_strength = dr_params[dr_off + 3];
+    let jfric_scale = dr_params[dr_off + 4];
+    let restitution = dr_params[dr_off + 5];
     let dt = model_f[d.f_opts + 3];
     let fric_scale = friction[w];
 
@@ -4958,7 +4980,7 @@ fn run_forest_substep(
     }
 
     compute_kin_and_dyn(
-        model_u, model_f, com, com_off, work, base, mat, mat_base, lane, false, d,
+        model_u, model_f, com, com_off, mass_scale, work, base, mat, mat_base, lane, false, d,
     );
 
     // 32-lane parallel actuator + passive forces -> rhs = qfrc_act + qfrc_passive - bias.
@@ -4969,7 +4991,7 @@ fn run_forest_substep(
     while i < d.nv {
         let mut f_tot = -work[base + d.w_bias + i];
         if !passive_disabled {
-            f_tot -= model_f[d.f_damping + i] * mat[v_off + i];
+            f_tot -= (model_f[d.f_damping + i] * jfric_scale) * mat[v_off + i];
         }
         let act_id = model_u[d.u_act_idx + i];
         if !act_disabled && act_id != NONE_U32 {
@@ -4983,23 +5005,23 @@ fn run_forest_substep(
                 );
             }
             let gear = model_f[d.f_act_gear + i];
-            let gain = model_f[d.f_act_kp + i];
+            let gain = model_f[d.f_act_kp + i] * kp_scale;
             let mut force = gain * u;
             if (flags & 8u32) != 0u32 {
-                force -= model_f[d.f_act_kq + i] * (gear * mat[q_off + qa]);
-                force -= model_f[d.f_act_kv + i] * (gear * mat[v_off + i]);
+                force -= (model_f[d.f_act_kq + i] * kp_scale) * (gear * mat[q_off + qa]);
+                force -= (model_f[d.f_act_kv + i] * kv_scale) * (gear * mat[v_off + i]);
             }
             if (flags & 2u32) != 0u32 {
                 force = min(
-                    max(force, model_f[d.f_act_afrc + i * 2]),
-                    model_f[d.f_act_afrc + i * 2 + 1],
+                    max(force, model_f[d.f_act_afrc + i * 2] * motor_strength),
+                    model_f[d.f_act_afrc + i * 2 + 1] * motor_strength,
                 );
             }
             let mut tau = gear * force;
             if (flags & 4u32) != 0u32 {
                 tau = min(
-                    max(tau, model_f[d.f_act_frclim + i * 2]),
-                    model_f[d.f_act_frclim + i * 2 + 1],
+                    max(tau, model_f[d.f_act_frclim + i * 2] * motor_strength),
+                    model_f[d.f_act_frclim + i * 2 + 1] * motor_strength,
                 );
             }
             f_tot += tau;
@@ -5079,7 +5101,8 @@ fn run_forest_substep(
                     valid = true;
                 }
                 if valid {
-                    let mut gain = model_f[gp_at];
+                    let mut gain = 0.0f32;
+                    gain = model_f[gp_at] * kp_scale;
                     if gtype == 1u32 {
                         gain = model_f[gp_at]
                             + model_f[gp_at + 1] * length
@@ -5090,14 +5113,17 @@ fn run_forest_substep(
                     let mut bias = 0.0f32;
                     if btype == 1u32 {
                         bias = model_f[bp_at]
-                            + model_f[bp_at + 1] * length
-                            + model_f[bp_at + 2] * velocity;
+                            + (model_f[bp_at + 1] * kp_scale) * length
+                            + (model_f[bp_at + 2] * kv_scale) * velocity;
                     } else if btype == 2u32 {
                         bias = eval_muscle_bias_gpu(model_f, bp_at, lr0, lr1, length);
                     }
                     let mut force = gain * u + bias;
                     if (aflags & 2u32) != 0u32 {
-                        force = min(max(force, model_f[p_at + 3]), model_f[p_at + 4]);
+                        force = min(
+                            max(force, model_f[p_at + 3] * motor_strength),
+                            model_f[p_at + 4] * motor_strength,
+                        );
                     }
                     let tau = gear * force;
                     if trntype == 3u32 && d.has_tendon {
@@ -5133,7 +5159,16 @@ fn run_forest_substep(
 
     // 32-lane parallel contact detection + constraint row assembly.
     detect_and_build_constraints(
-        model_u, model_f, fric_scale, work, base, mat, mat_base, lane, d,
+        model_u,
+        model_f,
+        fric_scale,
+        restitution,
+        work,
+        base,
+        mat,
+        mat_base,
+        lane,
+        d,
     );
     let nrow = mat[mat_base + d.m_aux] as usize;
     let mut nec = 0usize;
@@ -5225,7 +5260,7 @@ fn run_forest_substep(
             let mut c_w_f = 0.0f32;
             let mut i = lane;
             while i < d.nv {
-                let fl = model_f[d.f_floss + i];
+                let fl = model_f[d.f_floss + i] * jfric_scale;
                 if fl > 0.0f32 {
                     let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
                     let dw = model_f[d.f_floss_dw + i];
@@ -5328,7 +5363,7 @@ fn run_forest_substep(
             if d.has_frictionloss {
                 let mut i = lane;
                 while i < d.nv {
-                    let fl = model_f[d.f_floss + i];
+                    let fl = model_f[d.f_floss + i] * jfric_scale;
                     let mut act_f = 0.0f32;
                     if fl > 0.0f32 {
                         let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
@@ -5415,7 +5450,7 @@ fn run_forest_substep(
             if d.has_frictionloss {
                 let mut i = lane;
                 while i < d.nv {
-                    let fl = model_f[d.f_floss + i];
+                    let fl = model_f[d.f_floss + i] * jfric_scale;
                     if fl > 0.0f32 {
                         let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
                         let dw = model_f[d.f_floss_dw + i];
@@ -5554,7 +5589,7 @@ fn run_forest_substep(
                 if d.has_frictionloss {
                     let mut i = lane;
                     while i < d.nv {
-                        let fl = model_f[d.f_floss + i];
+                        let fl = model_f[d.f_floss + i] * jfric_scale;
                         if fl > 0.0f32 && work[base + d.w_floss_act + i] > 0.5f32 {
                             let diag_i = ((i * (i + 1)) >> 1usize) + i;
                             mat[mat_base + d.m_hess + diag_i] =
@@ -5701,7 +5736,7 @@ fn run_forest_substep(
                 if d.has_frictionloss {
                     let mut i = lane;
                     while i < d.nv {
-                        let fl = model_f[d.f_floss + i];
+                        let fl = model_f[d.f_floss + i] * jfric_scale;
                         if fl > 0.0f32 {
                             let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
                             let dw = model_f[d.f_floss_dw + i];
@@ -5956,12 +5991,12 @@ fn run_forest_substep(
             let diag_idx = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
             let mut extra = 0.0f32;
             if !passive_disabled {
-                extra += dt * model_f[d.f_damping + i];
+                extra += dt * (model_f[d.f_damping + i] * jfric_scale);
             }
             if d.integrator == 3u32 {
                 let act_id = model_u[d.u_act_idx + i];
                 if act_id != NONE_U32 && (model_u[d.u_act_flags + i] & 8u32) != 0u32 {
-                    let kv = model_f[d.f_act_kv + i];
+                    let kv = model_f[d.f_act_kv + i] * kv_scale;
                     let g = model_f[d.f_act_gear + i];
                     if kv > 0.0f32 {
                         extra += dt * kv * g * g;
@@ -6068,6 +6103,83 @@ fn run_forest_substep(
         b += 32;
     }
 
+    // Accumulate per-body normal contact force magnitudes (in Newtons) on the final substep.
+    if (substep as usize) + 1 == d.substeps {
+        let mut r = 0usize;
+        while r < nrow {
+            let tag = work[base + d.w_row_meta + r * 6];
+            if tag >= 0.0f32 {
+                let j_at = base + d.w_row_j + r * d.nv;
+                let mut dot_p = 0.0f32;
+                let mut k = lane;
+                while k < d.nv {
+                    dot_p += work[j_at + k] * mat[mat_base + d.m_qacc_con + k];
+                    k += 32;
+                }
+                let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
+                if lane == 0 && res < 0.0f32 {
+                    let f_n = -work[base + d.w_row_d + r] * res;
+                    let ci = (tag + 0.5f32) as usize;
+                    let b1 = work[base + d.w_con_meta + ci * 4 + 1] as usize;
+                    let b2 = work[base + d.w_con_meta + ci * 4 + 2] as usize;
+                    if b1 > 0 {
+                        contact_forces[w * d.nb + b1] = contact_forces[w * d.nb + b1] + f_n;
+                    }
+                    if b2 > 0 {
+                        contact_forces[w * d.nb + b2] = contact_forces[w * d.nb + b2] + f_n;
+                    }
+                }
+            }
+            r += 1;
+        }
+        if d.has_elliptic_cone {
+            let mut e = 0usize;
+            while e < nec {
+                let j0 = base + d.w_ec_j + e * 3 * d.nv;
+                let j1 = j0 + d.nv;
+                let j2 = j1 + d.nv;
+                let mut p0 = 0.0f32;
+                let mut p1 = 0.0f32;
+                let mut p2 = 0.0f32;
+                let mut k = lane;
+                while k < d.nv {
+                    let ak = mat[mat_base + d.m_qacc_con + k];
+                    p0 += work[j0 + k] * ak;
+                    p1 += work[j1 + k] * ak;
+                    p2 += work[j2 + k] * ak;
+                    k += 32;
+                }
+                let m_at = base + d.w_ec_meta + e * 6;
+                let r0 = plane_sum(p0) - work[m_at];
+                let r1 = plane_sum(p1) - work[m_at + 1];
+                let r2 = plane_sum(p2) - work[m_at + 2];
+                if lane == 0 {
+                    let ev = eval_elliptic_gpu(
+                        r0,
+                        r1,
+                        r2,
+                        work[m_at + 3],
+                        work[m_at + 4],
+                        work[m_at + 5],
+                        impratio,
+                    );
+                    if ev.f0 > 0.0f32 {
+                        let ci = (work[base + d.w_ec_ci + e] + 0.5f32) as usize;
+                        let b1 = work[base + d.w_con_meta + ci * 4 + 1] as usize;
+                        let b2 = work[base + d.w_con_meta + ci * 4 + 2] as usize;
+                        if b1 > 0 {
+                            contact_forces[w * d.nb + b1] = contact_forces[w * d.nb + b1] + ev.f0;
+                        }
+                        if b2 > 0 {
+                            contact_forces[w * d.nb + b2] = contact_forces[w * d.nb + b2] + ev.f0;
+                        }
+                    }
+                }
+                e += 1;
+            }
+        }
+    }
+
     // 32-lane parallel post-step tape recording if requested.
     if record != 0u32 {
         let t_at = (w * d.substeps + (substep as usize)) * d.tape_stride;
@@ -6098,12 +6210,14 @@ fn k_forest_step(
     ctrl: &[f32],
     friction: &[f32],
     com: &[f32],
+    dr_params: &[f32],
     work: &mut [f32],
     mat_fb: &mut [f32],
     qpos_out: &mut [f32],
     qvel_out: &mut [f32],
     warm_out: &mut [f32],
     tape_buf: &mut [f32],
+    contact_forces: &mut [f32],
     nw: u32,
     record: u32,
     #[comptime] d: ForestDims,
@@ -6115,6 +6229,11 @@ fn k_forest_step(
     }
     let q_off = w * d.nq;
     let v_off = w * d.nv;
+    let mut b = lane;
+    while b < d.nb {
+        contact_forces[w * d.nb + b] = 0.0f32;
+        b += 32;
+    }
     let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len);
     let shared = shared_mem.as_mut_slice();
     if d.use_shared {
@@ -6133,8 +6252,22 @@ fn k_forest_step(
         let mut sub = 0usize;
         while sub < d.substeps {
             run_forest_substep(
-                model_u, model_f, ctrl, friction, com, work, shared, 0usize, tape_buf, w, lane,
-                sub as u32, record, d,
+                model_u,
+                model_f,
+                ctrl,
+                friction,
+                com,
+                dr_params,
+                work,
+                shared,
+                0usize,
+                tape_buf,
+                contact_forces,
+                w,
+                lane,
+                sub as u32,
+                record,
+                d,
             );
             sub += 1;
         }
@@ -6166,8 +6299,22 @@ fn k_forest_step(
         let mut sub = 0usize;
         while sub < d.substeps {
             run_forest_substep(
-                model_u, model_f, ctrl, friction, com, work, mat_fb, mat_base, tape_buf, w, lane,
-                sub as u32, record, d,
+                model_u,
+                model_f,
+                ctrl,
+                friction,
+                com,
+                dr_params,
+                work,
+                mat_fb,
+                mat_base,
+                tape_buf,
+                contact_forces,
+                w,
+                lane,
+                sub as u32,
+                record,
+                d,
             );
             sub += 1;
         }
@@ -6199,6 +6346,7 @@ fn accumulate_vjp_rnea(
     v_off: usize,
     a_at: usize,
     lam_at: usize,
+    mass_scale: f32,
     work: &mut [f32],
     base: usize,
     bar_v: &mut [f32],
@@ -6417,9 +6565,9 @@ fn accumulate_vjp_rnea(
         let xip = Vec3::load_mut(work, base + d.w_xipos + b * 3);
         let xb = Vec3::load_mut(work, base + d.w_xpos + b * 3);
         let r_at = base + d.w_ximat + b * 9;
-        let in0 = model_f[d.f_inert + b * 3];
-        let in1 = model_f[d.f_inert + b * 3 + 1];
-        let in2 = model_f[d.f_inert + b * 3 + 2];
+        let in0 = model_f[d.f_inert + b * 3] * mass_scale;
+        let in1 = model_f[d.f_inert + b * 3 + 1] * mass_scale;
+        let in2 = model_f[d.f_inert + b * 3 + 2] * mass_scale;
 
         let zw = Vec3::load_mut(work, ca_at);
         let zv = Vec3::load_mut(work, ca_at + 3);
@@ -6646,6 +6794,7 @@ fn run_forest_substep_vjp(
     tape_buf: &[f32],
     friction: &[f32],
     com: &[f32],
+    dr_params: &[f32],
     work: &mut [f32],
     mat: &mut [f32],
     mat_base: usize,
@@ -6662,6 +6811,13 @@ fn run_forest_substep_vjp(
     let v_off = w * d.nv;
     let u_off = w * d.nu;
     let com_off = w * 3;
+    let dr_off = w * 6;
+    let mass_scale = dr_params[dr_off];
+    let kp_scale = dr_params[dr_off + 1];
+    let kv_scale = dr_params[dr_off + 2];
+    let motor_strength = dr_params[dr_off + 3];
+    let jfric_scale = dr_params[dr_off + 4];
+    let restitution = dr_params[dr_off + 5];
     let dt = model_f[d.f_opts + 3];
     let fric_scale = friction[w];
 
@@ -6796,10 +6952,19 @@ fn run_forest_substep_vjp(
 
     // 2. Reconstruct kinematics, tree-sparse M(q) (skipping unused RNEA/factor), contacts, and constraint rows.
     compute_kin_and_dyn(
-        model_u, model_f, com, com_off, work, base, mat, mat_base, lane, true, d,
+        model_u, model_f, com, com_off, mass_scale, work, base, mat, mat_base, lane, true, d,
     );
     detect_and_build_constraints(
-        model_u, model_f, fric_scale, work, base, mat, mat_base, lane, d,
+        model_u,
+        model_f,
+        fric_scale,
+        restitution,
+        work,
+        base,
+        mat,
+        mat_base,
+        lane,
+        d,
     );
     let nrow = mat[mat_base + d.m_aux] as usize;
     let mut nec = 0usize;
@@ -6825,12 +6990,12 @@ fn run_forest_substep_vjp(
             let diag_idx = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
             let mut extra = 0.0f32;
             if !passive_disabled {
-                extra += dt * model_f[d.f_damping + i];
+                extra += dt * (model_f[d.f_damping + i] * jfric_scale);
             }
             if d.integrator == 3u32 {
                 let act_id = model_u[d.u_act_idx + i];
                 if act_id != NONE_U32 && (model_u[d.u_act_flags + i] & 8u32) != 0u32 {
-                    let kv = model_f[d.f_act_kv + i];
+                    let kv = model_f[d.f_act_kv + i] * kv_scale;
                     let g = model_f[d.f_act_gear + i];
                     if kv > 0.0f32 {
                         extra += dt * kv * g * g;
@@ -7040,7 +7205,7 @@ fn run_forest_substep_vjp(
         if d.has_frictionloss {
             let mut i = lane;
             while i < d.nv {
-                let fl = model_f[d.f_floss + i];
+                let fl = model_f[d.f_floss + i] * jfric_scale;
                 if fl > 0.0f32 {
                     let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
                     let dw = model_f[d.f_floss_dw + i];
@@ -7073,7 +7238,7 @@ fn run_forest_substep_vjp(
         work[base + d.w_lam1 + i] = mat[mat_base + d.m_qacc + i];
         work[base + d.w_lam2 + i] = mat[mat_base + d.m_qacc_sm + i];
         if d.has_frictionloss {
-            let fl = model_f[d.f_floss + i];
+            let fl = model_f[d.f_floss + i] * jfric_scale;
             if fl > 0.0f32 {
                 let b_val = model_f[d.f_floss_b + i];
                 let aref = -b_val * mat[mat_base + d.m_v_cur + i];
@@ -7097,7 +7262,8 @@ fn run_forest_substep_vjp(
     while i < d.nv {
         let l1 = work[base + d.w_lam1 + i];
         if !passive_disabled {
-            bar_qvel_in[v_off + i] = bar_qvel_in[v_off + i] - (model_f[d.f_damping + i] * l1);
+            bar_qvel_in[v_off + i] =
+                bar_qvel_in[v_off + i] - ((model_f[d.f_damping + i] * jfric_scale) * l1);
         }
         let act_id = model_u[d.u_act_idx + i];
         if !act_disabled && act_id != NONE_U32 {
@@ -7115,16 +7281,18 @@ fn run_forest_substep_vjp(
                 u = min(max(raw_u, lo), hi);
             }
             let gear = model_f[d.f_act_gear + i];
-            let gain = model_f[d.f_act_kp + i];
+            let gain = model_f[d.f_act_kp + i] * kp_scale;
+            let kq = model_f[d.f_act_kq + i] * kp_scale;
+            let kv = model_f[d.f_act_kv + i] * kv_scale;
             let mut raw_force = gain * u;
             if (flags & 8u32) != 0u32 {
-                raw_force -= model_f[d.f_act_kq + i] * (gear * tape_buf[t_qpos + qa]);
-                raw_force -= model_f[d.f_act_kv + i] * (gear * tape_buf[t_qvel + i]);
+                raw_force -= kq * (gear * tape_buf[t_qpos + qa]);
+                raw_force -= kv * (gear * tape_buf[t_qvel + i]);
             }
             let mut force_sat = false;
             if (flags & 2u32) != 0u32 {
-                let lo = model_f[d.f_act_afrc + i * 2];
-                let hi = model_f[d.f_act_afrc + i * 2 + 1];
+                let lo = model_f[d.f_act_afrc + i * 2] * motor_strength;
+                let hi = model_f[d.f_act_afrc + i * 2 + 1] * motor_strength;
                 if raw_force < lo || raw_force > hi {
                     force_sat = true;
                 }
@@ -7132,8 +7300,8 @@ fn run_forest_substep_vjp(
             }
             let raw_tau = gear * raw_force;
             if (flags & 4u32) != 0u32 {
-                let lo = model_f[d.f_act_frclim + i * 2];
-                let hi = model_f[d.f_act_frclim + i * 2 + 1];
+                let lo = model_f[d.f_act_frclim + i * 2] * motor_strength;
+                let hi = model_f[d.f_act_frclim + i * 2 + 1] * motor_strength;
                 if raw_tau < lo || raw_tau > hi {
                     force_sat = true;
                 }
@@ -7144,10 +7312,8 @@ fn run_forest_substep_vjp(
                         bar_ctrl_acc[u_off + (act_id as usize)] + (gear * gain * l1);
                 }
                 if (flags & 8u32) != 0u32 {
-                    bar_qpos_in[q_off + qa] =
-                        bar_qpos_in[q_off + qa] - (gear * gear * model_f[d.f_act_kq + i] * l1);
-                    bar_qvel_in[v_off + i] =
-                        bar_qvel_in[v_off + i] - (gear * gear * model_f[d.f_act_kv + i] * l1);
+                    bar_qpos_in[q_off + qa] = bar_qpos_in[q_off + qa] - (gear * gear * kq * l1);
+                    bar_qvel_in[v_off + i] = bar_qvel_in[v_off + i] - (gear * gear * kv * l1);
                 }
             }
         }
@@ -7219,7 +7385,8 @@ fn run_forest_substep_vjp(
                 valid = true;
             }
             if valid && !ctrl_sat {
-                let mut gain = model_f[gp_at];
+                let mut gain = 0.0f32;
+                gain = model_f[gp_at] * kp_scale;
                 if gtype == 1u32 {
                     gain = model_f[gp_at]
                         + model_f[gp_at + 1] * length
@@ -7230,15 +7397,16 @@ fn run_forest_substep_vjp(
                 let mut bias = 0.0f32;
                 if btype == 1u32 {
                     bias = model_f[bp_at]
-                        + model_f[bp_at + 1] * length
-                        + model_f[bp_at + 2] * velocity;
+                        + (model_f[bp_at + 1] * kp_scale) * length
+                        + (model_f[bp_at + 2] * kv_scale) * velocity;
                 } else if btype == 2u32 {
                     bias = eval_muscle_bias_gpu(model_f, bp_at, lr0, lr1, length);
                 }
                 let raw_force = gain * u + bias;
                 let mut force_sat = false;
                 if (aflags & 2u32) != 0u32
-                    && (raw_force < model_f[p_at + 3] || raw_force > model_f[p_at + 4])
+                    && (raw_force < model_f[p_at + 3] * motor_strength
+                        || raw_force > model_f[p_at + 4] * motor_strength)
                 {
                     force_sat = true;
                 }
@@ -7273,6 +7441,7 @@ fn run_forest_substep_vjp(
         t_qvel,
         base + d.w_qacc_con,
         base + d.w_lam1,
+        mass_scale,
         work,
         base,
         bar_qvel_in,
@@ -7296,6 +7465,7 @@ fn run_forest_substep_vjp(
             t_qvel,
             base + d.w_dir,
             base + d.w_lam2,
+            mass_scale,
             work,
             base,
             bar_qvel_in,
@@ -7686,8 +7856,16 @@ fn run_forest_substep_vjp(
                                 let dist_c = max(p2.sub(p1).dot(cn).abs(), s_r1);
                                 let ba_t = bar_axis.sub(cn.scale(bar_axis.dot(cn)));
                                 let f_curv = ba_t.div(max(dist_c, 1e-3f32));
-                                f_pt2 = cn.scale(bar_dist).add(bc_n).add(bc_t.scale(frac2)).add(f_curv);
-                                f_pt1 = cn.scale(-bar_dist).add(bc_n).add(bc_t.scale(frac1)).sub(f_curv);
+                                f_pt2 = cn
+                                    .scale(bar_dist)
+                                    .add(bc_n)
+                                    .add(bc_t.scale(frac2))
+                                    .add(f_curv);
+                                f_pt1 = cn
+                                    .scale(-bar_dist)
+                                    .add(bc_n)
+                                    .add(bc_t.scale(frac1))
+                                    .sub(f_curv);
                             }
                         }
                         if b2 > 0 {
@@ -7787,7 +7965,8 @@ fn run_forest_substep_vjp(
                                 eval_tendon_gpu(model_u, model_f, mat, mat_base, work, base, ti, d);
                             let length = gear * tv.x;
                             let velocity = gear * tv.y;
-                            let mut gain = model_f[gp_at];
+                            let mut gain = 0.0f32;
+                            gain = model_f[gp_at] * kp_scale;
                             if gtype == 1u32 {
                                 gain = model_f[gp_at]
                                     + model_f[gp_at + 1] * length
@@ -7800,14 +7979,17 @@ fn run_forest_substep_vjp(
                             let mut bias = 0.0f32;
                             if btype == 1u32 {
                                 bias = model_f[bp_at]
-                                    + model_f[bp_at + 1] * length
-                                    + model_f[bp_at + 2] * velocity;
+                                    + (model_f[bp_at + 1] * kp_scale) * length
+                                    + (model_f[bp_at + 2] * kv_scale) * velocity;
                             } else if btype == 2u32 {
                                 bias = eval_muscle_bias_gpu(model_f, bp_at, lr0, lr1, length);
                             }
                             let mut force = gain * u + bias;
                             if (aflags & 2u32) != 0u32 {
-                                force = min(max(force, model_f[p_at + 3]), model_f[p_at + 4]);
+                                force = min(
+                                    max(force, model_f[p_at + 3] * motor_strength),
+                                    model_f[p_at + 4] * motor_strength,
+                                );
                             }
                             let tau = gear * force;
                             let adr = model_u[d.u_tendon_meta + ti * 4 + 1] as usize;
@@ -8123,6 +8305,7 @@ fn k_forest_vjp(
     tape_buf: &[f32],
     friction: &[f32],
     com: &[f32],
+    dr_params: &[f32],
     bar_qpos_out: &[f32],
     bar_qvel_out: &[f32],
     work: &mut [f32],
@@ -8170,6 +8353,7 @@ fn k_forest_vjp(
                 tape_buf,
                 friction,
                 com,
+                dr_params,
                 work,
                 shared,
                 0usize,
@@ -8188,6 +8372,7 @@ fn k_forest_vjp(
                 tape_buf,
                 friction,
                 com,
+                dr_params,
                 work,
                 mat_fb,
                 w * d.mat_stride,
@@ -8230,12 +8415,14 @@ pub(crate) fn launch_step(
     ctrl: &Handle,
     friction: &Handle,
     com: &Handle,
+    dr_params: &Handle,
     work: &Handle,
     mat_fb: &Handle,
     qpos_out: &Handle,
     qvel_out: &Handle,
     warm_out: &Handle,
     tape_buf: &Handle,
+    contact_forces: &Handle,
     nw: usize,
     record: bool,
 ) -> Result<()> {
@@ -8261,12 +8448,14 @@ pub(crate) fn launch_step(
             buffer_f32(ctrl.clone(), (nw * d.nu).max(1)),
             buffer_f32(friction.clone(), nw),
             buffer_f32(com.clone(), nw * 3),
+            buffer_f32(dr_params.clone(), nw * 6),
             buffer_f32(work.clone(), nw * d.work_stride),
             buffer_f32(mat_fb.clone(), mat_len),
             buffer_f32(qpos_out.clone(), nw * d.nq),
             buffer_f32(qvel_out.clone(), nw * d.nv),
             buffer_f32(warm_out.clone(), nw * d.nv),
             buffer_f32(tape_buf.clone(), tape_len),
+            buffer_f32(contact_forces.clone(), nw * d.nb),
             u32::try_from(nw).map_err(|_| Error::Invalid("world batch exceeds u32".into()))?,
             u32::from(record),
             d,
@@ -8282,6 +8471,7 @@ pub(crate) fn launch_vjp(
     tape_buf: &Handle,
     friction: &Handle,
     com: &Handle,
+    dr_params: &Handle,
     bar_qpos_out: &Handle,
     bar_qvel_out: &Handle,
     work: &Handle,
@@ -8305,6 +8495,7 @@ pub(crate) fn launch_vjp(
             buffer_f32(tape_buf.clone(), nw * d.substeps * d.tape_stride),
             buffer_f32(friction.clone(), nw),
             buffer_f32(com.clone(), nw * 3),
+            buffer_f32(dr_params.clone(), nw * 6),
             buffer_f32(bar_qpos_out.clone(), nw * d.nq),
             buffer_f32(bar_qvel_out.clone(), nw * d.nv),
             buffer_f32(work.clone(), nw * d.work_stride),

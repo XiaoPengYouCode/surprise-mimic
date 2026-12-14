@@ -132,14 +132,8 @@ pub fn evaluate_with_robot(
     output: &Path,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
-    let resolved = crate::registry::resolve_task(
-        robot.task,
-        robot.task_config,
-        robot.robot_name(),
-        true,
-        false,
-        None,
-    )?;
+    let resolved =
+        crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
     if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
         return crate::velocity_train::evaluate_velocity(checkpoint, output, robot, resolved);
     }
@@ -215,14 +209,8 @@ pub fn record_with_robot(
     follow: bool,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
-    let resolved = crate::registry::resolve_task(
-        robot.task,
-        robot.task_config,
-        robot.robot_name(),
-        true,
-        false,
-        None,
-    )?;
+    let resolved =
+        crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
     if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
         return crate::velocity_train::record_velocity(
             checkpoint, names, output, follow, robot, resolved,

@@ -7,7 +7,7 @@
 //! the base smoothly blends out to the reference trajectory and resets its GRU hidden state so
 //! it never fights aerial rotations and catches landings cleanly.
 
-use crate::geometry::{cat, gravity, part, rotate, conjugate};
+use crate::geometry::{cat, conjugate, gravity, part, rotate};
 use crate::{Error, Model, Result};
 use burn::tensor::{Device, Tensor, TensorData, activation::sigmoid};
 use nabla_model::EngineModel;
@@ -383,7 +383,10 @@ impl BeniOnnxBase {
                 .iter()
                 .position(|&n| n == link.joint)
                 .ok_or_else(|| {
-                    Error::Invalid(format!("unexpected joint `{}` for BeniOnnxBase", link.joint))
+                    Error::Invalid(format!(
+                        "unexpected joint `{}` for BeniOnnxBase",
+                        link.joint
+                    ))
                 })?;
             let spec = motor_spec(&link.joint)?;
             let &(kp, kv) = servo_gains.get(&link.joint).ok_or_else(|| {
@@ -395,8 +398,16 @@ impl BeniOnnxBase {
         Ok(Self {
             mean: mat(mean_v, [1, OBS_DIM], device),
             inv_std: mat(inv_std_v, [1, OBS_DIM], device),
-            gru_w_t: mat(transpose(&gru_w, 3 * HIDDEN_DIM, OBS_DIM), [OBS_DIM, 3 * HIDDEN_DIM], device),
-            gru_r_t: mat(transpose(&gru_r, 3 * HIDDEN_DIM, HIDDEN_DIM), [HIDDEN_DIM, 3 * HIDDEN_DIM], device),
+            gru_w_t: mat(
+                transpose(&gru_w, 3 * HIDDEN_DIM, OBS_DIM),
+                [OBS_DIM, 3 * HIDDEN_DIM],
+                device,
+            ),
+            gru_r_t: mat(
+                transpose(&gru_r, 3 * HIDDEN_DIM, HIDDEN_DIM),
+                [HIDDEN_DIM, 3 * HIDDEN_DIM],
+                device,
+            ),
             gru_bz: mat(gru_bz, [1, HIDDEN_DIM], device),
             gru_br: mat(gru_br, [1, HIDDEN_DIM], device),
             gru_bn_x: mat(gru_bn_x, [1, HIDDEN_DIM], device),
@@ -526,7 +537,11 @@ impl BeniOnnxBase {
             let a = part(&onnx_act, onnx_slot, 1);
             let q = part(&qpos, 7 + j_idx, 1);
             let qv = part(&qvel, 6 + j_idx, 1);
-            let damp_scale = if spec.is_knee { KNEE_DAMPING_SCALE } else { 1.0 };
+            let damp_scale = if spec.is_knee {
+                KNEE_DAMPING_SCALE
+            } else {
+                1.0
+            };
             let raw_tau = if spec.is_wheel {
                 (a * spec.action_scale - qv.clone()) * (spec.kv * damp_scale)
             } else {
@@ -536,8 +551,8 @@ impl BeniOnnxBase {
             let motor_tau = raw_tau.clamp(-spec.effort, spec.effort);
             let tau = if spec.spring_scale != 0.0 {
                 let ang = q.clone() - 1.0;
-                let spring = (ang.clone().sin() * 0.22 + (ang * 2.0).sin() * 0.15)
-                    * spec.spring_scale;
+                let spring =
+                    (ang.clone().sin() * 0.22 + (ang * 2.0).sin() * 0.15) * spec.spring_scale;
                 (motor_tau + spring).clamp(-spec.sim_effort, spec.sim_effort)
             } else {
                 motor_tau.clamp(-spec.sim_effort, spec.sim_effort)
@@ -555,9 +570,9 @@ impl BeniOnnxBase {
         // inverted so aerial flips never poison post-landing recovery.
         let base_ctrl = alpha.clone() * u_onnx + (alpha.clone() * -1.0 + 1.0) * ref_base;
         let active_mask = alpha.greater_elem(0.05);
-        let next_hidden = h_raw.mask_fill(active_mask.clone().bool_not().expand([n, HIDDEN_DIM]), 0.0);
-        let next_last_act =
-            onnx_act.mask_fill(active_mask.bool_not().expand([n, ACT_DIM]), 0.0);
+        let next_hidden =
+            h_raw.mask_fill(active_mask.clone().bool_not().expand([n, HIDDEN_DIM]), 0.0);
+        let next_last_act = onnx_act.mask_fill(active_mask.bool_not().expand([n, ACT_DIM]), 0.0);
         (base_ctrl, next_hidden, next_last_act)
     }
 }

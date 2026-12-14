@@ -17,7 +17,7 @@ use nabla_model::EngineModel;
 
 use crate::forest_solver::{PackedForestModel, launch_step, launch_vjp};
 use crate::generic_kinematics::{self, KinDims};
-use crate::{Domain, Error, Kinematics, Result, State, tracking_dsl};
+use crate::{Domain, Error, Kinematics, PhysicsDr, Result, State, StepResult, tracking_dsl};
 
 /// Device-resident tape recording one control step (`substeps` physics substeps)
 /// for [`ForestEngine::vjp`].
@@ -40,6 +40,7 @@ pub struct ForestEngine {
     kin_model: Handle,
     kin_dims: KinDims,
     packed: PackedForestModel,
+    nominal_dr_cache: std::sync::Mutex<Option<(usize, Handle)>>,
 }
 
 impl ForestEngine {
@@ -68,6 +69,7 @@ impl ForestEngine {
             kin_model,
             kin_dims,
             packed,
+            nominal_dr_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -153,13 +155,37 @@ impl ForestEngine {
         ])
     }
 
-    /// Advance one control step (`substeps` substeps) and record a tape for [`Self::vjp`].
-    pub fn step(
+    fn dr_handle(&self, dr: Option<&PhysicsDr>, n: usize) -> Result<Handle> {
+        if let Some(dr) = dr {
+            return checked(&dr.params, "dr.params", &[n, 6], &self.device);
+        }
+        let mut cache = self
+            .nominal_dr_cache
+            .lock()
+            .map_err(|_| Error::Kernel("nominal_dr_cache lock poisoned".into()))?;
+        if let Some((cached_n, handle)) = cache.as_ref()
+            && *cached_n == n
+        {
+            return Ok(handle.clone());
+        }
+        let mut vals = Vec::with_capacity(n * 6);
+        for _ in 0..n {
+            vals.extend_from_slice(&[1.0f32, 1.0, 1.0, 1.0, 1.0, 0.0]);
+        }
+        let handle = self.client.create_from_slice(f32::as_bytes(&vals));
+        *cache = Some((n, handle.clone()));
+        Ok(handle)
+    }
+
+    /// Advance one control step with optional Sim-to-Real [`PhysicsDr`] multipliers `[N, 6]`
+    /// and return both next [`State`] and per-body normal contact forces `[N, nb]`.
+    pub fn step_with_dr(
         &self,
         state: &State,
         ctrl: &Tensor<2>,
         domain: &Domain,
-    ) -> Result<(State, ForestTape)> {
+        dr: Option<&PhysicsDr>,
+    ) -> Result<(StepResult, ForestTape)> {
         let n = self.batch_size(&state.qpos)?;
         let d = self.packed.dims;
         let tape = ForestTape {
@@ -168,74 +194,28 @@ impl ForestEngine {
             layout_hash: self.layout_hash.clone(),
             data: self.allocate([n, d.substeps, d.tape_stride])?,
         };
-        let out = self.advance(state, ctrl, domain, n, Some(&tape))?;
+        let out = self.advance_with_dr(state, ctrl, domain, dr, n, Some(&tape))?;
         Ok((out, tape))
     }
 
-    /// Advance one control step without recording a tape.
-    pub fn forward(&self, state: &State, ctrl: &Tensor<2>, domain: &Domain) -> Result<State> {
-        let n = self.batch_size(&state.qpos)?;
-        self.advance(state, ctrl, domain, n, None)
-    }
-
-    fn advance(
+    /// Forward-only step with optional [`PhysicsDr`] multipliers `[N, 6]` and per-body contact forces.
+    pub fn forward_with_dr(
         &self,
         state: &State,
         ctrl: &Tensor<2>,
         domain: &Domain,
-        n: usize,
-        tape: Option<&ForestTape>,
-    ) -> Result<State> {
-        let d = self.packed.dims;
-        let [q0, v0, w0] = self.state_handles(state, n)?;
-        let ctrl_h = if d.nu == 0 {
-            let _ = checked(ctrl, "ctrl", &[n, 0], &self.device)?;
-            self.allocate_zeros([1])?
-        } else {
-            checked(ctrl, "ctrl", &[n, d.nu], &self.device)?
-        };
-        let [fric_h, com_h] = self.domain_handles(domain, n)?;
-
-        let qf = self.allocate([n, d.nq])?;
-        let vf = self.allocate([n, d.nv])?;
-        let wf = self.allocate([n, d.nv])?;
-        let work = self.allocate([n, d.work_stride])?;
-        let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
-        let empty_tape = self.allocate([1])?;
-        let tape_handle = tape.map_or(&empty_tape, |t| &t.data);
-        let record = tape.is_some();
-
-        launch_step(
-            &self.client,
-            &self.packed,
-            &q0,
-            &v0,
-            &w0,
-            &ctrl_h,
-            &fric_h,
-            &com_h,
-            &work,
-            &mat_fb,
-            &qf,
-            &vf,
-            &wf,
-            tape_handle,
-            n,
-            record,
-        )?;
-
-        Ok(State {
-            qpos: self.tensor(qf, [n, d.nq]),
-            qvel: self.tensor(vf, [n, d.nv]),
-            warm: self.tensor(wf, [n, d.nv]),
-        })
+        dr: Option<&PhysicsDr>,
+    ) -> Result<StepResult> {
+        let n = self.batch_size(&state.qpos)?;
+        self.advance_with_dr(state, ctrl, domain, dr, n, None)
     }
 
-    /// Backpropagate cotangents through a recorded control step on Metal GPU.
-    pub fn vjp(
+    /// Reverse-mode VJP matching [`Self::step_with_dr`].
+    pub fn vjp_with_dr(
         &self,
         tape: &ForestTape,
         domain: &Domain,
+        dr: Option<&PhysicsDr>,
         dq_out: &Tensor<2>,
         dv_out: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
@@ -250,6 +230,7 @@ impl ForestEngine {
         let d = self.packed.dims;
         let n = tape.worlds;
         let [fric_h, com_h] = self.domain_handles(domain, n)?;
+        let dr_h = self.dr_handle(dr, n)?;
         let dq0 = checked(dq_out, "dq_out", &[n, d.nq], &self.device)?;
         let dv0 = checked(dv_out, "dv_out", &[n, d.nv], &self.device)?;
 
@@ -269,6 +250,7 @@ impl ForestEngine {
             &tape.data,
             &fric_h,
             &com_h,
+            &dr_h,
             &dq0,
             &dv0,
             &work,
@@ -289,6 +271,94 @@ impl ForestEngine {
             self.tensor(dvf, [n, d.nv]),
             du_tensor,
         ))
+    }
+
+    /// Advance one control step (`substeps` substeps) and record a tape for [`Self::vjp`].
+    pub fn step(
+        &self,
+        state: &State,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+    ) -> Result<(State, ForestTape)> {
+        let (res, tape) = self.step_with_dr(state, ctrl, domain, None)?;
+        Ok((res.state, tape))
+    }
+
+    /// Advance one control step without recording a tape.
+    pub fn forward(&self, state: &State, ctrl: &Tensor<2>, domain: &Domain) -> Result<State> {
+        Ok(self.forward_with_dr(state, ctrl, domain, None)?.state)
+    }
+
+    fn advance_with_dr(
+        &self,
+        state: &State,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+        n: usize,
+        tape: Option<&ForestTape>,
+    ) -> Result<StepResult> {
+        let d = self.packed.dims;
+        let [q0, v0, w0] = self.state_handles(state, n)?;
+        let ctrl_h = if d.nu == 0 {
+            let _ = checked(ctrl, "ctrl", &[n, 0], &self.device)?;
+            self.allocate_zeros([1])?
+        } else {
+            checked(ctrl, "ctrl", &[n, d.nu], &self.device)?
+        };
+        let [fric_h, com_h] = self.domain_handles(domain, n)?;
+        let dr_h = self.dr_handle(dr, n)?;
+
+        let qf = self.allocate([n, d.nq])?;
+        let vf = self.allocate([n, d.nv])?;
+        let wf = self.allocate([n, d.nv])?;
+        let cf = self.allocate([n, d.nb])?;
+        let work = self.allocate([n, d.work_stride])?;
+        let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
+        let empty_tape = self.allocate([1])?;
+        let tape_handle = tape.map_or(&empty_tape, |t| &t.data);
+        let record = tape.is_some();
+
+        launch_step(
+            &self.client,
+            &self.packed,
+            &q0,
+            &v0,
+            &w0,
+            &ctrl_h,
+            &fric_h,
+            &com_h,
+            &dr_h,
+            &work,
+            &mat_fb,
+            &qf,
+            &vf,
+            &wf,
+            tape_handle,
+            &cf,
+            n,
+            record,
+        )?;
+
+        Ok(StepResult {
+            state: State {
+                qpos: self.tensor(qf, [n, d.nq]),
+                qvel: self.tensor(vf, [n, d.nv]),
+                warm: self.tensor(wf, [n, d.nv]),
+            },
+            contact_forces: self.tensor(cf, [n, d.nb]),
+        })
+    }
+
+    /// Backpropagate cotangents through a recorded control step on Metal GPU.
+    pub fn vjp(
+        &self,
+        tape: &ForestTape,
+        domain: &Domain,
+        dq_out: &Tensor<2>,
+        dv_out: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+        self.vjp_with_dr(tape, domain, None, dq_out, dv_out)
     }
 
     /// Compute normalized positions and body kinematics on Metal GPU.
@@ -453,4 +523,214 @@ fn checked<const D: usize>(
         .try_into_primitive::<Wgpu>()
         .map_err(|err| Error::Invalid(format!("{name}: {err:?}")))?;
     Ok(into_contiguous(primitive).handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+    use nabla_layout::Layout;
+    use nabla_model::EngineModel;
+
+    fn g1_engine() -> (Device, EngineModel, ForestEngine) {
+        let device = ForestEngine::default_device().expect("Metal device");
+        let model: EngineModel = serde_json::from_str(include_str!(
+            "../../nabla-layout/tests/fixtures/g1_model.json"
+        ))
+        .expect("g1_model.json");
+        let layout = Layout::from_model(&model, "torso_link").expect("layout");
+        let engine = ForestEngine::from_model(&device, &model, &layout).expect("ForestEngine");
+        (device, model, engine)
+    }
+
+    fn to_vec<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+        t.to_data().try_into_vec::<f32>().expect("f32 tensor")
+    }
+
+    fn standing_state(engine: &ForestEngine, device: &Device, z: f32) -> State {
+        let mut q = vec![0.0f32; engine.nq()];
+        q[2] = z;
+        q[3] = 1.0;
+        State {
+            qpos: Tensor::from_data(TensorData::new(q, [1, engine.nq()]), device),
+            qvel: Tensor::zeros([1, engine.nv()], device),
+            warm: Tensor::zeros([1, engine.nv()], device),
+        }
+    }
+
+    #[test]
+    fn physics_dr_nominal_matches_step_and_vjp_matches_fd_and_contact_forces() {
+        let (device, model, engine) = g1_engine();
+        let n = 1usize;
+        let domain = Domain {
+            friction: Tensor::from_data(TensorData::new(vec![0.8f32], [n]), &device),
+            com: Tensor::zeros([n, 3], &device),
+        };
+        let state = standing_state(&engine, &device, 0.755);
+        let ctrl_vec: Vec<f32> = (0..engine.nu())
+            .map(|i| 0.15 * ((i as f32) * 0.37).sin())
+            .collect();
+        let ctrl = Tensor::from_data(TensorData::new(ctrl_vec.clone(), [n, engine.nu()]), &device);
+
+        // 1. Nominal PhysicsDr matches step() / vjp() bit-exact / < 1e-6.
+        let dr_nom = PhysicsDr::nominal(n, &device);
+        let (base_state, base_tape) = engine.step(&state, &ctrl, &domain).unwrap();
+        let (nom_res, nom_tape) = engine
+            .step_with_dr(&state, &ctrl, &domain, Some(&dr_nom))
+            .unwrap();
+        for (a, b) in to_vec(base_state.qpos.clone())
+            .iter()
+            .zip(to_vec(nom_res.state.qpos.clone()).iter())
+        {
+            assert!((a - b).abs() < 1e-6, "qpos mismatch: {a} vs {b}");
+        }
+        for (a, b) in to_vec(base_state.qvel.clone())
+            .iter()
+            .zip(to_vec(nom_res.state.qvel.clone()).iter())
+        {
+            assert!((a - b).abs() < 1e-6, "qvel mismatch: {a} vs {b}");
+        }
+
+        let cot_q_vec: Vec<f32> = (0..engine.nq())
+            .map(|i| ((i as f32) * 0.41 + 0.2).cos())
+            .collect();
+        let cot_v_vec: Vec<f32> = (0..engine.nv())
+            .map(|i| ((i as f32) * 0.29 - 0.3).sin())
+            .collect();
+        let cot_q = Tensor::from_data(
+            TensorData::new(cot_q_vec.clone(), [n, engine.nq()]),
+            &device,
+        );
+        let cot_v = Tensor::from_data(
+            TensorData::new(cot_v_vec.clone(), [n, engine.nv()]),
+            &device,
+        );
+
+        let (dq0, dv0, du0) = engine.vjp(&base_tape, &domain, &cot_q, &cot_v).unwrap();
+        let (dqn, dvn, dun) = engine
+            .vjp_with_dr(&nom_tape, &domain, Some(&dr_nom), &cot_q, &cot_v)
+            .unwrap();
+        for (a, b) in to_vec(dq0).iter().zip(to_vec(dqn).iter()) {
+            assert!((a - b).abs() < 1e-5, "dq mismatch: {a} vs {b}");
+        }
+        for (a, b) in to_vec(dv0).iter().zip(to_vec(dvn).iter()) {
+            assert!((a - b).abs() < 1e-5, "dv mismatch: {a} vs {b}");
+        }
+        for (a, b) in to_vec(du0).iter().zip(to_vec(dun).iter()) {
+            assert!((a - b).abs() < 1e-5, "du mismatch: {a} vs {b}");
+        }
+
+        // 2. Non-nominal PhysicsDr changes trajectory physically AND vjp_with_dr matches central FD on ctrl.
+        let dr_pert = PhysicsDr {
+            params: Tensor::from_data(
+                TensorData::new(vec![1.2f32, 0.85, 1.1, 0.8, 1.5, 0.3], [n, 6]),
+                &device,
+            ),
+        };
+        let (pert_res, pert_tape) = engine
+            .step_with_dr(&state, &ctrl, &domain, Some(&dr_pert))
+            .unwrap();
+        let q_diff: f32 = to_vec(nom_res.state.qpos.clone())
+            .iter()
+            .zip(to_vec(pert_res.state.qpos.clone()).iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            q_diff > 1e-4,
+            "DR did not perturb trajectory: diff={q_diff}"
+        );
+
+        let (_, _, du_pert) = engine
+            .vjp_with_dr(&pert_tape, &domain, Some(&dr_pert), &cot_q, &cot_v)
+            .unwrap();
+        let du_vec = to_vec(du_pert);
+        let dir: Vec<f32> = (0..engine.nu())
+            .map(|i| ((i as f32) * 0.63 + 0.1).sin())
+            .collect();
+        let adj_proj: f32 = du_vec.iter().zip(dir.iter()).map(|(g, d)| g * d).sum();
+
+        let eps = 1e-3f32;
+        let ctrl_plus: Vec<f32> = ctrl_vec
+            .iter()
+            .zip(dir.iter())
+            .map(|(u, d)| u + eps * d)
+            .collect();
+        let ctrl_minus: Vec<f32> = ctrl_vec
+            .iter()
+            .zip(dir.iter())
+            .map(|(u, d)| u - eps * d)
+            .collect();
+        let res_plus = engine
+            .forward_with_dr(
+                &state,
+                &Tensor::from_data(TensorData::new(ctrl_plus, [n, engine.nu()]), &device),
+                &domain,
+                Some(&dr_pert),
+            )
+            .unwrap();
+        let res_minus = engine
+            .forward_with_dr(
+                &state,
+                &Tensor::from_data(TensorData::new(ctrl_minus, [n, engine.nu()]), &device),
+                &domain,
+                Some(&dr_pert),
+            )
+            .unwrap();
+        let qp = to_vec(res_plus.state.qpos);
+        let qm = to_vec(res_minus.state.qpos);
+        let vp = to_vec(res_plus.state.qvel);
+        let vm = to_vec(res_minus.state.qvel);
+        let fd_proj: f32 = cot_q_vec
+            .iter()
+            .zip(qp.iter().zip(qm.iter()))
+            .map(|(c, (p, m))| c * (p - m) / (2.0 * eps))
+            .sum::<f32>()
+            + cot_v_vec
+                .iter()
+                .zip(vp.iter().zip(vm.iter()))
+                .map(|(c, (p, m))| c * (p - m) / (2.0 * eps))
+                .sum::<f32>();
+        let rel_err = (adj_proj - fd_proj).abs() / fd_proj.abs().max(1.0);
+        assert!(
+            rel_err < 0.05,
+            "vjp_with_dr mismatch vs central FD: adj={adj_proj}, fd={fd_proj}, rel_err={rel_err}"
+        );
+
+        // 3. Grounded G1 reports positive normal contact force (~mg ≈ 340 N) on feet bodies.
+        let mut s = standing_state(&engine, &device, 0.788);
+        let zero_ctrl = Tensor::zeros([n, engine.nu()], &device);
+        let mut last_cf = vec![0.0f32; engine.nb()];
+        for _ in 0..10 {
+            let step_res = engine
+                .forward_with_dr(&s, &zero_ctrl, &domain, Some(&dr_nom))
+                .unwrap();
+            s = step_res.state;
+            last_cf = to_vec(step_res.contact_forces);
+        }
+        let foot_indices: Vec<usize> = model
+            .bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                if b.name.contains("ankle_roll") {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(foot_indices.len(), 2);
+        let foot_force_sum: f32 = foot_indices.iter().map(|&idx| last_cf[idx]).sum();
+        assert!(
+            foot_force_sum > 200.0 && foot_force_sum < 500.0,
+            "expected grounded G1 feet normal force ~mg (~330-340 N), got {foot_force_sum} N (forces={last_cf:?})"
+        );
+        for &idx in &foot_indices {
+            assert!(
+                last_cf[idx] > 50.0,
+                "expected positive normal force on foot body {idx}, got {}",
+                last_cf[idx]
+            );
+        }
+    }
 }

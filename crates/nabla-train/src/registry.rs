@@ -9,7 +9,6 @@ use nabla_env::{
 };
 use nabla_po::{HORIZON, LrScheduleCfg, UPDATES, WORLDS};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// Algorithm / runner hyperparameters paired with an environment task (mirrors Isaac Lab's
 /// `RslRlOnPolicyRunnerCfg` attached alongside `ManagerBasedRlEnvCfg`).
@@ -178,28 +177,22 @@ pub fn list_tasks() -> Vec<TaskSummary> {
         .collect()
 }
 
-/// Resolve an environment + runner configuration from `--task`, `--task-config`, and robot defaults.
+/// Resolve an environment + runner configuration from `--task` and robot defaults.
 ///
-/// - When `--task-config` is supplied, loads the TOML [`ManagerBasedRlEnvCfg`] from disk.
-/// - Otherwise resolves `--task` from the global registry (defaulting to
-///   `Nabla-Mimic-Beni-Stunts-v0` for `--robot beni` and `Nabla-Mimic-Humanoid-Flat-v0` otherwise).
+/// - Resolves `--task` from the Rust task registry (defaulting to
+///   `Nabla-Mimic-Beni-Stunts-v0` for `--robot beni`, `Nabla-Velocity-SerialLeg-v0`
+///   for `serialleg`, and `Nabla-Mimic-Humanoid-Flat-v0` otherwise).
 /// - When `play` is true (evaluation / recording), strips interval perturbations and sensor noise.
 /// - When `is_finetune` is true (`--init-policy`), adapts the LR schedule to `LrScheduleCfg::finetune`.
 pub fn resolve_task(
     task: Option<&str>,
-    task_config: Option<&Path>,
     robot_name: &str,
     play: bool,
     is_finetune: bool,
     until_update: Option<usize>,
 ) -> Result<ResolvedTask> {
-    let env_cfg = if let Some(path) = task_config {
-        let cfg = ManagerBasedRlEnvCfg::from_toml_file(path)?;
-        if play { cfg.into_play() } else { cfg }
-    } else {
-        let id = task.unwrap_or_else(|| default_task_id_for_robot(robot_name));
-        load_env_cfg(id, play)?
-    };
+    let id = task.unwrap_or_else(|| default_task_id_for_robot(robot_name));
+    let env_cfg = load_env_cfg(id, play)?;
     let task_id = env_cfg.task_id.clone();
     let mut runner_cfg = default_runner_for_task(&task_id);
     if is_finetune {

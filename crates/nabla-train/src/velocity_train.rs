@@ -7,14 +7,18 @@ use crate::registry::ResolvedTask;
 use crate::rollout::{flags, noise};
 use crate::training::{Dimensions, Schedule};
 use crate::{Error, Result, RobotConfig, SimEngine, SimTape};
-use burn::tensor::{Bool, FloatDType, Gradients, Tensor, TensorData};
-use nabla_engine::{Domain, State as Physics};
-use nabla_env::CommandTerm;
-use nabla_mimic::{Mode, VelocityState, VelocityTask};
+use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
+use nabla_engine::{Domain, PhysicsDr, State as Physics};
+use nabla_env::{ActionManagerCfg, CommandTerm, GeneratedTerrain, TerrainCfg};
+use nabla_mimic::{
+    ActionManager, ActionState, CurriculumManager, EpisodeTerrainStats, MetricsManager, Mode,
+    PhysicsDrBatch, SensorManager, SensorState, StepMetricSample, TerrainSampler, VelocityState,
+    VelocityTask,
+};
 use nabla_po::{
     ActionKind, FeedForwardBatch, Learner, PolicySpec, UPDATES, clip_cotangents_grouped,
 };
-use nabla_random::Key;
+use nabla_random::{Key, Keys};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::Write;
@@ -113,10 +117,147 @@ impl VelocityCotangent {
     }
 }
 
+fn use_action_manager(cfg: &ActionManagerCfg) -> bool {
+    !cfg.terms.is_empty() || cfg.delay.max_steps > 0 || cfg.filter.alpha < 1.0
+}
+
+fn terrain_grid_dims(cfg: &TerrainCfg) -> (usize, usize) {
+    match cfg {
+        TerrainCfg::Generator(g) => (g.num_rows, g.num_cols),
+        _ => (1, 1),
+    }
+}
+
+fn place_worlds_on_curriculum(
+    qpos: &mut Tensor<2>,
+    terrain: &GeneratedTerrain,
+    curriculum: &CurriculumManager,
+    only_mask: Option<&[bool]>,
+    device: &Device,
+) -> Result<()> {
+    let n_spawns = terrain.spawns.len();
+    if n_spawns == 0 {
+        return Ok(());
+    }
+    let [n, nq] = qpos.dims();
+    if nq < 3 {
+        return Ok(());
+    }
+    let mut vals = qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
+    for w in 0..n {
+        if let Some(mask) = only_mask
+            && !mask[w]
+        {
+            continue;
+        }
+        let tile_idx = curriculum.spawn_tile_index(w).min(n_spawns - 1);
+        let old_sp = terrain.spawns[w % n_spawns];
+        let new_sp = terrain.spawns[tile_idx];
+        let base = w * nq;
+        vals[base] += (new_sp[0] - old_sp[0]) as f32;
+        vals[base + 1] += (new_sp[1] - old_sp[1]) as f32;
+        vals[base + 2] += (new_sp[2] - old_sp[2]) as f32;
+    }
+    *qpos = Tensor::from_data(TensorData::new(vals, [n, nq]), device);
+    Ok(())
+}
+
+fn sample_physics_dr(
+    params: &nabla_env::PhysicsRandomizationParams,
+    worlds: usize,
+    dr_scale: f32,
+    key: Key,
+    device: &Device,
+) -> Result<Option<PhysicsDr>> {
+    if !params.is_active() {
+        return Ok(None);
+    }
+    let keys = Keys::root(key, device).split(worlds)?;
+    let batch = PhysicsDrBatch::sample(&keys, params, dr_scale, device)?;
+    Ok(Some(PhysicsDr {
+        params: batch.params,
+    }))
+}
+
+fn splice_physics_dr(
+    done: &Tensor<1, Bool>,
+    reset: Option<&PhysicsDr>,
+    current: Option<PhysicsDr>,
+) -> Option<PhysicsDr> {
+    match (current, reset) {
+        (Some(curr), Some(res)) => {
+            let rows = done.clone().unsqueeze_dim::<2>(1);
+            Some(PhysicsDr {
+                params: curr.params.mask_where(rows, res.params.clone()),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn build_step_metric_sample(
+    reward_terms: std::collections::BTreeMap<String, f64>,
+    lin_vel_err: f64,
+    ang_vel_err: f64,
+    sensor_state: &SensorState,
+    rel_z: &Tensor<1>,
+    jump_active_frac: Option<f64>,
+    action_rate_sq: f64,
+) -> StepMetricSample {
+    let (contact_force_mean, contact_frac, feet_air_time_mean) =
+        if let Some(contact) = &sensor_state.readings.contact {
+            (
+                Some(f64::from(
+                    contact.forces.clone().mean().into_scalar::<f32>(),
+                )),
+                Some(f64::from(
+                    contact.in_contact.clone().mean().into_scalar::<f32>(),
+                )),
+                Some(f64::from(
+                    contact.air_time.clone().mean().into_scalar::<f32>(),
+                )),
+            )
+        } else {
+            (None, None, None)
+        };
+    StepMetricSample {
+        reward_terms,
+        lin_vel_err: Some(lin_vel_err),
+        ang_vel_err: Some(ang_vel_err),
+        contact_force_mean,
+        contact_frac,
+        feet_air_time_mean,
+        root_height_mean: Some(f64::from(rel_z.clone().mean().into_scalar::<f32>())),
+        root_height_max: Some(f64::from(rel_z.clone().max().into_scalar::<f32>())),
+        jump_active_frac,
+        action_rate_sq: Some(action_rate_sq),
+        ..Default::default()
+    }
+}
+
+struct EpisodeTracker {
+    spawn_xy: Vec<[f32; 2]>,
+    commanded_dist: Vec<f32>,
+}
+
+impl EpisodeTracker {
+    fn from_qpos(qpos: &Tensor<2>, nq: usize) -> Result<Self> {
+        let [n, _] = qpos.dims();
+        let vals = qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
+        let spawn_xy = (0..n).map(|w| [vals[w * nq], vals[w * nq + 1]]).collect();
+        Ok(Self {
+            spawn_xy,
+            commanded_dist: vec![0.0; n],
+        })
+    }
+}
+
 struct VelocityStep {
     state: VelocityState,
+    action_state: ActionState,
     reached: Physics,
     tape: SimTape,
+    dr: Option<PhysicsDr>,
     actual: Tensor<2>,
     discount: Tensor<1>,
     term: Tensor<1, Bool>,
@@ -129,6 +270,9 @@ struct VelocityRollout {
     forward_s: f64,
     backward_s: f64,
     state: VelocityState,
+    action_state: ActionState,
+    sensor_state: SensorState,
+    physics_dr: Option<PhysicsDr>,
     batch: FeedForwardBatch,
     mean_lin_err: f32,
     done_frac: f32,
@@ -138,13 +282,25 @@ struct VelocityWindow<'a> {
     engine: &'a SimEngine,
     task: &'a VelocityTask,
     learner: &'a Learner,
+    actions: &'a ActionManager,
+    sensors: &'a SensorManager,
+    curriculum: &'a mut CurriculumManager,
+    metrics: &'a mut MetricsManager,
+    tracker: &'a mut EpisodeTracker,
 }
 
 impl VelocityWindow<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn run(
-        &self,
+        &mut self,
         mut state: VelocityState,
+        mut action_state: ActionState,
+        mut sensor_state: SensorState,
+        mut physics_dr: Option<PhysicsDr>,
         reset: &VelocityState,
+        reset_action_state: &ActionState,
+        reset_sensor_state: &SensorState,
+        reset_dr: Option<&PhysicsDr>,
         horizon: usize,
         window_key: Key,
     ) -> Result<VelocityRollout> {
@@ -152,6 +308,8 @@ impl VelocityWindow<'_> {
             return Err(Error::Invalid("empty rollout window".into()));
         }
         let n = state.steps.len();
+        let nq = self.task.model().qpos();
+        let dt = self.task.env_cfg().sim.control_dt as f32;
         let d = state.qpos.device();
         let storage = if d.supports_dtype(FloatDType::BF16) {
             FloatDType::BF16
@@ -174,13 +332,28 @@ impl VelocityWindow<'_> {
         let timer = Instant::now();
         for t in 0..horizon {
             let key = window_key.child(u32::try_from(t)?);
-            let obs = self.task.observe(&state, Mode::Train, key)?;
+            let obs = self.task.observe_with_sensors(
+                &state,
+                Some(&sensor_state.readings),
+                Mode::Train,
+                key,
+            )?;
             let action = self.learner.act_obs(&obs.policy)?.inner();
             let actual = action.clone() + noise(action.dims(), &d, key)?;
-            let ctrl = self.task.control(&state, &actual)?;
-            let (reached, physics_tape) =
-                self.engine
-                    .step(&v_physics(&state), &ctrl, &v_domain(&state))?;
+            let prev_action_state = action_state.clone();
+            let (ctrl, next_action_state) = if use_action_manager(self.actions.cfg()) {
+                self.actions.process(&action_state, &actual)?
+            } else {
+                (self.task.control(&state, &actual)?, action_state)
+            };
+            let step_dr = physics_dr.clone();
+            let (step_res, physics_tape) = self.engine.step_with_dr(
+                &v_physics(&state),
+                &ctrl,
+                &v_domain(&state),
+                step_dr.as_ref(),
+            )?;
+            let reached = step_res.state;
             let next = self.task.advance(
                 &state,
                 &actual,
@@ -190,18 +363,93 @@ impl VelocityWindow<'_> {
                     reached.warm.clone(),
                 ),
             )?;
-            let reward = sanitize(self.task.reward(&state, &next, &actual)?);
+            let next_sensor_state = self.sensors.update(
+                &sensor_state,
+                &reached.qpos,
+                &reached.qvel,
+                Some(&step_res.contact_forces),
+                Mode::Train,
+                key,
+            )?;
+            let (raw_reward, reward_terms) =
+                self.task
+                    .reward_with_curriculum(&state, &next, &actual, Some(self.curriculum))?;
+            let reward = sanitize(raw_reward);
             let (term, trunc) = self.task.ends(&next)?;
             let done = term.clone().bool_or(trunc);
-            let (v_xy, _) = self.task.base_velocity_2d(&next);
+            let (v_xy, wz) = self.task.base_velocity_2d(&next);
             let cmd_xy = next.commands.clone().slice_dim(1, 0..2);
-            lin_err_sum += (v_xy - cmd_xy)
+            let cmd_wz = next.commands.clone().slice_dim(1, 2..3).squeeze_dim::<1>(1);
+            let lin_err = (v_xy - cmd_xy)
                 .square()
                 .sum_dim(1)
                 .sqrt()
                 .mean()
                 .into_scalar::<f32>();
+            let ang_err = (wz - cmd_wz).abs().mean().into_scalar::<f32>();
+            lin_err_sum += lin_err;
             done_sum += done.clone().float().mean().into_scalar::<f32>();
+
+            let rel_z = self.task.root_height_above_ground(&next);
+            let jump_active_frac = if self.task.has_jump() {
+                Some(f64::from(
+                    next.jump_state
+                        .clone()
+                        .slice_dim(1, 0..1)
+                        .mean()
+                        .into_scalar::<f32>(),
+                ))
+            } else {
+                None
+            };
+            let action_rate_sq = f64::from(
+                (actual.clone() - state.previous.clone())
+                    .square()
+                    .mean()
+                    .into_scalar::<f32>(),
+            );
+            self.metrics.record(&build_step_metric_sample(
+                reward_terms,
+                f64::from(lin_err),
+                f64::from(ang_err),
+                &next_sensor_state,
+                &rel_z,
+                jump_active_frac,
+                action_rate_sq,
+            ));
+
+            let cmd_vals = state
+                .commands
+                .clone()
+                .try_into_data()?
+                .try_into_vec::<f32>()?;
+            for (w, dist) in self.tracker.commanded_dist.iter_mut().enumerate() {
+                *dist += cmd_vals[w * 3].hypot(cmd_vals[w * 3 + 1]) * dt;
+            }
+            let done_flags = flags(&done)?;
+            let any_done = done_flags.iter().any(|&v| v);
+            if any_done {
+                let term_flags = flags(&term)?;
+                let next_q = next.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
+                let mut completed = Vec::new();
+                for w in 0..n {
+                    if done_flags[w] {
+                        let dx = next_q[w * nq] - self.tracker.spawn_xy[w][0];
+                        let dy = next_q[w * nq + 1] - self.tracker.spawn_xy[w][1];
+                        completed.push((
+                            w,
+                            EpisodeTerrainStats {
+                                distance_traveled: dx.hypot(dy),
+                                commanded_distance: self.tracker.commanded_dist[w],
+                                fell: term_flags[w],
+                            },
+                        ));
+                    }
+                }
+                if !completed.is_empty() {
+                    self.curriculum.on_episode_end(&completed);
+                }
+            }
 
             let post = self.task.critic_obs(&next)?;
             let value = sanitize(self.learner.value(&post)?.inner());
@@ -217,17 +465,51 @@ impl VelocityWindow<'_> {
             dones.push(done.clone());
             next_values.push(value);
             let new_discount = (discount.clone() * 0.99).mask_fill(done.clone(), 1.0);
-            let next = splice_velocity(&done, reset, next)?;
+            let mut next = splice_velocity(&done, reset, next)?;
+            action_state = self
+                .actions
+                .splice(&done, reset_action_state, next_action_state)?;
+            sensor_state = self
+                .sensors
+                .splice(&done, reset_sensor_state, next_sensor_state)?;
+            physics_dr = splice_physics_dr(&done, reset_dr, physics_dr);
+            if any_done {
+                if let Some(terrain) = self.task.generated_terrain() {
+                    place_worlds_on_curriculum(
+                        &mut next.qpos,
+                        terrain,
+                        self.curriculum,
+                        Some(&done_flags),
+                        &d,
+                    )?;
+                }
+                let reset_q = next.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
+                for w in 0..n {
+                    if done_flags[w] {
+                        self.tracker.spawn_xy[w] = [reset_q[w * nq], reset_q[w * nq + 1]];
+                        self.tracker.commanded_dist[w] = 0.0;
+                    }
+                }
+            }
             let next = if t + 1 < horizon {
-                let next = self.task.resample_commands(next, &done, key)?;
+                let prev_cmds = next.commands.clone();
+                let mut next = self.task.resample_commands(next, &done, key)?;
+                let vel_scale = self.curriculum.command_vel_scale();
+                if (vel_scale - 1.0).abs() > 1e-6 {
+                    let changed = next.commands.clone().equal(prev_cmds).bool_not();
+                    let scaled = next.commands.clone() * f64::from(vel_scale);
+                    next.commands = next.commands.mask_where(changed, scaled);
+                }
                 self.task.apply_interval_events(next, &done, key)?
             } else {
                 next
             };
             tape.push(VelocityStep {
                 state,
+                action_state: prev_action_state,
                 reached,
                 tape: physics_tape,
+                dr: step_dr,
                 actual,
                 discount,
                 term,
@@ -269,6 +551,9 @@ impl VelocityWindow<'_> {
             forward_s,
             backward_s: timer.elapsed().as_secs_f64(),
             state,
+            action_state,
+            sensor_state,
+            physics_dr,
             batch,
             mean_lin_err: lin_err_sum / horizon as f32,
             done_frac: done_sum / horizon as f32,
@@ -289,7 +574,10 @@ impl VelocityWindow<'_> {
             .task
             .advance(&s, &a, (q.clone(), v.clone(), row.reached.warm.clone()))?;
         let domain = v_domain(&row.state);
-        let mut target = sanitize(self.task.reward(&s, &next, &a)?);
+        let (raw_target, _) =
+            self.task
+                .reward_with_curriculum(&s, &next, &a, Some(self.curriculum))?;
+        let mut target = sanitize(raw_target);
         let max_steps = self.task.max_episode_steps();
         let timeout = next.steps.iter().any(|&age| age >= max_steps);
         let last = carry.is_none();
@@ -307,13 +595,19 @@ impl VelocityWindow<'_> {
             objective = objective + carry.contribute(&next, row.done);
         }
         let direct = objective.backward();
-        let (dq, dv, du) = self.engine.vjp(
+        let (dq, dv, du) = self.engine.vjp_with_dr(
             &row.tape,
             &domain,
+            row.dr.as_ref(),
             &gradient(&q, &direct),
             &gradient(&v, &direct),
         )?;
-        let control = dot(self.task.control(&s, &a)?, du.inner()).backward();
+        let ctrl = if use_action_manager(self.actions.cfg()) {
+            self.actions.process(&row.action_state, &a)?.0
+        } else {
+            self.task.control(&s, &a)?
+        };
+        let control = dot(ctrl, du.inner()).backward();
         let ga = gradient(&a, &direct) + gradient(&a, &control);
         if t == 0 {
             return Ok((None, ga));
@@ -425,8 +719,8 @@ pub(crate) fn train_velocity(
         })
         .collect();
     fs::write(
-        out.join("env_cfg.resolved.toml"),
-        resolved.env_cfg.to_toml_string()?,
+        out.join("env_cfg.resolved.txt"),
+        format!("{:#?}\n", resolved.env_cfg),
     )?;
     put_json(
         &out.join("run.json"),
@@ -457,13 +751,48 @@ pub(crate) fn train_velocity(
         }),
     )?;
 
+    let env_cfg = task.env_cfg();
+    let actions = ActionManager::compile(&env_cfg.actions, task.model(), &device)?;
+    let terrain_sampler = task
+        .generated_terrain()
+        .map(|t| TerrainSampler::from_generated(t, &device));
+    let sensors = SensorManager::compile(
+        &env_cfg.sensors,
+        task.model(),
+        terrain_sampler,
+        env_cfg.sim.control_dt,
+        &device,
+    )?;
+    let (num_rows, num_cols) = terrain_grid_dims(&env_cfg.terrain);
+    let mut curriculum =
+        CurriculumManager::new(&env_cfg.curriculum, dims.worlds, num_rows, num_cols)?;
+    let mut metrics = MetricsManager::new(&env_cfg.metrics)?;
+    let physics_params = env_cfg.events.reset_params().physics;
+
     let kr = Key::seed(seed).child(0).child(0).child(1);
     let mut state = task.reset(dims.worlds, Mode::Train, kr.child(1))?;
+    if let Some(terrain) = task.generated_terrain() {
+        place_worlds_on_curriculum(&mut state.qpos, terrain, &curriculum, None, &device)?;
+    }
+    let init_vel_scale = curriculum.command_vel_scale();
+    if (init_vel_scale - 1.0).abs() > 1e-6 {
+        state.commands = state.commands * f64::from(init_vel_scale);
+    }
     let max_steps = task.max_episode_steps();
     state.steps = kr
         .child(1)
         .randints(u32::try_from(dims.worlds)?, max_steps)
         .collect();
+    let mut action_state = actions.reset(dims.worlds, kr.child(2))?;
+    let mut sensor_state = sensors.reset(&state.qpos, &state.qvel, Mode::Train, kr.child(3))?;
+    let mut physics_dr = sample_physics_dr(
+        &physics_params,
+        dims.worlds,
+        curriculum.dr_scale(),
+        kr.child(4),
+        &device,
+    )?;
+    let mut tracker = EpisodeTracker::from_qpos(&state.qpos, task.model().qpos())?;
     let scale = task.action_scale();
     let mut log = File::create(out.join("training.jsonl"))?;
     let mut seconds = 0.0f64;
@@ -471,13 +800,45 @@ pub(crate) fn train_velocity(
     for it in start_update..until {
         let start = Instant::now();
         let key = learner.actor_step_key();
-        let reset = task.reset(dims.worlds, Mode::Train, key.child(0).child(1))?;
-        let window = VelocityWindow {
-            engine: &engine,
-            task: &task,
-            learner: &learner,
+        let mut reset = task.reset(dims.worlds, Mode::Train, key.child(0).child(1))?;
+        let vel_scale = curriculum.command_vel_scale();
+        if (vel_scale - 1.0).abs() > 1e-6 {
+            reset.commands = reset.commands * f64::from(vel_scale);
+        }
+        let reset_action_state = actions.reset(dims.worlds, key.child(0).child(2))?;
+        let reset_sensor_state =
+            sensors.reset(&reset.qpos, &reset.qvel, Mode::Train, key.child(0).child(3))?;
+        let reset_dr = sample_physics_dr(
+            &physics_params,
+            dims.worlds,
+            curriculum.dr_scale(),
+            key.child(0).child(4),
+            &device,
+        )?;
+        let rollout = {
+            let mut window = VelocityWindow {
+                engine: &engine,
+                task: &task,
+                learner: &learner,
+                actions: &actions,
+                sensors: &sensors,
+                curriculum: &mut curriculum,
+                metrics: &mut metrics,
+                tracker: &mut tracker,
+            };
+            window.run(
+                state,
+                action_state,
+                sensor_state,
+                physics_dr,
+                &reset,
+                &reset_action_state,
+                &reset_sensor_state,
+                reset_dr.as_ref(),
+                dims.horizon,
+                key.child(1),
+            )?
         };
-        let rollout = window.run(state, &reset, dims.horizon, key.child(1))?;
         let opt_start = Instant::now();
         let rewards = rollout.batch.reward.clone();
         let update = learner.update_feedforward(
@@ -497,9 +858,18 @@ pub(crate) fn train_velocity(
                 "non-finite training metric at update {it}"
             )));
         }
+        let curr_snap = curriculum.on_update(it as u64, rollout.mean_lin_err);
+        metrics.record(&StepMetricSample {
+            curriculum: Some(curr_snap),
+            ..Default::default()
+        });
+        let drained_metrics = metrics.drain();
         let step_s = start.elapsed().as_secs_f64();
         seconds += step_s;
         state = rollout.state;
+        action_state = rollout.action_state;
+        sensor_state = rollout.sensor_state;
+        physics_dr = rollout.physics_dr;
 
         let record = json!({
             "update": it,
@@ -515,6 +885,13 @@ pub(crate) fn train_velocity(
             "optimizer_s": optimizer_s,
             "step_s": step_s,
             "elapsed_s": seconds,
+            "curriculum": {
+                "mean_terrain_level": curr_snap.mean_terrain_level,
+                "max_terrain_level": curr_snap.max_terrain_level,
+                "command_vel_scale": curr_snap.command_vel_scale,
+                "dr_scale": curr_snap.dr_scale,
+            },
+            "metrics": drained_metrics,
         });
         writeln!(log, "{record}")?;
         log.flush()?;
@@ -584,11 +961,27 @@ pub(crate) fn evaluate_velocity(
         Learner::with_spec(0, spec, &device)?.with_robot_metadata(engine.robot_metadata());
     learner.load_policy(checkpoint)?;
 
+    let env_cfg = task.env_cfg();
+    let actions = ActionManager::compile(&env_cfg.actions, task.model(), &device)?;
+    let terrain_sampler = task
+        .generated_terrain()
+        .map(|t| TerrainSampler::from_generated(t, &device));
+    let sensors = SensorManager::compile(
+        &env_cfg.sensors,
+        task.model(),
+        terrain_sampler,
+        env_cfg.sim.control_dt,
+        &device,
+    )?;
+    let mut metrics = MetricsManager::new(&env_cfg.metrics)?;
+
     let grid = eval_command_grid(&task);
     let n = grid.len();
     let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
     let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
     let mut state = task.reset_with_commands(cmd_tensor, Mode::Eval, Key::seed(1))?;
+    let mut action_state = actions.reset(n, Key::seed(1))?;
+    let mut sensor_state = sensors.reset(&state.qpos, &state.qvel, Mode::Eval, Key::seed(1))?;
 
     let horizon = 250usize;
     let mut live = vec![true; n];
@@ -601,13 +994,26 @@ pub(crate) fn evaluate_velocity(
     for step in 0..horizon {
         let obs = task.policy_obs(&state, Mode::Eval, Key::seed(step as u64))?;
         let action = learner.eval_act_obs(&obs)?;
-        let ctrl = task.control(&state, &action)?;
-        let p = engine.forward(&v_physics(&state), &ctrl, &v_domain(&state))?;
+        let (ctrl, next_action_state) = if use_action_manager(actions.cfg()) {
+            actions.process(&action_state, &action)?
+        } else {
+            (task.control(&state, &action)?, action_state)
+        };
+        let step_res =
+            engine.forward_with_dr(&v_physics(&state), &ctrl, &v_domain(&state), None)?;
+        let p = step_res.state;
         let next = task.advance(&state, &action, (p.qpos, p.qvel, p.warm))?;
-        let rew = task
-            .reward(&state, &next, &action)?
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
+        sensor_state = sensors.update(
+            &sensor_state,
+            &next.qpos,
+            &next.qvel,
+            Some(&step_res.contact_forces),
+            Mode::Eval,
+            Key::seed(step as u64),
+        )?;
+        action_state = next_action_state;
+        let (rew_t, reward_terms) = task.reward_with_curriculum(&state, &next, &action, None)?;
+        let rew = rew_t.try_into_data()?.try_into_vec::<f32>()?;
         let (v_xy, wz) = task.base_velocity_2d(&next);
         let v_xy = v_xy.try_into_data()?.try_into_vec::<f32>()?;
         let wz = wz.try_into_data()?.try_into_vec::<f32>()?;
@@ -615,18 +1021,25 @@ pub(crate) fn evaluate_velocity(
         let term = flags(&term)?;
         let trunc = flags(&trunc)?;
 
+        let mut step_lin_err_sum = 0.0f64;
+        let mut step_ang_err_sum = 0.0f64;
+        let mut live_cnt = 0usize;
         for i in 0..n {
             if !live[i] {
                 continue;
             }
+            live_cnt += 1;
             steps[i] += 1;
             reward_sum[i] += f64::from(rew[i]);
             let cmd = grid[i].1;
             let dx = f64::from(v_xy[2 * i] - cmd[0]);
             let dy = f64::from(v_xy[2 * i + 1] - cmd[1]);
             let dw = f64::from(wz[i] - cmd[2]);
-            lin_sq_sum[i] += dx * dx + dy * dy;
+            let lin_sq = dx * dx + dy * dy;
+            lin_sq_sum[i] += lin_sq;
             ang_sq_sum[i] += dw * dw;
+            step_lin_err_sum += lin_sq.sqrt();
+            step_ang_err_sum += dw.abs();
             if term[i] {
                 fell[i] = true;
                 live[i] = false;
@@ -634,11 +1047,41 @@ pub(crate) fn evaluate_velocity(
                 live[i] = false;
             }
         }
+        if live_cnt > 0 {
+            let rel_z = task.root_height_above_ground(&next);
+            let jump_active_frac = if task.has_jump() {
+                Some(f64::from(
+                    next.jump_state
+                        .clone()
+                        .slice_dim(1, 0..1)
+                        .mean()
+                        .into_scalar::<f32>(),
+                ))
+            } else {
+                None
+            };
+            let action_rate_sq = f64::from(
+                (action.clone() - state.previous.clone())
+                    .square()
+                    .mean()
+                    .into_scalar::<f32>(),
+            );
+            metrics.record(&build_step_metric_sample(
+                reward_terms,
+                step_lin_err_sum / live_cnt as f64,
+                step_ang_err_sum / live_cnt as f64,
+                &sensor_state,
+                &rel_z,
+                jump_active_frac,
+                action_rate_sq,
+            ));
+        }
         state = next;
         if !live.iter().any(|&v| v) {
             break;
         }
     }
+    let eval_metrics = metrics.drain();
 
     let per_command: Vec<_> = (0..n)
         .map(|i| {
@@ -758,6 +1201,7 @@ pub(crate) fn evaluate_velocity(
             "ang_vel_rmse": (ang_sq_sum.iter().sum::<f64>() / denom).sqrt(),
         },
         "per_command": per_command,
+        "metrics": eval_metrics,
     });
     if let Some(jumps) = jump_eval {
         report["jump_eval"] = json!(jumps);

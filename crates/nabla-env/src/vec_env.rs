@@ -1,4 +1,4 @@
-//! Engine- and algorithm-agnostic vectorized environment traits (Isaac Lab 3.0 / Issue #4).
+//! Engine- and algorithm-agnostic vectorized environment traits (Isaac Lab 4.0 / `mjlab`).
 //!
 //! [`VecEnv`] defines the standard batched GPU step/reset interface consumed by
 //! zero-order RL algorithms (PPO/SAC) and evaluators. [`DiffVecEnv`] extends it
@@ -39,6 +39,19 @@ pub struct ActionSpec {
 /// Named batched observation tensors (`[num_envs, group_dim]`) keyed by group name.
 pub type ObsBatch = BTreeMap<String, Tensor<2>>;
 
+/// Snapshot of active curriculum progression reported for logging & RMA conditioning.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CurriculumSnapshot {
+    /// Mean terrain difficulty level across worlds (`0.0` on flat ground).
+    pub mean_terrain_level: f64,
+    /// Maximum terrain difficulty level reached by any world.
+    pub max_terrain_level: usize,
+    /// Active velocity command range multiplier in `[0.0, 1.0]`.
+    pub command_vel_scale: f64,
+    /// Active domain randomization amplitude multiplier in `[0.0, 1.0]`.
+    pub dr_scale: f64,
+}
+
 /// Output of one batched environment step across `num_envs` parallel worlds.
 pub struct StepOutput {
     pub obs: ObsBatch,
@@ -47,6 +60,8 @@ pub struct StepOutput {
     pub terminated: Tensor<1, Bool>,
     /// True for episode time-outs / clip endings (bootstrap terminal value).
     pub truncated: Tensor<1, Bool>,
+    /// Zero-gradient diagnostic metrics collected for this step (`MetricsManager`).
+    pub metrics: BTreeMap<String, f64>,
 }
 
 /// Incoming adjoint sensitivities for [`DiffVecEnv::step_vjp`].
@@ -66,6 +81,20 @@ pub trait VecEnv {
 
     /// Advance all parallel environments by one control step without recording autodiff tape.
     fn step(&mut self, actions: &Tensor<2>) -> Result<StepOutput>;
+
+    /// Advance curriculum schedules after an optimizer update (default no-op).
+    fn update_curriculum(
+        &mut self,
+        _update_idx: u64,
+        _mean_lin_vel_err: f32,
+    ) -> CurriculumSnapshot {
+        CurriculumSnapshot::default()
+    }
+
+    /// Drain accumulated episode/window diagnostic metrics (`MetricsManager`).
+    fn drain_metrics(&mut self) -> BTreeMap<String, f64> {
+        BTreeMap::new()
+    }
 }
 
 /// First-order differentiable extension of [`VecEnv`] for BPTT / NablaPO.

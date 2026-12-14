@@ -6,9 +6,11 @@
 //! task logic (rewards, terminations, perturbations) lives here so different tasks
 //! never leak into one another.
 
-use crate::{Error, Result, TerrainCfg};
+use crate::{
+    ActionManagerCfg, CurriculumManagerCfg, Error, MetricsManagerCfg, Result, SensorManagerCfg,
+    TerrainCfg,
+};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// High-level task family selecting which environment engine executes [`ManagerBasedRlEnvCfg`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,15 +76,69 @@ pub enum ObsTerm {
     },
     /// Active jump command `[jump_active, target_height, sin(pi * phase), cos(pi * phase)]` (4 dims).
     JumpCommand,
+    /// Per-foot/body normal contact force magnitudes from [`SensorKind::Contact`] (`B` dims).
+    ContactForces { scale: f32 },
+    /// Binary per-foot/body contact mask `{0.0, 1.0}` from [`SensorKind::Contact`] (`B` dims).
+    ContactMask,
+    /// Continuous foot/body air time in seconds from [`SensorKind::Contact`] (`B` dims).
+    FeetAirTime,
+    /// Virtual IMU body-frame linear acceleration (m/s²) from [`SensorKind::Imu`] (3 dims).
+    ImuLinAcc { scale: f32 },
+    /// Virtual IMU body-frame angular velocity (rad/s) from [`SensorKind::Imu`] (3 dims).
+    ImuAngVel { scale: f32 },
+    /// Virtual IMU projected gravity vector from [`SensorKind::Imu`] (3 dims).
+    ImuProjectedGravity,
+    /// Terrain height-scan grid read from [`SensorKind::HeightScan`] via `SensorManager`.
+    SensorHeightScan,
 }
 
-/// Named observation term entry with optional uniform corruption half-width.
+fn default_obs_scale() -> f32 {
+    1.0
+}
+
+/// Named observation term entry with optional post-processing (`scale`, `clip`) and uniform noise.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObsTermCfg {
     pub name: String,
     pub term: ObsTerm,
     #[serde(default)]
     pub noise: f32,
+    #[serde(default = "default_obs_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub clip: Option<[f32; 2]>,
+}
+
+impl ObsTermCfg {
+    /// Construct an observation term with unit scale, no clipping, and zero noise.
+    #[must_use]
+    pub fn new(name: impl Into<String>, term: ObsTerm) -> Self {
+        Self {
+            name: name.into(),
+            term,
+            noise: 0.0,
+            scale: 1.0,
+            clip: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_noise(mut self, noise: f32) -> Self {
+        self.noise = noise;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_clip(mut self, lo: f32, hi: f32) -> Self {
+        self.clip = Some([lo, hi]);
+        self
+    }
 }
 
 /// Named observation group (e.g., `"policy"`, `"critic"`) with optional frame stacking.
@@ -379,6 +435,20 @@ impl ObservationManagerCfg {
                         reason: format!("noise must be finite and >= 0 for `{}`", term.name),
                     });
                 }
+                if !term.scale.is_finite() || term.scale <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups.terms.scale",
+                        reason: format!("scale must be finite and > 0 for `{}`", term.name),
+                    });
+                }
+                if let Some([lo, hi]) = term.clip
+                    && (!lo.is_finite() || !hi.is_finite() || lo >= hi)
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups.terms.clip",
+                        reason: format!("invalid clip [{lo}, {hi}] for `{}`", term.name),
+                    });
+                }
                 if let ObsTerm::HeightScan {
                     size,
                     resolution,
@@ -463,6 +533,16 @@ pub enum EventTerm {
         ang_vel: [f32; 3],
         gate: PushGate,
     },
+    /// Sim-to-real per-world physical parameter randomization (mass/inertia, PD kp/kv,
+    /// motor torque limits, joint friction/armature, ground restitution).
+    RandomizePhysics {
+        mass_scale: [f32; 2],
+        kp_scale: [f32; 2],
+        kv_scale: [f32; 2],
+        motor_strength_scale: [f32; 2],
+        joint_friction_scale: [f32; 2],
+        restitution_range: [f32; 2],
+    },
 }
 
 /// Named event entry inside [`EventManagerCfg`].
@@ -479,6 +559,49 @@ pub struct EventManagerCfg {
     pub terms: Vec<EventTermCfg>,
 }
 
+/// Sim-to-real physical parameter randomization ranges (`[min, max]`) resolved from
+/// [`EventTerm::RandomizePhysics`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsRandomizationParams {
+    pub mass_scale: [f32; 2],
+    pub kp_scale: [f32; 2],
+    pub kv_scale: [f32; 2],
+    pub motor_strength_scale: [f32; 2],
+    pub joint_friction_scale: [f32; 2],
+    pub restitution_range: [f32; 2],
+}
+
+impl Default for PhysicsRandomizationParams {
+    fn default() -> Self {
+        Self {
+            mass_scale: [1.0, 1.0],
+            kp_scale: [1.0, 1.0],
+            kv_scale: [1.0, 1.0],
+            motor_strength_scale: [1.0, 1.0],
+            joint_friction_scale: [1.0, 1.0],
+            restitution_range: [0.0, 0.0],
+        }
+    }
+}
+
+impl PhysicsRandomizationParams {
+    /// True when any physical parameter has a non-degenerate randomization range.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        (self.mass_scale[1] - self.mass_scale[0]).abs() > 1e-6
+            || (self.mass_scale[0] - 1.0).abs() > 1e-6
+            || (self.kp_scale[1] - self.kp_scale[0]).abs() > 1e-6
+            || (self.kp_scale[0] - 1.0).abs() > 1e-6
+            || (self.kv_scale[1] - self.kv_scale[0]).abs() > 1e-6
+            || (self.kv_scale[0] - 1.0).abs() > 1e-6
+            || (self.motor_strength_scale[1] - self.motor_strength_scale[0]).abs() > 1e-6
+            || (self.motor_strength_scale[0] - 1.0).abs() > 1e-6
+            || (self.joint_friction_scale[1] - self.joint_friction_scale[0]).abs() > 1e-6
+            || (self.joint_friction_scale[0] - 1.0).abs() > 1e-6
+            || self.restitution_range[1].abs() > 1e-6
+    }
+}
+
 /// Resolved reset-time randomization parameters extracted from [`EventManagerCfg`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResetRandomizationParams {
@@ -490,6 +613,7 @@ pub struct ResetRandomizationParams {
     pub friction: (f32, f32),
     pub com: [f32; 3],
     pub encoder_bias: f32,
+    pub physics: PhysicsRandomizationParams,
 }
 
 impl Default for ResetRandomizationParams {
@@ -503,6 +627,7 @@ impl Default for ResetRandomizationParams {
             friction: (0.75, 0.75),
             com: [0.0; 3],
             encoder_bias: 0.0,
+            physics: PhysicsRandomizationParams::default(),
         }
     }
 }
@@ -610,6 +735,23 @@ impl EventManagerCfg {
                 EventTerm::RandomizeEncoderBias { range } => {
                     p.encoder_bias = range;
                 }
+                EventTerm::RandomizePhysics {
+                    mass_scale,
+                    kp_scale,
+                    kv_scale,
+                    motor_strength_scale,
+                    joint_friction_scale,
+                    restitution_range,
+                } => {
+                    p.physics = PhysicsRandomizationParams {
+                        mass_scale,
+                        kp_scale,
+                        kv_scale,
+                        motor_strength_scale,
+                        joint_friction_scale,
+                        restitution_range,
+                    };
+                }
                 EventTerm::PushRobot { .. } => {}
             }
         }
@@ -664,6 +806,52 @@ impl EventManagerCfg {
                         field: "events.foot_friction",
                         reason: format!("invalid friction range [{min}, {max}]"),
                     });
+                }
+                EventTerm::RandomizePhysics {
+                    mass_scale,
+                    kp_scale,
+                    kv_scale,
+                    motor_strength_scale,
+                    joint_friction_scale,
+                    restitution_range,
+                } => {
+                    for (field, pair, min_allowed) in [
+                        ("events.physics.mass_scale", mass_scale, 0.1f32),
+                        ("events.physics.kp_scale", kp_scale, 0.1f32),
+                        ("events.physics.kv_scale", kv_scale, 0.1f32),
+                        (
+                            "events.physics.motor_strength_scale",
+                            motor_strength_scale,
+                            0.1f32,
+                        ),
+                        (
+                            "events.physics.joint_friction_scale",
+                            joint_friction_scale,
+                            0.0f32,
+                        ),
+                    ] {
+                        if !pair[0].is_finite()
+                            || !pair[1].is_finite()
+                            || pair[0] < min_allowed
+                            || pair[0] > pair[1]
+                        {
+                            return Err(Error::InvalidConfig {
+                                field,
+                                reason: format!("invalid scale range {pair:?}"),
+                            });
+                        }
+                    }
+                    if !restitution_range[0].is_finite()
+                        || !restitution_range[1].is_finite()
+                        || restitution_range[0] < 0.0
+                        || restitution_range[1] > 1.0
+                        || restitution_range[0] > restitution_range[1]
+                    {
+                        return Err(Error::InvalidConfig {
+                            field: "events.physics.restitution_range",
+                            reason: format!("invalid restitution range {restitution_range:?}"),
+                        });
+                    }
                 }
                 EventTerm::PushRobot {
                     gate:
@@ -1081,21 +1269,24 @@ impl TerminationManagerCfg {
     }
 }
 
-/// Complete Isaac Lab-style manager-based RL environment configuration (`ManagerBasedRlEnvCfg`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Complete Isaac Lab / `mjlab`-style manager-based RL environment configuration (`ManagerBasedRlEnvCfg`).
+///
+/// Defined purely in Rust code (no TOML task deserialization).
+#[derive(Clone, Debug, PartialEq)]
 pub struct ManagerBasedRlEnvCfg {
     pub task_id: String,
-    #[serde(default)]
     pub family: TaskFamily,
     pub sim: SimCfg,
-    #[serde(default)]
     pub terrain: TerrainCfg,
-    #[serde(default)]
+    pub actions: ActionManagerCfg,
+    pub sensors: SensorManagerCfg,
     pub commands: CommandManagerCfg,
     pub observations: ObservationManagerCfg,
     pub events: EventManagerCfg,
     pub rewards: RewardManagerCfg,
     pub terminations: TerminationManagerCfg,
+    pub curriculum: CurriculumManagerCfg,
+    pub metrics: MetricsManagerCfg,
 }
 
 impl ManagerBasedRlEnvCfg {
@@ -1108,11 +1299,15 @@ impl ManagerBasedRlEnvCfg {
             family: TaskFamily::MotionTracking,
             sim,
             terrain: TerrainCfg::Plane,
+            actions: ActionManagerCfg::model_default(),
+            sensors: SensorManagerCfg::default(),
             commands: CommandManagerCfg::default(),
             observations: ObservationManagerCfg::default(),
             events: EventManagerCfg::standard_mimic(),
             rewards: RewardManagerCfg::standard_mimic(),
             terminations: TerminationManagerCfg::standard_mimic(sim.episode_max_steps),
+            curriculum: CurriculumManagerCfg::default(),
+            metrics: MetricsManagerCfg::default(),
         }
     }
 
@@ -1197,11 +1392,15 @@ impl ManagerBasedRlEnvCfg {
                 name: "projected_gravity".into(),
                 term: ObsTerm::ProjectedGravity,
                 noise: 0.05,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "base_ang_vel".into(),
                 term: ObsTerm::BaseAngVel { scale: 0.5 },
                 noise: 0.10,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "joint_pos".into(),
@@ -1209,6 +1408,8 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::PositionOnly,
                 },
                 noise: 0.01,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "joint_vel".into(),
@@ -1217,16 +1418,22 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::All,
                 },
                 noise: 0.10,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "last_action".into(),
                 term: ObsTerm::LastAction,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "velocity_command".into(),
                 term: ObsTerm::VelocityCommand2D,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
         ];
         let mut critic_terms = policy_terms.clone();
@@ -1238,16 +1445,22 @@ impl ManagerBasedRlEnvCfg {
                 name: "base_lin_vel".into(),
                 term: ObsTerm::BaseLinVel { scale: 1.0 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "root_height".into(),
                 term: ObsTerm::RootHeight,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "domain_context".into(),
                 term: ObsTerm::DomainContext,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
         ]);
         let mut events = EventManagerCfg::standard_mimic();
@@ -1271,6 +1484,8 @@ impl ManagerBasedRlEnvCfg {
             family: TaskFamily::VelocityLocomotion,
             sim,
             terrain: TerrainCfg::Plane,
+            actions: ActionManagerCfg::model_default(),
+            sensors: SensorManagerCfg::standard_locomotion(),
             commands: CommandManagerCfg {
                 terms: vec![CommandTermCfg {
                     name: "base_velocity".into(),
@@ -1390,6 +1605,8 @@ impl ManagerBasedRlEnvCfg {
                     },
                 ],
             },
+            curriculum: CurriculumManagerCfg::default(),
+            metrics: MetricsManagerCfg::standard_locomotion(),
         }
     }
 
@@ -1421,6 +1638,8 @@ impl ManagerBasedRlEnvCfg {
                         mask: JointMask::VelocityOnly,
                     },
                     noise: 0.0,
+                    scale: 1.0,
+                    clip: None,
                 },
             );
         }
@@ -1454,11 +1673,15 @@ impl ManagerBasedRlEnvCfg {
                 name: "projected_gravity".into(),
                 term: ObsTerm::ProjectedGravity,
                 noise: 0.05,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "base_ang_vel".into(),
                 term: ObsTerm::BaseAngVel { scale: 0.5 },
                 noise: 0.10,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "actuated_leg_pos".into(),
@@ -1466,6 +1689,8 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::ActuatedPositionOnly,
                 },
                 noise: 0.01,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "wheel_pos_sincos".into(),
@@ -1473,6 +1698,8 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::VelocityOnly,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "actuated_joint_vel".into(),
@@ -1481,16 +1708,22 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::ActuatedAll,
                 },
                 noise: 0.10,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "last_action".into(),
                 term: ObsTerm::LastAction,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "velocity_command".into(),
                 term: ObsTerm::VelocityCommand2D,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
         ];
         let critic_terms = vec![
@@ -1498,11 +1731,15 @@ impl ManagerBasedRlEnvCfg {
                 name: "projected_gravity".into(),
                 term: ObsTerm::ProjectedGravity,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "base_ang_vel".into(),
                 term: ObsTerm::BaseAngVel { scale: 0.5 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "all_joint_pos".into(),
@@ -1510,6 +1747,8 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::All,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "wheel_pos_sincos".into(),
@@ -1517,6 +1756,8 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::VelocityOnly,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "all_joint_vel".into(),
@@ -1525,31 +1766,43 @@ impl ManagerBasedRlEnvCfg {
                     mask: JointMask::All,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "last_action".into(),
                 term: ObsTerm::LastAction,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "velocity_command".into(),
                 term: ObsTerm::VelocityCommand2D,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "base_lin_vel".into(),
                 term: ObsTerm::BaseLinVel { scale: 1.0 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "root_height".into(),
                 term: ObsTerm::RootHeight,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
             ObsTermCfg {
                 name: "domain_context".into(),
                 term: ObsTerm::DomainContext,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             },
         ];
         let mut events = EventManagerCfg::standard_mimic();
@@ -1573,6 +1826,8 @@ impl ManagerBasedRlEnvCfg {
             family: TaskFamily::VelocityLocomotion,
             sim,
             terrain: TerrainCfg::Plane,
+            actions: ActionManagerCfg::model_default(),
+            sensors: SensorManagerCfg::standard_locomotion(),
             commands: CommandManagerCfg {
                 terms: vec![CommandTermCfg {
                     name: "base_velocity".into(),
@@ -1692,6 +1947,8 @@ impl ManagerBasedRlEnvCfg {
                     },
                 ],
             },
+            curriculum: CurriculumManagerCfg::default(),
+            metrics: MetricsManagerCfg::standard_locomotion(),
         }
     }
 
@@ -1702,6 +1959,7 @@ impl ManagerBasedRlEnvCfg {
         let mut cfg = Self::velocity_flat();
         cfg.task_id = crate::registry::TASK_VELOCITY_ROUGH.into();
         cfg.terrain = TerrainCfg::rough_locomotion();
+        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
         if let Some(critic) = cfg
             .observations
             .groups
@@ -1716,6 +1974,8 @@ impl ManagerBasedRlEnvCfg {
                     offset: 0.75,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             });
         }
         cfg
@@ -1729,6 +1989,7 @@ impl ManagerBasedRlEnvCfg {
         let mut cfg = Self::velocity_serialleg();
         cfg.task_id = crate::registry::TASK_VELOCITY_SERIALLEG_ROUGH.into();
         cfg.terrain = TerrainCfg::serialleg_rough();
+        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
         cfg.rewards.upsert(RewardTermCfg {
             name: "action_smoothness".into(),
             weight: -0.15,
@@ -1748,6 +2009,8 @@ impl ManagerBasedRlEnvCfg {
                     offset: 0.22,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             });
         }
         cfg
@@ -1792,6 +2055,8 @@ impl ManagerBasedRlEnvCfg {
                 name: "jump_command".into(),
                 term: ObsTerm::JumpCommand,
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             });
         }
         cfg.rewards.upsert(RewardTermCfg {
@@ -1826,6 +2091,11 @@ impl ManagerBasedRlEnvCfg {
         let mut cfg = Self::jump_serialleg();
         cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG_ROUGH.into();
         cfg.terrain = TerrainCfg::serialleg_rough();
+        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
+        cfg.metrics.upsert(crate::MetricTermCfg {
+            name: "jump".into(),
+            kind: crate::MetricKind::JumpStats,
+        });
         cfg.rewards.upsert(RewardTermCfg {
             name: "action_smoothness".into(),
             weight: -0.12,
@@ -1845,6 +2115,8 @@ impl ManagerBasedRlEnvCfg {
                     offset: 0.22,
                 },
                 noise: 0.0,
+                scale: 1.0,
+                clip: None,
             });
         }
         cfg
@@ -1878,11 +2150,15 @@ impl ManagerBasedRlEnvCfg {
         }
         self.sim.validate()?;
         self.terrain.validate()?;
+        self.actions.validate()?;
+        self.sensors.validate()?;
         self.commands.validate()?;
         self.observations.validate()?;
         self.events.validate()?;
         self.rewards.validate()?;
         self.terminations.validate()?;
+        self.curriculum.validate()?;
+        self.metrics.validate()?;
         if self.family == TaskFamily::VelocityLocomotion {
             if self.commands.velocity_2d().is_none() {
                 return Err(Error::InvalidConfig {
@@ -1901,27 +2177,5 @@ impl ManagerBasedRlEnvCfg {
             }
         }
         Ok(())
-    }
-
-    /// Serialize this environment configuration to a human-readable TOML document.
-    pub fn to_toml_string(&self) -> Result<String> {
-        Ok(toml::to_string_pretty(self)?)
-    }
-
-    /// Parse and validate an environment configuration from TOML text.
-    pub fn from_toml_str(text: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(text)?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    /// Load and validate an environment configuration from a TOML file on disk.
-    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        Self::from_toml_str(&text)
     }
 }

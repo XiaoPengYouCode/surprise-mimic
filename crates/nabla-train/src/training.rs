@@ -89,7 +89,6 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     let started = chrono::Local::now();
     let resolved = crate::registry::resolve_task(
         schedule.robot.task,
-        schedule.robot.task_config,
         schedule.robot.robot_name(),
         false,
         schedule.init_policy.is_some(),
@@ -205,8 +204,8 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         .replace("batch = 16384\n", &format!("batch = {regression_rows}\n"));
     fs::write(out.join("config.resolved.toml"), config)?;
     fs::write(
-        out.join("env_cfg.resolved.toml"),
-        resolved.env_cfg.to_toml_string()?,
+        out.join("env_cfg.resolved.txt"),
+        format!("{:#?}\n", resolved.env_cfg),
     )?;
     put_json(
         &out.join("run.json"),

@@ -2,7 +2,9 @@
 
 use crate::Result;
 use burn::tensor::Tensor;
-use nabla_engine::{Domain, ForestEngine, ForestTape, Kinematics, State as Physics};
+use nabla_engine::{
+    Domain, ForestEngine, ForestTape, Kinematics, PhysicsDr, State as Physics, StepResult,
+};
 use nabla_po::RobotMetadata;
 use std::sync::Arc;
 
@@ -18,6 +20,10 @@ impl SimEngine {
         Self(engine)
     }
 
+    pub fn forest(&self) -> &Arc<ForestEngine> {
+        &self.0
+    }
+
     pub fn step(
         &self,
         state: &Physics,
@@ -28,8 +34,29 @@ impl SimEngine {
         Ok((next, SimTape(tape)))
     }
 
+    pub fn step_with_dr(
+        &self,
+        state: &Physics,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+    ) -> Result<(StepResult, SimTape)> {
+        let (res, tape) = self.0.step_with_dr(state, ctrl, domain, dr)?;
+        Ok((res, SimTape(tape)))
+    }
+
     pub fn forward(&self, state: &Physics, ctrl: &Tensor<2>, domain: &Domain) -> Result<Physics> {
         Ok(self.0.forward(state, ctrl, domain)?)
+    }
+
+    pub fn forward_with_dr(
+        &self,
+        state: &Physics,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+    ) -> Result<StepResult> {
+        Ok(self.0.forward_with_dr(state, ctrl, domain, dr)?)
     }
 
     pub fn vjp(
@@ -40,6 +67,17 @@ impl SimEngine {
         dv_out: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
         Ok(self.0.vjp(&tape.0, domain, dq_out, dv_out)?)
+    }
+
+    pub fn vjp_with_dr(
+        &self,
+        tape: &SimTape,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+        dq_out: &Tensor<2>,
+        dv_out: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+        Ok(self.0.vjp_with_dr(&tape.0, domain, dr, dq_out, dv_out)?)
     }
 
     pub fn kinematics(&self, state: &Physics, domain: &Domain) -> Result<Kinematics> {

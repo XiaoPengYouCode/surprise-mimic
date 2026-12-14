@@ -12,6 +12,7 @@ mod rollout;
 pub mod sampler;
 mod sim_engine;
 mod training;
+mod vec_trainer;
 mod velocity_train;
 
 pub use evaluate::{evaluate, evaluate_with_robot, record, record_with_robot};
@@ -37,8 +38,6 @@ pub struct RobotConfig<'a> {
     /// When omitted, defaults to `Nabla-Mimic-Beni-Stunts-v0` for `beni` and
     /// `Nabla-Mimic-Humanoid-Flat-v0` otherwise.
     pub task: Option<&'a str>,
-    /// Optional path to a custom [`ManagerBasedRlEnvCfg`] TOML file overriding the registry.
-    pub task_config: Option<&'a Path>,
     /// Robot identifier (`"g1"` by default, or any robot id matching `model_json`).
     pub robot: Option<&'a str>,
     /// Optional path to an exported [`EngineModel`] JSON file (`OUT.json`).
@@ -275,17 +274,7 @@ pub(crate) fn runtime_with_env_cfg(
     let profile = load_robot_profile(robot, &engine_model)?;
     let env_cfg = match env_cfg {
         Some(cfg) => cfg,
-        None => {
-            registry::resolve_task(
-                robot.task,
-                robot.task_config,
-                &engine_model.robot,
-                play,
-                false,
-                None,
-            )?
-            .env_cfg
-        }
+        None => registry::resolve_task(robot.task, &engine_model.robot, play, false, None)?.env_cfg,
     };
     if let Some(terrain) = env_cfg.terrain.generate()? {
         inject_hfield_terrain(&mut engine_model, &terrain)?;
@@ -349,17 +338,7 @@ pub(crate) fn velocity_runtime_with_env_cfg(
     let profile = load_robot_profile(robot, &engine_model)?;
     let env_cfg = match env_cfg {
         Some(cfg) => cfg,
-        None => {
-            registry::resolve_task(
-                robot.task,
-                robot.task_config,
-                &engine_model.robot,
-                play,
-                false,
-                None,
-            )?
-            .env_cfg
-        }
+        None => registry::resolve_task(robot.task, &engine_model.robot, play, false, None)?.env_cfg,
     };
     if let Some(terrain) = env_cfg.terrain.generate()? {
         inject_hfield_terrain(&mut engine_model, &terrain)?;

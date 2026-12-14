@@ -30,6 +30,34 @@ pub struct Domain {
     pub com: Tensor<2>,
 }
 
+/// Extended per-world Sim-to-Real domain randomization multipliers `[N, 6]`:
+/// `[mass_scale, kp_scale, kv_scale, motor_strength_scale, joint_friction_scale, restitution]`.
+#[derive(Clone, Debug)]
+pub struct PhysicsDr {
+    pub params: Tensor<2>,
+}
+
+impl PhysicsDr {
+    /// Construct nominal (unperturbed) per-world physics multipliers `[1, 1, 1, 1, 1, 0]`.
+    #[must_use]
+    pub fn nominal(worlds: usize, device: &burn::tensor::Device) -> Self {
+        let mut vals = Vec::with_capacity(worlds * 6);
+        for _ in 0..worlds {
+            vals.extend_from_slice(&[1.0f32, 1.0, 1.0, 1.0, 1.0, 0.0]);
+        }
+        Self {
+            params: Tensor::from_data(burn::tensor::TensorData::new(vals, [worlds, 6]), device),
+        }
+    }
+}
+
+/// Extended forward step output pairing [`State`] with per-body normal contact forces `[N, nb]`.
+#[derive(Clone, Debug)]
+pub struct StepResult {
+    pub state: State,
+    pub contact_forces: Tensor<2>,
+}
+
 /// Batched normalized positions and rigid-body kinematics.
 #[derive(Clone, Debug)]
 pub struct Kinematics {
