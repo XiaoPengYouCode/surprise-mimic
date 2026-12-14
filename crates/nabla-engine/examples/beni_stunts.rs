@@ -767,9 +767,16 @@ mod app {
         steps: usize,
         cmd_fn: impl Fn(usize) -> (f64, f64),
     ) -> Result<PolicySegment, Box<dyn Error>> {
-        run_policy_segment_cb(forest, device, model, policy, qpos_init, qvel_init, steps, |s, _| {
-            cmd_fn(s)
-        })
+        run_policy_segment_cb(
+            forest,
+            device,
+            model,
+            policy,
+            qpos_init,
+            qvel_init,
+            steps,
+            |s, _| cmd_fn(s),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2555,10 +2562,18 @@ mod app {
                 let (rw_p, _, _, _) = wheel_world_pos(&q32, -1.0);
                 let gl = wall_contact_x - lw_p[0];
                 let gr = wall_contact_x - rw_p[0];
-                if gl <= 0.005 { l_touch_f += 1; }
-                if gr <= 0.005 { r_touch_f += 1; }
-                if gl < l_b.0 { l_b = (gl, lw_p[2], idx, frame[0]); }
-                if gr < r_b.0 { r_b = (gr, rw_p[2], idx, frame[0]); }
+                if gl <= 0.005 {
+                    l_touch_f += 1;
+                }
+                if gr <= 0.005 {
+                    r_touch_f += 1;
+                }
+                if gl < l_b.0 {
+                    l_b = (gl, lw_p[2], idx, frame[0]);
+                }
+                if gr < r_b.0 {
+                    r_b = (gr, rw_p[2], idx, frame[0]);
+                }
                 let ybx = 2.0 * (frame[4] * frame[5] - frame[3] * frame[6]);
                 let yby = 1.0 - 2.0 * (frame[4] * frame[4] + frame[6] * frame[6]);
                 max_yaw = max_yaw.max((-ybx).atan2(yby).to_degrees().abs());
@@ -2581,7 +2596,15 @@ mod app {
                 .to_degrees();
             println!(
                 "  [{tag}] AUDIT: max_z={max_z:.3}m, L=z{:.3}m(f{},gap={:+.2}cm,n={l_touch_f},bx={:.3}), air={air}f, R=z{:.3}m(f{},gap={:+.2}cm,n={r_touch_f},bx={:.3}), ratio={:.2}x, max_yaw={max_yaw:.1}deg, end_yaw={ey:+.1}deg",
-                l_b.1, l_b.2, l_b.0 * 100.0, l_b.3, r_b.1, r_b.2, r_b.0 * 100.0, r_b.3, r_b.1 / l_b.1.max(1e-3)
+                l_b.1,
+                l_b.2,
+                l_b.0 * 100.0,
+                l_b.3,
+                r_b.1,
+                r_b.2,
+                r_b.0 * 100.0,
+                r_b.3,
+                r_b.1 / l_b.1.max(1e-3)
             );
         };
         audit_climb("wallflip_2step_climb", &res_s1.frames_50hz);
@@ -2734,7 +2757,8 @@ mod app {
                             loss += 1.65 * d * d;
                             bv[4] += (3.30 * d) as f32;
                         }
-                        for &(qa, target) in &[(8usize, -0.80), (9, 1.13), (11, -0.80), (12, 1.13)] {
+                        for &(qa, target) in &[(8usize, -0.80), (9, 1.13), (11, -0.80), (12, 1.13)]
+                        {
                             let d = f64::from(q[qa]) - target;
                             loss += 10.0 * d * d;
                             bq[qa] += (20.0 * d) as f32;
@@ -3038,8 +3062,8 @@ mod app {
                     );
                     // Closed-loop heading alignment via policy.onnx's official cmd_wz channel
                     // so Beni smoothly squares dead-on 0 deg facing the wall!
-                    let yaw_cur = (2.0 * (qw * qz + qx * qy))
-                        .atan2(1.0 - 2.0 * (qy * qy + qz * qz));
+                    let yaw_cur =
+                        (2.0 * (qw * qz + qx * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz));
                     let cmd_wz = (-2.6 * yaw_cur).clamp(-1.4, 1.4);
                     (0.0, cmd_wz)
                 },

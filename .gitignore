@@ -3,5 +3,16 @@
 /upstream
 /runs
 /logs
+/assets
 .DS_Store
 *.log
+*.obj
+*.stl
+*.dae
+*.glb
+*.gltf
+*.onnx
+*.bpk
+*.pt
+*.pth
+*.mp4

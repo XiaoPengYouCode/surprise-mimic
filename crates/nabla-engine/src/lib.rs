@@ -116,7 +116,27 @@ impl ForestEngine {
         Err(Error::Unsupported)
     }
 
+    pub fn step_with_dr(
+        &self,
+        _: &State,
+        _: &Tensor<2>,
+        _: &Domain,
+        _: Option<&PhysicsDr>,
+    ) -> Result<(StepResult, ForestTape)> {
+        Err(Error::Unsupported)
+    }
+
     pub fn forward(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<State> {
+        Err(Error::Unsupported)
+    }
+
+    pub fn forward_with_dr(
+        &self,
+        _: &State,
+        _: &Tensor<2>,
+        _: &Domain,
+        _: Option<&PhysicsDr>,
+    ) -> Result<StepResult> {
         Err(Error::Unsupported)
     }
 
@@ -124,6 +144,17 @@ impl ForestEngine {
         &self,
         _: &ForestTape,
         _: &Domain,
+        _: &Tensor<2>,
+        _: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+        Err(Error::Unsupported)
+    }
+
+    pub fn vjp_with_dr(
+        &self,
+        _: &ForestTape,
+        _: &Domain,
+        _: Option<&PhysicsDr>,
         _: &Tensor<2>,
         _: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {

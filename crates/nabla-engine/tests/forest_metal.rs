@@ -498,8 +498,8 @@ fn forest_beni_7dof_step_and_vjp_match_cpu_reference_on_metal() {
 fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
     use nabla_model::{Body, ContactPair, Dof, Geom, GeomType, Joint, JointType};
 
-    let beni_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runs/models/beni.json");
+    let beni_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runs/models/beni.json");
     if !beni_path.is_file() {
         return;
     }
@@ -564,7 +564,11 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
         model.dofs.push(Dof {
             body: ball_body,
             joint: ball_jnt,
-            parent: if k == 0 { usize::MAX } else { ball_dadr + k - 1 },
+            parent: if k == 0 {
+                usize::MAX
+            } else {
+                ball_dadr + k - 1
+            },
             armature: 0.0,
             damping: 0.0,
             frictionloss: 0.0,
@@ -595,8 +599,16 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
         group: 0,
         dataid: -1,
     });
-    let lw_g = model.geoms.iter().position(|g| g.name == "LW_collision").unwrap();
-    let rw_g = model.geoms.iter().position(|g| g.name == "RW_collision").unwrap();
+    let lw_g = model
+        .geoms
+        .iter()
+        .position(|g| g.name == "LW_collision")
+        .unwrap();
+    let rw_g = model
+        .geoms
+        .iter()
+        .position(|g| g.name == "RW_collision")
+        .unwrap();
     let floor_g = 0usize;
     let mk = |g1, g2| ContactPair {
         name: format!("p_{g1}_{g2}"),
@@ -609,7 +621,11 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
         margin: 0.0,
         gap: 0.0,
     };
-    model.pairs = vec![mk(floor_g, ball_geom), mk(ball_geom, lw_g), mk(ball_geom, rw_g)];
+    model.pairs = vec![
+        mk(floor_g, ball_geom),
+        mk(ball_geom, lw_g),
+        mk(ball_geom, rw_g),
+    ];
     model.record_foot_pairs();
 
     // Place Beni slightly pressed into the top of the sphere so both Sphere-Cylinder contacts fire.
@@ -680,11 +696,17 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
     let bar_q_f64: Vec<f64> = (0..nq).map(|i| ((i as f64) * 0.23 + 0.1).sin()).collect();
     let bar_v_f64: Vec<f64> = (0..nv).map(|i| ((i as f64) * 0.19 - 0.3).cos()).collect();
     let bar_q = Tensor::from_data(
-        TensorData::new(bar_q_f64.iter().map(|&x| x as f32).collect::<Vec<_>>(), [1, nq]),
+        TensorData::new(
+            bar_q_f64.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+            [1, nq],
+        ),
         &device,
     );
     let bar_v = Tensor::from_data(
-        TensorData::new(bar_v_f64.iter().map(|&x| x as f32).collect::<Vec<_>>(), [1, nv]),
+        TensorData::new(
+            bar_v_f64.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+            [1, nv],
+        ),
         &device,
     );
     let (dq_gpu, dv_gpu, du_gpu) = forest.vjp(&tape, &domain, &bar_q, &bar_v).unwrap();

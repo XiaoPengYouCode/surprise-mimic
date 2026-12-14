@@ -199,7 +199,9 @@ mod app {
         Ok(fields)
     }
 
-    fn load_onnx_f32_initializers(path: &Path) -> Result<HashMap<String, Vec<f32>>, Box<dyn Error>> {
+    fn load_onnx_f32_initializers(
+        path: &Path,
+    ) -> Result<HashMap<String, Vec<f32>>, Box<dyn Error>> {
         let data = fs::read(path)?;
         let mut tensors = HashMap::new();
         for (fn_m, fld_m) in parse_proto_fields(&data)? {
@@ -336,7 +338,13 @@ mod app {
             let mut wx = [0.0f32; 3 * HIDDEN_DIM];
             let mut rh = [0.0f32; 3 * HIDDEN_DIM];
             matvec(&self.gru_w, &x, 3 * HIDDEN_DIM, OBS_DIM, &mut wx);
-            matvec(&self.gru_r, &self.hidden, 3 * HIDDEN_DIM, HIDDEN_DIM, &mut rh);
+            matvec(
+                &self.gru_r,
+                &self.hidden,
+                3 * HIDDEN_DIM,
+                HIDDEN_DIM,
+                &mut rh,
+            );
 
             let mut h_next = [0.0f32; HIDDEN_DIM];
             for i in 0..HIDDEN_DIM {
@@ -404,7 +412,14 @@ mod app {
             (0.75, 0.0, 0.0, 0.0, 0.11, step == 1140)
         } else {
             // Slow spin & calm balanced finish
-            (0.0, if t < 13.8 { -2.2 } else { 0.0 }, 0.0, 0.0, 0.11, false)
+            (
+                0.0,
+                if t < 13.8 { -2.2 } else { 0.0 },
+                0.0,
+                0.0,
+                0.11,
+                false,
+            )
         }
     }
 
@@ -588,9 +603,8 @@ mod app {
                 }
             }
 
-            let cos_tilt =
-                (1.0 - 2.0 * (f64::from(qpos[4]).powi(2) + f64::from(qpos[5]).powi(2)))
-                    .clamp(-1.0, 1.0);
+            let cos_tilt = (1.0 - 2.0 * (f64::from(qpos[4]).powi(2) + f64::from(qpos[5]).powi(2)))
+                .clamp(-1.0, 1.0);
             let tilt_deg = cos_tilt.acos().to_degrees();
             max_z = max_z.max(f64::from(qpos[2]));
             max_tilt_deg = max_tilt_deg.max(tilt_deg);

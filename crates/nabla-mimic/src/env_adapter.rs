@@ -16,59 +16,7 @@ use nabla_env::{
 use nabla_random::{Key, Keys};
 use std::collections::BTreeMap;
 
-#[cfg(feature = "metal")]
 pub use nabla_engine::{Domain, PhysicsDr, State as Physics, StepResult};
-
-#[cfg(not(feature = "metal"))]
-mod physics_types {
-    use burn::tensor::{Device, Tensor, TensorData};
-
-    /// Batched generalized positions, velocities, and solver warm-start values.
-    #[derive(Clone, Debug)]
-    pub struct State {
-        pub qpos: Tensor<2>,
-        pub qvel: Tensor<2>,
-        pub warm: Tensor<2>,
-    }
-
-    /// Per-world friction and center-of-mass offsets.
-    #[derive(Clone, Debug)]
-    pub struct Domain {
-        pub friction: Tensor<1>,
-        pub com: Tensor<2>,
-    }
-
-    /// Extended per-world Sim-to-Real domain randomization multipliers `[N, 6]`:
-    /// `[mass_scale, kp_scale, kv_scale, motor_strength_scale, joint_friction_scale, restitution]`.
-    #[derive(Clone, Debug)]
-    pub struct PhysicsDr {
-        pub params: Tensor<2>,
-    }
-
-    impl PhysicsDr {
-        /// Construct nominal (unperturbed) per-world physics multipliers `[1, 1, 1, 1, 1, 0]`.
-        #[must_use]
-        pub fn nominal(worlds: usize, device: &Device) -> Self {
-            let mut vals = Vec::with_capacity(worlds * 6);
-            for _ in 0..worlds {
-                vals.extend_from_slice(&[1.0f32, 1.0, 1.0, 1.0, 1.0, 0.0]);
-            }
-            Self {
-                params: Tensor::from_data(TensorData::new(vals, [worlds, 6]), device),
-            }
-        }
-    }
-
-    /// Extended forward step output pairing [`State`] with per-body normal contact forces `[N, nb]`.
-    #[derive(Clone, Debug)]
-    pub struct StepResult {
-        pub state: State,
-        pub contact_forces: Tensor<2>,
-    }
-}
-
-#[cfg(not(feature = "metal"))]
-pub use physics_types::{Domain, PhysicsDr, State as Physics, StepResult};
 
 /// Minimal physics engine abstraction allowing [`VelocityEnv`] and [`TrackingEnv`] to run
 /// identically against Metal [`nabla_engine::ForestEngine`] or CPU test doubles.
