@@ -1,15 +1,17 @@
-//! Unitree G1 simulation and adjoints on CubeCL's native Metal runtime.
+//! Multi-robot differentiable physics and kinematics engine on CubeCL Metal.
 
 mod error;
-use burn::tensor::{Device, Tensor};
+use burn::tensor::Tensor;
 pub use error::{Error, Result};
 
 #[cfg(target_os = "macos")]
-mod kinematics_dsl;
+mod forest;
 #[cfg(target_os = "macos")]
-mod metal;
+mod forest_solver;
 #[cfg(target_os = "macos")]
-mod solver_dsl;
+mod generic_kinematics;
+#[cfg(target_os = "macos")]
+mod math;
 #[cfg(target_os = "macos")]
 mod tracking_dsl;
 
@@ -28,6 +30,34 @@ pub struct Domain {
     pub com: Tensor<2>,
 }
 
+/// Extended per-world Sim-to-Real domain randomization multipliers `[N, 6]`:
+/// `[mass_scale, kp_scale, kv_scale, motor_strength_scale, joint_friction_scale, restitution]`.
+#[derive(Clone, Debug)]
+pub struct PhysicsDr {
+    pub params: Tensor<2>,
+}
+
+impl PhysicsDr {
+    /// Construct nominal (unperturbed) per-world physics multipliers `[1, 1, 1, 1, 1, 0]`.
+    #[must_use]
+    pub fn nominal(worlds: usize, device: &burn::tensor::Device) -> Self {
+        let mut vals = Vec::with_capacity(worlds * 6);
+        for _ in 0..worlds {
+            vals.extend_from_slice(&[1.0f32, 1.0, 1.0, 1.0, 1.0, 0.0]);
+        }
+        Self {
+            params: Tensor::from_data(burn::tensor::TensorData::new(vals, [worlds, 6]), device),
+        }
+    }
+}
+
+/// Extended forward step output pairing [`State`] with per-body normal contact forces `[N, nb]`.
+#[derive(Clone, Debug)]
+pub struct StepResult {
+    pub state: State,
+    pub contact_forces: Tensor<2>,
+}
+
 /// Batched normalized positions and rigid-body kinematics.
 #[derive(Clone, Debug)]
 pub struct Kinematics {
@@ -38,52 +68,103 @@ pub struct Kinematics {
     pub subtree_com: Tensor<3>,
 }
 
-/// Device-resident solver records for the adjoint of one control step.
-#[derive(Debug)]
-pub struct Tape {
-    #[cfg(target_os = "macos")]
-    worlds: usize,
-    #[cfg(target_os = "macos")]
-    device: Device,
-    #[cfg(target_os = "macos")]
-    data: cubecl::server::Handle,
-}
-
 #[cfg(target_os = "macos")]
-pub use metal::Engine;
+pub use forest::{ForestEngine, ForestTape};
 
 #[cfg(not(target_os = "macos"))]
-pub struct Engine {
+#[derive(Debug)]
+pub struct ForestTape {
     _private: (),
 }
 
 #[cfg(not(target_os = "macos"))]
-impl Engine {
-    pub fn default_device() -> Result<Device> {
+pub struct ForestEngine {
+    _private: (),
+}
+
+#[cfg(not(target_os = "macos"))]
+impl ForestEngine {
+    pub fn default_device() -> Result<burn::tensor::Device> {
         Err(Error::Unsupported)
     }
 
-    pub fn new(_: &Device) -> Result<Self> {
+    pub fn from_model(
+        _: &burn::tensor::Device,
+        _: &nabla_model::EngineModel,
+        _: &nabla_layout::Layout,
+    ) -> Result<Self> {
         Err(Error::Unsupported)
     }
-    pub fn step(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<(State, Tape)> {
+
+    pub fn robot_id(&self) -> &str {
+        ""
+    }
+
+    pub fn model_hash(&self) -> &str {
+        ""
+    }
+
+    pub fn layout_hash(&self) -> &str {
+        ""
+    }
+
+    pub fn substeps(&self) -> usize {
+        0
+    }
+
+    pub fn step(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<(State, ForestTape)> {
         Err(Error::Unsupported)
     }
+
+    pub fn step_with_dr(
+        &self,
+        _: &State,
+        _: &Tensor<2>,
+        _: &Domain,
+        _: Option<&PhysicsDr>,
+    ) -> Result<(StepResult, ForestTape)> {
+        Err(Error::Unsupported)
+    }
+
     pub fn forward(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<State> {
         Err(Error::Unsupported)
     }
+
+    pub fn forward_with_dr(
+        &self,
+        _: &State,
+        _: &Tensor<2>,
+        _: &Domain,
+        _: Option<&PhysicsDr>,
+    ) -> Result<StepResult> {
+        Err(Error::Unsupported)
+    }
+
     pub fn vjp(
         &self,
-        _: &Tape,
+        _: &ForestTape,
         _: &Domain,
         _: &Tensor<2>,
         _: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
         Err(Error::Unsupported)
     }
+
+    pub fn vjp_with_dr(
+        &self,
+        _: &ForestTape,
+        _: &Domain,
+        _: Option<&PhysicsDr>,
+        _: &Tensor<2>,
+        _: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+        Err(Error::Unsupported)
+    }
+
     pub fn kinematics(&self, _: &State, _: &Domain) -> Result<Kinematics> {
         Err(Error::Unsupported)
     }
+
     pub fn kinematics_vjp(
         &self,
         _: &State,
@@ -92,21 +173,11 @@ impl Engine {
     ) -> Result<(Tensor<2>, Tensor<2>)> {
         Err(Error::Unsupported)
     }
-    pub fn torso_anchor(&self, _: &Tensor<2>, _: &Tensor<2>, _: [f32; 3]) -> Result<Tensor<2>> {
-        Err(Error::Unsupported)
-    }
-    pub fn torso_anchor_vjp(
-        &self,
-        _: &Tensor<2>,
-        _: &Tensor<2>,
-        _: [f32; 3],
-        _: &Tensor<2>,
-    ) -> Result<Tensor<2>> {
-        Err(Error::Unsupported)
-    }
+
     pub fn rotation_error(&self, _: &Tensor<2>, _: &Tensor<2>) -> Result<Tensor<1>> {
         Err(Error::Unsupported)
     }
+
     pub fn rotation_error_vjp(
         &self,
         _: &Tensor<2>,

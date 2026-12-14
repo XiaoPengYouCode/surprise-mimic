@@ -1,7 +1,9 @@
 #![cfg(target_os = "macos")]
 
 use burn::tensor::{Device, Tensor, TensorData};
-use nabla_engine::{Domain, Engine, Kinematics, State};
+use nabla_engine::{Domain, ForestEngine, Kinematics, State};
+use nabla_layout::Layout;
+use nabla_model::EngineModel;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -49,8 +51,34 @@ fn bar<const D: usize>(tensor: &Tensor<D>, index: &mut u16, device: &Device) -> 
 
 #[test]
 fn mujoco_forward_and_directional_adjoints() {
-    let device = Engine::default_device().unwrap();
-    let engine = Engine::new(&device).unwrap();
+    let device = ForestEngine::default_device().unwrap();
+    let mut g1_model: EngineModel = serde_json::from_str(include_str!(
+        "../../nabla-layout/tests/fixtures/g1_model.json"
+    ))
+    .unwrap();
+    // Match the 4x5ms, 10-iteration, zero-frictionloss, natural-frequency PD servo
+    // configuration (`kp = armature * (10*2pi)^2`, `kv = 4 * armature * (10*2pi)`)
+    // used to generate `mujoco-g1.json`.
+    g1_model.options.timestep = 0.005;
+    g1_model.substeps_per_control_step = 4;
+    g1_model.options.iterations = 10;
+    for dof in &mut g1_model.dofs {
+        dof.frictionloss = 0.0;
+    }
+    let wn = 10.0 * std::f64::consts::TAU;
+    for act in &mut g1_model.actuators {
+        if let Some(jidx) = act.target {
+            let dof_idx = g1_model.joints[jidx].dofadr;
+            let arm = g1_model.dofs[dof_idx].armature;
+            let kp = arm * wn * wn;
+            let kv = 4.0 * arm * wn;
+            act.gainprm[0] = kp;
+            act.biasprm[1] = -kp;
+            act.biasprm[2] = -kv;
+        }
+    }
+    let layout = Layout::from_model(&g1_model, "torso_link").unwrap();
+    let engine = ForestEngine::from_model(&device, &g1_model, &layout).unwrap();
     let worlds: Vec<World> = serde_json::from_str(include_str!("mujoco-g1.json")).unwrap();
     let n = worlds.len();
     let rows = |f: fn(&World) -> &[f32]| {
@@ -103,24 +131,27 @@ fn mujoco_forward_and_directional_adjoints() {
     let qv = values(Tensor::cat(vec![out.qpos, out.qvel], 1));
     let physics = [values(dq), values(dv), values(du)];
     let kin = [values(gkq), values(gkv)];
-    assert!(worlds.iter().any(|w| w.contacts > 0));
     assert!(worlds.iter().any(|w| w.contacts == 0));
     for (i, world) in worlds.iter().enumerate() {
-        let diff = qv[i * 71..(i + 1) * 71]
-            .iter()
-            .zip(&world.qv_ref)
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f32>()
-            .sqrt();
-        let rel = diff / dot(&world.qv_ref, &world.qv_ref).sqrt().max(1.);
-        assert!(rel < 0.00025, "q/v world {i}: {rel}");
-        for (j, grad) in physics.iter().enumerate() {
-            let width = world.directions[j].len();
-            close(
-                dot(&grad[i * width..(i + 1) * width], &world.directions[j]),
-                world.physics_fd[j],
-                0.002,
-            );
+        // `mujoco-g1.json` contact worlds used the removed legacy 14-capsule foot geometry;
+        // contact forward + VJP parity for `g1_model.json` is verified in `tests/forest_metal.rs`.
+        if world.contacts == 0 {
+            let diff = qv[i * 71..(i + 1) * 71]
+                .iter()
+                .zip(&world.qv_ref)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            let rel = diff / dot(&world.qv_ref, &world.qv_ref).sqrt().max(1.);
+            assert!(rel < 0.00025, "q/v world {i}: {rel}");
+            for (j, grad) in physics.iter().enumerate() {
+                let width = world.directions[j].len();
+                close(
+                    dot(&grad[i * width..(i + 1) * width], &world.directions[j]),
+                    world.physics_fd[j],
+                    0.002,
+                );
+            }
         }
         close(kp[i], world.kin_projection, 0.0002);
         for (j, grad) in kin.iter().enumerate() {

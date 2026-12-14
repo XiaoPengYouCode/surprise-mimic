@@ -1,10 +1,10 @@
 //! Each control step records the simulator tape. Reverse traversal combines its
 //! explicit adjoint with Burn gradients for reward, feedback and PD control.
-use crate::{Error, Result};
+use crate::{Error, Result, SimEngine, SimTape};
 use burn::tensor::{Bool, Device, FloatDType, Gradients, Tensor, TensorData};
-use nabla_engine::{Domain, Engine, Kinematics, State as Physics, Tape};
+use nabla_engine::{Domain, Kinematics, State as Physics};
 use nabla_mimic::{Mode, State, TrackingTask};
-use nabla_po::{HISTORY_DIM, Learner, WindowBatch, clip_cotangents};
+use nabla_po::{Learner, WindowBatch, clip_cotangents_grouped};
 use nabla_random::{Key, Keys};
 use std::time::Instant;
 
@@ -53,7 +53,16 @@ fn splice(done: &Tensor<1, Bool>, reset: &State, mut next: State) -> Result<Stat
         .mask_where(done.clone(), reset.friction.clone());
     next.history = next
         .history
-        .mask_where(rows.unsqueeze_dim(2), reset.history.clone());
+        .mask_where(rows.clone().unsqueeze_dim(2), reset.history.clone());
+    if let (Some(n_bc), Some(r_bc)) = (next.base_ctrl.take(), &reset.base_ctrl) {
+        next.base_ctrl = Some(choose(n_bc, r_bc));
+    }
+    if let (Some(n_bh), Some(r_bh)) = (next.base_hidden.take(), &reset.base_hidden) {
+        next.base_hidden = Some(choose(n_bh, r_bh));
+    }
+    if let (Some(n_ba), Some(r_ba)) = (next.base_last_action.take(), &reset.base_last_action) {
+        next.base_last_action = Some(choose(n_ba, r_ba));
+    }
     Ok(next)
 }
 
@@ -108,7 +117,7 @@ impl Cotangent {
 struct Step {
     state: State,
     reached: Physics,
-    tape: Tape,
+    tape: SimTape,
     actual: Tensor<2>,
     latent: Tensor<2>,
     discount: Tensor<1>,
@@ -127,7 +136,7 @@ pub struct Rollout {
 }
 
 pub struct Window<'a> {
-    pub engine: &'a Engine,
+    pub engine: &'a SimEngine,
     pub task: &'a TrackingTask,
     pub learner: &'a Learner,
 }
@@ -170,9 +179,10 @@ pub(crate) fn tracking_step(
     )?;
     let reward = sanitize(task.reward(state, &next, action)?.total()? + task.penalty(&next)?);
     let (terminal, truncated) = task.ends(&next)?;
+    let max_steps = task.max_episode_steps();
     let timeout = Tensor::from_data(
         TensorData::new(
-            next.steps.iter().map(|s| *s >= 500).collect(),
+            next.steps.iter().map(|s| *s >= max_steps).collect(),
             [next.steps.len()],
         ),
         &next.qpos.device(),
@@ -217,16 +227,21 @@ impl Window<'_> {
         let mut dones = Vec::with_capacity(horizon);
         let mut next_values = Vec::with_capacity(horizon);
         let timer = Instant::now();
+        let static_goal_dim = self.learner.spec().static_goal_dim();
         for t in 0..horizon {
             let key = window_key.child(u32::try_from(t)?);
             let obs = self.task.observe(&state, Mode::Train, key)?;
             let latent = self
                 .learner
-                .encode(&obs.goal.clone().narrow(1, 0, 680))?
+                .encode(&obs.goal.clone().narrow(1, 0, static_goal_dim))?
                 .inner();
             let action = self
                 .learner
-                .decode(&latent, &obs.history, &obs.goal.clone().narrow(1, 680, 6))?
+                .decode(
+                    &latent,
+                    &obs.history,
+                    &obs.goal.clone().narrow(1, static_goal_dim, 6),
+                )?
                 .inner();
             let actual = action.clone() + noise(action.dims(), &d, key)?;
             let ctrl = self.task.control(&state, &actual)?;
@@ -256,6 +271,11 @@ impl Window<'_> {
             next_values.push(value);
             let new_discount = (discount.clone() * 0.99).mask_fill(done.clone(), 1.);
             let next = splice(&done, reset, next)?;
+            let next = if t + 1 < horizon {
+                self.task.apply_interval_events(next, &done, key)?
+            } else {
+                next
+            };
             tape.push(Step {
                 state,
                 reached,
@@ -339,7 +359,8 @@ impl Window<'_> {
                 .total()?
                 + self.task.penalty(&next)?,
         );
-        let timeout = next.steps.iter().any(|age| *age >= 500);
+        let max_steps = self.task.max_episode_steps();
+        let timeout = next.steps.iter().any(|age| *age >= max_steps);
         let clip_end = next.frames.iter().try_fold(false, |end, &f| {
             Ok::<_, Error>(end || f == self.task.library().clip_end(f)?)
         })?;
@@ -382,9 +403,16 @@ impl Window<'_> {
             return Ok((None, ga));
         }
         let orient = self.task.actor_orientation(&s, Mode::Train, row.key)?;
-        let history = s.history.clone().reshape([s.frames.len(), HISTORY_DIM]);
+        let history = s
+            .history
+            .clone()
+            .reshape([s.frames.len(), self.learner.spec().history_dim]);
         let policy = self.learner.decode(&row.latent, &history, &orient)?;
-        let feedback = dot(policy, clip_cotangents(&ga)?.inner()).backward();
+        let feedback = dot(
+            policy,
+            clip_cotangents_grouped(&ga, self.learner.action_layout())?.inner(),
+        )
+        .backward();
         fn sum<const D: usize>(
             x: &Tensor<D>,
             a: &Gradients,
@@ -474,8 +502,12 @@ mod tests {
     #[test]
     #[ignore = "requires the 40 G1 LAFAN1 clips and an Apple Metal GPU"]
     fn rollout_directional_derivative() -> Result<()> {
-        let (d, engine, task) = runtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))?;
-        let learner = Learner::new(0, &d)?;
+        let (d, engine, task) = runtime(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+            crate::RobotConfig::default(),
+        )?;
+        let learner = Learner::with_spec(0, crate::policy_spec_for_task(&task), &d)?
+            .with_action_layout(crate::action_layout_for_task(&task)?)?;
         let window = Window {
             engine: &engine,
             task: &task,
@@ -483,9 +515,10 @@ mod tests {
         };
         let key = Key::seed(7);
         let mut state = task.reset(&[123], Mode::Eval, key)?;
+        let nq = task.model().qpos();
         let mut q = state.qpos.try_into_data()?.try_into_vec::<f32>()?;
         q[2] += 0.12;
-        state.qpos = Tensor::from_data(TensorData::new(q, [1, 36]), &d);
+        state.qpos = Tensor::from_data(TensorData::new(q, [1, nq]), &d);
         let reset = task.reset(&[250], Mode::Eval, key)?;
         for (age, horizon) in [(0, 1), (0, 3), (499, 3)] {
             state.steps[0] = age;

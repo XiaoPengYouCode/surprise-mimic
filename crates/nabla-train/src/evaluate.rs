@@ -1,6 +1,5 @@
 use crate::rollout::{domain, flags, physics};
-use crate::{Error, Result};
-use nabla_engine::Engine;
+use crate::{Error, Result, RobotConfig, SimEngine};
 use nabla_mimic::{Evaluation, Mode, Scores, State, TrackingTask};
 use nabla_po::Learner;
 use nabla_random::Key;
@@ -13,29 +12,41 @@ pub struct Trials {
 }
 
 pub fn run(
-    engine: &Engine,
+    engine: &SimEngine,
     task: &TrackingTask,
     policy: &Learner,
     starts: &[u32],
     horizon: usize,
     scores: Option<&mut Evaluation>,
 ) -> Result<Trials> {
-    run_observed(engine, task, policy, starts, horizon, scores, |_, _| Ok(()))
+    run_observed(
+        engine,
+        task,
+        policy,
+        starts,
+        horizon,
+        scores,
+        false,
+        |_, _| Ok(()),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_observed(
-    engine: &Engine,
+    engine: &SimEngine,
     task: &TrackingTask,
     policy: &Learner,
     starts: &[u32],
     horizon: usize,
     mut scores: Option<&mut Evaluation>,
+    keep_going: bool,
     mut observe: impl FnMut(&State, &[bool]) -> Result<()>,
 ) -> Result<Trials> {
     let n = starts.len();
     if n == 0 || horizon == 0 {
         return Err(Error::Invalid("no evaluation steps".into()));
     }
+    let nj = task.model().joints();
     let key = Key::seed(u64::from(scores.is_some())).child(0);
     let mut state = task.reset(starts, Mode::Eval, key)?;
     let mut live = vec![true; n];
@@ -67,7 +78,7 @@ fn run_observed(
                     ev.record(
                         i,
                         terms[i * 8..(i + 1) * 8].try_into()?,
-                        joints[i * 29..(i + 1) * 29].try_into()?,
+                        &joints[i * nj..(i + 1) * nj],
                         fall[i],
                     )?;
                 }
@@ -89,7 +100,7 @@ fn run_observed(
             *active = !term[i] && !trunc[i];
         }
         state = next;
-        if !live.iter().any(|&v| v) {
+        if !keep_going && !live.iter().any(|&v| v) {
             break;
         }
     }
@@ -99,35 +110,64 @@ fn run_observed(
 fn load_policy(
     data: &Path,
     checkpoint: &Path,
-) -> Result<(std::sync::Arc<Engine>, TrackingTask, Learner)> {
-    let (device, engine, task) = crate::runtime(data)?;
-    let mut policy = Learner::new(0, &device)?;
+    robot: RobotConfig<'_>,
+) -> Result<(SimEngine, TrackingTask, Learner)> {
+    let (device, engine, task) = crate::runtime_with_env_cfg(data, robot, None, true)?;
+    let spec = crate::policy_spec_for_task(&task);
+    let mut policy =
+        Learner::with_spec(0, spec, &device)?.with_robot_metadata(engine.robot_metadata());
     policy.load_policy(checkpoint)?;
     Ok((engine, task, policy))
 }
 
-/// Evaluate a saved policy on all motion clips and write its scores to JSON.
+/// Evaluate a saved policy on all motion clips using the default robot configuration.
 pub fn evaluate(data: &Path, checkpoint: &Path, output: &Path) -> Result<()> {
-    let (engine, task, learner) = load_policy(data, checkpoint)?;
+    evaluate_with_robot(data, checkpoint, output, RobotConfig::default())
+}
+
+/// Evaluate a saved policy for a specific robot and physics backend.
+pub fn evaluate_with_robot(
+    data: &Path,
+    checkpoint: &Path,
+    output: &Path,
+    robot: RobotConfig<'_>,
+) -> Result<()> {
+    let resolved =
+        crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
+    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+        return crate::velocity_train::evaluate_velocity(checkpoint, output, robot, resolved);
+    }
+    let (engine, task, learner) = load_policy(data, checkpoint, robot)?;
     let scores = all(&engine, &task, &learner)?;
+    let meta = engine.robot_metadata();
     crate::checkpoint::put_json(
         output,
         &serde_json::json!({
-            "backend": "NablaEngine G1 CubeCL", "device": "metal",
-            "solver_iterations": 10, "protocol": "lafan1_nominal_origin_metal",
-            "checkpoint": checkpoint.file_name().and_then(|p|p.to_str()), "scores": scores
+            "backend": engine.backend_label(),
+            "device": "metal",
+            "task_id": task.env_cfg().task_id,
+            "robot_id": meta.robot_id,
+            "model_hash": meta.model_hash,
+            "layout_hash": meta.layout_hash,
+            "substeps": meta.substeps,
+            "solver_iterations": 10,
+            "protocol": "lafan1_nominal_origin_metal",
+            "checkpoint": checkpoint.file_name().and_then(|p| p.to_str()),
+            "scores": scores
         }),
     )
 }
 
-fn all(engine: &Engine, task: &TrackingTask, policy: &Learner) -> Result<Scores> {
+fn all(engine: &SimEngine, task: &TrackingTask, policy: &Learner) -> Result<Scores> {
     let clips = &task.library().clips;
-    if clips.len() != 40 {
-        return Err(Error::Invalid("expected all 40 LAFAN1 clips".into()));
+    if clips.is_empty() {
+        return Err(Error::Invalid(
+            "no motion clips available for evaluation".into(),
+        ));
     }
     let starts = clips.iter().map(|c| c.start).collect::<Vec<_>>();
     let horizon = clips.iter().map(|c| c.frames - 1).max().unwrap_or(0);
-    let mut scores = Evaluation::new(clips)?;
+    let mut scores = Evaluation::with_joints(clips, task.model().joints())?;
     run(
         engine,
         task,
@@ -139,9 +179,45 @@ fn all(engine: &Engine, task: &TrackingTask, policy: &Learner) -> Result<Scores>
     Ok(scores.finish()?)
 }
 
-/// Record reference and policy poses for the selected clips.
-pub fn record(data: &Path, checkpoint: &Path, names: &str, output: &Path) -> Result<()> {
-    let (engine, task, policy) = load_policy(data, checkpoint)?;
+/// Record reference and policy poses for the selected clips using the default robot configuration.
+pub fn record(
+    data: &Path,
+    checkpoint: &Path,
+    names: &str,
+    output: &Path,
+    follow: bool,
+) -> Result<()> {
+    record_with_robot(
+        data,
+        checkpoint,
+        names,
+        output,
+        follow,
+        RobotConfig::default(),
+    )
+}
+
+/// Record reference and policy poses for the selected clips for a specific robot and backend.
+///
+/// With `follow`, recording continues after the first termination so the
+/// post-fall behavior stays in the clip.
+pub fn record_with_robot(
+    data: &Path,
+    checkpoint: &Path,
+    names: &str,
+    output: &Path,
+    follow: bool,
+    robot: RobotConfig<'_>,
+) -> Result<()> {
+    let resolved =
+        crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
+    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+        return crate::velocity_train::record_velocity(
+            checkpoint, names, output, follow, robot, resolved,
+        );
+    }
+    let (engine, task, policy) = load_policy(data, checkpoint, robot)?;
+    let nq = task.model().qpos();
     let mut clips = Vec::new();
     for name in names.split(',').map(str::trim) {
         let clip = task
@@ -164,8 +240,8 @@ pub fn record(data: &Path, checkpoint: &Path, names: &str, output: &Path) -> Res
         .map(|clip| clip.frames - 1)
         .max()
         .ok_or_else(|| Error::Invalid("empty clip list".into()))?;
-    let mut scores = Evaluation::new(&clips)?;
-    let mut poses = vec![Vec::<[f32; 36]>::new(); clips.len()];
+    let mut scores = Evaluation::with_joints(&clips, task.model().joints())?;
+    let mut poses = vec![Vec::<Vec<f32>>::new(); clips.len()];
     run_observed(
         &engine,
         &task,
@@ -173,20 +249,23 @@ pub fn record(data: &Path, checkpoint: &Path, names: &str, output: &Path) -> Res
         &starts,
         usize::try_from(horizon)?,
         Some(&mut scores),
+        follow,
         |state, live| {
             let rows = state.qpos.clone().try_into_data()?.try_into_vec::<f32>()?;
-            for ((active, output), row) in live.iter().zip(&mut poses).zip(rows.as_chunks::<36>().0)
-            {
-                if *active {
-                    output.push(*row);
+            for ((active, output), row) in live.iter().zip(&mut poses).zip(rows.chunks_exact(nq)) {
+                if follow || *active {
+                    output.push(row.to_vec());
                 }
             }
             Ok(())
         },
     )?;
     std::fs::create_dir_all(output)?;
-    for ((clip, actual), score) in clips.iter().zip(poses).zip(scores.finish()?.per_clip) {
-        if actual.len() != usize::try_from(score.steps)? + 1 {
+    for ((clip, mut actual), score) in clips.iter().zip(poses).zip(scores.finish()?.per_clip) {
+        let clip_frames = usize::try_from(clip.frames)?;
+        if follow {
+            actual.truncate(clip_frames);
+        } else if actual.len() != usize::try_from(score.steps)? + 1 {
             return Err(Error::Invalid("missing recorded pose".into()));
         }
         let start = usize::try_from(clip.start)?;
@@ -197,17 +276,16 @@ pub fn record(data: &Path, checkpoint: &Path, names: &str, output: &Path) -> Res
             .slice_dim(0, start..start + actual.len())
             .try_into_data()?
             .try_into_vec::<f32>()?;
-        let reference: Vec<&[f32]> = reference
-            .as_chunks::<36>()
-            .0
-            .iter()
-            .map(<[_; 36]>::as_slice)
-            .collect();
-        let actual: Vec<&[f32]> = actual.iter().map(<[_; 36]>::as_slice).collect();
+        let reference: Vec<&[f32]> = reference.chunks_exact(nq).collect();
+        let actual: Vec<&[f32]> = actual.iter().map(Vec::as_slice).collect();
         crate::checkpoint::put_json(
             &output.join(format!("{}.json", clip.name)),
             &serde_json::json!({
-                "hz":50, "score":score, "reference":reference, "actual":actual
+                "hz": 50,
+                "robot_id": engine.robot_metadata().robot_id,
+                "score": score,
+                "reference": reference,
+                "actual": actual
             }),
         )?;
     }

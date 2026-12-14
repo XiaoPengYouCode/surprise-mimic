@@ -1,0 +1,17 @@
+[package]
+name = "nabla-model"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+mujoco = ["dep:mujoco-rs"]
+
+[dependencies]
+nalgebra = { workspace = true, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+toml = { workspace = true }
+mujoco-rs = { version = "7.2.0", optional = true }

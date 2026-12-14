@@ -19,7 +19,7 @@ use burn::{
 };
 use env::{TrackingEnv, TrackingWorlds};
 use nabla_mimic::Mode;
-use nabla_po::{HORIZON, Learner, UPDATES, WORLDS};
+use nabla_po::{ActionKind, HORIZON, Learner, UPDATES, WORLDS};
 use nabla_random::Key;
 use serde_json::json;
 use std::{
@@ -56,10 +56,11 @@ pub struct Schedule<'a> {
     pub worlds: Option<usize>,
     pub horizon: Option<usize>,
     pub regression_rows: Option<u32>,
+    pub robot: crate::RobotConfig<'a>,
 }
 
 impl Schedule<'_> {
-    fn dimensions(&self, base: Dimensions) -> Result<Dimensions> {
+    pub(crate) fn dimensions(&self, base: Dimensions) -> Result<Dimensions> {
         let dims = Dimensions {
             worlds: self.worlds.unwrap_or(base.worlds),
             horizon: self.horizon.unwrap_or(base.horizon),
@@ -86,13 +87,32 @@ impl Schedule<'_> {
 /// Train or resume the tracking policy in a new output directory.
 pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<()> {
     let started = chrono::Local::now();
-    let (device, engine, task) = crate::runtime(data)?;
+    let resolved = crate::registry::resolve_task(
+        schedule.robot.task,
+        schedule.robot.robot_name(),
+        false,
+        schedule.init_policy.is_some(),
+        schedule.until_update,
+    )?;
+    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+        return crate::velocity_train::train_velocity(output_root, schedule, resolved);
+    }
+    let default_dims = Dimensions {
+        worlds: resolved.runner_cfg.worlds,
+        horizon: resolved.runner_cfg.horizon,
+        regression_rows: resolved.runner_cfg.regression_rows,
+    };
+    let (device, engine, task) =
+        crate::runtime_with_env_cfg(data, schedule.robot, Some(resolved.env_cfg.clone()), false)?;
     if !(1..=16384).contains(&schedule.chunk_rows) {
         return Err(Error::Invalid("chunk rows must be 1..=16384".into()));
     }
+    let policy_spec = crate::policy_spec_for_task(&task);
+    let action_layout = crate::action_layout_for_task(&task)?;
+    let robot_meta = engine.robot_metadata();
     let valid = task.library().valid_frames();
-    let run = if let Some(path) = schedule.resume {
-        let run = TrainingRun::restore(path, &device)?;
+    let mut run = if let Some(path) = schedule.resume {
+        let run = TrainingRun::restore_for_robot(path, policy_spec, Some(&robot_meta), &device)?;
         if schedule.dimensions(run.dimensions)? != run.dimensions {
             return Err(Error::Invalid(
                 "resume requires the checkpoint window and actor regression dimensions".into(),
@@ -100,8 +120,9 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         }
         run
     } else {
-        let dimensions = schedule.dimensions(Dimensions::default())?;
-        let mut learner = Learner::new(schedule.seed, &device)?;
+        let dimensions = schedule.dimensions(default_dims)?;
+        let mut learner = Learner::with_spec(schedule.seed, policy_spec, &device)?
+            .with_robot_metadata(robot_meta.clone());
         if let Some(policy) = schedule.init_policy {
             learner
                 .load_policy(policy)
@@ -114,6 +135,9 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
             seconds: 0.,
         }
     };
+    run.learner.set_action_layout(action_layout.clone())?;
+    run.learner
+        .set_lr_schedule(resolved.runner_cfg.lr_schedule)?;
     let seed = run.learner.seed();
     let start_update = usize::try_from(run.learner.iteration())?;
     let until = schedule.until_update.unwrap_or(UPDATES);
@@ -132,7 +156,43 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     fs::create_dir_all(&checkpoints)?;
     let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
     fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
-    eprintln!("Training run: {}", out.display());
+    eprintln!(
+        "Training run: {} (task: {})",
+        out.display(),
+        resolved.task_id
+    );
+    let action_groups_json: Vec<_> = action_layout
+        .groups()
+        .iter()
+        .map(|g| {
+            let kind = match g.kind() {
+                ActionKind::Position => "position",
+                ActionKind::Velocity => "velocity",
+                _ => "other",
+            };
+            json!({
+                "kind": kind,
+                "indices": g.indices(),
+                "delta": g.delta(),
+            })
+        })
+        .collect();
+    if action_layout.groups().len() > 1 {
+        let summary = action_layout
+            .groups()
+            .iter()
+            .map(|g| {
+                let kind = match g.kind() {
+                    ActionKind::Position => "position",
+                    ActionKind::Velocity => "velocity",
+                    _ => "other",
+                };
+                format!("{kind}={:?} (delta={:.4})", g.indices(), g.delta())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!("Action groups: {summary}");
+    }
     let config = include_str!("../assets/lafan1.toml")
         .replace(
             "hidden = [2048, 1024, 512, 256]",
@@ -143,13 +203,38 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         .replace("horizon = 64\n", &format!("horizon = {horizon}\n"))
         .replace("batch = 16384\n", &format!("batch = {regression_rows}\n"));
     fs::write(out.join("config.resolved.toml"), config)?;
+    fs::write(
+        out.join("env_cfg.resolved.txt"),
+        format!("{:#?}\n", resolved.env_cfg),
+    )?;
     put_json(
         &out.join("run.json"),
-        &json!({"seed":seed,"training_physics":"NablaEngine G1 CubeCL Metal",
-        "learner":"Burn", "updates":UPDATES,"worlds":worlds,"horizon":horizon,"regression_rows":regression_rows,
-        "chunk_rows":schedule.chunk_rows,"reference_frame_hz":50,"resume_at_update":start_update,
-        "actor_hidden":nabla_po::ACTOR_HIDDEN,"linear_frames":cfg!(feature = "linear-frames"),
-        "init_policy":schedule.init_policy}),
+        &json!({
+            "seed": seed,
+            "task_id": resolved.task_id,
+            "robot_id": robot_meta.robot_id,
+            "model_hash": robot_meta.model_hash,
+            "layout_hash": robot_meta.layout_hash,
+            "substeps": robot_meta.substeps,
+            "joints": policy_spec.joints,
+            "history_dim": policy_spec.history_dim,
+            "goal_dim": policy_spec.goal_dim,
+            "critic_dim": policy_spec.critic_dim,
+            "training_physics": engine.backend_label(),
+            "learner": "Burn",
+            "updates": UPDATES,
+            "worlds": worlds,
+            "horizon": horizon,
+            "regression_rows": regression_rows,
+            "chunk_rows": schedule.chunk_rows,
+            "reference_frame_hz": 50,
+            "resume_at_update": start_update,
+            "actor_hidden": nabla_po::ACTOR_HIDDEN,
+            "linear_frames": cfg!(feature = "linear-frames"),
+            "init_policy": schedule.init_policy,
+            "lr_schedule": resolved.runner_cfg.lr_schedule,
+            "action_groups": action_groups_json
+        }),
     )?;
     let agent = Agent {
         scale: task.action_scale(),
@@ -158,7 +243,7 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
     };
     let worlds_init = TrackingWorlds {
         task: Arc::new(task),
-        engine,
+        engine: Arc::new(engine),
         seed: kr,
     };
     let strategy = WindowStrategy {
@@ -334,7 +419,10 @@ mod tests {
     #[test]
     #[ignore = "requires the 40 G1 LAFAN1 clips and an Apple Metal GPU"]
     fn initial_frames_match_upstream_jit_choice() -> Result<()> {
-        let (d, _, task) = runtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))?;
+        let (d, _, task) = runtime(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+            crate::RobotConfig::default(),
+        )?;
         let valid = task.library().valid_frames();
         let kr = Key::seed(42).child(0).child(0).child(1);
         let frames = Sampler::new(&valid)?.draw(&valid, 2048, kr.child(0), &d)?;

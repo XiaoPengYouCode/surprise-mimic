@@ -1,26 +1,148 @@
 use burn::tensor::{DType, Tensor};
+use serde::{Deserialize, Serialize};
 
 use crate::network::{Parameter, ParameterRole};
 use crate::{Error, Result};
 
-pub(crate) fn fraction(update: f64, floor: f64) -> f64 {
-    let t = ((update - 1000.) / 15000.).clamp(0., 1.);
-    floor + (1. - floor) * (1. + (std::f64::consts::PI * t).cos()) / 2.
+/// Configurable learning-rate and policy trust-region schedule for [`crate::Learner`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LrScheduleCfg {
+    pub actor_lr: f64,
+    pub critic_lr: f64,
+    pub warmup_updates: f64,
+    /// Peak actor boost multiplier during early updates (`3.0` from scratch, `1.5` for finetuning).
+    pub boost_factor: f64,
+    pub boost_hold: f64,
+    pub boost_ramp: f64,
+    pub decay_start: f64,
+    pub decay_end: f64,
+    pub lr_floor: f64,
+    /// Optional late-stage actor LR cap `(start_update, cap_ratio)`.
+    pub late_drop: Option<(f64, f64)>,
+    /// Minimum trust-region step-size ratio applied to `action_targets`.
+    pub trust_step_floor: f64,
 }
 
-fn rate(count: u32, actor: bool) -> f64 {
-    let steps = if actor { 8. } else { 20. };
-    let update = f64::from(count) / steps;
-    let ratio = (update / 100.).min(1.) * fraction(update, 0.1);
-    if actor {
-        let capped = if update >= 16000. {
-            ratio.min(0.02)
+impl Default for LrScheduleCfg {
+    fn default() -> Self {
+        Self::from_scratch()
+    }
+}
+
+impl LrScheduleCfg {
+    /// Upstream NablaPO 24k-update from-scratch schedule (bit-for-bit identical to legacy constants).
+    #[must_use]
+    pub const fn from_scratch() -> Self {
+        Self {
+            actor_lr: 6e-4,
+            critic_lr: 2e-4,
+            warmup_updates: 100.0,
+            boost_factor: 3.0,
+            boost_hold: 500.0,
+            boost_ramp: 300.0,
+            decay_start: 1000.0,
+            decay_end: 16000.0,
+            lr_floor: 0.1,
+            late_drop: Some((16000.0, 0.02)),
+            trust_step_floor: 0.3,
+        }
+    }
+
+    /// Fine-tuning schedule matched to `total_updates` (mild `1.5x` early boost + smooth cosine
+    /// decay across the final ~73% of updates so high-precision landing/tracking polishes cleanly).
+    #[must_use]
+    pub fn finetune(total_updates: usize) -> Self {
+        let total = (total_updates.max(100)) as f64;
+        let warmup = (total * 0.035).clamp(20.0, 100.0);
+        let boost_hold = (total * 0.1667).clamp(50.0, 500.0);
+        let boost_ramp = (total * 0.10).clamp(30.0, 300.0);
+        let decay_start = (boost_hold + boost_ramp).min(total * 0.5);
+        Self {
+            actor_lr: 6e-4,
+            critic_lr: 2e-4,
+            warmup_updates: warmup,
+            boost_factor: 1.5,
+            boost_hold,
+            boost_ramp,
+            decay_start,
+            decay_end: total,
+            lr_floor: 0.1,
+            late_drop: None,
+            trust_step_floor: 0.3,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, v) in [
+            ("actor_lr", self.actor_lr),
+            ("critic_lr", self.critic_lr),
+            ("warmup_updates", self.warmup_updates),
+            ("boost_factor", self.boost_factor),
+            ("boost_ramp", self.boost_ramp),
+            ("decay_start", self.decay_start),
+            ("decay_end", self.decay_end),
+            ("lr_floor", self.lr_floor),
+            ("trust_step_floor", self.trust_step_floor),
+        ] {
+            if !v.is_finite() {
+                return Err(Error::Invalid(format!(
+                    "non-finite LrScheduleCfg.{name}: {v}"
+                )));
+            }
+        }
+        if self.actor_lr <= 0.0 || self.critic_lr <= 0.0 {
+            return Err(Error::Invalid(
+                "actor_lr and critic_lr must be positive".into(),
+            ));
+        }
+        if self.warmup_updates <= 0.0 || self.boost_ramp <= 0.0 {
+            return Err(Error::Invalid(
+                "warmup_updates and boost_ramp must be positive".into(),
+            ));
+        }
+        if self.boost_factor < 1.0 {
+            return Err(Error::Invalid("boost_factor must be >= 1.0".into()));
+        }
+        if self.decay_end <= self.decay_start {
+            return Err(Error::Invalid(format!(
+                "decay_end ({}) must exceed decay_start ({})",
+                self.decay_end, self.decay_start
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.lr_floor) || !(0.0..=1.0).contains(&self.trust_step_floor) {
+            return Err(Error::Invalid(
+                "lr_floor and trust_step_floor must lie in [0, 1]".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn decay_fraction(&self, update: f64, floor: f64) -> f64 {
+        let span = (self.decay_end - self.decay_start).max(1.0);
+        let t = ((update - self.decay_start) / span).clamp(0.0, 1.0);
+        floor + (1.0 - floor) * (1.0 + (std::f64::consts::PI * t).cos()) / 2.0
+    }
+
+    #[must_use]
+    pub fn rate(&self, count: u32, actor: bool) -> f64 {
+        let steps = if actor { 8.0 } else { 20.0 };
+        let update = f64::from(count) / steps;
+        let ratio =
+            (update / self.warmup_updates).min(1.0) * self.decay_fraction(update, self.lr_floor);
+        if actor {
+            let capped = match self.late_drop {
+                Some((start, cap)) if update >= start => ratio.min(cap),
+                _ => ratio,
+            };
+            let extra = self.boost_factor - 1.0;
+            self.actor_lr
+                * capped
+                * (1.0
+                    + extra * (1.0 - (update - self.boost_hold) / self.boost_ramp).clamp(0.0, 1.0))
         } else {
-            ratio
-        };
-        6e-4 * capped * (1. + 2. * (1. - (update - 500.) / 300.).clamp(0., 1.))
-    } else {
-        2e-4 * ratio
+            self.critic_lr * ratio
+        }
     }
 }
 
@@ -119,6 +241,7 @@ impl Optimizer {
         &mut self,
         params: impl Iterator<Item = &'a mut Parameter>,
         grad: Accumulator,
+        schedule: &LrScheduleCfg,
     ) -> Result<()> {
         let norms = grad.sums.iter().map(|g| g.clone().square().sum()).collect();
         let norm = Tensor::cat(norms, 0)
@@ -126,7 +249,7 @@ impl Optimizer {
             .sqrt()
             .clamp_min(1.)
             .unsqueeze_dim(0);
-        let lr = rate(self.count, self.actor);
+        let lr = schedule.rate(self.count, self.actor);
         self.count += 1;
         let t = f64::from(self.count);
         for ((p, g), slot) in params.zip(grad.sums).zip(&mut self.state) {
@@ -189,5 +312,22 @@ mod tests {
         for (v, r) in got.into_iter().zip(expected) {
             assert!((v - r * 0.1 * 3f32.sqrt()).abs() < 5e-7);
         }
+    }
+
+    #[test]
+    fn lr_schedule_from_scratch_and_finetune_curves_are_valid() {
+        let scratch = LrScheduleCfg::from_scratch();
+        scratch.validate().unwrap();
+        assert!((scratch.decay_fraction(1000.0, 0.1) - 1.0).abs() < 1e-12);
+        assert!((scratch.decay_fraction(16000.0, 0.1) - 0.1).abs() < 1e-12);
+        assert!((scratch.rate(800, true) - 6e-4 * 3.0).abs() < 1e-12);
+
+        let ft = LrScheduleCfg::finetune(3000);
+        ft.validate().unwrap();
+        let peak = ft.rate(200 * 8, true);
+        let mid = ft.rate(1500 * 8, true);
+        let end = ft.rate(3000 * 8, true);
+        assert!(peak > mid && mid > end);
+        assert!((end - 6e-4 * 0.1).abs() < 1e-12);
     }
 }

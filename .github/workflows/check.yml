@@ -18,4 +18,4 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update
-      - run: cargo check --locked --workspace --all-targets --all-features
+      - run: cargo check --locked --workspace --all-targets

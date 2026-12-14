@@ -1,9 +1,14 @@
 [workspace]
 members = [
+    "crates/nabla-codegen",
     "crates/nabla-engine",
+    "crates/nabla-env",
     "crates/nabla-mimic",
+    "crates/nabla-layout",
+    "crates/nabla-model",
     "crates/nabla-po",
     "crates/nabla-random",
+    "crates/nabla-sim",
     "crates/nabla-train",
     "xtask",
 ]
@@ -22,8 +27,12 @@ burn-cubecl = { version = "=0.22.1", default-features = false }
 burn-dispatch = { version = "=0.22.1", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cubecl = { version = "=0.11.4", default-features = false }
+nabla-codegen = { path = "crates/nabla-codegen" }
 nabla-engine = { path = "crates/nabla-engine" }
+nabla-env = { path = "crates/nabla-env" }
+nabla-layout = { path = "crates/nabla-layout" }
 nabla-mimic = { path = "crates/nabla-mimic" }
+nabla-model = { path = "crates/nabla-model" }
 nabla-po = { path = "crates/nabla-po", default-features = false }
 nabla-random = { path = "crates/nabla-random" }
 nabla-train = { path = "crates/nabla-train", default-features = false }
@@ -31,6 +40,7 @@ nalgebra = { version = "0.35", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+toml = "0.8"
 
 [patch.crates-io]
 # Metal BF16 inputs with FP32 accumulation: https://github.com/tracel-ai/cubecl/issues/1951

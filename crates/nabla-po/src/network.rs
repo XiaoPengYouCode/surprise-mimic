@@ -1,10 +1,8 @@
 use crate::{
-    Result,
+    PolicyArch, PolicySpec, Result,
     random::{Key, Keys},
 };
 use burn::tensor::{DType, Device, Tensor, activation};
-
-use crate::{CRITIC_DIM, GOAL_DIM, HISTORY_DIM, JOINTS};
 
 pub(crate) const LATENT: usize = 32;
 pub(crate) const TAIL: usize = 6;
@@ -19,16 +17,17 @@ const FRAMES: usize = if cfg!(feature = "linear-frames") {
 } else {
     10
 };
-const REF_CHANNELS: usize = (GOAL_DIM - TAIL) / 10;
-const HIST_CHANNELS: usize = HISTORY_DIM / 10;
 
 const fn actor_dims(input: usize, output: usize) -> [usize; 6] {
     let [a, b, c, d] = ACTOR_HIDDEN;
     [input, a, b, c, d, output]
 }
-pub(crate) const ENCODER_DIMS: [usize; 6] = actor_dims(FRAMES * REF_CHANNELS, LATENT);
-pub(crate) const DECODER_DIMS: [usize; 6] =
-    actor_dims(LATENT + FRAMES * HIST_CHANNELS + TAIL, JOINTS);
+pub(crate) const fn encoder_dims(spec: PolicySpec) -> [usize; 6] {
+    actor_dims(FRAMES * spec.ref_channels(), LATENT)
+}
+pub(crate) const fn decoder_dims(spec: PolicySpec) -> [usize; 6] {
+    actor_dims(LATENT + FRAMES * spec.hist_channels() + TAIL, spec.joints)
+}
 
 const KNOTS: [usize; 4] = [0, 3, 6, 9];
 
@@ -249,52 +248,89 @@ pub(super) fn reference_activation(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor
 }
 
 #[derive(Clone)]
+enum ActorCore {
+    DualStream { encoder: Mlp, decoder: Mlp },
+    FeedForward { net: Mlp },
+}
+
+#[derive(Clone)]
 pub(crate) struct Actor {
-    encoder: Mlp,
-    decoder: Mlp,
+    pub(crate) spec: PolicySpec,
+    core: ActorCore,
 }
 
 impl Actor {
-    pub(crate) fn new(key: Key, device: &Device) -> Result<Self> {
-        let mut enc_dims = ENCODER_DIMS;
-        let mut dec_dims = DECODER_DIMS;
-        enc_dims[0] = GOAL_DIM - TAIL;
-        dec_dims[0] = LATENT + HISTORY_DIM + TAIL;
-        let actor = Self {
-            encoder: Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?,
-            decoder: Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device)?,
+    pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
+        spec.validate()?;
+        let core = match spec.arch() {
+            PolicyArch::MimicDualStream => {
+                let mut enc_dims = encoder_dims(spec);
+                let mut dec_dims = decoder_dims(spec);
+                enc_dims[0] = spec.static_goal_dim();
+                dec_dims[0] = LATENT + spec.history_dim + TAIL;
+                let mut encoder = Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?;
+                let mut decoder = Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device)?;
+                #[cfg(feature = "linear-frames")]
+                {
+                    let w = &mut encoder.0[0].weight.value;
+                    *w = fold_interpolation(w, 0, spec.ref_channels(), 0);
+                    let w = &mut decoder.0[0].weight.value;
+                    *w = fold_interpolation(w, LATENT, spec.hist_channels(), TAIL);
+                }
+                ActorCore::DualStream { encoder, decoder }
+            }
+            PolicyArch::FeedForward => {
+                let dims = [spec.history_dim, 512, 256, 128, spec.joints];
+                let net = Mlp::new("['net']", &dims, 0., true, key.child(0), device)?;
+                ActorCore::FeedForward { net }
+            }
         };
-        #[cfg(feature = "linear-frames")]
-        let actor = {
-            let mut actor = actor;
-            let w = &mut actor.encoder.0[0].weight.value;
-            *w = fold_interpolation(w, 0, REF_CHANNELS, 0);
-            let w = &mut actor.decoder.0[0].weight.value;
-            *w = fold_interpolation(w, LATENT, HIST_CHANNELS, TAIL);
-            actor
-        };
-        Ok(actor)
+        Ok(Self { spec, core })
     }
 
-    pub(crate) fn params(&self) -> impl Iterator<Item = &Parameter> {
-        self.encoder.params().chain(self.decoder.params())
+    pub(crate) fn params(&self) -> Box<dyn Iterator<Item = &Parameter> + '_> {
+        match &self.core {
+            ActorCore::DualStream { encoder, decoder } => {
+                Box::new(encoder.params().chain(decoder.params()))
+            }
+            ActorCore::FeedForward { net } => Box::new(net.params()),
+        }
     }
 
-    pub(crate) fn params_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
-        self.encoder.params_mut().chain(self.decoder.params_mut())
+    pub(crate) fn params_mut(&mut self) -> Box<dyn Iterator<Item = &mut Parameter> + '_> {
+        match &mut self.core {
+            ActorCore::DualStream { encoder, decoder } => {
+                Box::new(encoder.params_mut().chain(decoder.params_mut()))
+            }
+            ActorCore::FeedForward { net } => Box::new(net.params_mut()),
+        }
     }
 
     pub(crate) fn trainable(&self, precision: DType) -> Self {
+        let core = match &self.core {
+            ActorCore::DualStream { encoder, decoder } => ActorCore::DualStream {
+                encoder: encoder.trainable(precision),
+                decoder: decoder.trainable(precision),
+            },
+            ActorCore::FeedForward { net } => ActorCore::FeedForward {
+                net: net.trainable(precision),
+            },
+        };
         Self {
-            encoder: self.encoder.trainable(precision),
-            decoder: self.decoder.trainable(precision),
+            spec: self.spec,
+            core,
         }
     }
 
     pub(crate) fn encode(&self, goal: &Tensor<2>, precision: DType) -> Tensor<2> {
-        self.encoder
-            .apply(&policy_frames(goal, REF_CHANNELS), precision)
-            .tanh()
+        match &self.core {
+            ActorCore::DualStream { encoder, .. } => encoder
+                .apply(&policy_frames(goal, self.spec.ref_channels()), precision)
+                .tanh(),
+            ActorCore::FeedForward { .. } => {
+                unreachable!("encode() is only valid for MimicDualStream actors")
+            }
+        }
     }
 
     pub(crate) fn decode(
@@ -304,17 +340,22 @@ impl Actor {
         tail: &Tensor<2>,
         precision: DType,
     ) -> Tensor<2> {
-        self.decoder.apply(
-            &Tensor::cat(
-                vec![
-                    latent.clone(),
-                    policy_frames(history, HIST_CHANNELS),
-                    tail.clone(),
-                ],
-                1,
+        match &self.core {
+            ActorCore::DualStream { decoder, .. } => decoder.apply(
+                &Tensor::cat(
+                    vec![
+                        latent.clone(),
+                        policy_frames(history, self.spec.hist_channels()),
+                        tail.clone(),
+                    ],
+                    1,
+                ),
+                precision,
             ),
-            precision,
-        )
+            ActorCore::FeedForward { .. } => {
+                unreachable!("decode() is only valid for MimicDualStream actors")
+            }
+        }
     }
 
     pub(crate) fn apply(
@@ -323,13 +364,23 @@ impl Actor {
         goal: &Tensor<2>,
         precision: DType,
     ) -> Tensor<2> {
-        let latent = self.encode(&goal.clone().slice_dim(1, 0..GOAL_DIM - TAIL), precision);
+        let static_dim = self.spec.static_goal_dim();
+        let latent = self.encode(&goal.clone().slice_dim(1, 0..static_dim), precision);
         self.decode(
             &latent,
             history,
-            &goal.clone().slice_dim(1, GOAL_DIM - TAIL..GOAL_DIM),
+            &goal.clone().slice_dim(1, static_dim..self.spec.goal_dim),
             precision,
         )
+    }
+
+    pub(crate) fn apply_obs(&self, obs: &Tensor<2>, precision: DType) -> Tensor<2> {
+        match &self.core {
+            ActorCore::FeedForward { net } => net.apply(obs, precision),
+            ActorCore::DualStream { .. } => {
+                unreachable!("apply_obs() is only valid for FeedForward actors")
+            }
+        }
     }
 }
 
@@ -341,11 +392,12 @@ pub(crate) struct Critic {
 }
 
 impl Critic {
-    pub(crate) fn new(key: Key, device: &Device) -> Result<Self> {
+    pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
+        spec.validate()?;
         Ok(Self {
-            net: Mlp::new("", &[CRITIC_DIM, 256, 128, 1], 0., false, key, device)?,
-            mean: Tensor::zeros([CRITIC_DIM], (device, DType::F32)),
-            var: Tensor::ones([CRITIC_DIM], (device, DType::F32)),
+            net: Mlp::new("", &[spec.critic_dim, 256, 128, 1], 0., false, key, device)?,
+            mean: Tensor::zeros([spec.critic_dim], (device, DType::F32)),
+            var: Tensor::ones([spec.critic_dim], (device, DType::F32)),
         })
     }
 
@@ -368,24 +420,33 @@ impl Critic {
 
 #[cfg(test)]
 impl Actor {
-    pub(crate) fn small_for_test(key: Key, device: &Device) -> Result<Self> {
+    pub(crate) fn small_for_test_with_spec(
+        spec: PolicySpec,
+        key: Key,
+        device: &Device,
+    ) -> Result<Self> {
+        let enc = encoder_dims(spec);
+        let dec = decoder_dims(spec);
         Ok(Self {
-            encoder: Mlp::new(
-                "['enc']",
-                &[ENCODER_DIMS[0], 8, 8, LATENT],
-                1.,
-                true,
-                key.child(0),
-                device,
-            )?,
-            decoder: Mlp::new(
-                "['dec']",
-                &[DECODER_DIMS[0], 8, 8, JOINTS],
-                0.,
-                true,
-                key.child(1),
-                device,
-            )?,
+            spec,
+            core: ActorCore::DualStream {
+                encoder: Mlp::new(
+                    "['enc']",
+                    &[enc[0], 8, 8, LATENT],
+                    1.,
+                    true,
+                    key.child(0),
+                    device,
+                )?,
+                decoder: Mlp::new(
+                    "['dec']",
+                    &[dec[0], 8, 8, spec.joints],
+                    0.,
+                    true,
+                    key.child(1),
+                    device,
+                )?,
+            },
         })
     }
 }

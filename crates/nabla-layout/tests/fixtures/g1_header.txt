@@ -1,0 +1,45 @@
+
+#include <cuda_runtime.h>
+#define NB 31
+#define NQ 36
+#define NV 35
+#define NU 29
+#define MAXD 11
+#define WPB 1
+#define NTRI (NV * (NV + 1) / 2)
+#define NCH 3
+#define TRI(i, j) ((i) * ((i) + 1) / 2 + (j))  // packed lower triangle, j <= i
+#define NTREE 1
+#define MAXTD 35
+#define TREE_ID(i) 0
+#define TREE_OF(t, o, n) do { (o) = 0; (n) = 0; if ((t) == 0) { (o) = 0; (n) = 35; } } while (0)
+#define TREE_START(i) 0
+
+#ifndef DKC
+#define DKC __device__  // where the model arrays live: global memory (L1-cached), as lanes index them by pair, body or
+                       // dof (divergent addresses serialize in __constant__ memory); -DDKC=__constant__ for comparison
+#endif
+DKC int c_parent[NB], c_depth[NB], c_qadr[NB], c_dadr[NB], c_nchild[NB], c_child[NB * NCH], c_nanc[NB],
+    c_anc[NB * 12];
+DKC float c_pos[NB * 3], c_quat[NB * 4], c_axis[NB * 3], c_ipos[NB * 3], c_iquat[NB * 4], c_mass[NB],
+    c_inert[NB * 3], c_grav[3], c_armature[NV], c_kp[NV], c_kv[NV], c_frclim[NV], c_misc[2];
+DKC int c_jtype[NB], c_root[NB], c_act[NV], c_dqadr[NV];  // the forest's (CONST_LAYOUT)
+DKC float c_kq[NV], c_afrc[NV], c_ctrlr[NV * 2], c_damp[NV], c_gcomp[NB];
+#define JFREE 0
+#define JHINGE 1
+#define JSLIDE 2
+#ifndef DK_FOREST_SPEC
+#define DK_FOREST_SPEC 1  // the model's joint types and dof maps at compile time (source.joint_header); 0: the tables
+#endif
+#if DK_FOREST_SPEC
+#define JT_FREE_B(b) ((b) == 1)
+#define JT_SLIDE_B(b) 0
+#define JT_OF(b) (JT_FREE_B(b) ? JFREE : JT_SLIDE_B(b) ? JSLIDE : JHINGE)
+#define DQADR(i) ((i) + ((i) >= 6))
+#define JT_FREE_DOF(i) (((i) >= 0 && (i) < 6))  // (with the closed-form DQADR only)
+#define ACT_OF(i) ((i) >= 6 ? (i) - 6 : -1)
+#else
+#define JT_OF(b) (c_jtype[b])
+#define DQADR(i) (c_dqadr[i])
+#define ACT_OF(i) (c_act[i])
+#endif

@@ -13,6 +13,7 @@ metal = ["nabla-random/metal", "burn/metal", "burn/extension", "dep:burn-autodif
 [dependencies]
 nabla-random.workspace = true
 burn = { workspace = true, features = ["std", "autodiff", "store"] }
+serde.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 burn-autodiff = { workspace = true, optional = true }

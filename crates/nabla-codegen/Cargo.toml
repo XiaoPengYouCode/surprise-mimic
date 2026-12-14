@@ -1,0 +1,12 @@
+[package]
+name = "nabla-codegen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+nabla-layout = { path = "../nabla-layout" }
+nabla-model = { path = "../nabla-model" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

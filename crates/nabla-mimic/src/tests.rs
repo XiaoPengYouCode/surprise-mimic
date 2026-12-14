@@ -252,7 +252,7 @@ fn official_mjx_tracking_vjp_cpu() -> Result<()> {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn official_mjx_tracking_vjp_metal() -> Result<()> {
-    let device = nabla_engine::Engine::default_device()?.autodiff();
+    let device = nabla_engine::ForestEngine::default_device()?.autodiff();
     official_gradients(small_task(&device)?, &device)
 }
 
@@ -365,26 +365,41 @@ fn check_gradients(task: TrackingTask, d: &Device) -> Result<()> {
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
+fn g1_forest_engine(device: &Device) -> Result<nabla_engine::ForestEngine> {
+    let model: nabla_model::EngineModel = serde_json::from_str(include_str!(
+        "../../nabla-layout/tests/fixtures/g1_model.json"
+    ))?;
+    let layout = nabla_layout::Layout::from_model(&model, "torso_link")
+        .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+    Ok(nabla_engine::ForestEngine::from_model(
+        device, &model, &layout,
+    )?)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn tracking_and_gradients_on_cubecl_metal() -> Result<()> {
-    use nabla_engine::Engine;
+    use nabla_engine::ForestEngine;
     use std::sync::Arc;
 
-    let device = Engine::default_device()?;
-    let engine = Arc::new(Engine::new(&device)?);
+    let device = ForestEngine::default_device()?;
+    let engine = Arc::new(g1_forest_engine(&device)?);
     check_tracking(small_task(&device)?, &device)?;
-    check_tracking(small_task(&device)?.with_engine(engine.clone()), &device)?;
+    check_tracking(
+        small_task(&device)?.with_forest_engine(engine.clone()),
+        &device,
+    )?;
     let autodiff = device.autodiff();
-    check_gradients(small_task(&autodiff)?.with_engine(engine), &autodiff)
+    check_gradients(small_task(&autodiff)?.with_forest_engine(engine), &autodiff)
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
-    use nabla_engine::{Domain, Engine, Kinematics, State};
+    use nabla_engine::{Domain, ForestEngine, Kinematics, State};
 
-    let device = Engine::default_device()?;
-    let engine = Engine::new(&device)?;
+    let device = ForestEngine::default_device()?;
+    let engine = g1_forest_engine(&device)?;
     let task = small_task(&device)?;
     let mut state = task.reset(&[2, 9], Mode::Train, Key::seed(31))?;
     let physical = State {
@@ -441,53 +456,13 @@ fn tracked_body_adjoints_match_tensor_kinematics() -> Result<()> {
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
-fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
-    use crate::{
-        Model,
-        geometry::{Kinematics, angle_squared, cat, columns, conjugate, multiply, part, rotate},
-    };
-    use nabla_engine::Engine;
+fn fused_rotation_matches_tensor_vjp() -> Result<()> {
+    use crate::geometry::angle_squared;
+    use nabla_engine::ForestEngine;
 
-    let device = Engine::default_device()?;
-    let engine = Engine::new(&device)?;
+    let device = ForestEngine::default_device()?;
+    let engine = g1_forest_engine(&device)?;
     let d = &device.autodiff();
-    let task = small_task(d)?;
-    let frames = [4, 6, 11];
-    let q = task
-        .reset(&frames, Mode::Train, Key::seed(124))?
-        .qpos
-        .require_grad();
-    let reference = task
-        .library()
-        .bodies
-        .clone()
-        .select(0, Tensor::from_data([4i32, 6, 11], d))
-        .slice_dim(1, 7..8)
-        .squeeze_dim(1);
-    let model = Model::new()?;
-    let offset = model.links[14].offset.map(|v| v as f32);
-    let (position, orientation) = Kinematics::new(&model, d)?.torso_pose(&q);
-    let inv = conjugate(&orientation);
-    let expected = cat(vec![
-        rotate(&inv, &(part(&reference, 0, 3) - position)),
-        columns(&multiply(&inv, &part(&reference, 3, 4))),
-    ]);
-    let actual = engine.torso_anchor(&q.clone().inner(), &reference.clone().inner(), offset)?;
-    assert!((expected.clone() - actual).abs().max().into_scalar::<f32>() < 3e-6);
-    let weights = Tensor::from_data(
-        TensorData::new(
-            (0..27)
-                .map(|i| (i as f32 * 0.577).sin())
-                .collect::<Vec<_>>(),
-            [3, 9],
-        ),
-        d,
-    );
-    let baseline = (expected * weights.clone()).sum().backward();
-    let expected = q.grad(&baseline).ok_or("torso anchor gradient")?;
-    let actual =
-        engine.torso_anchor_vjp(&q.inner(), &reference.inner(), offset, &weights.inner())?;
-    assert!((expected - actual).abs().max().into_scalar::<f32>() < 3e-5);
 
     let lhs = Tensor::from_data(
         TensorData::new(
@@ -534,7 +509,7 @@ fn fused_anchor_and_rotation_match_tensor_vjps() -> Result<()> {
 #[cfg(feature = "metal")]
 #[test]
 fn metal_tracking_noise_matches_jax() -> Result<()> {
-    let d = nabla_engine::Engine::default_device()?;
+    let d = nabla_engine::ForestEngine::default_device()?;
     let task = small_task(&d)?;
     let kr = Key::seed(42).child(0).child(0).child(1);
     let key = Key::seed(42)
@@ -631,5 +606,190 @@ fn metal_tracking_noise_matches_jax() -> Result<()> {
         });
     assert_eq!(digest, 0xf2317ac5e4ed070e);
     assert_eq!(kr.child(1).randints(18, 500).last(), Some(382));
+    Ok(())
+}
+
+#[test]
+fn non_29dof_robot_spec_drives_tracking_task_end_to_end() -> Result<()> {
+    use crate::{Model, RobotSpec};
+
+    // Build a synthetic 28-DoF robot by dropping the last link from G1's spec.
+    let mut spec = RobotSpec::g1()?;
+    spec.id = "synthetic_28dof".into();
+    spec.name = "Synthetic 28-DoF".into();
+    let dropped_idx = spec.links.len() - 1;
+    let dropped_link = spec.links.pop().ok_or("missing link")?;
+    spec.joints = 28;
+    spec.qpos = 35;
+    spec.qvel = 34;
+    spec.joint_names.pop();
+    spec.joint_limits.pop();
+    spec.default_pose.pop();
+    spec.velocity_joints.pop();
+    spec.actuated_joint_indices.pop();
+    spec.actuator_slots.pop();
+    spec.num_actuators = 28;
+    spec.tracked.retain(|&idx| idx != dropped_idx);
+    spec.tracked_bodies
+        .retain(|name| name != &dropped_link.name);
+    assert_eq!(spec.joints, 28);
+    assert_eq!(spec.qpos, 35);
+    assert_eq!(spec.qvel, 34);
+
+    let model = Model::from_spec(&spec)?;
+    assert_eq!(model.joints(), 28);
+    assert_eq!(model.history_dim(), 900);
+    assert_eq!(model.goal_dim(), 666);
+    assert_eq!(model.critic_dim(), 801);
+
+    let device = Device::flex();
+    let n = 12usize;
+    let mut poses = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut q = vec![0.0f64; model.qpos()];
+        q[0] = i as f64 * 0.01;
+        q[2] = 0.8;
+        q[3] = 1.0;
+        for j in 0..28 {
+            q[7 + j] = model.offset[j] + 0.03 * (i as f64 * 0.1 + j as f64).sin();
+        }
+        poses.push(q);
+    }
+    let lib = MotionLibrary::from_poses(&[("synth_28", poses)], &model, &device)?;
+    let task = TrackingTask::from_model(lib, model, &device)?;
+
+    let key = Key::seed(77);
+    let state = task.reset(&[0, 5], Mode::Eval, key)?;
+    let obs = task.observe(&state, Mode::Eval, key)?;
+    assert_eq!(obs.history.dims(), [2, 900]);
+    assert_eq!(obs.goal.dims(), [2, 666]);
+    assert_eq!(obs.critic.dims(), [2, 801]);
+
+    let next_ref = task.reset(&[1, 6], Mode::Eval, key)?;
+    let action = Tensor::zeros([2, 28], &device);
+    let next = task.advance(
+        &state,
+        &action,
+        (next_ref.qpos, next_ref.qvel, state.warm.clone()),
+        Mode::Eval,
+    )?;
+    let reward = task.reward(&state, &next, &action)?;
+    assert!(
+        reward
+            .total()?
+            .into_data()
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+    let penalty = task.penalty(&next)?;
+    assert!(
+        penalty
+            .into_data()
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+    let (term, trunc) = task.ends(&next)?;
+    assert_eq!(term.dims(), [2]);
+    assert_eq!(trunc.dims(), [2]);
+    Ok(())
+}
+
+#[test]
+fn env_cfg_isolates_torso_clearance_and_gates_upright_pushes() -> Result<()> {
+    let device = Device::flex();
+    let mut spec = crate::RobotSpec::g1()?;
+    // Populate a synthetic upper-body clearance sphere directly at torso origin.
+    spec.clearance_boxes.push(crate::ClearanceBox {
+        body: spec.torso,
+        center: [0.0, 0.0, 0.0],
+        axes: [[0.0; 3]; 3],
+        radius: 0.90, // guarantees negative floor clearance when standing at z ~ 0.78 m
+    });
+    let model_flat = crate::Model::from_spec(&spec)?;
+    let model_beni = crate::Model::from_spec(&spec)?;
+
+    let mut poses = Vec::new();
+    for step in 0..12 {
+        let mut q = vec![0.0; model_flat.qpos()];
+        q[0] = step as f64 * 0.01;
+        q[2] = 0.78;
+        q[3] = 1.0;
+        poses.push(q);
+    }
+    let lib_flat = MotionLibrary::from_poses(&[("stand", poses.clone())], &model_flat, &device)?;
+    let lib_beni = MotionLibrary::from_poses(&[("stand", poses)], &model_beni, &device)?;
+
+    // 1. Humanoid flat config MUST NOT enable torso_clearance even if the robot has clearance boxes.
+    let task_flat = TrackingTask::from_model_with_cfg(
+        lib_flat,
+        model_flat,
+        crate::ManagerBasedRlEnvCfg::humanoid_mimic_flat(),
+        &device,
+    )?;
+    let state_flat = task_flat.reset(&[0], Mode::Eval, Key::seed(1))?;
+    assert!(task_flat.torso_clearance(&state_flat).is_none());
+    let (term_flat, _) = task_flat.ends(&state_flat)?;
+    assert!(!term_flat.into_data().try_into_vec_as::<bool>().unwrap()[0]);
+
+    // 2. Beni stunts config MUST enforce torso_clearance termination and penalty.
+    let task_beni = TrackingTask::from_model_with_cfg(
+        lib_beni,
+        model_beni,
+        crate::ManagerBasedRlEnvCfg::beni_stunts(),
+        &device,
+    )?;
+    let state_beni = task_beni.reset(&[0], Mode::Eval, Key::seed(1))?;
+    assert!(task_beni.torso_clearance(&state_beni).is_some());
+    let (term_beni, _) = task_beni.ends(&state_beni)?;
+    assert!(term_beni.into_data().try_into_vec_as::<bool>().unwrap()[0]);
+
+    // 3. Push config perturbs upright grounded worlds and skips inverted worlds.
+    let mut push_cfg = crate::ManagerBasedRlEnvCfg::humanoid_mimic_push();
+    push_cfg.events.upsert(nabla_env::EventTermCfg {
+        name: "push_robot".into(),
+        mode: nabla_env::EventMode::Interval { prob_per_step: 1.0 },
+        term: nabla_env::EventTerm::PushRobot {
+            lin_vel: [0.45, 0.45, 0.10],
+            ang_vel: [0.40, 0.40, 0.50],
+            gate: nabla_env::PushGate::UprightGrounded {
+                min_up_z: 0.85,
+                min_z: 0.58,
+                max_z: 0.92,
+            },
+        },
+    });
+    let model_push = crate::Model::from_spec(&crate::RobotSpec::g1()?)?;
+    let mut two_poses = Vec::new();
+    for step in 0..12 {
+        let mut q = vec![0.0; model_push.qpos()];
+        q[0] = step as f64 * 0.01;
+        q[2] = 0.78;
+        q[3] = 1.0;
+        two_poses.push(q);
+    }
+    let lib_push = MotionLibrary::from_poses(&[("stand", two_poses)], &model_push, &device)?;
+    let task_push = TrackingTask::from_model_with_cfg(lib_push, model_push, push_cfg, &device)?;
+    let mut st = task_push.reset(&[0, 0], Mode::Eval, Key::seed(2))?;
+    // Invert world 1 (180-deg roll: qw=0, qx=1) so UprightGrounded must NOT push world 1.
+    let mut q_vec = st.qpos.clone().into_data().try_into_vec::<f32>().unwrap();
+    let nq = task_push.model().qpos();
+    q_vec[nq + 3] = 0.0;
+    q_vec[nq + 4] = 1.0;
+    st.qpos = Tensor::from_data(TensorData::new(q_vec, [2, nq]), &device);
+    let v_before = st.qvel.clone().into_data().try_into_vec::<f32>().unwrap();
+    let done = Tensor::from_data(TensorData::new(vec![false, false], [2]), &device);
+    let pushed = task_push.apply_interval_events(st, &done, Key::seed(99))?;
+    let v_after = pushed.qvel.into_data().try_into_vec::<f32>().unwrap();
+    let nv = task_push.model().qvel();
+    let delta_w0: f32 = (0..6).map(|i| (v_after[i] - v_before[i]).abs()).sum();
+    let delta_w1: f32 = (0..6)
+        .map(|i| (v_after[nv + i] - v_before[nv + i]).abs())
+        .sum();
+    assert!(delta_w0 > 1e-4, "upright world 0 should be pushed");
+    assert!(delta_w1 == 0.0, "inverted world 1 must NOT be pushed");
     Ok(())
 }

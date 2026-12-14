@@ -1,0 +1,113 @@
+[robot]
+id = "rp1"
+display_name = "RP1 28-DoF Humanoid"
+relative_asset = "rp1/mjcf/rp1_flat.xml"
+com_body = "waist_yaw_link"
+expected_dof = 28
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+default_armature = 0.01
+foot_geoms = [
+  "left_foot_toe_neg_collision",
+  "left_foot_outer_neg_collision",
+  "left_foot_inner_neg_collision",
+  "left_foot_center_collision",
+  "left_foot_inner_pos_collision",
+  "left_foot_outer_pos_collision",
+  "left_foot_toe_pos_collision",
+  "right_foot_toe_neg_collision",
+  "right_foot_outer_neg_collision",
+  "right_foot_inner_neg_collision",
+  "right_foot_center_collision",
+  "right_foot_inner_pos_collision",
+  "right_foot_outer_pos_collision",
+  "right_foot_toe_pos_collision",
+]
+
+[control]
+default_kp = 60.0
+default_kv = 2.0
+default_action_scale = 0.40
+
+[[joints]]
+match = "hip_pitch"
+kp = 100.0
+kv = 3.0
+action_scale = 0.45
+
+[[joints]]
+match = "hip_roll"
+kp = 100.0
+kv = 3.0
+action_scale = 0.40
+
+[[joints]]
+match = "hip_yaw"
+kp = 75.0
+kv = 2.5
+action_scale = 0.40
+
+[[joints]]
+match = "knee"
+kp = 110.0
+kv = 3.5
+action_scale = 0.45
+
+[[joints]]
+match = "ankle"
+kp = 40.0
+kv = 2.0
+action_scale = 0.35
+
+[[joints]]
+match = "waist"
+kp = 90.0
+kv = 3.0
+action_scale = 0.40
+
+[[joints]]
+match = "shoulder"
+kp = 45.0
+kv = 1.8
+action_scale = 0.40
+
+[[joints]]
+match = "elbow"
+kp = 35.0
+kv = 1.5
+action_scale = 0.40
+
+[[joints]]
+match = "wrist"
+kp = 20.0
+kv = 1.0
+action_scale = 0.25
+
+[tracking]
+tracked_bodies = [
+  "base_link",
+  "left_hip_roll_link",
+  "left_knee_link",
+  "left_ankle_roll_link",
+  "right_hip_roll_link",
+  "right_knee_link",
+  "right_ankle_roll_link",
+  "waist_yaw_link",
+  "left_shoulder_roll_link",
+  "left_elbow_link",
+  "left_wrist_pitch_link",
+  "right_shoulder_roll_link",
+  "right_elbow_link",
+  "right_wrist_pitch_link",
+]
+
+[tracking.default_pose]

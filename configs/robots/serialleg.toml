@@ -1,0 +1,106 @@
+[robot]
+id = "serialleg"
+display_name = "SE3 SerialLeg Closed-Chain Wheel-Legged"
+relative_asset = "serialleg/mjcf/serialleg_closed_chain_v3_train_obb_trim.xml"
+com_body = "base_link"
+expected_dof = 6
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 15
+max_ls_iterations = 10
+fusestatic = false
+feet_only = true
+locomotion = true
+key = "standing"
+foot_geoms = [
+  "l_wheel_Link_collision_0",
+  "r_wheel_Link_collision_0",
+]
+
+[control]
+# Mirrors se3-rl (se3_shared/robot.py + se3_train/robot_cfg.py):
+# 4x DM8009P active four-bar leg motors (position PD) + 2x M3508 wheel drives (velocity servo),
+# plus the 2 passive 300 N knee gas-spring tendon actuators preserved from MJCF.
+default_kp = 60.0
+default_kv = 3.0
+default_action_scale = 0.25
+
+[[joints]]
+match = "lf0_Joint"
+mode = "position"
+kp = 60.0
+kv = 3.0
+effort = 20.0
+armature = 0.01
+action_scale = 0.25
+
+[[joints]]
+match = "l_drive_bar_Joint"
+mode = "position"
+kp = 60.0
+kv = 3.0
+effort = 20.0
+armature = 0.01
+action_scale = 0.25
+
+[[joints]]
+match = "rf0_Joint"
+mode = "position"
+kp = 60.0
+kv = 3.0
+effort = 20.0
+armature = 0.01
+action_scale = 0.25
+
+[[joints]]
+match = "r_drive_bar_Joint"
+mode = "position"
+kp = 60.0
+kv = 3.0
+effort = 20.0
+armature = 0.01
+action_scale = 0.25
+
+[[joints]]
+match = "l_wheel_Joint"
+mode = "velocity"
+kv = 0.2
+effort = 2.21
+armature = 0.005
+action_scale = 15.0
+
+[[joints]]
+match = "r_wheel_Joint"
+mode = "velocity"
+kv = 0.2
+effort = 2.21
+armature = 0.005
+action_scale = 15.0
+
+[tracking]
+tracked_bodies = [
+  "base_link",
+  "lf0_Link",
+  "lf1_Link",
+  "l_wheel_Link",
+  "rf0_Link",
+  "rf1_Link",
+  "r_wheel_Link",
+]
+
+[tracking.default_pose]
+# Closed-chain standing equilibrium at base_link z = 0.22 m (from se3_shared/robot.py).
+lf0_Joint = -0.172440681279
+lf1_Joint = -1.228738430820
+l_wheel_Joint = 0.0
+l_drive_bar_Joint = -1.472348626559
+l_coupler_Joint = 1.383008518072
+rf0_Joint = 0.172440681279
+rf1_Joint = 1.228738430820
+r_wheel_Joint = 0.0
+r_drive_bar_Joint = 1.472348626559
+r_coupler_Joint = -1.383008518072

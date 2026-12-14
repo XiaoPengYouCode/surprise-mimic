@@ -1,0 +1,12 @@
+[package]
+name = "nabla-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isaac Lab-inspired manager-based RL environment configuration, traits, and task registry."
+
+[dependencies]
+burn = { workspace = true, features = ["autodiff", "std"] }
+serde = { workspace = true }
+thiserror = "2"

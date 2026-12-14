@@ -1,0 +1,106 @@
+[robot]
+id = "pm01"
+display_name = "EngineAI PM01"
+relative_asset = "pm01/serial_pm01_edu.urdf"
+com_body = "LINK_TORSO_YAW"
+expected_dof = 24
+
+[export]
+timestep = 0.005
+substeps = 4
+integrator = 3
+solver = 2
+max_iterations = 8
+max_ls_iterations = 8
+fusestatic = true
+feet_only = true
+locomotion = true
+default_armature = 0.01
+foot_geoms = [
+  "left_foot1_collision",
+  "left_foot2_collision",
+  "left_foot3_collision",
+  "right_foot1_collision",
+  "right_foot2_collision",
+  "right_foot3_collision",
+]
+
+[control]
+# EngineAI PM01 is a ~40.9 kg humanoid converted from URDF with 6 foot capsules.
+default_kp = 60.0
+default_kv = 2.0
+default_action_scale = 0.35
+
+[[joints]]
+match = "HIP_PITCH"
+kp = 110.0
+kv = 3.2
+action_scale = 0.45
+
+[[joints]]
+match = "HIP_ROLL"
+kp = 105.0
+kv = 3.0
+action_scale = 0.40
+
+[[joints]]
+match = "HIP_YAW"
+kp = 80.0
+kv = 2.5
+action_scale = 0.40
+
+[[joints]]
+match = "KNEE"
+kp = 120.0
+kv = 3.5
+action_scale = 0.45
+
+[[joints]]
+match = "ANKLE"
+kp = 40.0
+kv = 2.0
+action_scale = 0.35
+
+[[joints]]
+match = "WAIST"
+kp = 95.0
+kv = 3.0
+action_scale = 0.40
+
+[[joints]]
+match = "SHOULDER"
+kp = 45.0
+kv = 1.8
+action_scale = 0.35
+
+[[joints]]
+match = "ELBOW"
+kp = 35.0
+kv = 1.5
+action_scale = 0.35
+
+[[joints]]
+match = "HEAD"
+kp = 18.0
+kv = 1.0
+action_scale = 0.20
+
+[tracking]
+tracked_bodies = [
+  "LINK_BASE",
+  "LINK_HIP_ROLL_L",
+  "LINK_KNEE_PITCH_L",
+  "LINK_ANKLE_ROLL_L",
+  "LINK_HIP_ROLL_R",
+  "LINK_KNEE_PITCH_R",
+  "LINK_ANKLE_ROLL_R",
+  "LINK_TORSO_YAW",
+  "LINK_SHOULDER_ROLL_L",
+  "LINK_ELBOW_PITCH_L",
+  "LINK_ELBOW_YAW_L",
+  "LINK_SHOULDER_ROLL_R",
+  "LINK_ELBOW_PITCH_R",
+  "LINK_ELBOW_YAW_R",
+]
+
+[tracking.default_pose]
