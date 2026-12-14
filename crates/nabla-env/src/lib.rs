@@ -6,6 +6,7 @@
 //! [`MetricsManagerCfg`]). Robot-body properties stay in `configs/robots/<id>.toml`.
 
 mod actions;
+mod builder;
 mod cfg;
 mod curriculum;
 mod error;
@@ -16,6 +17,10 @@ mod terrain;
 mod vec_env;
 
 pub use actions::{ActionDelayCfg, ActionFilterCfg, ActionManagerCfg, ActionTerm, ActionTermCfg};
+pub use builder::{
+    EnvCfgBuilder, EventManagerBuilder, ObsGroupBuilder, RewardManagerBuilder,
+    TerminationManagerBuilder,
+};
 pub use cfg::{
     CommandManagerCfg, CommandTerm, CommandTermCfg, EventManagerCfg, EventMode, EventTerm,
     EventTermCfg, JointMask, ManagerBasedRlEnvCfg, ObsGroupCfg, ObsTerm, ObsTermCfg,
@@ -28,7 +33,8 @@ pub use error::{Error, Result};
 pub use metrics::{MetricKind, MetricTermCfg, MetricsManagerCfg};
 pub use registry::{
     EnvTaskEntry, TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_PUSH, TASK_JUMP_SERIALLEG,
-    TASK_JUMP_SERIALLEG_ROUGH, TASK_VELOCITY_FLAT, TASK_VELOCITY_ROUGH, TASK_VELOCITY_SERIALLEG,
+    TASK_JUMP_SERIALLEG_ROUGH, TASK_LOCOMOTION_SERIALLEG_RMA, TASK_STANDUP_SERIALLEG,
+    TASK_VELOCITY_FLAT, TASK_VELOCITY_ROUGH, TASK_VELOCITY_SERIALLEG,
     TASK_VELOCITY_SERIALLEG_ROUGH, TASK_VELOCITY_WHEEL_LEGGED, TaskId, default_task_id_for_robot,
     find_env_task, list_env_tasks, load_env_cfg,
 };
@@ -118,5 +124,175 @@ mod tests {
             },
         });
         assert!(curr.validate().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_invalid_contact_reward_and_termination_thresholds() {
+        let mut bad_air = ManagerBasedRlEnvCfg::locomotion_serialleg_rma();
+        bad_air.rewards.upsert(RewardTermCfg {
+            name: "feet_air_time".into(),
+            weight: 0.25,
+            term: RewardTerm::FeetAirTime { threshold: -0.1 },
+        });
+        assert!(matches!(
+            bad_air.validate(),
+            Err(Error::InvalidConfig {
+                field: "rewards.feet_air_time.threshold",
+                ..
+            })
+        ));
+
+        let mut bad_undesired = ManagerBasedRlEnvCfg::locomotion_serialleg_rma();
+        bad_undesired.rewards.upsert(RewardTermCfg {
+            name: "undesired_contacts".into(),
+            weight: -1.0,
+            term: RewardTerm::UndesiredContacts {
+                force_threshold: -1.0,
+            },
+        });
+        assert!(matches!(
+            bad_undesired.validate(),
+            Err(Error::InvalidConfig {
+                field: "rewards.undesired_contacts.force_threshold",
+                ..
+            })
+        ));
+
+        let mut bad_illegal = ManagerBasedRlEnvCfg::locomotion_serialleg_rma();
+        bad_illegal.terminations.upsert(TerminationTermCfg {
+            name: "illegal_contact".into(),
+            kind: TerminationKind::Failure,
+            term: TerminationTerm::IllegalContact {
+                force_threshold: 0.0,
+            },
+        });
+        assert!(matches!(
+            bad_illegal.validate(),
+            Err(Error::InvalidConfig {
+                field: "terminations.threshold",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn family_validation_enforces_velocity2d_and_required_obs_groups() {
+        let vel_without_cmd = ManagerBasedRlEnvCfg::standup_serialleg()
+            .into_builder()
+            .family(TaskFamily::VelocityLocomotion)
+            .build();
+        assert!(matches!(
+            vel_without_cmd,
+            Err(Error::InvalidConfig {
+                field: "commands",
+                ..
+            })
+        ));
+
+        let mut missing_policy = ManagerBasedRlEnvCfg::standup_serialleg();
+        missing_policy
+            .observations
+            .groups
+            .retain(|g| g.name != "policy");
+        assert!(matches!(
+            missing_policy.validate(),
+            Err(Error::InvalidConfig {
+                field: "observations.groups",
+                ..
+            })
+        ));
+
+        let mut missing_critic = ManagerBasedRlEnvCfg::standup_serialleg();
+        missing_critic
+            .observations
+            .groups
+            .retain(|g| g.name != "critic");
+        assert!(matches!(
+            missing_critic.validate(),
+            Err(Error::InvalidConfig {
+                field: "observations.groups",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn registry_has_12_tasks_including_standup_and_rma_showcases() {
+        let tasks = list_env_tasks();
+        assert_eq!(tasks.len(), 12);
+
+        let standup_train = load_env_cfg(TASK_STANDUP_SERIALLEG, false).expect("standup train");
+        let standup_play = load_env_cfg(TASK_STANDUP_SERIALLEG, true).expect("standup play");
+        assert!(standup_train.validate().is_ok());
+        assert!(standup_play.validate().is_ok());
+        assert_eq!(standup_train.family, TaskFamily::ManagerBased);
+        assert!(standup_train.commands.velocity_2d().is_none());
+        assert!(
+            standup_train
+                .commands
+                .terms
+                .iter()
+                .any(|c| matches!(c.term, CommandTerm::Null))
+        );
+        assert!(!standup_play.observations.enable_corruption);
+        assert!(standup_play.events.interval_pushes().is_empty());
+
+        let rma_train = load_env_cfg(TASK_LOCOMOTION_SERIALLEG_RMA, false).expect("rma train");
+        let rma_play = load_env_cfg(TASK_LOCOMOTION_SERIALLEG_RMA, true).expect("rma play");
+        assert!(rma_train.validate().is_ok());
+        assert!(rma_play.validate().is_ok());
+        assert_eq!(
+            rma_train
+                .observations
+                .group("policy")
+                .expect("policy group")
+                .history_len,
+            5
+        );
+        assert_eq!(rma_train.actions.delay, ActionDelayCfg::fixed(1));
+        assert!(
+            rma_train
+                .events
+                .terms
+                .iter()
+                .any(|e| matches!(e.term, EventTerm::RandomizePhysics { .. }))
+        );
+        assert!(
+            rma_train
+                .rewards
+                .terms
+                .iter()
+                .any(|r| matches!(r.term, RewardTerm::FeetAirTime { .. }))
+        );
+        assert!(
+            rma_train
+                .rewards
+                .terms
+                .iter()
+                .any(|r| matches!(r.term, RewardTerm::TorqueL2))
+        );
+        assert!(
+            rma_train
+                .rewards
+                .terms
+                .iter()
+                .any(|r| matches!(r.term, RewardTerm::ActionL2))
+        );
+        assert!(
+            rma_train
+                .rewards
+                .terms
+                .iter()
+                .any(|r| matches!(r.term, RewardTerm::JointAccL2))
+        );
+        assert!(
+            rma_train
+                .terminations
+                .terms
+                .iter()
+                .any(|t| matches!(t.term, TerminationTerm::IllegalContact { .. }))
+        );
+        assert!(!rma_play.observations.enable_corruption);
+        assert!(rma_play.events.interval_pushes().is_empty());
     }
 }

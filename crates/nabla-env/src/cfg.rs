@@ -20,8 +20,11 @@ pub enum TaskFamily {
     /// Reference motion-capture tracking (`TrackingTask` + dual-stream policy).
     #[default]
     MotionTracking,
-    /// Zero-mocap body-frame velocity command locomotion (`VelocityTask` + `ObsManager` + MLP policy).
+    /// Zero-mocap body-frame velocity command locomotion (`VelocityTask` + `ObsManager` + MLP/GRU policy).
     VelocityLocomotion,
+    /// General manager-based RL task without requiring a `Velocity2D` command (e.g., stand-up,
+    /// balancing, reaching, or custom tasks with `CommandTerm::Null`).
+    ManagerBased,
 }
 
 /// Joint subset selector for composable [`ObsTerm`] and [`RewardTerm`] blocks.
@@ -155,6 +158,8 @@ pub struct ObsGroupCfg {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CommandTerm {
+    /// Null command generator for command-free manager-based tasks (e.g., stand-up recovery, balancing).
+    Null,
     /// Body-frame 2D velocity command `[vx, vy, wz]` with periodic resampling and standing fraction.
     Velocity2D {
         lin_vel_x: [f32; 2],
@@ -215,6 +220,7 @@ impl CommandManagerCfg {
                 });
             }
             match entry.term {
+                CommandTerm::Null => {}
                 CommandTerm::Velocity2D {
                     lin_vel_x,
                     lin_vel_y,
@@ -954,6 +960,20 @@ pub enum RewardTerm {
     /// combines a broad gradient basin (`broad_std`) with a sharp peak (`sharp_std`)
     /// around `rel_z = nominal_z + target_height` near `phase = apex_phase`.
     JumpApexHeight { broad_std: f64, sharp_std: f64 },
+    /// Isaac Lab / `mjlab` `feet_air_time` gait reward using [`SensorKind::Contact`] air-time
+    /// tracking: rewards sustained swing duration above `threshold` seconds when moving.
+    FeetAirTime { threshold: f64 },
+    /// Isaac Lab / `mjlab` `feet_slide` penalty: penalizes horizontal foot velocity while in contact.
+    FeetSlide,
+    /// Isaac Lab / `mjlab` `undesired_contacts` penalty: penalizes body contact forces above
+    /// `force_threshold` (Newtons) on tracked contact sensor bodies.
+    UndesiredContacts { force_threshold: f64 },
+    /// L2 action magnitude penalty: `weight * mean(a_t^2)`.
+    ActionL2,
+    /// L2 actuator torque / effort penalty: `weight * mean(tau_t^2)` derived from PD motor law.
+    TorqueL2,
+    /// L2 joint acceleration penalty: `weight * mean(((qd_t - qd_{t-1}) / dt)^2)`.
+    JointAccL2,
 }
 
 /// Named weighted reward term inside [`RewardManagerCfg`].
@@ -1104,6 +1124,24 @@ impl RewardManagerCfg {
                         reason: format!("margin must be finite and > 0, got {margin}"),
                     });
                 }
+                RewardTerm::FeetAirTime { threshold }
+                    if !threshold.is_finite() || threshold < 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.feet_air_time.threshold",
+                        reason: format!("threshold must be finite and >= 0, got {threshold}"),
+                    });
+                }
+                RewardTerm::UndesiredContacts { force_threshold }
+                    if !force_threshold.is_finite() || force_threshold < 0.0 =>
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.undesired_contacts.force_threshold",
+                        reason: format!(
+                            "force_threshold must be finite and >= 0, got {force_threshold}"
+                        ),
+                    });
+                }
                 _ => {}
             }
         }
@@ -1143,6 +1181,9 @@ pub enum TerminationTerm {
     BaseHeightBelow { min_height_ratio: f64 },
     /// Failure when upright cosine drop `1 - up_z > max_cos_drop` (e.g., `0.5` ≈ 60° tilt).
     BaseTiltExceeds { max_cos_drop: f64 },
+    /// Failure when any contact sensor force exceeds `force_threshold` (Newtons),
+    /// matching Isaac Lab / `mjlab` `illegal_contact`.
+    IllegalContact { force_threshold: f64 },
 }
 
 /// Named termination entry inside [`TerminationManagerCfg`].
@@ -1240,6 +1281,9 @@ impl TerminationManagerCfg {
                 }
                 | TerminationTerm::BaseTiltExceeds {
                     max_cos_drop: threshold,
+                }
+                | TerminationTerm::IllegalContact {
+                    force_threshold: threshold,
                 } if !threshold.is_finite() || threshold <= 0.0 => {
                     return Err(Error::InvalidConfig {
                         field: "terminations.threshold",
@@ -2122,6 +2166,212 @@ impl ManagerBasedRlEnvCfg {
         cfg
     }
 
+    /// Command-free upright stand-up & balance recovery task for SE3 SerialLeg
+    /// (`Nabla-StandUp-SerialLeg-v0`), authored via the fluent [`crate::EnvCfgBuilder`]
+    /// using [`TaskFamily::ManagerBased`] and [`CommandTerm::Null`].
+    #[must_use]
+    pub fn standup_serialleg() -> Self {
+        use crate::builder::{
+            EventManagerBuilder, ObsGroupBuilder, RewardManagerBuilder, TerminationManagerBuilder,
+        };
+        let sim = SimCfg {
+            control_dt: 0.02,
+            episode_max_steps: 250,
+        };
+        let policy_group = ObsGroupBuilder::new("policy")
+            .history_len(1)
+            .corruption(true)
+            .noisy_term("projected_gravity", ObsTerm::ProjectedGravity, 0.05)
+            .noisy_term("base_ang_vel", ObsTerm::BaseAngVel { scale: 0.5 }, 0.10)
+            .noisy_term(
+                "actuated_leg_pos",
+                ObsTerm::JointPosRel {
+                    mask: JointMask::ActuatedPositionOnly,
+                },
+                0.01,
+            )
+            .term(
+                "wheel_pos_sincos",
+                ObsTerm::JointPosSinCos {
+                    mask: JointMask::VelocityOnly,
+                },
+            )
+            .noisy_term(
+                "actuated_joint_vel",
+                ObsTerm::JointVel {
+                    scale: 0.2,
+                    mask: JointMask::ActuatedAll,
+                },
+                0.10,
+            )
+            .term("last_action", ObsTerm::LastAction)
+            .build();
+        let critic_group = ObsGroupBuilder::new("critic")
+            .history_len(1)
+            .corruption(false)
+            .term("projected_gravity", ObsTerm::ProjectedGravity)
+            .term("base_ang_vel", ObsTerm::BaseAngVel { scale: 0.5 })
+            .term(
+                "all_joint_pos",
+                ObsTerm::JointPosRel {
+                    mask: JointMask::All,
+                },
+            )
+            .term(
+                "wheel_pos_sincos",
+                ObsTerm::JointPosSinCos {
+                    mask: JointMask::VelocityOnly,
+                },
+            )
+            .term(
+                "all_joint_vel",
+                ObsTerm::JointVel {
+                    scale: 0.2,
+                    mask: JointMask::All,
+                },
+            )
+            .term("last_action", ObsTerm::LastAction)
+            .term("base_lin_vel", ObsTerm::BaseLinVel { scale: 1.0 })
+            .term("root_height", ObsTerm::RootHeight)
+            .term("domain_context", ObsTerm::DomainContext)
+            .build();
+
+        Self::builder(
+            crate::registry::TASK_STANDUP_SERIALLEG,
+            TaskFamily::ManagerBased,
+        )
+        .sim(sim)
+        .terrain(TerrainCfg::Plane)
+        .actions(ActionManagerCfg::model_default())
+        .sensors(SensorManagerCfg::standard_locomotion())
+        .command("null", CommandTerm::Null)
+        .obs_corruption(true)
+        .obs_group(policy_group)
+        .obs_group(critic_group)
+        .events(
+            EventManagerBuilder::standard_mimic()
+                .on_reset(
+                    "reset_pose",
+                    EventTerm::ResetPoseNoise {
+                        pos: [0.05, 0.05, 0.02],
+                        rot_axis: [0.45, 0.45, 0.40],
+                        joints: 0.0,
+                    },
+                )
+                .on_interval(
+                    "push_robot",
+                    0.01,
+                    EventTerm::PushRobot {
+                        lin_vel: [0.35, 0.35, 0.05],
+                        ang_vel: [0.35, 0.35, 0.35],
+                        gate: PushGate::Always,
+                    },
+                )
+                .build(),
+        )
+        .rewards(
+            RewardManagerBuilder::new()
+                .term(
+                    "base_height",
+                    2.5,
+                    RewardTerm::BaseHeightTarget {
+                        target: 0.0,
+                        std: 0.08,
+                    },
+                )
+                .term("flat_orientation", -4.0, RewardTerm::FlatOrientation)
+                .term("lin_vel_z", -0.5, RewardTerm::LinVelZPenalty)
+                .term("ang_vel_xy", -0.1, RewardTerm::AngVelXYPenalty)
+                .term(
+                    "joint_posture",
+                    -0.4,
+                    RewardTerm::JointPosDefaultPenalty {
+                        mask: JointMask::ActuatedPositionOnly,
+                    },
+                )
+                .term("action_smoothness", -0.08, RewardTerm::ActionSmoothness)
+                .term("action_l2", -0.02, RewardTerm::ActionL2)
+                .term("torque_l2", -1e-4, RewardTerm::TorqueL2)
+                .term("joint_acc_l2", -2e-4, RewardTerm::JointAccL2)
+                .term("joint_limit", -2.0, RewardTerm::JointLimit)
+                .term("alive", 1.0, RewardTerm::AliveBonus)
+                .build(),
+        )
+        .terminations(
+            TerminationManagerBuilder::new()
+                .failure(
+                    "base_height_below",
+                    TerminationTerm::BaseHeightBelow {
+                        min_height_ratio: 0.30,
+                    },
+                )
+                .failure(
+                    "base_tilt",
+                    TerminationTerm::BaseTiltExceeds { max_cos_drop: 0.92 },
+                )
+                .failure("non_finite", TerminationTerm::NonFiniteState)
+                .timeout(
+                    "time_out",
+                    TerminationTerm::MaxEpisodeSteps {
+                        max_steps: sim.episode_max_steps,
+                    },
+                )
+                .build(),
+        )
+        .metrics(MetricsManagerCfg::standard_locomotion())
+        .build_unchecked()
+    }
+
+    /// Isaac Lab / `mjlab` sim-to-real RMA locomotion showcase for SE3 SerialLeg
+    /// (`Nabla-Locomotion-SerialLeg-Rma-v0`): blind 5-frame stacked proprioception (`history_len = 5`),
+    /// 1-step actuator delay, 6-dim physics DR + curriculum ramp, asymmetric `HeightScan` critic,
+    /// and standard contact/energy MDP terms (`FeetAirTime`, `TorqueL2`, `ActionL2`, `JointAccL2`,
+    /// `IllegalContact`).
+    #[must_use]
+    pub fn locomotion_serialleg_rma() -> Self {
+        let mut cfg = Self::velocity_serialleg_rough()
+            .into_builder()
+            .task_id(crate::registry::TASK_LOCOMOTION_SERIALLEG_RMA)
+            .action_delay(crate::ActionDelayCfg::fixed(1))
+            .event(EventTermCfg {
+                name: "randomize_physics".into(),
+                mode: EventMode::Reset,
+                term: EventTerm::RandomizePhysics {
+                    mass_scale: [0.85, 1.15],
+                    kp_scale: [0.85, 1.15],
+                    kv_scale: [0.85, 1.15],
+                    motor_strength_scale: [0.85, 1.15],
+                    joint_friction_scale: [0.5, 1.5],
+                    restitution_range: [0.0, 0.05],
+                },
+            })
+            .reward(
+                "feet_air_time",
+                0.25,
+                RewardTerm::FeetAirTime { threshold: 0.15 },
+            )
+            .reward("action_l2", -0.01, RewardTerm::ActionL2)
+            .reward("torque_l2", -1e-4, RewardTerm::TorqueL2)
+            .reward("joint_acc_l2", -1e-4, RewardTerm::JointAccL2)
+            .termination(
+                "illegal_contact",
+                TerminationKind::Failure,
+                TerminationTerm::IllegalContact {
+                    force_threshold: 2500.0,
+                },
+            )
+            .build_unchecked();
+        if let Some(policy) = cfg
+            .observations
+            .groups
+            .iter_mut()
+            .find(|g| g.name == "policy")
+        {
+            policy.history_len = 5;
+        }
+        cfg
+    }
+
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),
     /// stripping interval push events and observation noise (matching Isaac Lab / `mjlab`).
     #[must_use]
@@ -2159,22 +2409,37 @@ impl ManagerBasedRlEnvCfg {
         self.terminations.validate()?;
         self.curriculum.validate()?;
         self.metrics.validate()?;
-        if self.family == TaskFamily::VelocityLocomotion {
-            if self.commands.velocity_2d().is_none() {
-                return Err(Error::InvalidConfig {
-                    field: "commands",
-                    reason: "VelocityLocomotion requires a Velocity2D command term".into(),
-                });
+        match self.family {
+            TaskFamily::VelocityLocomotion => {
+                if self.commands.velocity_2d().is_none() {
+                    return Err(Error::InvalidConfig {
+                        field: "commands",
+                        reason: "VelocityLocomotion requires a Velocity2D command term".into(),
+                    });
+                }
+                if self.observations.group("policy").is_none()
+                    || self.observations.group("critic").is_none()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups",
+                        reason:
+                            "VelocityLocomotion requires `policy` and `critic` observation groups"
+                                .into(),
+                    });
+                }
             }
-            if self.observations.group("policy").is_none()
-                || self.observations.group("critic").is_none()
-            {
-                return Err(Error::InvalidConfig {
-                    field: "observations.groups",
-                    reason: "VelocityLocomotion requires `policy` and `critic` observation groups"
-                        .into(),
-                });
+            TaskFamily::ManagerBased => {
+                if self.observations.group("policy").is_none()
+                    || self.observations.group("critic").is_none()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups",
+                        reason: "ManagerBased requires `policy` and `critic` observation groups"
+                            .into(),
+                    });
+                }
             }
+            TaskFamily::MotionTracking => {}
         }
         Ok(())
     }

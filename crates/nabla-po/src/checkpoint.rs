@@ -137,6 +137,34 @@ impl Checkpoint {
         let history_dim: u64 = self.scalar("policy.history_dim")?;
         let goal_dim: u64 = self.scalar("policy.goal_dim")?;
         let critic_dim: u64 = self.scalar("policy.critic_dim")?;
+        let read_usize_or = |name: &str, default: usize| -> Result<usize> {
+            match self.optional_scalar::<u64>(name)? {
+                Some(v) => {
+                    usize::try_from(v).map_err(|_| Error::Invalid(format!("{name} overflow")))
+                }
+                None => Ok(default),
+            }
+        };
+        let actor_hidden = [
+            read_usize_or("policy.actor_hidden_0", crate::DEFAULT_FF_ACTOR_HIDDEN[0])?,
+            read_usize_or("policy.actor_hidden_1", crate::DEFAULT_FF_ACTOR_HIDDEN[1])?,
+            read_usize_or("policy.actor_hidden_2", crate::DEFAULT_FF_ACTOR_HIDDEN[2])?,
+        ];
+        let critic_hidden = [
+            read_usize_or("policy.critic_hidden_0", crate::DEFAULT_CRITIC_HIDDEN[0])?,
+            read_usize_or("policy.critic_hidden_1", crate::DEFAULT_CRITIC_HIDDEN[1])?,
+            read_usize_or("policy.critic_hidden_2", crate::DEFAULT_CRITIC_HIDDEN[2])?,
+        ];
+        let recurrent_hidden = read_usize_or("policy.recurrent_hidden", 0)?;
+        let obs_norm = match self.optional_scalar::<u64>("policy.obs_norm")? {
+            Some(0) | None => false,
+            Some(1) => true,
+            Some(other) => {
+                return Err(Error::Invalid(format!(
+                    "invalid policy.obs_norm scalar: {other}"
+                )));
+            }
+        };
         let spec = PolicySpec {
             history_dim: usize::try_from(history_dim)
                 .map_err(|_| Error::Invalid("policy.history_dim overflow".into()))?,
@@ -146,6 +174,10 @@ impl Checkpoint {
                 .map_err(|_| Error::Invalid("policy.critic_dim overflow".into()))?,
             joints: usize::try_from(joints)
                 .map_err(|_| Error::Invalid("policy.joints overflow".into()))?,
+            actor_hidden,
+            critic_hidden,
+            recurrent_hidden,
+            obs_norm,
         };
         spec.validate()?;
         Ok(spec)
@@ -211,17 +243,25 @@ fn restore_optimizer<'a>(
 
 impl ActorPolicy {
     pub fn checkpoint(&self) -> Checkpoint {
-        Checkpoint::new(
-            self.actor
-                .params()
-                .map(|p| bridge::from_tensor(&p.value, format!("actor/{}", p.name), None))
-                .collect(),
-        )
+        let mut tensors: Vec<PackTensor> = self
+            .actor
+            .params()
+            .map(|p| bridge::from_tensor(&p.value, format!("actor/{}", p.name), None))
+            .collect();
+        if let (Some(mean), Some(var)) = (&self.actor.obs_mean, &self.actor.obs_var) {
+            tensors.push(bridge::from_tensor(mean, "actor/obs_mean".into(), None));
+            tensors.push(bridge::from_tensor(var, "actor/obs_var".into(), None));
+        }
+        Checkpoint::new(tensors)
     }
 
     pub fn load_checkpoint(mut self, record: &Checkpoint) -> Result<Self> {
         for p in self.actor.params_mut() {
             restore_weight(&record.tensors, &format!("actor/{}", p.name), &mut p.value)?;
+        }
+        if let (Some(mean), Some(var)) = (&mut self.actor.obs_mean, &mut self.actor.obs_var) {
+            restore_weight(&record.tensors, "actor/obs_mean", mean)?;
+            restore_weight(&record.tensors, "actor/obs_var", var)?;
         }
         Ok(self)
     }
@@ -230,14 +270,19 @@ impl ActorPolicy {
 impl Learner {
     /// Initializes both actors from the EMA in a training checkpoint.
     ///
-    /// Only actor dimensions (`history_dim`, `goal_dim`, `joints`) and `robot_id` must match,
-    /// allowing flat-ground blind actors to warm-start asymmetric rough-terrain critics.
+    /// Actor architecture dimensions (`history_dim`, `goal_dim`, `joints`, `actor_hidden`,
+    /// `recurrent_hidden`, `obs_norm`) and `robot_id` must match, while `critic_dim` and
+    /// `critic_hidden` may differ (allowing flat-ground blind actors to warm-start asymmetric
+    /// rough-terrain critics).
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let checkpoint = Checkpoint::open(path)?;
         let ckpt_spec = checkpoint.policy_spec()?;
         if ckpt_spec.history_dim != self.spec.history_dim
             || ckpt_spec.goal_dim != self.spec.goal_dim
             || ckpt_spec.joints != self.spec.joints
+            || ckpt_spec.actor_hidden != self.spec.actor_hidden
+            || ckpt_spec.recurrent_hidden != self.spec.recurrent_hidden
+            || ckpt_spec.obs_norm != self.spec.obs_norm
         {
             return Err(Error::Invalid(format!(
                 "checkpoint actor spec {ckpt_spec:?} does not match learner spec {:?}",
@@ -259,6 +304,10 @@ impl Learner {
                 &format!("ema/{}", param.name),
                 &mut param.value,
             )?;
+        }
+        if let (Some(mean), Some(var)) = (&mut actor.obs_mean, &mut actor.obs_var) {
+            restore_weight(&checkpoint.tensors, "ema/obs_mean", mean)?;
+            restore_weight(&checkpoint.tensors, "ema/obs_var", var)?;
         }
         self.ema = actor.clone();
         self.actor = actor;
@@ -288,6 +337,14 @@ impl Learner {
                 format!("{prefix}/{}", param.name),
                 None,
             ));
+        }
+        if let (Some(mean), Some(var)) = (&self.actor.obs_mean, &self.actor.obs_var) {
+            tensors.push(bridge::from_tensor(mean, "actor/obs_mean".into(), None));
+            tensors.push(bridge::from_tensor(var, "actor/obs_var".into(), None));
+        }
+        if let (Some(mean), Some(var)) = (&self.ema.obs_mean, &self.ema.obs_var) {
+            tensors.push(bridge::from_tensor(mean, "ema/obs_mean".into(), None));
+            tensors.push(bridge::from_tensor(var, "ema/obs_var".into(), None));
         }
         for (name, tensor) in [
             ("critic.mean", &self.critic.mean),
@@ -320,6 +377,35 @@ impl Learner {
             .with_scalar("policy.goal_dim", (self.spec.goal_dim as u64).into())
             .with_scalar("policy.critic_dim", (self.spec.critic_dim as u64).into())
             .with_scalar("policy.joints", (self.spec.joints as u64).into())
+            .with_scalar(
+                "policy.actor_hidden_0",
+                (self.spec.actor_hidden[0] as u64).into(),
+            )
+            .with_scalar(
+                "policy.actor_hidden_1",
+                (self.spec.actor_hidden[1] as u64).into(),
+            )
+            .with_scalar(
+                "policy.actor_hidden_2",
+                (self.spec.actor_hidden[2] as u64).into(),
+            )
+            .with_scalar(
+                "policy.critic_hidden_0",
+                (self.spec.critic_hidden[0] as u64).into(),
+            )
+            .with_scalar(
+                "policy.critic_hidden_1",
+                (self.spec.critic_hidden[1] as u64).into(),
+            )
+            .with_scalar(
+                "policy.critic_hidden_2",
+                (self.spec.critic_hidden[2] as u64).into(),
+            )
+            .with_scalar(
+                "policy.recurrent_hidden",
+                (self.spec.recurrent_hidden as u64).into(),
+            )
+            .with_scalar("policy.obs_norm", u64::from(self.spec.obs_norm).into())
     }
 
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
@@ -361,6 +447,14 @@ impl Learner {
         }
         restore_weight(files, "critic.mean", &mut learner.critic.mean)?;
         restore_weight(files, "critic.var", &mut learner.critic.var)?;
+        if let (Some(mean), Some(var)) = (&mut learner.actor.obs_mean, &mut learner.actor.obs_var) {
+            restore_weight(files, "actor/obs_mean", mean)?;
+            restore_weight(files, "actor/obs_var", var)?;
+        }
+        if let (Some(mean), Some(var)) = (&mut learner.ema.obs_mean, &mut learner.ema.obs_var) {
+            restore_weight(files, "ema/obs_mean", mean)?;
+            restore_weight(files, "ema/obs_var", var)?;
+        }
         restore_optimizer(
             files,
             "actor_opt",
@@ -500,6 +594,56 @@ mod tests {
 
         // Mismatched policy spec (e.g. G1 29-DoF) must be rejected.
         assert!(Learner::load_for_robot(&path, PolicySpec::g1(), None, device).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_policy_spec_defaults_and_load_policy_validation() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let device = &Device::flex();
+
+        // Synthetic checkpoint omitting new optional policy.* scalars.
+        let legacy = Checkpoint::new(Vec::new())
+            .with_scalar("policy.history_dim", 36u64.into())
+            .with_scalar("policy.goal_dim", 0u64.into())
+            .with_scalar("policy.critic_dim", 48u64.into())
+            .with_scalar("policy.joints", 7u64.into());
+        assert_eq!(legacy.policy_spec()?, PolicySpec::feed_forward(36, 48, 7));
+
+        // Custom actor_hidden / critic_hidden round-trip.
+        let path = dir.path().join("custom_hidden.bpk");
+        let spec = PolicySpec::feed_forward(12, 16, 4)
+            .with_actor_hidden([64, 32, 0])
+            .with_critic_hidden([48, 24, 12])
+            .with_obs_norm(true);
+        Learner::with_spec(5, spec, device)?.save(&path)?;
+        let loaded = Learner::load(&path, device)?;
+        assert_eq!(loaded.spec(), spec);
+
+        // load_policy rejects mismatched actor_hidden, recurrent_hidden, or obs_norm.
+        let mut wrong_hidden = Learner::with_spec(6, spec.with_actor_hidden([64, 16, 0]), device)?;
+        assert!(wrong_hidden.load_policy(&path).is_err());
+        let mut wrong_norm = Learner::with_spec(6, spec.with_obs_norm(false), device)?;
+        assert!(wrong_norm.load_policy(&path).is_err());
+        let mut wrong_rec = Learner::with_spec(
+            6,
+            PolicySpec::recurrent(12, 16, 4, 8)
+                .with_actor_hidden([64, 32, 0])
+                .with_obs_norm(true),
+            device,
+        )?;
+        assert!(wrong_rec.load_policy(&path).is_err());
+
+        // load_policy allows different critic_dim and critic_hidden.
+        let mut rough = Learner::with_spec(
+            6,
+            PolicySpec::feed_forward(12, 32, 4)
+                .with_actor_hidden([64, 32, 0])
+                .with_critic_hidden([96, 48, 0])
+                .with_obs_norm(true),
+            device,
+        )?;
+        rough.load_policy(&path)?;
         Ok(())
     }
 }

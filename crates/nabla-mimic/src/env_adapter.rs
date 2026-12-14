@@ -4,9 +4,10 @@
 
 use crate::geometry::{cat, part};
 use crate::{
-    ActionManager, ActionState, CurriculumManager, EpisodeTerrainStats, MetricsManager, Mode,
-    PhysicsDrBatch, Result, SensorManager, SensorState, State as TrackingState, StepMetricSample,
-    TerrainSampler, TrackingTask, VelocityObs, VelocityState, VelocityTask,
+    ActionManager, ActionState, ContactReading, CurriculumManager, EpisodeTerrainStats, ImuReading,
+    MetricsManager, Mode, ObsHistory, PhysicsDrBatch, Result, SensorManager, SensorReadings,
+    SensorState, State as TrackingState, StepMetricSample, TerrainSampler, TrackingTask,
+    VelocityObs, VelocityState, VelocityTask,
 };
 use burn::tensor::{Bool, Gradients, Tensor, TensorData};
 use nabla_env::{
@@ -96,31 +97,93 @@ fn splice_tensor_3(mask: &Tensor<1, Bool>, fresh: &Tensor<3>, current: Tensor<3>
     current.mask_where(m, fresh.clone())
 }
 
-fn splice_history(buf: &mut [Tensor<2>], mask: &Tensor<1, Bool>, fresh_frame: &Tensor<2>) {
-    for slot in buf {
-        *slot = splice_tensor_2(mask, fresh_frame, slot.clone());
+fn detach_tensor<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+    t.clone().inner().autodiff()
+}
+
+fn detach_sensor_readings(readings: &SensorReadings) -> SensorReadings {
+    SensorReadings {
+        contact: readings.contact.as_ref().map(|c| ContactReading {
+            forces: detach_tensor(&c.forces),
+            in_contact: detach_tensor(&c.in_contact),
+            air_time: detach_tensor(&c.air_time),
+            contact_time: detach_tensor(&c.contact_time),
+        }),
+        imu: readings.imu.as_ref().map(|imu| ImuReading {
+            lin_acc: detach_tensor(&imu.lin_acc),
+            ang_vel: detach_tensor(&imu.ang_vel),
+            projected_gravity: detach_tensor(&imu.projected_gravity),
+        }),
+        height_scan: readings.height_scan.as_ref().map(detach_tensor),
     }
 }
 
-fn push_history(buf: &mut Vec<Tensor<2>>, history_len: usize, frame: Tensor<2>) {
-    if history_len <= 1 || buf.is_empty() {
-        *buf = vec![frame];
-        return;
-    }
-    if buf.len() >= history_len {
-        buf.remove(0);
-    }
-    buf.push(frame);
+fn history_lens_for(task: &VelocityTask) -> (usize, usize) {
+    let spec = task.obs_spec();
+    let pol = spec.get("policy").map_or(1, |g| g.history_len.max(1));
+    let crit = spec.get("critic").map_or(1, |g| g.history_len.max(1));
+    (pol, crit)
 }
 
-fn stack_history(buf: &[Tensor<2>], fallback: &Tensor<2>) -> Tensor<2> {
-    if buf.is_empty() {
-        fallback.clone()
-    } else if buf.len() == 1 {
-        buf[0].clone()
-    } else {
-        Tensor::cat(buf.to_vec(), 1)
+fn apply_curriculum_spawns(
+    task: &VelocityTask,
+    curriculum: &CurriculumManager,
+    qpos: &Tensor<2>,
+) -> Result<Tensor<2>> {
+    let Some(terrain) = task.generated_terrain() else {
+        return Ok(qpos.clone());
+    };
+    if terrain.spawns.is_empty() {
+        return Ok(qpos.clone());
     }
+    let [n, nq] = qpos.dims();
+    let n_spawns = terrain.spawns.len();
+    let mut delta = Vec::with_capacity(n * 3);
+    for w in 0..n {
+        let old_sp = terrain.spawns[w % n_spawns];
+        let tile = curriculum.spawn_tile_index(w) % n_spawns;
+        let new_sp = terrain.spawns[tile];
+        delta.push((new_sp[0] - old_sp[0]) as f32);
+        delta.push((new_sp[1] - old_sp[1]) as f32);
+        delta.push((new_sp[2] - old_sp[2]) as f32);
+    }
+    let delta_t = Tensor::from_data(TensorData::new(delta, [n, 3]), &qpos.device());
+    let xyz = part(qpos, 0, 3) + delta_t;
+    Ok(cat(vec![xyz, part(qpos, 3, nq - 3)]))
+}
+
+fn scale_commands(
+    mode: Mode,
+    curriculum: &CurriculumManager,
+    commands: &Tensor<2>,
+) -> Option<Tensor<2>> {
+    if mode != Mode::Train {
+        return None;
+    }
+    let scale = curriculum.command_vel_scale();
+    if (scale - 1.0).abs() < 1e-6 {
+        return None;
+    }
+    Some(commands.clone() * f64::from(scale))
+}
+
+fn sample_dr(
+    task: &VelocityTask,
+    curriculum: &CurriculumManager,
+    num_envs: usize,
+    mode: Mode,
+    key: Key,
+) -> Result<Option<PhysicsDr>> {
+    let physics = task.env_cfg().events.reset_params().physics;
+    if mode != Mode::Train || !physics.is_active() {
+        return Ok(None);
+    }
+    let d = task.device();
+    let keys = Keys::root(key, d).split(num_envs)?;
+    let batch = PhysicsDrBatch::sample(&keys, &physics, curriculum.dr_scale(), d)?;
+    Ok(Some(PhysicsDr {
+        params: batch.params,
+    }))
 }
 
 fn newest_grad_slice(grad: &Tensor<2>, history_len: usize, frame_dim: usize) -> Tensor<2> {
@@ -197,6 +260,7 @@ pub struct VelocityEnvTape<T> {
     pub prev_state: VelocityState,
     pub prev_action_state: ActionState,
     pub prev_sensor_state: SensorState,
+    pub next_sensor_readings: SensorReadings,
     pub raw_action: Tensor<2>,
     pub reached: Physics,
     pub physics_tape: T,
@@ -219,8 +283,8 @@ pub struct VelocityEnv<B: PhysicsBackend> {
     pub num_envs: usize,
     pub seed: u64,
     pub step_count: u64,
-    pub policy_history: Vec<Tensor<2>>,
-    pub critic_history: Vec<Tensor<2>>,
+    pub policy_history: ObsHistory,
+    pub critic_history: ObsHistory,
     pub episode_spawn_xy: Vec<[f32; 2]>,
     pub episode_cmd_dist: Vec<f32>,
     pub dr: Option<PhysicsDr>,
@@ -255,10 +319,21 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
         let curriculum = CurriculumManager::new(&cfg.curriculum, num_envs, rows, cols)?;
         let metrics = MetricsManager::new(&cfg.metrics)?;
         let key = Key::seed(seed);
-        let state = task.reset(num_envs, mode, key.child(0))?;
+        let mut state = task.reset(num_envs, mode, key.child(0))?;
+        state.qpos = apply_curriculum_spawns(&task, &curriculum, &state.qpos)?;
+        if let Some(scaled) = scale_commands(mode, &curriculum, &state.commands) {
+            state.commands = scaled;
+        }
         let action_state = actions.reset(num_envs, key.child(1))?;
         let sensor_state = sensors.reset(&state.qpos, &state.qvel, mode, key.child(2))?;
-        let mut env = Self {
+        let dr = sample_dr(&task, &curriculum, num_envs, mode, key.child(3))?;
+        let episode_spawn_xy = read_xy(&state.qpos)?;
+        let obs =
+            task.observe_with_sensors(&state, Some(&sensor_state.readings), mode, key.child(4))?;
+        let (pol_len, crit_len) = history_lens_for(&task);
+        let policy_history = ObsHistory::reset(obs.policy, pol_len)?;
+        let critic_history = ObsHistory::reset(obs.critic, crit_len)?;
+        Ok(Self {
             backend,
             task,
             actions,
@@ -272,116 +347,32 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
             num_envs,
             seed,
             step_count: 0,
-            policy_history: Vec::new(),
-            critic_history: Vec::new(),
-            episode_spawn_xy: vec![[0.0; 2]; num_envs],
+            policy_history,
+            critic_history,
+            episode_spawn_xy,
             episode_cmd_dist: vec![0.0; num_envs],
-            dr: None,
+            dr,
             reset_epoch: 0,
-        };
-        env.state.qpos = env.apply_curriculum_spawns(&env.state.qpos)?;
-        if let Some(scaled) = env.scale_commands(&env.state.commands) {
-            env.state.commands = scaled;
-        }
-        env.dr = env.sample_dr(key.child(3))?;
-        env.episode_spawn_xy = read_xy(&env.state.qpos)?;
-        let obs = env.task.observe(&env.state, env.mode, key.child(4))?;
-        let (pol_len, crit_len) = env.history_lens();
-        env.policy_history = vec![obs.policy; pol_len];
-        env.critic_history = vec![obs.critic; crit_len];
-        Ok(env)
+        })
     }
 
     fn history_lens(&self) -> (usize, usize) {
-        let spec = self.task.obs_spec();
-        let pol = spec.get("policy").map_or(1, |g| g.history_len.max(1));
-        let crit = spec.get("critic").map_or(1, |g| g.history_len.max(1));
-        (pol, crit)
+        history_lens_for(&self.task)
     }
 
     fn obs_batch_from_buffers(&self) -> ObsBatch {
         let mut batch = BTreeMap::new();
-        if let Some(p) = self.policy_history.last() {
-            batch.insert("policy".into(), stack_history(&self.policy_history, p));
-        }
-        if let Some(c) = self.critic_history.last() {
-            batch.insert("critic".into(), stack_history(&self.critic_history, c));
-        }
+        batch.insert("policy".into(), self.policy_history.flatten());
+        batch.insert("critic".into(), self.critic_history.flatten());
         batch
-    }
-
-    fn apply_curriculum_spawns(&self, qpos: &Tensor<2>) -> Result<Tensor<2>> {
-        let Some(terrain) = self.task.generated_terrain() else {
-            return Ok(qpos.clone());
-        };
-        if terrain.spawns.is_empty() {
-            return Ok(qpos.clone());
-        }
-        let [n, nq] = qpos.dims();
-        let n_spawns = terrain.spawns.len();
-        let mut delta = Vec::with_capacity(n * 3);
-        for w in 0..n {
-            let old_sp = terrain.spawns[w % n_spawns];
-            let tile = self.curriculum.spawn_tile_index(w) % n_spawns;
-            let new_sp = terrain.spawns[tile];
-            delta.push((new_sp[0] - old_sp[0]) as f32);
-            delta.push((new_sp[1] - old_sp[1]) as f32);
-            delta.push((new_sp[2] - old_sp[2]) as f32);
-        }
-        let delta_t = Tensor::from_data(TensorData::new(delta, [n, 3]), &qpos.device());
-        let xyz = part(qpos, 0, 3) + delta_t;
-        Ok(cat(vec![xyz, part(qpos, 3, nq - 3)]))
-    }
-
-    fn scale_commands(&self, commands: &Tensor<2>) -> Option<Tensor<2>> {
-        if self.mode != Mode::Train {
-            return None;
-        }
-        let scale = self.curriculum.command_vel_scale();
-        if (scale - 1.0).abs() < 1e-6 {
-            return None;
-        }
-        Some(commands.clone() * f64::from(scale))
-    }
-
-    fn sample_dr(&self, key: Key) -> Result<Option<PhysicsDr>> {
-        let physics = self.task.env_cfg().events.reset_params().physics;
-        if self.mode != Mode::Train || !physics.is_active() {
-            return Ok(None);
-        }
-        let d = self.task.device();
-        let keys = Keys::root(key, d).split(self.num_envs)?;
-        let batch = PhysicsDrBatch::sample(&keys, &physics, self.curriculum.dr_scale(), d)?;
-        Ok(Some(PhysicsDr {
-            params: batch.params,
-        }))
-    }
-
-    fn use_task_control_fallback(&self) -> bool {
-        let cfg = self.actions.cfg();
-        cfg.terms.is_empty() && cfg.delay.max_steps == 0 && (cfg.filter.alpha - 1.0).abs() < 1e-6
-    }
-
-    fn compute_ctrl(
-        &self,
-        state: &VelocityState,
-        action_state: &ActionState,
-        raw_action: &Tensor<2>,
-    ) -> Result<(Tensor<2>, ActionState)> {
-        if self.use_task_control_fallback() {
-            let ctrl = self.task.control(state, raw_action)?;
-            Ok((ctrl, action_state.clone()))
-        } else {
-            self.actions.process(action_state, raw_action)
-        }
     }
 
     fn reset_all(&mut self, reset_key: Key) -> Result<ObsBatch> {
         let mut fresh = self
             .task
             .reset(self.num_envs, self.mode, reset_key.child(0))?;
-        fresh.qpos = self.apply_curriculum_spawns(&fresh.qpos)?;
-        if let Some(scaled) = self.scale_commands(&fresh.commands) {
+        fresh.qpos = apply_curriculum_spawns(&self.task, &self.curriculum, &fresh.qpos)?;
+        if let Some(scaled) = scale_commands(self.mode, &self.curriculum, &fresh.commands) {
             fresh.commands = scaled;
         }
         self.state = fresh;
@@ -392,15 +383,24 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
             self.mode,
             reset_key.child(2),
         )?;
-        self.dr = self.sample_dr(reset_key.child(3))?;
+        self.dr = sample_dr(
+            &self.task,
+            &self.curriculum,
+            self.num_envs,
+            self.mode,
+            reset_key.child(3),
+        )?;
         self.episode_spawn_xy = read_xy(&self.state.qpos)?;
         self.episode_cmd_dist.fill(0.0);
-        let obs = self
-            .task
-            .observe(&self.state, self.mode, reset_key.child(4))?;
+        let obs = self.task.observe_with_sensors(
+            &self.state,
+            Some(&self.sensor_state.readings),
+            self.mode,
+            reset_key.child(4),
+        )?;
         let (pol_len, crit_len) = self.history_lens();
-        self.policy_history = vec![obs.policy; pol_len];
-        self.critic_history = vec![obs.critic; crit_len];
+        self.policy_history = ObsHistory::reset(obs.policy, pol_len)?;
+        self.critic_history = ObsHistory::reset(obs.critic, crit_len)?;
         Ok(self.obs_batch_from_buffers())
     }
 
@@ -419,7 +419,9 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
         let fell_slice = match fell_flags {
             Some(f) => f,
             None => {
-                let (term, _) = self.task.ends(&self.state)?;
+                let (term, _) = self
+                    .task
+                    .ends_with_sensors(&self.state, Some(&self.sensor_state.readings))?;
                 fell_owned = bool_vec(&term)?;
                 &fell_owned
             }
@@ -446,8 +448,9 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
         let mut fresh_state = self
             .task
             .reset(self.num_envs, self.mode, reset_key.child(0))?;
-        fresh_state.qpos = self.apply_curriculum_spawns(&fresh_state.qpos)?;
-        if let Some(scaled) = self.scale_commands(&fresh_state.commands) {
+        fresh_state.qpos =
+            apply_curriculum_spawns(&self.task, &self.curriculum, &fresh_state.qpos)?;
+        if let Some(scaled) = scale_commands(self.mode, &self.curriculum, &fresh_state.commands) {
             fresh_state.commands = scaled;
         }
         let fresh_action = self.actions.reset(self.num_envs, reset_key.child(1))?;
@@ -466,7 +469,13 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
             .sensors
             .splice(mask, &fresh_sensor, self.sensor_state.clone())?;
 
-        if let Some(fresh_dr) = self.sample_dr(reset_key.child(3))? {
+        if let Some(fresh_dr) = sample_dr(
+            &self.task,
+            &self.curriculum,
+            self.num_envs,
+            self.mode,
+            reset_key.child(3),
+        )? {
             match &mut self.dr {
                 Some(cur_dr) => {
                     cur_dr.params = splice_tensor_2(mask, &fresh_dr.params, cur_dr.params.clone());
@@ -485,20 +494,17 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
             }
         }
 
-        let obs = self
-            .task
-            .observe(&self.state, self.mode, reset_key.child(4))?;
+        let obs = self.task.observe_with_sensors(
+            &self.state,
+            Some(&self.sensor_state.readings),
+            self.mode,
+            reset_key.child(4),
+        )?;
         let (pol_len, crit_len) = self.history_lens();
-        if self.policy_history.is_empty() {
-            self.policy_history = vec![obs.policy.clone(); pol_len];
-        } else {
-            splice_history(&mut self.policy_history, mask, &obs.policy);
-        }
-        if self.critic_history.is_empty() {
-            self.critic_history = vec![obs.critic.clone(); crit_len];
-        } else {
-            splice_history(&mut self.critic_history, mask, &obs.critic);
-        }
+        let fresh_policy = ObsHistory::reset(obs.policy, pol_len)?;
+        let fresh_critic = ObsHistory::reset(obs.critic, crit_len)?;
+        self.policy_history = self.policy_history.splice(mask, &fresh_policy);
+        self.critic_history = self.critic_history.splice(mask, &fresh_critic);
         Ok(self.obs_batch_from_buffers())
     }
 
@@ -582,7 +588,7 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
         next_action_state: ActionState,
         step_res: StepResult,
         step_key: Key,
-    ) -> Result<StepOutput> {
+    ) -> Result<(StepOutput, SensorReadings)> {
         let next_state = self.task.advance(
             &self.state,
             actions,
@@ -600,13 +606,17 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
             self.mode,
             step_key.child(0),
         )?;
-        let (reward, reward_terms) = self.task.reward_with_curriculum(
+        let next_sensor_readings = detach_sensor_readings(&next_sensor_state.readings);
+        let (reward, reward_terms) = self.task.reward_with_curriculum_and_sensors(
             &self.state,
             &next_state,
             actions,
             Some(&self.curriculum),
+            Some(&next_sensor_state.readings),
         )?;
-        let (terminated, truncated) = self.task.ends(&next_state)?;
+        let (terminated, truncated) = self
+            .task
+            .ends_with_sensors(&next_state, Some(&next_sensor_state.readings))?;
 
         let dt = self.task.env_cfg().sim.control_dt as f32;
         let cmd_flat = part(&next_state.commands, 0, 2)
@@ -630,7 +640,7 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
             let mut next =
                 self.task
                     .resample_commands(self.state.clone(), &done, step_key.child(1))?;
-            if let Some(scaled) = self.scale_commands(&next.commands) {
+            if let Some(scaled) = scale_commands(self.mode, &self.curriculum, &next.commands) {
                 let changed = next.commands.clone().not_equal(cmd_before);
                 next.commands = next.commands.mask_where(changed, scaled);
             }
@@ -641,25 +651,30 @@ impl<B: PhysicsBackend> VelocityEnv<B> {
 
         let done_vec = bool_vec(&done)?;
         let term_vec = bool_vec(&terminated)?;
+        let VelocityObs { policy, critic } = self.task.observe_with_sensors(
+            &self.state,
+            Some(&self.sensor_state.readings),
+            self.mode,
+            step_key.child(4),
+        )?;
+        self.policy_history = self.policy_history.push(policy);
+        self.critic_history = self.critic_history.push(critic);
         let obs = if done_vec.iter().any(|&d| d) {
             self.apply_masked_reset(&done, &done_vec, Some(&term_vec), step_key.child(3))?
         } else {
-            let VelocityObs { policy, critic } =
-                self.task
-                    .observe(&self.state, self.mode, step_key.child(4))?;
-            let (pol_len, crit_len) = self.history_lens();
-            push_history(&mut self.policy_history, pol_len, policy);
-            push_history(&mut self.critic_history, crit_len, critic);
             self.obs_batch_from_buffers()
         };
 
-        Ok(StepOutput {
-            obs,
-            reward,
-            terminated,
-            truncated,
-            metrics,
-        })
+        Ok((
+            StepOutput {
+                obs,
+                reward,
+                terminated,
+                truncated,
+                metrics,
+            },
+            next_sensor_readings,
+        ))
     }
 }
 
@@ -702,14 +717,17 @@ impl<B: PhysicsBackend> VecEnv for VelocityEnv<B> {
             warm: self.state.warm.clone(),
         };
         let (ctrl, next_action_state) = self
-            .compute_ctrl(&self.state, &self.action_state, actions)
+            .actions
+            .process(&self.action_state, actions)
             .map_err(env_err)?;
         let step_res = self
             .backend
             .forward_with_dr(&phys, &ctrl, &domain, self.dr.as_ref())
             .map_err(env_err)?;
-        self.finish_step(actions, next_action_state, step_res, step_key)
-            .map_err(env_err)
+        let (out, _) = self
+            .finish_step(actions, next_action_state, step_res, step_key)
+            .map_err(env_err)?;
+        Ok(out)
     }
 
     fn update_curriculum(&mut self, update_idx: u64, mean_lin_vel_err: f32) -> CurriculumSnapshot {
@@ -741,20 +759,22 @@ impl<B: PhysicsBackend> DiffVecEnv for VelocityEnv<B> {
             warm: prev_state.warm.clone(),
         };
         let (ctrl, next_action_state) = self
-            .compute_ctrl(&prev_state, &prev_action_state, actions)
+            .actions
+            .process(&prev_action_state, actions)
             .map_err(env_err)?;
         let (step_res, physics_tape) = self
             .backend
             .step_with_dr(&phys, &ctrl, &domain, dr.as_ref())
             .map_err(env_err)?;
         let reached = step_res.state.clone();
-        let out = self
+        let (out, next_sensor_readings) = self
             .finish_step(actions, next_action_state, step_res, step_key)
             .map_err(env_err)?;
         let tape = VelocityEnvTape {
             prev_state,
             prev_action_state,
             prev_sensor_state,
+            next_sensor_readings,
             raw_action: actions.clone(),
             reached,
             physics_tape,
@@ -776,9 +796,15 @@ impl<B: PhysicsBackend> DiffVecEnv for VelocityEnv<B> {
                 (q.clone(), v.clone(), tape.reached.warm.clone()),
             )
             .map_err(env_err)?;
-        let rew = self
+        let (rew, _) = self
             .task
-            .reward(&tape.prev_state, &next, &a)
+            .reward_with_curriculum_and_sensors(
+                &tape.prev_state,
+                &next,
+                &a,
+                Some(&self.curriculum),
+                Some(&tape.next_sensor_readings),
+            )
             .map_err(env_err)?;
         let mut objective = dot(rew, grads.d_reward.clone().inner())
             + (a.clone().sum() + q.clone().sum() + v.clone().sum()) * 0.0;
@@ -787,14 +813,22 @@ impl<B: PhysicsBackend> DiffVecEnv for VelocityEnv<B> {
         if let Some(d_pol) = grads.d_obs.get("policy") {
             let pol = self
                 .task
-                .policy_obs(&next, self.mode, tape.step_key.child(4))
+                .policy_obs_with_sensors(
+                    &next,
+                    Some(&tape.next_sensor_readings),
+                    self.mode,
+                    tape.step_key.child(4),
+                )
                 .map_err(env_err)?;
-            let d_pol_newest = newest_grad_slice(d_pol, pol_len, self.task.policy_dim());
+            let d_pol_newest = newest_grad_slice(d_pol, pol_len, self.task.policy_frame_dim());
             objective = objective + dot(pol, d_pol_newest.inner());
         }
         if let Some(d_crit) = grads.d_obs.get("critic") {
-            let crit = self.task.critic_obs(&next).map_err(env_err)?;
-            let d_crit_newest = newest_grad_slice(d_crit, crit_len, self.task.critic_dim());
+            let crit = self
+                .task
+                .critic_obs_with_sensors(&next, Some(&tape.next_sensor_readings))
+                .map_err(env_err)?;
+            let d_crit_newest = newest_grad_slice(d_crit, crit_len, self.task.critic_frame_dim());
             objective = objective + dot(crit, d_crit_newest.inner());
         }
 
@@ -820,7 +854,8 @@ impl<B: PhysicsBackend> DiffVecEnv for VelocityEnv<B> {
 
         let a_ctrl = leaf(&tape.raw_action);
         let (ctrl, _) = self
-            .compute_ctrl(&tape.prev_state, &tape.prev_action_state, &a_ctrl)
+            .actions
+            .process(&tape.prev_action_state, &a_ctrl)
             .map_err(env_err)?;
         let ctrl_grads = (dot(ctrl, d_ctrl.inner()) + a_ctrl.clone().sum() * 0.0).backward();
         Ok(d_action_direct + gradient(&a_ctrl, &ctrl_grads))
@@ -1559,6 +1594,273 @@ mod tests {
             .step_vjp(&tape, &grads)
             .map_err(|e| crate::Error::Invalid(e.to_string()))?;
         assert!(floats(da)?.iter().all(|v| v.is_finite()));
+        Ok(())
+    }
+
+    fn with_history_lens(
+        mut cfg: ManagerBasedRlEnvCfg,
+        history_len: usize,
+    ) -> ManagerBasedRlEnvCfg {
+        for group in &mut cfg.observations.groups {
+            if group.name == "policy" || group.name == "critic" {
+                group.history_len = history_len;
+            }
+        }
+        cfg
+    }
+
+    #[test]
+    fn velocity_env_history_len_4_step_vjp_matches_finite_differences() -> Result<()> {
+        let d = Device::flex();
+        let make_cfg = || with_history_lens(ManagerBasedRlEnvCfg::velocity_flat().into_play(), 4);
+        let model = Model::new()?;
+        let task = VelocityTask::from_model_with_cfg(model, make_cfg(), &d)?;
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = VelocityEnv::new(backend, task, 2, Mode::Eval, 19)?;
+        let pol_frame = env.task.policy_frame_dim();
+        let crit_frame = env.task.critic_frame_dim();
+        let pol_dim = env.task.policy_dim();
+        let crit_dim = env.task.critic_dim();
+        let act_dim = env.action_spec().dim;
+        assert_eq!(pol_dim, 4 * pol_frame);
+        assert_eq!(crit_dim, 4 * crit_frame);
+
+        let init_obs = env
+            .reset(None)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        assert_eq!(init_obs["policy"].dims(), [2, pol_dim]);
+        assert_eq!(init_obs["critic"].dims(), [2, crit_dim]);
+
+        // Advance two warmup steps so history slots hold distinct frames prior to step_diff.
+        for step_idx in 1..=2 {
+            let warm_act_vec: Vec<f32> = (0..2 * act_dim)
+                .map(|i| (((i + step_idx * 5) as f32) * 0.21).sin() * 0.12)
+                .collect();
+            let warm_act = Tensor::from_data(TensorData::new(warm_act_vec, [2, act_dim]), &d);
+            let _ = env
+                .step(&warm_act)
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        }
+
+        let saved_state = env.state.clone();
+        let saved_action_state = env.action_state.clone();
+        let saved_sensor_state = env.sensor_state.clone();
+        let saved_policy_history = env.policy_history.clone();
+        let saved_critic_history = env.critic_history.clone();
+        let saved_step_count = env.step_count;
+
+        let actions_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.41).cos() * 0.14)
+            .collect();
+        let actions = Tensor::from_data(TensorData::new(actions_vec.clone(), [2, act_dim]), &d);
+
+        // Non-zero weights across all 4 stacked history frames (including older frames).
+        let w_pol = deterministic_weights([2, pol_dim], 0.2, &d);
+        let w_crit = deterministic_weights([2, crit_dim], 0.15, &d);
+        let w_rew = Tensor::from_data(TensorData::new(vec![1.1f32, -0.8], [2]), &d);
+
+        let (diff_out, tape) = env
+            .step_diff(&actions)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        assert_eq!(diff_out.obs["policy"].dims(), [2, pol_dim]);
+        assert_eq!(diff_out.obs["critic"].dims(), [2, crit_dim]);
+
+        let mut d_obs = BTreeMap::new();
+        d_obs.insert("policy".into(), w_pol.clone());
+        d_obs.insert("critic".into(), w_crit.clone());
+        let grads = StepGrads {
+            d_obs,
+            d_reward: w_rew.clone(),
+        };
+        let analytic = floats(
+            env.step_vjp(&tape, &grads)
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?,
+        )?;
+        assert!(analytic.iter().all(|v| v.is_finite()));
+
+        let eval_obj = |a_vec: Vec<f32>| -> Result<f32> {
+            let mut probe = VelocityEnv::new(
+                backend,
+                VelocityTask::from_model_with_cfg(Model::new()?, make_cfg(), &d)?,
+                2,
+                Mode::Eval,
+                19,
+            )?;
+            probe.state = saved_state.clone();
+            probe.action_state = saved_action_state.clone();
+            probe.sensor_state = saved_sensor_state.clone();
+            probe.policy_history = saved_policy_history.clone();
+            probe.critic_history = saved_critic_history.clone();
+            probe.step_count = saved_step_count;
+            let a_t = Tensor::from_data(TensorData::new(a_vec, [2, act_dim]), &d);
+            let out = probe
+                .step(&a_t)
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+            let scalar = (out.obs["policy"].clone() * w_pol.clone()).sum()
+                + (out.obs["critic"].clone() * w_crit.clone()).sum()
+                + (out.reward * w_rew.clone()).sum();
+            Ok(scalar.into_scalar::<f32>())
+        };
+
+        let eps = 1e-3f32;
+        for idx in [0usize, 4, 11, act_dim + 1, act_dim + 14] {
+            let mut ap = actions_vec.clone();
+            let mut am = actions_vec.clone();
+            ap[idx] += eps;
+            am[idx] -= eps;
+            let fd = (eval_obj(ap)? - eval_obj(am)?) / (2.0 * eps);
+            assert!(
+                (analytic[idx] - fd).abs() < 5e-3,
+                "VelocityEnv(history_len=4) step_vjp[{idx}] analytic={} fd={fd}",
+                analytic[idx]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn velocity_env_history_and_delay_shift_on_sibling_reset() -> Result<()> {
+        let d = Device::flex();
+        let model = Model::new()?;
+        let mut cfg = with_history_lens(ManagerBasedRlEnvCfg::velocity_flat().into_play(), 3);
+        cfg.actions.delay = nabla_env::ActionDelayCfg::fixed(1);
+
+        let task = VelocityTask::from_model_with_cfg(model, cfg, &d)?;
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = VelocityEnv::new(backend, task, 2, Mode::Eval, 29)?;
+        let pol_frame = env.task.policy_frame_dim();
+        let crit_frame = env.task.critic_frame_dim();
+        let pol_dim = env.task.policy_dim();
+        let crit_dim = env.task.critic_dim();
+        let act_dim = env.action_spec().dim;
+        assert_eq!(pol_dim, 3 * pol_frame);
+        assert_eq!(crit_dim, 3 * crit_frame);
+
+        let _ = env
+            .reset(None)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+
+        // Step 1: non-zero action pushes frame1 into both worlds and primes the 1-step delay buffer.
+        let a1_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.19).sin() * 0.2 + 0.05)
+            .collect();
+        let a1 = Tensor::from_data(TensorData::new(a1_vec, [2, act_dim]), &d);
+        let out1 = env
+            .step(&a1)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        let pol1 = floats(out1.obs["policy"].clone())?;
+        let crit1 = floats(out1.obs["critic"].clone())?;
+        // World 1 slots after step 1: [frame0, frame0, frame1].
+        let w1_pol_slot1_before = pol1[pol_dim + pol_frame..pol_dim + 2 * pol_frame].to_vec();
+        let w1_pol_slot2_before = pol1[pol_dim + 2 * pol_frame..2 * pol_dim].to_vec();
+        let w1_crit_slot1_before = crit1[crit_dim + crit_frame..crit_dim + 2 * crit_frame].to_vec();
+        let w1_crit_slot2_before = crit1[crit_dim + 2 * crit_frame..2 * crit_dim].to_vec();
+
+        // Force world 0 to fall on step 2 while world 1 stays healthy.
+        let nq = env.task.model().qpos();
+        let mut q = floats(env.state.qpos.clone())?;
+        q[2] = 0.05;
+        env.state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), &d);
+
+        // Step 2 via step_diff: world 0 resets, world 1 must push frame2 & shift its history.
+        let a2_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.31).cos() * 0.25 - 0.1)
+            .collect();
+        let a2 = Tensor::from_data(TensorData::new(a2_vec, [2, act_dim]), &d);
+        let (out2, tape2) = env
+            .step_diff(&a2)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        assert_eq!(floats(out2.terminated.float())?, vec![1.0, 0.0]);
+        assert_eq!(env.state.steps, vec![0, 2]);
+
+        let pol2 = floats(out2.obs["policy"].clone())?;
+        let crit2 = floats(out2.obs["critic"].clone())?;
+
+        // World 0 reset: all 3 policy & critic slots match the fresh reset frame.
+        for slot in 1..3 {
+            for j in 0..pol_frame {
+                assert!(
+                    (pol2[slot * pol_frame + j] - pol2[j]).abs() < 1e-6,
+                    "world 0 reset policy slot {slot}[{j}] did not match slot 0"
+                );
+            }
+            for j in 0..crit_frame {
+                assert!(
+                    (crit2[slot * crit_frame + j] - crit2[j]).abs() < 1e-6,
+                    "world 0 reset critic slot {slot}[{j}] did not match slot 0"
+                );
+            }
+        }
+
+        // World 1 non-done: slot0 == previous slot1, slot1 == previous slot2, slot2 == new frame2.
+        let w1_pol_slot0_after = &pol2[pol_dim..pol_dim + pol_frame];
+        let w1_pol_slot1_after = &pol2[pol_dim + pol_frame..pol_dim + 2 * pol_frame];
+        let w1_pol_slot2_after = &pol2[pol_dim + 2 * pol_frame..2 * pol_dim];
+        for j in 0..pol_frame {
+            assert!((w1_pol_slot0_after[j] - w1_pol_slot1_before[j]).abs() < 1e-6);
+            assert!((w1_pol_slot1_after[j] - w1_pol_slot2_before[j]).abs() < 1e-6);
+        }
+        let pol_diff: f32 = w1_pol_slot2_after
+            .iter()
+            .zip(w1_pol_slot1_after.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            pol_diff > 1e-3,
+            "world 1 policy newest slot did not advance on sibling reset"
+        );
+
+        let w1_crit_slot0_after = &crit2[crit_dim..crit_dim + crit_frame];
+        let w1_crit_slot1_after = &crit2[crit_dim + crit_frame..crit_dim + 2 * crit_frame];
+        let w1_crit_slot2_after = &crit2[crit_dim + 2 * crit_frame..2 * crit_dim];
+        for j in 0..crit_frame {
+            assert!((w1_crit_slot0_after[j] - w1_crit_slot1_before[j]).abs() < 1e-6);
+            assert!((w1_crit_slot1_after[j] - w1_crit_slot2_before[j]).abs() < 1e-6);
+        }
+        let crit_diff: f32 = w1_crit_slot2_after
+            .iter()
+            .zip(w1_crit_slot1_after.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            crit_diff > 1e-3,
+            "world 1 critic newest slot did not advance on sibling reset"
+        );
+
+        // Step VJP runs cleanly on delayed + stacked config (including follow-up step_diff/step_vjp).
+        let mut d_obs = BTreeMap::new();
+        d_obs.insert(
+            "policy".into(),
+            deterministic_weights([2, pol_dim], 0.2, &d),
+        );
+        d_obs.insert(
+            "critic".into(),
+            deterministic_weights([2, crit_dim], 0.15, &d),
+        );
+        let grads = StepGrads {
+            d_obs,
+            d_reward: Tensor::ones([2], &d),
+        };
+        let da2 = env
+            .step_vjp(&tape2, &grads)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        assert_eq!(da2.dims(), [2, act_dim]);
+        assert!(floats(da2)?.iter().all(|v| v.is_finite()));
+
+        let (_, tape3) = env
+            .step_diff(&a1)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        let da3 = env
+            .step_vjp(&tape3, &grads)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        assert_eq!(da3.dims(), [2, act_dim]);
+        assert!(floats(da3)?.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

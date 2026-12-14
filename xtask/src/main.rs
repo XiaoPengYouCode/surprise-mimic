@@ -30,20 +30,20 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]\n\n--data is optional/unused for zero-mocap VelocityLocomotion tasks."
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML]\n\n--data is optional/unused for zero-mocap VelocityLocomotion/ManagerBased tasks."
         }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--task-config TOML] [--robot ID] [--model JSON] [--robot-config TOML]"
+            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML]"
         }
         "train" => {
-            "Usage: cargo x train [--task ID] [--task-config TOML] [--output DIR] [--data DIR]
+            "Usage: cargo x train [--task ID] [--output DIR] [--data DIR]
   [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
 
-Defaults: task auto (Beni->Nabla-Mimic-Beni-Stunts-v0, others->Nabla-Mimic-Humanoid-Flat-v0),
-data directory data (unused for zero-mocap VelocityLocomotion tasks), output root logs, robot g1, seed 0, chunk rows 1024.
+Defaults: task auto (Beni->Nabla-Mimic-Beni-Stunts-v0, SerialLeg->Nabla-Velocity-SerialLeg-v0, others->Nabla-Mimic-Humanoid-Flat-v0),
+data directory data (unused for zero-mocap VelocityLocomotion/ManagerBased tasks), output root logs, robot g1, seed 0, chunk rows 1024.
 Use `cargo x tasks` to inspect registered tasks and their default runner settings.
 --until-update is an absolute update number."
         }
@@ -266,6 +266,7 @@ impl Task<'_> {
                     let family = match t.family {
                         nabla_train::TaskFamily::MotionTracking => "motion_tracking",
                         nabla_train::TaskFamily::VelocityLocomotion => "velocity_locomotion",
+                        nabla_train::TaskFamily::ManagerBased => "manager_based",
                         _ => "other",
                     };
                     let pushes = if t.interval_events.is_empty() {

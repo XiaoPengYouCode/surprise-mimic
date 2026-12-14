@@ -94,7 +94,10 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         schedule.init_policy.is_some(),
         schedule.until_update,
     )?;
-    if resolved.env_cfg.family == nabla_env::TaskFamily::VelocityLocomotion {
+    if matches!(
+        resolved.env_cfg.family,
+        nabla_env::TaskFamily::VelocityLocomotion | nabla_env::TaskFamily::ManagerBased
+    ) {
         return crate::velocity_train::train_velocity(output_root, schedule, resolved);
     }
     let default_dims = Dimensions {

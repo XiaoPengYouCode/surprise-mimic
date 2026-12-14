@@ -57,12 +57,12 @@ impl RobotConfig<'_> {
 
 pub(crate) fn policy_spec_for_task(task: &TrackingTask) -> PolicySpec {
     let model = task.model();
-    PolicySpec {
-        history_dim: model.history_dim(),
-        goal_dim: model.goal_dim(),
-        critic_dim: model.critic_dim(),
-        joints: model.joints(),
-    }
+    PolicySpec::mimic(
+        model.history_dim(),
+        model.goal_dim(),
+        model.critic_dim(),
+        model.joints(),
+    )
 }
 
 pub(crate) fn action_layout_for_task(task: &TrackingTask) -> Result<ActionLayout> {
