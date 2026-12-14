@@ -6,6 +6,11 @@ use burn::tensor::{DType, Device, Tensor, activation};
 
 pub(crate) const LATENT: usize = 32;
 pub(crate) const TAIL: usize = 6;
+/// Default feed-forward / recurrent actor MLP hidden layer widths.
+pub const DEFAULT_FF_ACTOR_HIDDEN: [usize; 3] = [512, 256, 128];
+/// Default critic MLP hidden layer widths (`0` terminates unused slots).
+pub const DEFAULT_CRITIC_HIDDEN: [usize; 3] = [256, 128, 0];
+
 /// Hidden widths shared by the reference encoder and action decoder.
 pub const ACTOR_HIDDEN: [usize; 4] = if cfg!(feature = "half-width") {
     [1024, 512, 256, 128]
@@ -248,15 +253,111 @@ pub(super) fn reference_activation(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor
 }
 
 #[derive(Clone)]
+pub(crate) struct GruCell {
+    w_ih: Parameter,
+    w_hh: Parameter,
+    b_ih: Parameter,
+    b_hh: Parameter,
+    hidden_dim: usize,
+}
+
+impl GruCell {
+    fn new(input_dim: usize, hidden_dim: usize, key: Key, device: &Device) -> Result<Self> {
+        let gates = 3 * hidden_dim;
+        Ok(Self {
+            w_ih: Parameter {
+                name: "['gru'][0]".into(),
+                value: truncated_matrix(input_dim, gates, 1.0, key.child(0), device)?,
+                role: ParameterRole::Adam(1.0),
+                is_matrix: true,
+            },
+            w_hh: Parameter {
+                name: "['gru'][1]".into(),
+                value: truncated_matrix(hidden_dim, gates, 1.0, key.child(1), device)?,
+                role: ParameterRole::Adam(256.0 / hidden_dim as f64),
+                is_matrix: true,
+            },
+            b_ih: Parameter {
+                name: "['gru'][2]".into(),
+                value: Tensor::zeros([1, gates], (device, DType::F32)),
+                role: ParameterRole::Adam(1.0),
+                is_matrix: false,
+            },
+            b_hh: Parameter {
+                name: "['gru'][3]".into(),
+                value: Tensor::zeros([1, gates], (device, DType::F32)),
+                role: ParameterRole::Adam(1.0),
+                is_matrix: false,
+            },
+            hidden_dim,
+        })
+    }
+
+    pub(crate) fn params(&self) -> impl Iterator<Item = &Parameter> {
+        [&self.w_ih, &self.w_hh, &self.b_ih, &self.b_hh].into_iter()
+    }
+
+    pub(crate) fn params_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
+        [
+            &mut self.w_ih,
+            &mut self.w_hh,
+            &mut self.b_ih,
+            &mut self.b_hh,
+        ]
+        .into_iter()
+    }
+
+    pub(crate) fn trainable(&self, precision: DType) -> Self {
+        let mut cell = self.clone();
+        for param in cell.params_mut() {
+            if param.is_matrix {
+                param.value = param.value.clone().cast(precision);
+            }
+            param.value = param.value.clone().autodiff().require_grad();
+        }
+        cell
+    }
+
+    fn step(&self, x: &Tensor<2>, h: &Tensor<2>, precision: DType) -> Tensor<2> {
+        let h_dim = self.hidden_dim;
+        let gi = x
+            .clone()
+            .cast(precision)
+            .matmul(self.w_ih.value.clone().cast(precision))
+            .cast(DType::F32)
+            + self.b_ih.value.clone();
+        let gh = h
+            .clone()
+            .cast(precision)
+            .matmul(self.w_hh.value.clone().cast(precision))
+            .cast(DType::F32)
+            + self.b_hh.value.clone();
+        let i_r = gi.clone().slice_dim(1, 0..h_dim);
+        let i_z = gi.clone().slice_dim(1, h_dim..2 * h_dim);
+        let i_n = gi.slice_dim(1, 2 * h_dim..3 * h_dim);
+        let h_r = gh.clone().slice_dim(1, 0..h_dim);
+        let h_z = gh.clone().slice_dim(1, h_dim..2 * h_dim);
+        let h_n = gh.slice_dim(1, 2 * h_dim..3 * h_dim);
+        let r = activation::sigmoid(i_r + h_r);
+        let z = activation::sigmoid(i_z + h_z);
+        let n = (i_n + r * h_n).tanh();
+        (z.clone().neg() + 1.0) * n + z * h.clone()
+    }
+}
+
+#[derive(Clone)]
 enum ActorCore {
     DualStream { encoder: Mlp, decoder: Mlp },
     FeedForward { net: Mlp },
+    Recurrent { gru: Box<GruCell>, head: Mlp },
 }
 
 #[derive(Clone)]
 pub(crate) struct Actor {
     pub(crate) spec: PolicySpec,
     core: ActorCore,
+    pub(crate) obs_mean: Option<Tensor<1>>,
+    pub(crate) obs_var: Option<Tensor<1>>,
 }
 
 impl Actor {
@@ -280,12 +381,45 @@ impl Actor {
                 ActorCore::DualStream { encoder, decoder }
             }
             PolicyArch::FeedForward => {
-                let dims = [spec.history_dim, 512, 256, 128, spec.joints];
+                let dims = spec.actor_mlp_dims(spec.history_dim);
                 let net = Mlp::new("['net']", &dims, 0., true, key.child(0), device)?;
                 ActorCore::FeedForward { net }
             }
+            PolicyArch::Recurrent => {
+                let gru = GruCell::new(
+                    spec.history_dim,
+                    spec.recurrent_hidden,
+                    key.child(0),
+                    device,
+                )?;
+                let head = Mlp::new(
+                    "['head']",
+                    &spec.actor_mlp_dims(spec.recurrent_hidden),
+                    0.,
+                    true,
+                    key.child(1),
+                    device,
+                )?;
+                ActorCore::Recurrent {
+                    gru: Box::new(gru),
+                    head,
+                }
+            }
         };
-        Ok(Self { spec, core })
+        let (obs_mean, obs_var) = if spec.obs_norm && spec.arch() != PolicyArch::MimicDualStream {
+            (
+                Some(Tensor::zeros([spec.history_dim], (device, DType::F32))),
+                Some(Tensor::ones([spec.history_dim], (device, DType::F32))),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            spec,
+            core,
+            obs_mean,
+            obs_var,
+        })
     }
 
     pub(crate) fn params(&self) -> Box<dyn Iterator<Item = &Parameter> + '_> {
@@ -294,6 +428,7 @@ impl Actor {
                 Box::new(encoder.params().chain(decoder.params()))
             }
             ActorCore::FeedForward { net } => Box::new(net.params()),
+            ActorCore::Recurrent { gru, head } => Box::new(gru.params().chain(head.params())),
         }
     }
 
@@ -303,6 +438,9 @@ impl Actor {
                 Box::new(encoder.params_mut().chain(decoder.params_mut()))
             }
             ActorCore::FeedForward { net } => Box::new(net.params_mut()),
+            ActorCore::Recurrent { gru, head } => {
+                Box::new(gru.params_mut().chain(head.params_mut()))
+            }
         }
     }
 
@@ -315,10 +453,31 @@ impl Actor {
             ActorCore::FeedForward { net } => ActorCore::FeedForward {
                 net: net.trainable(precision),
             },
+            ActorCore::Recurrent { gru, head } => ActorCore::Recurrent {
+                gru: Box::new(gru.trainable(precision)),
+                head: head.trainable(precision),
+            },
         };
         Self {
             spec: self.spec,
             core,
+            obs_mean: self.obs_mean.clone(),
+            obs_var: self.obs_var.clone(),
+        }
+    }
+
+    pub(crate) fn normalize_obs(&self, obs: &Tensor<2>) -> Tensor<2> {
+        match (&self.obs_mean, &self.obs_var) {
+            (Some(mean), Some(var)) => {
+                let x = if obs.dtype() != DType::F32 {
+                    obs.clone().cast(DType::F32)
+                } else {
+                    obs.clone()
+                };
+                ((x - mean.clone().unsqueeze_dim(0)) / (var.clone().unsqueeze_dim(0) + 1e-5).sqrt())
+                    .clamp(-10., 10.)
+            }
+            _ => obs.clone(),
         }
     }
 
@@ -327,7 +486,7 @@ impl Actor {
             ActorCore::DualStream { encoder, .. } => encoder
                 .apply(&policy_frames(goal, self.spec.ref_channels()), precision)
                 .tanh(),
-            ActorCore::FeedForward { .. } => {
+            ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
                 unreachable!("encode() is only valid for MimicDualStream actors")
             }
         }
@@ -352,7 +511,7 @@ impl Actor {
                 ),
                 precision,
             ),
-            ActorCore::FeedForward { .. } => {
+            ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
                 unreachable!("decode() is only valid for MimicDualStream actors")
             }
         }
@@ -376,9 +535,30 @@ impl Actor {
 
     pub(crate) fn apply_obs(&self, obs: &Tensor<2>, precision: DType) -> Tensor<2> {
         match &self.core {
-            ActorCore::FeedForward { net } => net.apply(obs, precision),
-            ActorCore::DualStream { .. } => {
+            ActorCore::FeedForward { net } => {
+                let x = self.normalize_obs(obs);
+                net.apply(&x, precision)
+            }
+            ActorCore::DualStream { .. } | ActorCore::Recurrent { .. } => {
                 unreachable!("apply_obs() is only valid for FeedForward actors")
+            }
+        }
+    }
+
+    pub(crate) fn apply_recurrent(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+        precision: DType,
+    ) -> (Tensor<2>, Tensor<2>) {
+        match &self.core {
+            ActorCore::Recurrent { gru, head } => {
+                let x = self.normalize_obs(obs);
+                let h_next = gru.step(&x, hidden, precision);
+                (head.apply(&h_next, precision), h_next)
+            }
+            ActorCore::DualStream { .. } | ActorCore::FeedForward { .. } => {
+                unreachable!("apply_recurrent() is only valid for Recurrent actors")
             }
         }
     }
@@ -394,8 +574,9 @@ pub(crate) struct Critic {
 impl Critic {
     pub(crate) fn with_spec(spec: PolicySpec, key: Key, device: &Device) -> Result<Self> {
         spec.validate()?;
+        let dims = spec.critic_mlp_dims();
         Ok(Self {
-            net: Mlp::new("", &[spec.critic_dim, 256, 128, 1], 0., false, key, device)?,
+            net: Mlp::new("", &dims, 0., false, key, device)?,
             mean: Tensor::zeros([spec.critic_dim], (device, DType::F32)),
             var: Tensor::ones([spec.critic_dim], (device, DType::F32)),
         })
@@ -447,6 +628,8 @@ impl Actor {
                     device,
                 )?,
             },
+            obs_mean: None,
+            obs_var: None,
         })
     }
 }

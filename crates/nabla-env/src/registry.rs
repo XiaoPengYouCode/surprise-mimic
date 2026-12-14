@@ -23,6 +23,10 @@ pub const TASK_VELOCITY_SERIALLEG_ROUGH: &str = "Nabla-Velocity-SerialLeg-Rough-
 pub const TASK_JUMP_SERIALLEG: &str = "Nabla-Jump-SerialLeg-v0";
 /// Zero-TO rough-terrain running & jumping for closed-chain SE3 SerialLeg (blind policy + HeightScan critic).
 pub const TASK_JUMP_SERIALLEG_ROUGH: &str = "Nabla-Jump-SerialLeg-Rough-v0";
+/// Command-free upright stand-up & balance recovery for SE3 SerialLeg (`TaskFamily::ManagerBased` + `CommandTerm::Null`).
+pub const TASK_STANDUP_SERIALLEG: &str = "Nabla-StandUp-SerialLeg-v0";
+/// Sim-to-real RMA rough locomotion for SE3 SerialLeg (`history_len=5`, `EmpiricalNormalization`, 6-dim DR, delay, contact/energy rewards).
+pub const TASK_LOCOMOTION_SERIALLEG_RMA: &str = "Nabla-Locomotion-SerialLeg-Rma-v0";
 
 /// Validated registered task identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -135,6 +139,18 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
         description: "Zero-TO rough-terrain running & jumping for SE3 SerialLeg (cobbles/waves/slopes/bumps + HeightScan critic)",
         default_robot: "serialleg",
         build_cfg: ManagerBasedRlEnvCfg::jump_serialleg_rough,
+    },
+    EnvTaskEntry {
+        id: TASK_STANDUP_SERIALLEG,
+        description: "Command-free upright stand-up & balance recovery for SE3 SerialLeg (TaskFamily::ManagerBased + CommandTerm::Null)",
+        default_robot: "serialleg",
+        build_cfg: ManagerBasedRlEnvCfg::standup_serialleg,
+    },
+    EnvTaskEntry {
+        id: TASK_LOCOMOTION_SERIALLEG_RMA,
+        description: "Sim-to-real RMA locomotion for SE3 SerialLeg (5-frame obs history, EmpiricalNormalization, 1-step delay, 6-dim DR, contact/energy rewards)",
+        default_robot: "serialleg",
+        build_cfg: ManagerBasedRlEnvCfg::locomotion_serialleg_rma,
     },
 ];
 

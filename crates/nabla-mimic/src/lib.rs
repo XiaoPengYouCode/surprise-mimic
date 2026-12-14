@@ -3,6 +3,7 @@
 mod action_manager;
 mod base_policy;
 mod curriculum_manager;
+mod custom_terms;
 mod env_adapter;
 mod error;
 pub use error::{Error, Result};
@@ -22,6 +23,10 @@ mod velocity;
 pub use action_manager::{ActionManager, ActionState};
 pub use base_policy::BeniOnnxBase;
 pub use curriculum_manager::{CurriculumManager, EpisodeTerrainStats};
+pub use custom_terms::{
+    CustomObsContext, CustomObsEntry, CustomObsFn, CustomObsTarget, CustomRewardEntry,
+    CustomRewardFn, CustomStepContext, CustomTerminationEntry, CustomTerminationFn, CustomTerms,
+};
 pub use env_adapter::{PhysicsBackend, TrackingEnv, TrackingEnvTape, VelocityEnv, VelocityEnvTape};
 pub use evaluation::{ClipScore, Evaluation, Fall, Scores};
 pub use metrics_manager::{MetricsManager, StepMetricSample};

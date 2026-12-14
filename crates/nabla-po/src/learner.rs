@@ -25,44 +25,56 @@ pub struct WindowBatch {
     pub next_value: Tensor<2>,
 }
 
-impl WindowBatch {
-    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
-        let [h, n] = self.reward.dims();
-        let rows = h
-            .checked_mul(n)
-            .and_then(|m| u32::try_from(m).ok())
-            .filter(|m| *m > 0 && m.is_multiple_of(CRITIC_MINIBATCHES as u32))
-            .ok_or_else(|| {
-                Error::Invalid("window must contain four equal nonempty critic minibatches".into())
-            })?;
-        for (tensor, width) in [
-            (&self.history, spec.history_dim),
-            (&self.goal, spec.goal_dim),
-            (&self.action, spec.joints),
-            (&self.raw_loss_action_grad, spec.joints),
-            (&self.critic_pre, spec.critic_dim),
-            (&self.critic_post, spec.critic_dim),
-        ] {
-            if tensor.dims() != [h, n, width] {
-                return Err(Error::Invalid(format!(
-                    "expected [{h},{n},{width}], got {:?}",
-                    tensor.dims()
-                )));
-            }
+fn validate_window_dims(
+    reward: &Tensor<2>,
+    terminal: &Tensor<2, Bool>,
+    done: &Tensor<2, Bool>,
+    next_value: &Tensor<2>,
+    tensors: &[(&Tensor<3>, usize)],
+) -> Result<(usize, usize, u32)> {
+    let [h, n] = reward.dims();
+    let rows = h
+        .checked_mul(n)
+        .and_then(|m| u32::try_from(m).ok())
+        .filter(|m| *m > 0 && m.is_multiple_of(CRITIC_MINIBATCHES as u32))
+        .ok_or_else(|| {
+            Error::Invalid("window must contain four equal nonempty critic minibatches".into())
+        })?;
+    for (tensor, width) in tensors {
+        if tensor.dims() != [h, n, *width] {
+            return Err(Error::Invalid(format!(
+                "expected [{h},{n},{width}], got {:?}",
+                tensor.dims()
+            )));
         }
-        if [
-            self.terminal.dims(),
-            self.done.dims(),
-            self.next_value.dims(),
-        ]
+    }
+    if [terminal.dims(), done.dims(), next_value.dims()]
         .iter()
         .any(|shape| *shape != [h, n])
-        {
-            return Err(Error::Invalid(
-                "expected scalar per window transition".into(),
-            ));
-        }
-        Ok((h, n, rows))
+    {
+        return Err(Error::Invalid(
+            "expected scalar per window transition".into(),
+        ));
+    }
+    Ok((h, n, rows))
+}
+
+impl WindowBatch {
+    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
+        validate_window_dims(
+            &self.reward,
+            &self.terminal,
+            &self.done,
+            &self.next_value,
+            &[
+                (&self.history, spec.history_dim),
+                (&self.goal, spec.goal_dim),
+                (&self.action, spec.joints),
+                (&self.raw_loss_action_grad, spec.joints),
+                (&self.critic_pre, spec.critic_dim),
+                (&self.critic_post, spec.critic_dim),
+            ],
+        )
     }
 }
 
@@ -86,39 +98,62 @@ impl FeedForwardBatch {
                 "FeedForwardBatch requires a PolicyArch::FeedForward learner".into(),
             ));
         }
-        let [h, n] = self.reward.dims();
-        let rows = h
-            .checked_mul(n)
-            .and_then(|m| u32::try_from(m).ok())
-            .filter(|m| *m > 0 && m.is_multiple_of(CRITIC_MINIBATCHES as u32))
-            .ok_or_else(|| {
-                Error::Invalid("window must contain four equal nonempty critic minibatches".into())
-            })?;
-        for (tensor, width) in [
-            (&self.obs, spec.history_dim),
-            (&self.action, spec.joints),
-            (&self.raw_loss_action_grad, spec.joints),
-            (&self.critic_pre, spec.critic_dim),
-            (&self.critic_post, spec.critic_dim),
-        ] {
-            if tensor.dims() != [h, n, width] {
-                return Err(Error::Invalid(format!(
-                    "expected [{h},{n},{width}], got {:?}",
-                    tensor.dims()
-                )));
-            }
-        }
-        if [
-            self.terminal.dims(),
-            self.done.dims(),
-            self.next_value.dims(),
-        ]
-        .iter()
-        .any(|shape| *shape != [h, n])
-        {
+        validate_window_dims(
+            &self.reward,
+            &self.terminal,
+            &self.done,
+            &self.next_value,
+            &[
+                (&self.obs, spec.history_dim),
+                (&self.action, spec.joints),
+                (&self.raw_loss_action_grad, spec.joints),
+                (&self.critic_pre, spec.critic_dim),
+                (&self.critic_post, spec.critic_dim),
+            ],
+        )
+    }
+}
+
+/// A time-major rollout consumed by one recurrent GRU learner update.
+pub struct RecurrentBatch {
+    pub obs: Tensor<3>,
+    pub initial_hidden: Tensor<2>,
+    pub action: Tensor<3>,
+    pub raw_loss_action_grad: Tensor<3>,
+    pub critic_pre: Tensor<3>,
+    pub critic_post: Tensor<3>,
+    pub reward: Tensor<2>,
+    pub terminal: Tensor<2, Bool>,
+    pub done: Tensor<2, Bool>,
+    pub next_value: Tensor<2>,
+}
+
+impl RecurrentBatch {
+    fn shape(&self, spec: PolicySpec) -> Result<(usize, usize, u32)> {
+        if spec.arch() != PolicyArch::Recurrent {
             return Err(Error::Invalid(
-                "expected scalar per window transition".into(),
+                "RecurrentBatch requires a PolicyArch::Recurrent learner".into(),
             ));
+        }
+        let (h, n, rows) = validate_window_dims(
+            &self.reward,
+            &self.terminal,
+            &self.done,
+            &self.next_value,
+            &[
+                (&self.obs, spec.history_dim),
+                (&self.action, spec.joints),
+                (&self.raw_loss_action_grad, spec.joints),
+                (&self.critic_pre, spec.critic_dim),
+                (&self.critic_post, spec.critic_dim),
+            ],
+        )?;
+        if self.initial_hidden.dims() != [n, spec.recurrent_hidden] {
+            return Err(Error::Invalid(format!(
+                "expected initial_hidden [{n},{}], got {:?}",
+                spec.recurrent_hidden,
+                self.initial_hidden.dims()
+            )));
         }
         Ok((h, n, rows))
     }
@@ -154,10 +189,37 @@ impl ActorPolicy {
         Ok(self.actor.apply_obs(obs, self.precision))
     }
 
+    pub fn init_hidden(&self, batch: usize, device: &Device) -> Result<Tensor<2>> {
+        if self.actor.spec.arch() != PolicyArch::Recurrent {
+            return Err(Error::Invalid(
+                "init_hidden requires a PolicyArch::Recurrent policy".into(),
+            ));
+        }
+        Ok(Tensor::zeros(
+            [batch, self.actor.spec.recurrent_hidden],
+            (device, DType::F32),
+        ))
+    }
+
+    pub fn act_recurrent(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        Learner::check_recurrent_inputs_for(self.actor.spec, obs, hidden)?;
+        Ok(self.actor.apply_recurrent(obs, hidden, self.precision))
+    }
+
     pub fn to_device(mut self, device: &Device) -> Self {
         let device = device.clone().without_autodiff();
         for param in self.actor.params_mut() {
             param.value = param.value.clone().to_device(&device);
+        }
+        if let Some(mean) = &mut self.actor.obs_mean {
+            *mean = mean.clone().to_device(&device);
+        }
+        if let Some(var) = &mut self.actor.obs_var {
+            *var = var.clone().to_device(&device);
         }
         self.precision = rollout_precision(&device);
         self
@@ -345,6 +407,83 @@ impl Learner {
         Ok(self.ema.apply_obs(obs, DType::F32))
     }
 
+    /// Returns whether EMA actor observation normalization is enabled on this learner.
+    #[must_use]
+    pub fn obs_normalization_enabled(&self) -> bool {
+        self.spec.obs_norm
+    }
+
+    /// Allocates a zero-initialized GRU hidden state `[batch, recurrent_hidden]`.
+    pub fn init_hidden(&self, batch: usize, device: &Device) -> Result<Tensor<2>> {
+        if self.spec.arch() != PolicyArch::Recurrent {
+            return Err(Error::Invalid(
+                "init_hidden requires a PolicyArch::Recurrent learner".into(),
+            ));
+        }
+        Ok(Tensor::zeros(
+            [batch, self.spec.recurrent_hidden],
+            (device, DType::F32),
+        ))
+    }
+
+    fn check_recurrent_inputs_for(
+        spec: PolicySpec,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+    ) -> Result<()> {
+        if spec.arch() != PolicyArch::Recurrent {
+            return Err(Error::Invalid(
+                "act_recurrent requires a PolicyArch::Recurrent learner".into(),
+            ));
+        }
+        let [batch, obs_dim] = obs.dims();
+        if obs_dim != spec.history_dim || hidden.dims() != [batch, spec.recurrent_hidden] {
+            return Err(Error::Invalid(format!(
+                "expected obs [B,{}] and hidden [B,{}], got {:?} and {:?}",
+                spec.history_dim,
+                spec.recurrent_hidden,
+                obs.dims(),
+                hidden.dims()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Training / BPTT forward pass for a [`PolicyArch::Recurrent`] actor returning `(action, next_hidden)`.
+    pub fn act_recurrent(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        Ok(self.actor.apply_recurrent(obs, hidden, self.precision))
+    }
+
+    /// Evaluation FP32 forward pass for a [`PolicyArch::Recurrent`] EMA actor returning `(action, next_hidden)`.
+    pub fn eval_act_recurrent(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        Ok(self.ema.apply_recurrent(obs, hidden, DType::F32))
+    }
+
+    /// Performs one Muon/Adam actor + TD(λ) critic update for a [`PolicyArch::Recurrent`] learner.
+    pub fn update_recurrent(
+        &mut self,
+        batch: &RecurrentBatch,
+        action_scale: &Tensor<1>,
+        chunk_rows: usize,
+        regression_rows: u32,
+    ) -> Result<Update> {
+        let mut candidate = self.clone();
+        let update =
+            candidate.fit_recurrent_window(batch, action_scale, chunk_rows, regression_rows)?;
+        *self = candidate;
+        Ok(update)
+    }
+
     fn check_actor_inputs_for(
         spec: PolicySpec,
         history: &Tensor<2>,
@@ -440,6 +579,46 @@ impl Learner {
             .ok_or_else(|| Error::MissingGradient("actor obs".into()))
     }
 
+    /// Returns action and next-hidden cotangents projected into `(obs, hidden)` for a
+    /// [`PolicyArch::Recurrent`] actor.
+    pub fn actor_vjp_recurrent(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+        d_action: &Tensor<2>,
+        d_next_hidden: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        let batch = obs.dims()[0];
+        if d_action.dims() != [batch, self.spec.joints] {
+            return Err(Error::Invalid(format!(
+                "expected d_action [{batch},{}], got {:?}",
+                self.spec.joints,
+                d_action.dims()
+            )));
+        }
+        if d_next_hidden.dims() != [batch, self.spec.recurrent_hidden] {
+            return Err(Error::Invalid(format!(
+                "expected d_next_hidden [{batch},{}], got {:?}",
+                self.spec.recurrent_hidden,
+                d_next_hidden.dims()
+            )));
+        }
+        let x = obs.clone().without_autodiff().autodiff().require_grad();
+        let h = hidden.clone().without_autodiff().autodiff().require_grad();
+        let (action, next_hidden) = self.act_recurrent(&x, &h)?;
+        let loss = (action * d_action.clone().without_autodiff()).sum()
+            + (next_hidden * d_next_hidden.clone().without_autodiff()).sum();
+        let mut grads = loss.backward();
+        let grad_x = x
+            .grad_remove(&mut grads)
+            .ok_or_else(|| Error::MissingGradient("actor obs".into()))?;
+        let grad_h = h
+            .grad_remove(&mut grads)
+            .ok_or_else(|| Error::MissingGradient("actor hidden".into()))?;
+        Ok((grad_x, grad_h))
+    }
+
     /// Returns the action cotangent projected into both actor observation inputs.
     pub fn actor_vjp(
         &self,
@@ -493,6 +672,121 @@ impl Learner {
         Ok(update)
     }
 
+    fn begin_window(&self, rows: u32, chunk_rows: usize) -> Result<u64> {
+        if chunk_rows == 0 {
+            return Err(Error::Invalid(
+                "optimizer chunk rows must be positive".into(),
+            ));
+        }
+        if self.iteration >= u32::MAX / (CRITIC_EPOCHS * CRITIC_MINIBATCHES as u32) {
+            return Err(Error::Invalid("learner step count exhausted".into()));
+        }
+        self.env_steps
+            .checked_add(u64::from(rows))
+            .ok_or_else(|| Error::Invalid("environment step count exhausted".into()))
+    }
+
+    fn regression_weight(&self, scale: &Tensor<1>, device: &Device) -> Tensor<1> {
+        if self.action_layout.is_single_default_position() {
+            scale.clone()
+        } else {
+            let factors = Tensor::from_data(
+                TensorData::new(
+                    self.action_layout.regression_scale_factors(),
+                    [self.spec.joints],
+                ),
+                device,
+            );
+            scale.clone() * factors
+        }
+    }
+
+    fn update_actor_ema(&mut self) {
+        let decay =
+            0.999f64.min((1. + f64::from(self.iteration)) / (10. + f64::from(self.iteration)));
+        for (old, new) in self.ema.params_mut().zip(self.actor.params()) {
+            old.value = ema(&old.value, &new.value, decay);
+        }
+    }
+
+    fn update_obs_normalizer(&mut self, obs_f32: &Tensor<2>, rows: u32, chunk_rows: usize) {
+        if self.spec.obs_norm
+            && let (Some(actor_mean), Some(actor_var)) =
+                (&mut self.actor.obs_mean, &mut self.actor.obs_var)
+        {
+            let (mean, var) = compute_batch_mean_var(obs_f32, rows, chunk_rows, actor_mean);
+            *actor_mean = ema(actor_mean, &mean, 0.99);
+            *actor_var = ema(actor_var, &var, 0.99);
+            self.ema.obs_mean = Some(actor_mean.clone());
+            self.ema.obs_var = Some(actor_var.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_critic_and_step(
+        &mut self,
+        critic_pre: &Tensor<3>,
+        critic_post: &Tensor<3>,
+        reward: &Tensor<2>,
+        terminal: &Tensor<2, Bool>,
+        done: &Tensor<2, Bool>,
+        next_value: &Tensor<2>,
+        rows: u32,
+        m: usize,
+        chunk_rows: usize,
+        env_steps: u64,
+        actor_loss: f32,
+        device: &Device,
+    ) -> Result<Update> {
+        let targets = td_lambda(
+            &reward.clone().without_autodiff(),
+            &terminal.clone().without_autodiff(),
+            &done.clone().without_autodiff(),
+            &next_value.clone().without_autodiff(),
+        )?;
+        let y = targets.clone().reshape([m]);
+        let pre = critic_pre
+            .clone()
+            .without_autodiff()
+            .reshape([m, self.spec.critic_dim]);
+        let post = critic_post
+            .clone()
+            .without_autodiff()
+            .reshape([m, self.spec.critic_dim]);
+        let critic_key = self.key.child(2);
+        let mini = m / CRITIC_MINIBATCHES;
+        let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
+        let mut losses = Vec::new();
+        for epoch in 0..CRITIC_EPOCHS {
+            let perm = critic_key.child(epoch).permutation(rows);
+            for ids in perm.chunks_exact(mini) {
+                let model = self.critic.trainable(self.precision);
+                let mut gradients = Accumulator::default();
+                for subset in ids.chunks(chunk_rows) {
+                    let ix = indices(subset, device);
+                    let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
+                    let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
+                    gradients.add(&loss, model.net.params())?;
+                    losses.push(loss.without_autodiff());
+                }
+                self.critic_opt
+                    .step(self.critic.net.params_mut(), gradients, &self.lr_schedule)?;
+            }
+        }
+        let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
+        let (mean, var) = compute_batch_mean_var(&post, rows, chunk_rows, &self.critic.mean);
+        self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
+        self.critic.var = ema(&self.critic.var, &var, 0.99);
+        self.key = self.key.child(0);
+        self.iteration += 1;
+        self.env_steps = env_steps;
+        Ok(Update {
+            targets,
+            actor_loss,
+            critic_loss,
+        })
+    }
+
     fn fit_feedforward_window(
         &mut self,
         batch: &FeedForwardBatch,
@@ -502,18 +796,12 @@ impl Learner {
     ) -> Result<Update> {
         let spec = self.spec;
         let (history, worlds, rows) = batch.shape(spec)?;
-        if chunk_rows == 0 || regression_rows == 0 {
+        if regression_rows == 0 {
             return Err(Error::Invalid(
                 "optimizer chunk and regression rows must be positive".into(),
             ));
         }
-        if self.iteration >= u32::MAX / (CRITIC_EPOCHS * CRITIC_MINIBATCHES as u32) {
-            return Err(Error::Invalid("learner step count exhausted".into()));
-        }
-        let env_steps = self
-            .env_steps
-            .checked_add(u64::from(rows))
-            .ok_or_else(|| Error::Invalid("environment step count exhausted".into()))?;
+        let env_steps = self.begin_window(rows, chunk_rows)?;
         let m = history * worlds;
         let t =
             u32::try_from(history).map_err(|_| Error::Invalid("too many rollout frames".into()))?;
@@ -537,21 +825,18 @@ impl Learner {
             &self.action_layout,
             &self.lr_schedule,
         )?;
-        let reg_weight = if self.action_layout.is_single_default_position() {
-            scale.clone()
-        } else {
-            let factors = Tensor::from_data(
-                TensorData::new(self.action_layout.regression_scale_factors(), [spec.joints]),
-                &device,
-            );
-            scale.clone() * factors
-        };
-        let obs = batch
+        let reg_weight = self.regression_weight(&scale, &device);
+        let obs_f32 = batch
             .obs
             .clone()
             .without_autodiff()
             .reshape([m, spec.history_dim])
-            .cast(self.precision);
+            .cast(DType::F32);
+        let obs = if self.spec.obs_norm {
+            obs_f32.clone()
+        } else {
+            obs_f32.clone().cast(self.precision)
+        };
         let reg_key = self.key.child(1).child(2);
         let mut losses = Vec::new();
         for step in 0..ACTOR_STEPS {
@@ -581,71 +866,136 @@ impl Learner {
                 .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
         }
         let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
-        let decay =
-            0.999f64.min((1. + f64::from(self.iteration)) / (10. + f64::from(self.iteration)));
-        for (old, new) in self.ema.params_mut().zip(self.actor.params()) {
-            old.value = ema(&old.value, &new.value, decay);
-        }
+        self.update_actor_ema();
+        self.update_obs_normalizer(&obs_f32, rows, chunk_rows);
+        self.finish_critic_and_step(
+            &batch.critic_pre,
+            &batch.critic_post,
+            &batch.reward,
+            &batch.terminal,
+            &batch.done,
+            &batch.next_value,
+            rows,
+            m,
+            chunk_rows,
+            env_steps,
+            actor_loss,
+            &device,
+        )
+    }
 
-        let targets = td_lambda(
-            &batch.reward.clone().without_autodiff(),
-            &batch.terminal.clone().without_autodiff(),
-            &batch.done.clone().without_autodiff(),
-            &batch.next_value.clone().without_autodiff(),
+    fn fit_recurrent_window(
+        &mut self,
+        batch: &RecurrentBatch,
+        action_scale: &Tensor<1>,
+        chunk_rows: usize,
+        _regression_rows: u32,
+    ) -> Result<Update> {
+        let spec = self.spec;
+        let (history, worlds, rows) = batch.shape(spec)?;
+        let env_steps = self.begin_window(rows, chunk_rows)?;
+        let m = history * worlds;
+        let device = batch.action.device().without_autodiff();
+        let scale = action_scale.clone().without_autodiff();
+        let (target, live) = action_targets_grouped(
+            &batch
+                .action
+                .clone()
+                .without_autodiff()
+                .reshape([m, spec.joints]),
+            &batch
+                .raw_loss_action_grad
+                .clone()
+                .without_autodiff()
+                .reshape([m, spec.joints]),
+            &scale,
+            self.iteration,
+            &self.action_layout,
+            &self.lr_schedule,
         )?;
-        let y = targets.clone().reshape([m]);
-        let pre = batch
-            .critic_pre
+        let target = target.reshape([history, worlds, spec.joints]);
+        let live = live.reshape([history, worlds]);
+        let reg_weight = self.regression_weight(&scale, &device);
+        let obs = batch.obs.clone().without_autodiff().cast(DType::F32);
+        let initial_hidden = batch
+            .initial_hidden
             .clone()
             .without_autodiff()
-            .reshape([m, spec.critic_dim]);
-        let post = batch
-            .critic_post
-            .clone()
-            .without_autodiff()
-            .reshape([m, spec.critic_dim]);
-        let critic_key = self.key.child(2);
-        let mini = m / CRITIC_MINIBATCHES;
-        let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
+            .cast(DType::F32);
+        let done = batch.done.clone().without_autodiff();
+        let divisor = live.clone().sum().clamp_min(1.0);
+        let world_chunk = chunk_rows.max(1);
         let mut losses = Vec::new();
-        for epoch in 0..CRITIC_EPOCHS {
-            let perm = critic_key.child(epoch).permutation(rows);
-            for ids in perm.chunks_exact(mini) {
-                let model = self.critic.trainable(self.precision);
-                let mut gradients = Accumulator::default();
-                for subset in ids.chunks(chunk_rows) {
-                    let ix = indices(subset, &device);
-                    let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
-                    let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
-                    gradients.add(&loss, model.net.params())?;
+        for _step in 0..ACTOR_STEPS {
+            let model = self.actor.trainable(self.precision);
+            let mut gradients = Accumulator::default();
+            for w0 in (0..worlds).step_by(world_chunk) {
+                let w1 = (w0 + world_chunk).min(worlds);
+                let cw = w1 - w0;
+                let obs_chunk = obs.clone().slice_dim(1, w0..w1);
+                let target_chunk = target.clone().slice_dim(1, w0..w1);
+                let live_chunk = live.clone().slice_dim(1, w0..w1);
+                let done_chunk = done.clone().slice_dim(1, w0..w1);
+                let mut h = initial_hidden.clone().slice_dim(0, w0..w1);
+                let mut chunk_loss: Option<Tensor<1>> = None;
+                for t in 0..history {
+                    if t > 0 {
+                        let done_prev = done_chunk
+                            .clone()
+                            .slice_dim(0, (t - 1)..t)
+                            .transpose()
+                            .expand([cw, spec.recurrent_hidden]);
+                        h = h.mask_fill(done_prev, 0.0);
+                    }
+                    let obs_t = obs_chunk.clone().slice_dim(0, t..t + 1).squeeze_dim::<2>(0);
+                    let target_t = target_chunk
+                        .clone()
+                        .slice_dim(0, t..t + 1)
+                        .squeeze_dim::<2>(0);
+                    let live_t = live_chunk
+                        .clone()
+                        .slice_dim(0, t..t + 1)
+                        .squeeze_dim::<1>(0);
+                    let (pred, h_next) = model.apply_recurrent(&obs_t, &h, self.precision);
+                    let err = ((pred - target_t) * reg_weight.clone().unsqueeze_dim(0))
+                        .square()
+                        .mean_dim(1)
+                        .squeeze_dim::<1>(1);
+                    let step_loss = (err * live_t).sum() / divisor.clone();
+                    chunk_loss = Some(match chunk_loss {
+                        Some(acc) => acc + step_loss,
+                        None => step_loss,
+                    });
+                    h = h_next;
+                }
+                if let Some(loss) = chunk_loss {
+                    gradients.add(&loss, model.params())?;
                     losses.push(loss.without_autodiff());
                 }
-                self.critic_opt
-                    .step(self.critic.net.params_mut(), gradients, &self.lr_schedule)?;
             }
+            self.actor_opt
+                .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
         }
-        let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
-        let mut mean = self.critic.mean.zeros_like();
-        let mut square = mean.clone();
-        for offset in (0..m).step_by(chunk_rows) {
-            let values = post
-                .clone()
-                .slice_dim(0, offset..offset + chunk_rows.min(m - offset));
-            mean = mean + values.clone().sum_dim(0).squeeze_dim(0);
-            square = square + values.square().sum_dim(0).squeeze_dim(0);
+        let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
+        self.update_actor_ema();
+        if self.spec.obs_norm {
+            let obs_flat = obs.reshape([m, spec.history_dim]);
+            self.update_obs_normalizer(&obs_flat, rows, chunk_rows);
         }
-        let mean = mean / f64::from(rows);
-        let var = (square / f64::from(rows) - mean.clone().square()).clamp_min(1e-6);
-        self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
-        self.critic.var = ema(&self.critic.var, &var, 0.99);
-        self.key = self.key.child(0);
-        self.iteration += 1;
-        self.env_steps = env_steps;
-        Ok(Update {
-            targets,
+        self.finish_critic_and_step(
+            &batch.critic_pre,
+            &batch.critic_post,
+            &batch.reward,
+            &batch.terminal,
+            &batch.done,
+            &batch.next_value,
+            rows,
+            m,
+            chunk_rows,
+            env_steps,
             actor_loss,
-            critic_loss,
-        })
+            &device,
+        )
     }
 
     /// Fits the actor and critic with a caller-selected actor sample count.
@@ -671,18 +1021,12 @@ impl Learner {
     ) -> Result<Update> {
         let spec = self.spec;
         let (history, worlds, rows) = batch.shape(spec)?;
-        if chunk_rows == 0 || regression_rows == 0 {
+        if regression_rows == 0 {
             return Err(Error::Invalid(
                 "optimizer chunk and regression rows must be positive".into(),
             ));
         }
-        if self.iteration >= u32::MAX / (CRITIC_EPOCHS * CRITIC_MINIBATCHES as u32) {
-            return Err(Error::Invalid("learner step count exhausted".into()));
-        }
-        let env_steps = self
-            .env_steps
-            .checked_add(u64::from(rows))
-            .ok_or_else(|| Error::Invalid("environment step count exhausted".into()))?;
+        let env_steps = self.begin_window(rows, chunk_rows)?;
         let m = history * worlds;
         let t =
             u32::try_from(history).map_err(|_| Error::Invalid("too many rollout frames".into()))?;
@@ -706,15 +1050,7 @@ impl Learner {
             &self.action_layout,
             &self.lr_schedule,
         )?;
-        let reg_weight = if self.action_layout.is_single_default_position() {
-            scale.clone()
-        } else {
-            let factors = Tensor::from_data(
-                TensorData::new(self.action_layout.regression_scale_factors(), [spec.joints]),
-                &device,
-            );
-            scale.clone() * factors
-        };
+        let reg_weight = self.regression_weight(&scale, &device);
         let history = batch
             .history
             .clone()
@@ -757,72 +1093,43 @@ impl Learner {
                 .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
         }
         let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
-        let decay =
-            0.999f64.min((1. + f64::from(self.iteration)) / (10. + f64::from(self.iteration)));
-        for (old, new) in self.ema.params_mut().zip(self.actor.params()) {
-            old.value = ema(&old.value, &new.value, decay);
-        }
-
-        let targets = td_lambda(
-            &batch.reward.clone().without_autodiff(),
-            &batch.terminal.clone().without_autodiff(),
-            &batch.done.clone().without_autodiff(),
-            &batch.next_value.clone().without_autodiff(),
-        )?;
-        let y = targets.clone().reshape([m]);
-        let pre = batch
-            .critic_pre
-            .clone()
-            .without_autodiff()
-            .reshape([m, spec.critic_dim]);
-        let post = batch
-            .critic_post
-            .clone()
-            .without_autodiff()
-            .reshape([m, spec.critic_dim]);
-        let critic_key = self.key.child(2);
-        let mini = m / CRITIC_MINIBATCHES;
-        let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
-        let mut losses = Vec::new();
-        for epoch in 0..CRITIC_EPOCHS {
-            let perm = critic_key.child(epoch).permutation(rows);
-            for ids in perm.chunks_exact(mini) {
-                let model = self.critic.trainable(self.precision);
-                let mut gradients = Accumulator::default();
-                for subset in ids.chunks(chunk_rows) {
-                    let ix = indices(subset, &device);
-                    let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
-                    let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
-                    gradients.add(&loss, model.net.params())?;
-                    losses.push(loss.without_autodiff());
-                }
-                self.critic_opt
-                    .step(self.critic.net.params_mut(), gradients, &self.lr_schedule)?;
-            }
-        }
-        let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
-        let mut mean = self.critic.mean.zeros_like();
-        let mut square = mean.clone();
-        for offset in (0..m).step_by(chunk_rows) {
-            let values = post
-                .clone()
-                .slice_dim(0, offset..offset + chunk_rows.min(m - offset));
-            mean = mean + values.clone().sum_dim(0).squeeze_dim(0);
-            square = square + values.square().sum_dim(0).squeeze_dim(0);
-        }
-        let mean = mean / f64::from(rows);
-        let var = (square / f64::from(rows) - mean.clone().square()).clamp_min(1e-6);
-        self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
-        self.critic.var = ema(&self.critic.var, &var, 0.99);
-        self.key = self.key.child(0);
-        self.iteration += 1;
-        self.env_steps = env_steps;
-        Ok(Update {
-            targets,
+        self.update_actor_ema();
+        self.finish_critic_and_step(
+            &batch.critic_pre,
+            &batch.critic_post,
+            &batch.reward,
+            &batch.terminal,
+            &batch.done,
+            &batch.next_value,
+            rows,
+            m,
+            chunk_rows,
+            env_steps,
             actor_loss,
-            critic_loss,
-        })
+            &device,
+        )
     }
+}
+
+fn compute_batch_mean_var(
+    data: &Tensor<2>,
+    rows: u32,
+    chunk_rows: usize,
+    template: &Tensor<1>,
+) -> (Tensor<1>, Tensor<1>) {
+    let m = data.dims()[0];
+    let mut mean = template.zeros_like();
+    let mut square = mean.clone();
+    for offset in (0..m).step_by(chunk_rows) {
+        let values = data
+            .clone()
+            .slice_dim(0, offset..offset + chunk_rows.min(m - offset));
+        mean = mean + values.clone().sum_dim(0).squeeze_dim(0);
+        square = square + values.square().sum_dim(0).squeeze_dim(0);
+    }
+    let mean = mean / f64::from(rows);
+    let var = (square / f64::from(rows) - mean.clone().square()).clamp_min(1e-6);
+    (mean, var)
 }
 
 fn mean_loss(losses: Vec<Tensor<1>>, count: f64) -> f32 {
@@ -1035,6 +1342,414 @@ mod tests {
         let mut fresh = Learner::with_spec(99, spec, d)?;
         fresh.load_policy(&path)?;
         assert_eq!(fresh.eval_act_obs(&x)?.into_data(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn obs_norm_updates_statistics_changes_output_and_round_trips() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("obs_norm_ff.bpk");
+        let policy_path = dir.path().join("obs_norm_actor.bpk");
+        let d = &Device::flex();
+        let spec = PolicySpec::feed_forward(6, 10, 3)
+            .with_actor_hidden([16, 8, 0])
+            .with_critic_hidden([12, 6, 0])
+            .with_obs_norm(true);
+        let mut learner = Learner::with_spec(21, spec, d)?;
+        assert!(learner.obs_normalization_enabled());
+
+        // Observations with non-zero mean (10.0) and non-unit variance.
+        let mut obs_vals = Vec::with_capacity(2 * 2 * 6);
+        for row in 0..4 {
+            let base = if row < 2 { 8.0f32 } else { 12.0f32 };
+            for col in 0..6 {
+                obs_vals.push(base + col as f32 * 0.5);
+            }
+        }
+        let batch = FeedForwardBatch {
+            obs: Tensor::from_data(TensorData::new(obs_vals, [2, 2, 6]), d),
+            action: Tensor::zeros([2, 2, 3], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, 3], d),
+            critic_pre: Tensor::ones([2, 2, 10], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, 10], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: Tensor::zeros([2, 2], d),
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let scale = Tensor::ones([3], d);
+        let update = learner.update_feedforward(&batch, &scale, 2, 4)?;
+        assert!(update.actor_loss.is_finite());
+
+        // Mean of [8+0.5c, 8+0.5c, 12+0.5c, 12+0.5c] is 10+0.5c; variance is 4.0.
+        let mean_vals = learner
+            .actor
+            .obs_mean
+            .as_ref()
+            .unwrap()
+            .clone()
+            .into_data()
+            .try_into_vec::<f32>()
+            .unwrap();
+        let var_vals = learner
+            .actor
+            .obs_var
+            .as_ref()
+            .unwrap()
+            .clone()
+            .into_data()
+            .try_into_vec::<f32>()
+            .unwrap();
+        for (c, (&m, &v)) in mean_vals.iter().zip(var_vals.iter()).enumerate() {
+            let expected_m = 0.01 * (10.0 + 0.5 * c as f32);
+            let expected_v = 0.99 * 1.0 + 0.01 * 4.0;
+            assert!(
+                (m - expected_m).abs() < 1e-5,
+                "mean[{c}]: {m} vs {expected_m}"
+            );
+            assert!(
+                (v - expected_v).abs() < 1e-5,
+                "var[{c}]: {v} vs {expected_v}"
+            );
+        }
+        assert_eq!(
+            learner.ema.obs_mean.as_ref().unwrap().clone().into_data(),
+            learner.actor.obs_mean.as_ref().unwrap().clone().into_data()
+        );
+
+        let probe = Tensor::from_data([[15.0f32, -5.0, 3.0, 20.0, -10.0, 8.0]], d);
+        let out_normed = learner.eval_act_obs(&probe)?.into_data();
+
+        // Changing obs_mean/obs_var must change the actor output.
+        let mut unnormed_probe_learner = learner.clone();
+        unnormed_probe_learner.ema.obs_mean = Some(Tensor::zeros([6], d));
+        unnormed_probe_learner.ema.obs_var = Some(Tensor::ones([6], d));
+        let out_unnormed = unnormed_probe_learner.eval_act_obs(&probe)?.into_data();
+        assert_ne!(out_normed, out_unnormed);
+
+        // Full learner checkpoint round-trip.
+        learner.save(&path)?;
+        let restored = Learner::load(&path, d)?;
+        assert_eq!(restored.spec(), spec);
+        assert_eq!(restored.eval_act_obs(&probe)?.into_data(), out_normed);
+
+        // ActorPolicy checkpoint round-trip + to_device preserves obs_mean/obs_var.
+        let policy = learner.actor_policy().to_device(d);
+        let live_out = policy.act_obs(&probe)?.into_data();
+        policy
+            .checkpoint()
+            .into_writer()
+            .write_to_file(&policy_path)?;
+        let loaded_policy = Learner::with_spec(1, spec, d)?
+            .actor_policy()
+            .load_checkpoint(&crate::Checkpoint::open(&policy_path)?)?;
+        assert_eq!(loaded_policy.act_obs(&probe)?.into_data(), live_out);
+
+        // Warm-start into different critic_dim + critic_hidden succeeds and preserves obs_norm stats.
+        let rough_spec = PolicySpec::feed_forward(6, 24, 3)
+            .with_actor_hidden([16, 8, 0])
+            .with_critic_hidden([32, 16, 8])
+            .with_obs_norm(true);
+        let mut rough = Learner::with_spec(99, rough_spec, d)?;
+        rough.load_policy(&path)?;
+        assert_eq!(rough.eval_act_obs(&probe)?.into_data(), out_normed);
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_vjp_matches_finite_differences() -> Result<()> {
+        let d = &Device::flex();
+        for obs_norm in [false, true] {
+            let spec = PolicySpec::recurrent(4, 6, 3, 5)
+                .with_actor_hidden([8, 4, 0])
+                .with_critic_hidden([8, 0, 0])
+                .with_obs_norm(obs_norm);
+            let mut learner = Learner::with_spec(33, spec, d)?;
+            let batch = RecurrentBatch {
+                obs: Tensor::from_data(
+                    TensorData::new(
+                        (0..16).map(|i| (i as f32 * 0.37).sin()).collect(),
+                        [2, 2, 4],
+                    ),
+                    d,
+                ),
+                initial_hidden: Tensor::from_data(
+                    TensorData::new(
+                        (0..10).map(|i| (i as f32 * 0.29).cos() * 0.5).collect(),
+                        [2, 5],
+                    ),
+                    d,
+                ),
+                action: Tensor::zeros([2, 2, 3], d),
+                raw_loss_action_grad: Tensor::from_data(
+                    TensorData::new(
+                        (0..12).map(|i| (i as f32 * 0.41).sin()).collect(),
+                        [2, 2, 3],
+                    ),
+                    d,
+                ),
+                critic_pre: Tensor::ones([2, 2, 6], d) * 0.1,
+                critic_post: Tensor::ones([2, 2, 6], d) * 0.2,
+                reward: Tensor::ones([2, 2], d),
+                terminal: Tensor::zeros([2, 2], d),
+                done: Tensor::zeros([2, 2], d),
+                next_value: Tensor::zeros([2, 2], d),
+            };
+            let scale = Tensor::ones([3], d);
+            learner.update_recurrent(&batch, &scale, 2, 4)?;
+            // Check that default (BF16) VJP also runs cleanly and produces finite gradients.
+            let bf16_obs = Tensor::from_data(
+                TensorData::new(
+                    (0..8).map(|i| (i as f32 * 0.53).cos() * 0.4).collect(),
+                    [2, 4],
+                ),
+                d,
+            );
+            let bf16_hid = Tensor::from_data(
+                TensorData::new(
+                    (0..10).map(|i| (i as f32 * 0.61).sin() * 0.3).collect(),
+                    [2, 5],
+                ),
+                d,
+            );
+            let bf16_d_act = Tensor::from_data(
+                TensorData::new((0..6).map(|i| (i as f32 * 0.71).sin()).collect(), [2, 3]),
+                d,
+            );
+            let bf16_d_hid = Tensor::from_data(
+                TensorData::new((0..10).map(|i| (i as f32 * 0.83).cos()).collect(), [2, 5]),
+                d,
+            );
+            let (bf16_gx, bf16_gh) =
+                learner.actor_vjp_recurrent(&bf16_obs, &bf16_hid, &bf16_d_act, &bf16_d_hid)?;
+            assert!(bf16_gx.is_finite().all().into_scalar::<bool>());
+            assert!(bf16_gh.is_finite().all().into_scalar::<bool>());
+
+            // Run exact finite-difference verification in FP32 so BF16 quantization doesn't alias eps.
+            learner.precision = DType::F32;
+
+            let obs_vec: Vec<f32> = (0..8).map(|i| (i as f32 * 0.53).cos() * 0.4).collect();
+            let hid_vec: Vec<f32> = (0..10).map(|i| (i as f32 * 0.61).sin() * 0.3).collect();
+            let d_act_vec: Vec<f32> = (0..6).map(|i| (i as f32 * 0.71).sin()).collect();
+            let d_hid_vec: Vec<f32> = (0..10).map(|i| (i as f32 * 0.83).cos()).collect();
+
+            let obs = Tensor::from_data(TensorData::new(obs_vec.clone(), [2, 4]), d);
+            let hid = Tensor::from_data(TensorData::new(hid_vec.clone(), [2, 5]), d);
+            let d_act = Tensor::from_data(TensorData::new(d_act_vec, [2, 3]), d);
+            let d_hid = Tensor::from_data(TensorData::new(d_hid_vec, [2, 5]), d);
+
+            let (grad_obs, grad_hid) = learner.actor_vjp_recurrent(&obs, &hid, &d_act, &d_hid)?;
+            let got_obs = grad_obs.into_data().try_into_vec::<f32>().unwrap();
+            let got_hid = grad_hid.into_data().try_into_vec::<f32>().unwrap();
+            assert!(got_obs.iter().any(|v| v.abs() > 1e-4));
+            assert!(got_hid.iter().any(|v| v.abs() > 1e-4));
+
+            let eval_objective = |o: &[f32], h: &[f32]| -> Result<f32> {
+                let o_t = Tensor::from_data(TensorData::new(o.to_vec(), [2, 4]), d);
+                let h_t = Tensor::from_data(TensorData::new(h.to_vec(), [2, 5]), d);
+                let (a, hn) = learner.act_recurrent(&o_t, &h_t)?;
+                let obj = (a * d_act.clone()).sum() + (hn * d_hid.clone()).sum();
+                Ok(obj.into_scalar())
+            };
+
+            let eps = 1e-3f32;
+            for idx in 0..obs_vec.len() {
+                let mut plus = obs_vec.clone();
+                let mut minus = obs_vec.clone();
+                plus[idx] += eps;
+                minus[idx] -= eps;
+                let fd = (eval_objective(&plus, &hid_vec)? - eval_objective(&minus, &hid_vec)?)
+                    / (2.0 * eps);
+                assert!(
+                    (got_obs[idx] - fd).abs() < 1e-3,
+                    "obs_norm={obs_norm} grad_obs[{idx}]: analytic={} fd={fd}",
+                    got_obs[idx]
+                );
+            }
+            for idx in 0..hid_vec.len() {
+                let mut plus = hid_vec.clone();
+                let mut minus = hid_vec.clone();
+                plus[idx] += eps;
+                minus[idx] -= eps;
+                let fd = (eval_objective(&obs_vec, &plus)? - eval_objective(&obs_vec, &minus)?)
+                    / (2.0 * eps);
+                assert!(
+                    (got_hid[idx] - fd).abs() < 1e-3,
+                    "obs_norm={obs_norm} grad_hid[{idx}]: analytic={} fd={fd}",
+                    got_hid[idx]
+                );
+            }
+
+            // Dimension mismatch checks.
+            assert!(
+                learner
+                    .actor_vjp_recurrent(&obs, &hid, &Tensor::ones([2, 2], d), &d_hid)
+                    .is_err()
+            );
+            assert!(
+                learner
+                    .actor_vjp_recurrent(&obs, &hid, &d_act, &Tensor::ones([2, 4], d))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_update_resets_hidden_on_done_and_round_trips_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recurrent_learner.bpk");
+        let d = &Device::flex();
+        let spec = PolicySpec::recurrent(6, 10, 3, 5)
+            .with_actor_hidden([12, 6, 0])
+            .with_critic_hidden([16, 8, 0])
+            .with_obs_norm(true);
+        assert_eq!(spec.arch(), PolicyArch::Recurrent);
+
+        let mut base = Learner::with_spec(51, spec, d)?;
+        // First do one step so head weights are non-zero.
+        let warmup_batch = RecurrentBatch {
+            obs: Tensor::from_data(
+                TensorData::new(
+                    (0..24).map(|i| (i as f32 * 0.21).sin()).collect(),
+                    [2, 2, 6],
+                ),
+                d,
+            ),
+            initial_hidden: Tensor::from_data(
+                TensorData::new((0..10).map(|i| (i as f32 * 0.13).cos()).collect(), [2, 5]),
+                d,
+            ),
+            action: Tensor::zeros([2, 2, 3], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, 3], d),
+            critic_pre: Tensor::ones([2, 2, 10], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, 10], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: Tensor::zeros([2, 2], d),
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let scale = Tensor::ones([3], d);
+        let warmup_update = base.update_recurrent(&warmup_batch, &scale, 1, 4)?;
+        assert!(warmup_update.actor_loss.is_finite());
+        assert!(warmup_update.critic_loss > 0. && warmup_update.critic_loss.is_finite());
+        assert_eq!(base.iteration(), 1);
+        assert_eq!(base.env_steps(), 4);
+
+        // Verify `done[0, w]` resets `h` at `t=1` to 0:
+        // Keep t=0 gradient zero for world 0 and set done[0, 0] = true; then varying
+        // initial_hidden[0] and obs[0, 0] (with obs_norm=false so obs_norm doesn't see obs[0,0])
+        // must yield identical actor_loss and actor weights!
+        let no_norm_spec = spec.with_obs_norm(false);
+        let mut l_a = Learner::with_spec(51, no_norm_spec, d)?;
+        l_a.update_recurrent(&warmup_batch, &scale, 1, 4)?;
+        let mut l_b = l_a.clone();
+
+        // t=0 live=0 (grad=0) on world 0, live=1 on t=1 for all worlds.
+        let grad_data = [
+            // t=0: world 0 has 0 grad, world 1 has 1 grad
+            0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, // t=1: both worlds have 1 grad
+            1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ];
+        let done_mask = Tensor::from_data([[true, false], [false, false]], d);
+        let obs_a = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    // t=0: w0, w1
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6,
+                    // t=1: w0, w1
+                    0.7, 0.8, 0.9, 1.0, 1.1, 1.2, -0.1, -0.2, -0.3, -0.4, -0.5, -0.6,
+                ],
+                [2, 2, 6],
+            ),
+            d,
+        );
+        let obs_b = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    // t=0: w0 completely different, w1 identical
+                    -50.0, 40.0, -30.0, 20.0, -10.0, 99.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6,
+                    // t=1: identical
+                    0.7, 0.8, 0.9, 1.0, 1.1, 1.2, -0.1, -0.2, -0.3, -0.4, -0.5, -0.6,
+                ],
+                [2, 2, 6],
+            ),
+            d,
+        );
+        let hid_a = Tensor::from_data([[0.5f32; 5], [0.2; 5]], d);
+        let hid_b = Tensor::from_data([[-9.0f32; 5], [0.2; 5]], d);
+
+        let batch_a = RecurrentBatch {
+            obs: obs_a,
+            initial_hidden: hid_a,
+            action: Tensor::zeros([2, 2, 3], d),
+            raw_loss_action_grad: Tensor::from_data(
+                TensorData::new(grad_data.to_vec(), [2, 2, 3]),
+                d,
+            ),
+            critic_pre: Tensor::ones([2, 2, 10], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, 10], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: done_mask.clone(),
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let batch_b = RecurrentBatch {
+            obs: obs_b,
+            initial_hidden: hid_b,
+            action: Tensor::zeros([2, 2, 3], d),
+            raw_loss_action_grad: Tensor::from_data(
+                TensorData::new(grad_data.to_vec(), [2, 2, 3]),
+                d,
+            ),
+            critic_pre: Tensor::ones([2, 2, 10], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, 10], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: done_mask,
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let upd_a = l_a.update_recurrent(&batch_a, &scale, 1, 4)?;
+        let upd_b = l_b.update_recurrent(&batch_b, &scale, 1, 4)?;
+        assert!((upd_a.actor_loss - upd_b.actor_loss).abs() < 1e-6);
+
+        // If done[0, 0] is false instead, actor_loss must differ because hid_b[0] leaks into t=1.
+        let mut l_c = Learner::with_spec(51, no_norm_spec, d)?;
+        l_c.update_recurrent(&warmup_batch, &scale, 1, 4)?;
+        let batch_c = RecurrentBatch {
+            done: Tensor::zeros([2, 2], d),
+            ..batch_b
+        };
+        let upd_c = l_c.update_recurrent(&batch_c, &scale, 1, 4)?;
+        assert!((upd_a.actor_loss - upd_c.actor_loss).abs() > 1e-5);
+
+        // Save/load round-trip on the obs_norm=true recurrent learner preserves exact FP32 outputs.
+        base.save(&path)?;
+        let restored = Learner::load(&path, d)?;
+        assert_eq!(restored.spec(), spec);
+        let probe_x = Tensor::from_data([[0.3f32, -0.4, 0.5, -0.6, 0.7, -0.8]], d);
+        let probe_h = base.init_hidden(1, d)?;
+        let (exp_a, exp_h) = base.eval_act_recurrent(&probe_x, &probe_h)?;
+        let (got_a, got_h) = restored.eval_act_recurrent(&probe_x, &probe_h)?;
+        assert_eq!(got_a.into_data(), exp_a.clone().into_data());
+        assert_eq!(got_h.into_data(), exp_h.clone().into_data());
+
+        // ActorPolicy::act_recurrent matches live actor.
+        let (live_a, live_h) = base.act_recurrent(&probe_x, &probe_h)?;
+        let (pol_a, pol_h) = base.actor_policy().act_recurrent(&probe_x, &probe_h)?;
+        assert_eq!(pol_a.into_data(), live_a.into_data());
+        assert_eq!(pol_h.into_data(), live_h.into_data());
+
+        // load_policy warm-start onto a different critic_dim + critic_hidden succeeds.
+        let rough_spec = PolicySpec::recurrent(6, 20, 3, 5)
+            .with_actor_hidden([12, 6, 0])
+            .with_critic_hidden([24, 12, 6])
+            .with_obs_norm(true);
+        let mut rough = Learner::with_spec(88, rough_spec, d)?;
+        rough.load_policy(&path)?;
+        let (warm_a, warm_h) = rough.eval_act_recurrent(&probe_x, &probe_h)?;
+        assert_eq!(warm_a.into_data(), exp_a.into_data());
+        assert_eq!(warm_h.into_data(), exp_h.into_data());
         Ok(())
     }
 }
