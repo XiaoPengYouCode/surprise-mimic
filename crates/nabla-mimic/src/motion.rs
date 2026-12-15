@@ -277,7 +277,6 @@ fn resample(raw: &[Vec<f64>], m: &Model) -> Result<Vec<Vec<f64>>> {
     let width = m.qpos();
     let n = (((raw.len() - 1) as f64 / 30.) / 0.02).ceil() as usize;
     let mut frames = Vec::with_capacity(n);
-    let mut lows = Vec::with_capacity(n);
     for i in 0..n {
         let x = (i as f64 * 0.02) * 30.;
         let t = (x.floor() as usize).min(raw.len() - 2);
@@ -297,16 +296,7 @@ fn resample(raw: &[Vec<f64>], m: &Model) -> Result<Vec<Vec<f64>>> {
             (qa * ((1. - w) * theta).sin() + qb * (w * theta).sin()) / theta.sin()
         };
         q[3..7].copy_from_slice(&wxyz(UnitQuaternion::new_normalize(r)));
-        lows.push(m.foot_min(&q));
         frames.push(q);
-    }
-    lows.sort_unstable_by(f64::total_cmp);
-    let rank = (lows.len() - 1) as f64 * 0.05;
-    let l = rank.floor() as usize;
-    let h = rank.ceil() as usize;
-    let floor = lows[l] + (lows[h] - lows[l]) * (rank - l as f64);
-    for q in &mut frames {
-        q[2] -= floor
     }
     Ok(frames)
 }
