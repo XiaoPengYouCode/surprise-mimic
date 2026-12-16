@@ -34,22 +34,40 @@ impl Sampler {
     }
 
     pub fn checkpoint_tensors(&self) -> Vec<PackTensor> {
-        vec![
+        let mut tensors = vec![
             pack_vector("sampler.stat", self.stat.clone()),
             pack_vector("sampler.past", self.past.clone()),
-        ]
+        ];
+        if !self.failures.is_empty() {
+            tensors.push(pack_vector("sampler.failures", self.failures.clone()));
+        }
+        tensors
     }
 
     pub fn from_tensors(tensors: &BTreeMap<String, PackTensor>) -> Result<Self> {
-        let stat = vector_from_tensors(tensors, "sampler.stat")?;
-        let past = vector_from_tensors(tensors, "sampler.past")?;
+        let stat: Vec<f32> = vector_from_tensors(tensors, "sampler.stat")?;
+        let past: Vec<f32> = vector_from_tensors(tensors, "sampler.past")?;
         if stat.len() != past.len() {
             return Err(Error::Checkpoint("inconsistent sampler bin counts".into()));
         }
+        let failures = if tensors.contains_key("sampler.failures") {
+            let failures: Vec<f64> = vector_from_tensors(tensors, "sampler.failures")?;
+            if failures.len() != stat.len() {
+                return Err(Error::Checkpoint("inconsistent sampler bin counts".into()));
+            }
+            if failures.iter().any(|w| !w.is_finite() || *w < 0.) {
+                return Err(Error::Checkpoint(
+                    "invalid sampler failure weights".into(),
+                ));
+            }
+            failures
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             stat,
             past,
-            failures: Vec::new(),
+            failures,
         })
     }
 
@@ -284,7 +302,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_restores_sampler_statistics_and_starts_new_probes() -> Result<()> {
+    fn resume_restores_sampler_statistics_and_failures() -> Result<()> {
         let valid = [true; BIN * 2];
         let mut sampler = Sampler::new(&valid)?;
         sampler.update(&[0], &[0.25], &valid)?;
@@ -297,9 +315,29 @@ mod tests {
         let mut resumed = Sampler::from_tensors(&checkpoint.tensors)?;
         assert_eq!(resumed.stat, sampler.stat);
         assert_eq!(resumed.past, sampler.past);
-        assert!(resumed.failures.is_empty());
+        assert_eq!(resumed.failures, sampler.failures);
+
+        sampler.record_probes(&[(0, 0)], &[1], &[true])?;
         resumed.record_probes(&[(0, 0)], &[1], &[true])?;
         assert_eq!(resumed.failures, sampler.failures);
+        Ok(())
+    }
+
+    #[test]
+    fn resume_accepts_legacy_checkpoint_without_failures() -> Result<()> {
+        let valid = [true; BIN * 2];
+        let mut sampler = Sampler::new(&valid)?;
+        sampler.update(&[0], &[0.25], &valid)?;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.bpk");
+        burn::store::burn_pack::Writer::new(sampler.checkpoint_tensors()).write_to_file(&path)?;
+        let checkpoint = surprise_po::Checkpoint::open(path)?;
+        assert!(!checkpoint.tensors.contains_key("sampler.failures"));
+        let resumed = Sampler::from_tensors(&checkpoint.tensors)?;
+        assert_eq!(resumed.stat, sampler.stat);
+        assert_eq!(resumed.past, sampler.past);
+        assert!(resumed.failures.is_empty());
         Ok(())
     }
 }
