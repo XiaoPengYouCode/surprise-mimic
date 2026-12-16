@@ -132,6 +132,7 @@ pub(crate) struct ForestDims {
     pub u_sp_desc_ptr: usize,
     pub u_sp_desc_ind: usize,
     pub u_sp_desc_csr: usize,
+    pub u_sp_csr_map: usize,
     pub u_level_ptr: usize,
     pub u_level_bodies: usize,
     pub u_child_ptr: usize,
@@ -380,6 +381,26 @@ impl PackedForestModel {
         u.extend_from_slice(&desc_ind);
         let u_sp_desc_csr = u.len();
         u.extend_from_slice(&desc_csr);
+
+        // Symmetric CSR index table for `nv <= 64` 32-lane register-resident sparse Cholesky solve:
+        // lower `(i, j)` (`i > j`) and upper `(j, i)` (`j < i`) both store `csr_idx(i, j)` so both
+        // `L^T y = rhs` and `L x = z` perform O(1) coalesced lane reads with zero Shared writes.
+        let u_sp_csr_map = u.len();
+        if nv <= 64 {
+            let mut sp_map = vec![NONE_U32; nv * nv];
+            for i in 0..nv {
+                let rs = sparse.row_ptr[i];
+                let re = sparse.row_ptr[i + 1];
+                for p in rs..re {
+                    let j = sparse.col_ind[p];
+                    sp_map[i * nv + j] = p as u32;
+                    sp_map[j * nv + i] = p as u32;
+                }
+            }
+            u.extend_from_slice(&sp_map);
+        } else {
+            u.push(NONE_U32);
+        }
 
         // Pack body depth levels and child adjacency for lock-free 32-lane tree sweeps.
         let depths = layout.topology.depths();
@@ -1138,6 +1159,7 @@ impl PackedForestModel {
             u_sp_desc_ptr,
             u_sp_desc_ind,
             u_sp_desc_csr,
+            u_sp_csr_map,
             u_level_ptr,
             u_level_bodies,
             u_child_ptr,
@@ -1407,8 +1429,12 @@ fn sparse_chol_factor_32(
     sync_cube();
 }
 
-/// Exact `O(nnz)` 32-lane level-parallel tree `L^T D L x = rhs` solve (`mj_solveM`)
+/// Exact `O(nnz)` 32-lane tree `L^T D L x = rhs` solve (`mj_solveM`)
 /// using the CSR leaves-first factor produced by [`sparse_chol_factor_32`].
+///
+/// For `nv <= 64` (1 register per lane when `nv <= 32`, 2 registers when `32 < nv <= 64`),
+/// the solution vector stays resident in registers across all 3 passes and communicates
+/// via 1-cycle uniform `plane_shuffle`, collapsing `2 * max_dof_depth + 2` barriers down to 1.
 #[cube]
 fn sparse_chol_solve_32(
     model_u: &[u32],
@@ -1419,69 +1445,209 @@ fn sparse_chol_solve_32(
     lane: usize,
     #[comptime] d: ForestDims,
 ) {
-    let mut i = lane;
-    while i < d.nv {
-        mat[out_at + i] = mat[rhs_at + i];
-        i += 32;
-    }
-    sync_cube();
-    // 1. Solve L^T y = rhs (level-by-level leaves-to-root: leaf level `max_dof_depth` has zero
-    //    descendants, so start at `step = 1` when `max_dof_depth > 0`).
-    let mut step = 1usize;
-    while step <= d.max_dof_depth {
-        let lv = d.max_dof_depth - step;
-        let ls = model_u[d.u_dof_lvl_ptr + lv] as usize;
-        let le = model_u[d.u_dof_lvl_ptr + lv + 1] as usize;
-        let mut idx = ls + lane;
-        while idx < le {
-            let j = model_u[d.u_dof_lvl_ids + idx] as usize;
-            let ds = model_u[d.u_sp_desc_ptr + j] as usize;
-            let de = model_u[d.u_sp_desc_ptr + j + 1] as usize;
-            let mut yj = mat[out_at + j];
-            let mut q = ds;
-            while q < de {
-                let desc = model_u[d.u_sp_desc_ind + q] as usize;
-                let csr = model_u[d.u_sp_desc_csr + q] as usize;
-                yj -= mat[chol_at + csr] * mat[out_at + desc];
-                q += 1;
-            }
-            mat[out_at + j] = yj;
-            idx += 32;
+    if d.nv <= 32usize {
+        let mut y0 = 0.0f32;
+        let mut inv_d0 = 0.0f32;
+        if lane < d.nv {
+            y0 = mat[rhs_at + lane];
+            let diag0 = (model_u[d.u_sp_row_ptr + lane + 1] as usize) - 1;
+            inv_d0 = 1.0f32 / mat[chol_at + diag0];
         }
-        sync_cube();
-        step += 1;
-    }
-    // 2. Solve D z = y (fully parallel across all DOFs).
-    let mut i = lane;
-    while i < d.nv {
-        let diag_idx = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
-        mat[out_at + i] = mat[out_at + i] / mat[chol_at + diag_idx];
-        i += 32;
-    }
-    sync_cube();
-    // 3. Solve L x = z (level-by-level root-to-leaves: every DOF at `lv` reads only
-    //    strict ancestors at depth < `lv`, zero conflicts across lanes).
-    let mut lv = 1usize;
-    while lv <= d.max_dof_depth {
-        let ls = model_u[d.u_dof_lvl_ptr + lv] as usize;
-        let le = model_u[d.u_dof_lvl_ptr + lv + 1] as usize;
-        let mut idx = ls + lane;
-        while idx < le {
-            let i = model_u[d.u_dof_lvl_ids + idx] as usize;
+        // 1. Solve L^T y = rhs (leaves-to-root, uniform across all 32 lanes, 0 barriers).
+        let mut step = 0usize;
+        while step < d.nv {
+            let i = d.nv - 1 - step;
             let rs = model_u[d.u_sp_row_ptr + i] as usize;
-            let diag_idx = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
-            let mut xi = mat[out_at + i];
-            let mut p = rs;
-            while p < diag_idx {
-                let j = model_u[d.u_sp_col_ind + p] as usize;
-                xi -= mat[chol_at + p] * mat[out_at + j];
-                p += 1;
+            let diag_i = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
+            if rs < diag_i {
+                let yi = plane_shuffle(y0, i as u32);
+                if lane < i {
+                    let p = model_u[d.u_sp_csr_map + i * d.nv + lane];
+                    if p != NONE_U32 {
+                        y0 -= mat[chol_at + (p as usize)] * yi;
+                    }
+                }
             }
-            mat[out_at + i] = xi;
-            idx += 32;
+            step += 1;
+        }
+        // 2. Solve D z = y (register-only, 0 barriers).
+        y0 *= inv_d0;
+        // 3. Solve L x = z (root-to-leaves, uniform across all 32 lanes, 0 barriers).
+        let mut j = 0usize;
+        while j < d.nv {
+            if model_u[d.u_sp_desc_ptr + j] < model_u[d.u_sp_desc_ptr + j + 1] {
+                let xj = plane_shuffle(y0, j as u32);
+                if lane > j && lane < d.nv {
+                    let p = model_u[d.u_sp_csr_map + j * d.nv + lane];
+                    if p != NONE_U32 {
+                        y0 -= mat[chol_at + (p as usize)] * xj;
+                    }
+                }
+            }
+            j += 1;
+        }
+        if lane < d.nv {
+            mat[out_at + lane] = y0;
         }
         sync_cube();
-        lv += 1;
+    } else if d.nv <= 64usize {
+        let lane1 = lane + 32usize;
+        let mut y0 = mat[rhs_at + lane];
+        let diag0 = (model_u[d.u_sp_row_ptr + lane + 1] as usize) - 1;
+        let inv_d0 = 1.0f32 / mat[chol_at + diag0];
+        let mut y1 = 0.0f32;
+        let mut inv_d1 = 0.0f32;
+        if lane1 < d.nv {
+            y1 = mat[rhs_at + lane1];
+            let diag1 = (model_u[d.u_sp_row_ptr + lane1 + 1] as usize) - 1;
+            inv_d1 = 1.0f32 / mat[chol_at + diag1];
+        }
+        // 1a. L^T y = rhs for upper block i = nv-1..32.
+        let hi_cnt = d.nv - 32usize;
+        let mut step = 0usize;
+        while step < hi_cnt {
+            let i = d.nv - 1 - step;
+            let rs = model_u[d.u_sp_row_ptr + i] as usize;
+            let diag_i = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
+            if rs < diag_i {
+                let yi = plane_shuffle(y1, (i - 32usize) as u32);
+                let row_off = d.u_sp_csr_map + i * d.nv;
+                let p0 = model_u[row_off + lane];
+                if p0 != NONE_U32 {
+                    y0 -= mat[chol_at + (p0 as usize)] * yi;
+                }
+                if lane1 < i {
+                    let p1 = model_u[row_off + lane1];
+                    if p1 != NONE_U32 {
+                        y1 -= mat[chol_at + (p1 as usize)] * yi;
+                    }
+                }
+            }
+            step += 1;
+        }
+        // 1b. L^T y = rhs for lower block i = 31..0 (y1 is untouched since lane1 >= 32 > i).
+        let mut step = 0usize;
+        while step < 32usize {
+            let i = 31usize - step;
+            let rs = model_u[d.u_sp_row_ptr + i] as usize;
+            let diag_i = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
+            if rs < diag_i {
+                let yi = plane_shuffle(y0, i as u32);
+                if lane < i {
+                    let p0 = model_u[d.u_sp_csr_map + i * d.nv + lane];
+                    if p0 != NONE_U32 {
+                        y0 -= mat[chol_at + (p0 as usize)] * yi;
+                    }
+                }
+            }
+            step += 1;
+        }
+        // 2. Solve D z = y.
+        y0 *= inv_d0;
+        y1 *= inv_d1;
+        // 3a. L x = z for lower block j = 0..32.
+        let mut j = 0usize;
+        while j < 32usize {
+            if model_u[d.u_sp_desc_ptr + j] < model_u[d.u_sp_desc_ptr + j + 1] {
+                let xj = plane_shuffle(y0, j as u32);
+                let row_off = d.u_sp_csr_map + j * d.nv;
+                if lane > j {
+                    let p0 = model_u[row_off + lane];
+                    if p0 != NONE_U32 {
+                        y0 -= mat[chol_at + (p0 as usize)] * xj;
+                    }
+                }
+                if lane1 < d.nv {
+                    let p1 = model_u[row_off + lane1];
+                    if p1 != NONE_U32 {
+                        y1 -= mat[chol_at + (p1 as usize)] * xj;
+                    }
+                }
+            }
+            j += 1;
+        }
+        // 3b. L x = z for upper block j = 32..nv (y0 is untouched since lane < 32 <= j).
+        let mut j = 32usize;
+        while j < d.nv {
+            if model_u[d.u_sp_desc_ptr + j] < model_u[d.u_sp_desc_ptr + j + 1] {
+                let xj = plane_shuffle(y1, (j - 32usize) as u32);
+                if lane1 > j && lane1 < d.nv {
+                    let p1 = model_u[d.u_sp_csr_map + j * d.nv + lane1];
+                    if p1 != NONE_U32 {
+                        y1 -= mat[chol_at + (p1 as usize)] * xj;
+                    }
+                }
+            }
+            j += 1;
+        }
+        mat[out_at + lane] = y0;
+        if lane1 < d.nv {
+            mat[out_at + lane1] = y1;
+        }
+        sync_cube();
+    } else {
+        let mut i = lane;
+        while i < d.nv {
+            mat[out_at + i] = mat[rhs_at + i];
+            i += 32;
+        }
+        sync_cube();
+        // 1. Solve L^T y = rhs (level-by-level leaves-to-root).
+        let mut step = 1usize;
+        while step <= d.max_dof_depth {
+            let lv = d.max_dof_depth - step;
+            let ls = model_u[d.u_dof_lvl_ptr + lv] as usize;
+            let le = model_u[d.u_dof_lvl_ptr + lv + 1] as usize;
+            let mut idx = ls + lane;
+            while idx < le {
+                let j = model_u[d.u_dof_lvl_ids + idx] as usize;
+                let ds = model_u[d.u_sp_desc_ptr + j] as usize;
+                let de = model_u[d.u_sp_desc_ptr + j + 1] as usize;
+                let mut yj = mat[out_at + j];
+                let mut q = ds;
+                while q < de {
+                    let desc = model_u[d.u_sp_desc_ind + q] as usize;
+                    let csr = model_u[d.u_sp_desc_csr + q] as usize;
+                    yj -= mat[chol_at + csr] * mat[out_at + desc];
+                    q += 1;
+                }
+                mat[out_at + j] = yj;
+                idx += 32;
+            }
+            sync_cube();
+            step += 1;
+        }
+        // 2. Solve D z = y.
+        let mut i = lane;
+        while i < d.nv {
+            let diag_idx = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
+            mat[out_at + i] = mat[out_at + i] / mat[chol_at + diag_idx];
+            i += 32;
+        }
+        sync_cube();
+        // 3. Solve L x = z (level-by-level root-to-leaves).
+        let mut lv = 1usize;
+        while lv <= d.max_dof_depth {
+            let ls = model_u[d.u_dof_lvl_ptr + lv] as usize;
+            let le = model_u[d.u_dof_lvl_ptr + lv + 1] as usize;
+            let mut idx = ls + lane;
+            while idx < le {
+                let i = model_u[d.u_dof_lvl_ids + idx] as usize;
+                let rs = model_u[d.u_sp_row_ptr + i] as usize;
+                let diag_idx = (model_u[d.u_sp_row_ptr + i + 1] as usize) - 1;
+                let mut xi = mat[out_at + i];
+                let mut p = rs;
+                while p < diag_idx {
+                    let j = model_u[d.u_sp_col_ind + p] as usize;
+                    xi -= mat[chol_at + p] * mat[out_at + j];
+                    p += 1;
+                }
+                mat[out_at + i] = xi;
+                idx += 32;
+            }
+            sync_cube();
+            lv += 1;
+        }
     }
 }
 
@@ -1556,9 +1722,135 @@ fn scatter_sparse_to_hess_32(
     sync_cube();
 }
 
+/// 32-lane zero-barrier rank-1 update `H += dw * j * j^T` into packed lower-triangular `H`
+/// from already-loaded Jacobian registers `(j0, j1)` when `nv <= 64`.
+#[cube]
+fn hess_add_rank1_regs_32(
+    mat: &mut [f32],
+    h_at: usize,
+    dw: f32,
+    j0: f32,
+    j1: f32,
+    lane: usize,
+    #[comptime] nv: usize,
+) {
+    if nv <= 32usize {
+        let row0 = (lane * (lane + 1)) >> 1usize;
+        let wj0 = dw * j0;
+        let mut j = 0usize;
+        while j < nv {
+            let jj = plane_shuffle(j0, j as u32);
+            if jj != 0.0f32 && wj0 != 0.0f32 && j <= lane {
+                mat[h_at + row0 + j] = mat[h_at + row0 + j] + wj0 * jj;
+            }
+            j += 1;
+        }
+    } else {
+        let lane1 = lane + 32usize;
+        let mut hi_l = 0u32;
+        if j0 != 0.0f32 {
+            hi_l = lane as u32;
+        }
+        if j1 != 0.0f32 {
+            hi_l = lane1 as u32;
+        }
+        let max_j = plane_max(hi_l) as usize;
+        let row0 = (lane * (lane + 1)) >> 1usize;
+        let row1 = (lane1 * (lane1 + 1)) >> 1usize;
+        let wj0 = dw * j0;
+        let wj1 = dw * j1;
+        let end0 = min(max_j + 1usize, 32usize);
+        let mut j = 0usize;
+        while j < end0 {
+            let jj = plane_shuffle(j0, j as u32);
+            if jj != 0.0f32 {
+                if wj0 != 0.0f32 && j <= lane {
+                    mat[h_at + row0 + j] = mat[h_at + row0 + j] + wj0 * jj;
+                }
+                if wj1 != 0.0f32 {
+                    mat[h_at + row1 + j] = mat[h_at + row1 + j] + wj1 * jj;
+                }
+            }
+            j += 1;
+        }
+        if max_j >= 32usize {
+            let mut j = 32usize;
+            while j <= max_j {
+                let jj = plane_shuffle(j1, (j - 32usize) as u32);
+                if jj != 0.0f32 && wj1 != 0.0f32 && j <= lane1 {
+                    mat[h_at + row1 + j] = mat[h_at + row1 + j] + wj1 * jj;
+                }
+                j += 1;
+            }
+        }
+    }
+}
+
+/// 32-lane rank-1 update `H += dw * j * j^T` from `work[j_at..j_at+nv]`.
+/// Uses register + `plane_shuffle` with 0 barriers for `nv <= 64`, falling back to
+/// `m_row_buf` for `nv > 64`.
+#[cube]
+fn hess_add_rank1_32(
+    work: &mut [f32],
+    j_at: usize,
+    dw: f32,
+    mat: &mut [f32],
+    h_at: usize,
+    row_buf_at: usize,
+    lane: usize,
+    #[comptime] nv: usize,
+) {
+    if nv <= 32usize {
+        let mut j0 = 0.0f32;
+        if lane < nv {
+            j0 = work[j_at + lane];
+        }
+        hess_add_rank1_regs_32(mat, h_at, dw, j0, 0.0f32, lane, nv);
+    } else if nv <= 64usize {
+        let j0 = work[j_at + lane];
+        let lane1 = lane + 32usize;
+        let mut j1 = 0.0f32;
+        if lane1 < nv {
+            j1 = work[j_at + lane1];
+        }
+        hess_add_rank1_regs_32(mat, h_at, dw, j0, j1, lane, nv);
+    } else {
+        let mut k = lane;
+        while k < nv {
+            mat[row_buf_at + k] = work[j_at + k];
+            k += 32;
+        }
+        sync_cube();
+        let mut i = lane;
+        while i < nv {
+            let ji = mat[row_buf_at + i];
+            if ji != 0.0f32 {
+                let row_i = (i * (i + 1)) >> 1usize;
+                let wji = dw * ji;
+                let mut j = 0usize;
+                while j <= i {
+                    let jj = mat[row_buf_at + j];
+                    if jj != 0.0f32 {
+                        mat[h_at + row_i + j] = mat[h_at + row_i + j] + wji * jj;
+                    }
+                    j += 1;
+                }
+            }
+            i += 32;
+        }
+        sync_cube();
+    }
+}
+
 /// 32-lane parallel in-place packed lower-triangular Cholesky `H -> L` in `Shared<[f32]>`.
 /// Entry `(i, j)` (`j <= i`) lives at `h_at + ((i * (i + 1)) >> 1) + j`, cutting Shared
 /// memory usage nearly in half to keep Apple Silicon threadgroup occupancy maximal.
+///
+/// For `nv <= 32`, lane `l` permanently owns row `l` (1 register `c0`), so every `H[row, col]`
+/// read/write is lane-private and cross-lane communication (`inv_d`, `L[k, j]`) uses uniform
+/// `plane_shuffle` — collapsing `~2 * nv` barriers down to 1. For `nv > 32`, the compact
+/// sparse-skipping Shared path is used to preserve Apple Silicon register occupancy across the
+/// monolithic step/VJP kernels.
 #[cube]
 fn chol_factor_32(
     mat: &mut [f32],
@@ -1567,53 +1859,92 @@ fn chol_factor_32(
     lane: usize,
     #[comptime] nv: usize,
 ) {
-    let mut j = 0usize;
-    while j < nv {
-        let diag_idx = ((j * (j + 1)) >> 1usize) + j;
-        let diag = max(mat[h_at + diag_idx], 1e-12f32).sqrt();
-        let inv_d = 1.0f32 / diag;
-        if lane == 0 {
-            mat[h_at + diag_idx] = diag;
-        }
-        let mut col_nz = 0.0f32;
-        let mut i = j + 1 + lane;
-        while i < nv {
-            let row_i = (i * (i + 1)) >> 1usize;
-            let v = mat[h_at + row_i + j] * inv_d;
-            mat[h_at + row_i + j] = v;
-            if v != 0.0f32 {
-                col_nz = 1.0f32;
+    if nv <= 32usize {
+        let row0 = (lane * (lane + 1)) >> 1usize;
+        let mut j = 0usize;
+        while j < nv {
+            let mut inv_d_local = 0.0f32;
+            if lane == j {
+                let diag = max(mat[h_at + row0 + j], 1e-12f32).sqrt();
+                mat[h_at + row0 + j] = diag;
+                inv_d_local = 1.0f32 / diag;
             }
-            i += 32;
+            let inv_d = plane_shuffle(inv_d_local, j as u32);
+            let mut c0 = 0.0f32;
+            let mut col_nz = 0.0f32;
+            if lane > j && lane < nv {
+                c0 = mat[h_at + row0 + j] * inv_d;
+                mat[h_at + row0 + j] = c0;
+                if c0 != 0.0f32 {
+                    col_nz = 1.0f32;
+                }
+            }
+            if plane_sum(col_nz) > 0.5f32 {
+                let mut k = j + 1;
+                while k < nv {
+                    let lkj = plane_shuffle(c0, k as u32);
+                    if lkj != 0.0f32 && c0 != 0.0f32 && k <= lane {
+                        mat[h_at + row0 + k] = mat[h_at + row0 + k] - c0 * lkj;
+                    }
+                    k += 1;
+                }
+            }
+            j += 1;
         }
-        if plane_sum(col_nz) > 0.5f32 {
-            sync_cube();
+        sync_cube();
+    } else {
+        let mut j = 0usize;
+        while j < nv {
+            let diag_idx = ((j * (j + 1)) >> 1usize) + j;
+            let diag = max(mat[h_at + diag_idx], 1e-12f32).sqrt();
+            let inv_d = 1.0f32 / diag;
+            if lane == 0 {
+                mat[h_at + diag_idx] = diag;
+            }
+            let mut col_nz = 0.0f32;
             let mut i = j + 1 + lane;
             while i < nv {
                 let row_i = (i * (i + 1)) >> 1usize;
-                let lij = mat[h_at + row_i + j];
-                if lij != 0.0f32 {
-                    let mut k = j + 1;
-                    while k <= i {
-                        let row_k = (k * (k + 1)) >> 1usize;
-                        let lkj = mat[h_at + row_k + j];
-                        if lkj != 0.0f32 {
-                            mat[h_at + row_i + k] = mat[h_at + row_i + k] - lij * lkj;
-                        }
-                        k += 1;
-                    }
+                let v = mat[h_at + row_i + j] * inv_d;
+                mat[h_at + row_i + j] = v;
+                if v != 0.0f32 {
+                    col_nz = 1.0f32;
                 }
                 i += 32;
             }
-            sync_cube();
-        } else {
-            sync_cube();
+            if plane_sum(col_nz) > 0.5f32 {
+                sync_cube();
+                let mut i = j + 1 + lane;
+                while i < nv {
+                    let row_i = (i * (i + 1)) >> 1usize;
+                    let lij = mat[h_at + row_i + j];
+                    if lij != 0.0f32 {
+                        let mut k = j + 1;
+                        while k <= i {
+                            let row_k = (k * (k + 1)) >> 1usize;
+                            let lkj = mat[h_at + row_k + j];
+                            if lkj != 0.0f32 {
+                                mat[h_at + row_i + k] = mat[h_at + row_i + k] - lij * lkj;
+                            }
+                            k += 1;
+                        }
+                    }
+                    i += 32;
+                }
+                sync_cube();
+            } else {
+                sync_cube();
+            }
+            j += 1;
         }
-        j += 1;
     }
 }
 
 /// 32-lane parallel packed lower-triangular solve `L L^T x = rhs` in `Shared<[f32]>`.
+///
+/// For `nv <= 64`, `y`/`x` stays in lane registers (`y0`, `y1`) across both forward and
+/// coalesced column-wise backward substitution via uniform `plane_shuffle`, collapsing
+/// `2 * nv + 1` barriers down to 1.
 #[cube]
 fn chol_solve_32(
     mat: &mut [f32],
@@ -1623,47 +1954,153 @@ fn chol_solve_32(
     lane: usize,
     #[comptime] nv: usize,
 ) {
-    let mut i = lane;
-    while i < nv {
-        mat[out_at + i] = mat[rhs_at + i];
-        i += 32;
-    }
-    sync_cube();
-    // Forward substitution L y = rhs (1 barrier per column).
-    let mut j = 0usize;
-    while j < nv {
-        let diag_idx = ((j * (j + 1)) >> 1usize) + j;
-        let yj = mat[out_at + j] / mat[l_at + diag_idx];
-        if lane == 0 {
-            mat[out_at + j] = yj;
+    if nv <= 32usize {
+        let row0 = (lane * (lane + 1)) >> 1usize;
+        let mut y0 = 0.0f32;
+        let mut inv_d0 = 0.0f32;
+        if lane < nv {
+            y0 = mat[rhs_at + lane];
+            inv_d0 = 1.0f32 / mat[l_at + row0 + lane];
         }
-        let mut i = j + 1 + lane;
+        // Forward substitution L y = rhs (0 barriers).
+        let mut j = 0usize;
+        while j < nv {
+            let yj = plane_shuffle(y0 * inv_d0, j as u32);
+            if lane == j {
+                y0 = yj;
+            } else if lane > j && lane < nv {
+                y0 -= mat[l_at + row0 + j] * yj;
+            }
+            j += 1;
+        }
+        // Coalesced column-wise backward substitution L^T x = y (0 barriers, 0 plane_sum).
+        let mut step = 0usize;
+        while step < nv {
+            let j = nv - 1 - step;
+            let xj = plane_shuffle(y0 * inv_d0, j as u32);
+            let row_j = (j * (j + 1)) >> 1usize;
+            if lane == j {
+                y0 = xj;
+            } else if lane < j {
+                y0 -= mat[l_at + row_j + lane] * xj;
+            }
+            step += 1;
+        }
+        if lane < nv {
+            mat[out_at + lane] = y0;
+        }
+        sync_cube();
+    } else if nv <= 64usize {
+        let lane1 = lane + 32usize;
+        let row0 = (lane * (lane + 1)) >> 1usize;
+        let row1 = (lane1 * (lane1 + 1)) >> 1usize;
+        let mut y0 = mat[rhs_at + lane];
+        let inv_d0 = 1.0f32 / mat[l_at + row0 + lane];
+        let mut y1 = 0.0f32;
+        let mut inv_d1 = 0.0f32;
+        if lane1 < nv {
+            y1 = mat[rhs_at + lane1];
+            inv_d1 = 1.0f32 / mat[l_at + row1 + lane1];
+        }
+        // Forward substitution L y = rhs: j = 0..32 then j = 32..nv (0 barriers).
+        let mut j = 0usize;
+        while j < 32usize {
+            let yj = plane_shuffle(y0 * inv_d0, j as u32);
+            if lane == j {
+                y0 = yj;
+            } else if lane > j {
+                y0 -= mat[l_at + row0 + j] * yj;
+            }
+            if lane1 < nv {
+                y1 -= mat[l_at + row1 + j] * yj;
+            }
+            j += 1;
+        }
+        let mut j = 32usize;
+        while j < nv {
+            let yj = plane_shuffle(y1 * inv_d1, (j - 32usize) as u32);
+            if lane1 == j {
+                y1 = yj;
+            } else if lane1 > j && lane1 < nv {
+                y1 -= mat[l_at + row1 + j] * yj;
+            }
+            j += 1;
+        }
+        // Coalesced column-wise backward substitution L^T x = y: j = nv-1..32 then j = 31..0.
+        let hi_cnt = nv - 32usize;
+        let mut step = 0usize;
+        while step < hi_cnt {
+            let j = nv - 1 - step;
+            let xj = plane_shuffle(y1 * inv_d1, (j - 32usize) as u32);
+            let row_j = (j * (j + 1)) >> 1usize;
+            y0 -= mat[l_at + row_j + lane] * xj;
+            if lane1 == j {
+                y1 = xj;
+            } else if lane1 < j {
+                y1 -= mat[l_at + row_j + lane1] * xj;
+            }
+            step += 1;
+        }
+        let mut step = 0usize;
+        while step < 32usize {
+            let j = 31usize - step;
+            let xj = plane_shuffle(y0 * inv_d0, j as u32);
+            let row_j = (j * (j + 1)) >> 1usize;
+            if lane == j {
+                y0 = xj;
+            } else if lane < j {
+                y0 -= mat[l_at + row_j + lane] * xj;
+            }
+            step += 1;
+        }
+        mat[out_at + lane] = y0;
+        if lane1 < nv {
+            mat[out_at + lane1] = y1;
+        }
+        sync_cube();
+    } else {
+        let mut i = lane;
         while i < nv {
-            let row_i = (i * (i + 1)) >> 1usize;
-            mat[out_at + i] = mat[out_at + i] - mat[l_at + row_i + j] * yj;
+            mat[out_at + i] = mat[rhs_at + i];
             i += 32;
         }
         sync_cube();
-        j += 1;
-    }
-    // Backward substitution L^T x = y (row-oriented with warp plane_sum).
-    let mut step = 0usize;
-    while step < nv {
-        let j = nv - 1 - step;
-        let mut partial = 0.0f32;
-        let mut i = j + 1 + lane;
-        while i < nv {
-            let row_i = (i * (i + 1)) >> 1usize;
-            partial += mat[l_at + row_i + j] * mat[out_at + i];
-            i += 32;
-        }
-        let s = plane_sum(partial);
-        if lane == 0 {
+        // Forward substitution L y = rhs (1 barrier per column).
+        let mut j = 0usize;
+        while j < nv {
             let diag_idx = ((j * (j + 1)) >> 1usize) + j;
-            mat[out_at + j] = (mat[out_at + j] - s) / mat[l_at + diag_idx];
+            let yj = mat[out_at + j] / mat[l_at + diag_idx];
+            if lane == 0 {
+                mat[out_at + j] = yj;
+            }
+            let mut i = j + 1 + lane;
+            while i < nv {
+                let row_i = (i * (i + 1)) >> 1usize;
+                mat[out_at + i] = mat[out_at + i] - mat[l_at + row_i + j] * yj;
+                i += 32;
+            }
+            sync_cube();
+            j += 1;
         }
-        sync_cube();
-        step += 1;
+        // Backward substitution L^T x = y (row-oriented with warp plane_sum).
+        let mut step = 0usize;
+        while step < nv {
+            let j = nv - 1 - step;
+            let mut partial = 0.0f32;
+            let mut i = j + 1 + lane;
+            while i < nv {
+                let row_i = (i * (i + 1)) >> 1usize;
+                partial += mat[l_at + row_i + j] * mat[out_at + i];
+                i += 32;
+            }
+            let s = plane_sum(partial);
+            if lane == 0 {
+                let diag_idx = ((j * (j + 1)) >> 1usize) + j;
+                mat[out_at + j] = (mat[out_at + j] - s) / mat[l_at + diag_idx];
+            }
+            sync_cube();
+            step += 1;
+        }
     }
 }
 
@@ -5508,34 +5945,22 @@ fn run_forest_substep(
                 while r < nrow {
                     if work[base + d.w_row_act + r] > 0.5f32 {
                         let j_at = base + d.w_row_j + r * d.nv;
-                        let mut k = lane;
-                        while k < d.nv {
-                            mat[mat_base + d.m_row_buf + k] = work[j_at + k];
-                            k += 32;
-                        }
-                        sync_cube();
                         let dw = work[base + d.w_row_d + r];
-                        let mut i = lane;
-                        while i < d.nv {
-                            let ji = mat[mat_base + d.m_row_buf + i];
-                            if ji != 0.0f32 {
-                                let row_i = (i * (i + 1)) >> 1usize;
-                                let wji = dw * ji;
-                                let mut j = 0usize;
-                                while j <= i {
-                                    let jj = mat[mat_base + d.m_row_buf + j];
-                                    if jj != 0.0f32 {
-                                        mat[mat_base + d.m_hess + row_i + j] =
-                                            mat[mat_base + d.m_hess + row_i + j] + wji * jj;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            i += 32;
-                        }
-                        sync_cube();
+                        hess_add_rank1_32(
+                            work,
+                            j_at,
+                            dw,
+                            mat,
+                            mat_base + d.m_hess,
+                            mat_base + d.m_row_buf,
+                            lane,
+                            d.nv,
+                        );
                     }
                     r += 1;
+                }
+                if d.nv > 32usize && d.nv <= 64usize {
+                    sync_cube();
                 }
                 if d.has_elliptic_cone {
                     let mut e = 0usize;
@@ -7214,41 +7639,77 @@ fn run_forest_substep_vjp(
         let mut r = 0usize;
         while r < nrow {
             let j_at = base + d.w_row_j + r * d.nv;
-            let mut dot_p = 0.0f32;
-            let mut k = lane;
-            while k < d.nv {
-                let jk = work[j_at + k];
-                mat[mat_base + d.m_row_buf + k] = jk;
-                dot_p += jk * mat[mat_base + d.m_qacc_con + k];
-                k += 32;
-            }
-            let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
-            let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
-            if lane == 0 {
-                work[base + d.w_row_aux + r * 2] = res; // save residual for active check
-            }
-            if bilat || res < 0.0f32 {
-                sync_cube();
-                let dw = work[base + d.w_row_d + r];
-                let mut i = lane;
-                while i < d.nv {
-                    let ji = mat[mat_base + d.m_row_buf + i];
-                    if ji != 0.0f32 {
-                        let row_i = (i * (i + 1)) >> 1usize;
-                        let wji = dw * ji;
-                        let mut j = 0usize;
-                        while j <= i {
-                            let jj = mat[mat_base + d.m_row_buf + j];
-                            if jj != 0.0f32 {
-                                mat[mat_base + d.m_hess + row_i + j] =
-                                    mat[mat_base + d.m_hess + row_i + j] + wji * jj;
-                            }
-                            j += 1;
-                        }
-                    }
-                    i += 32;
+            if d.nv <= 32usize {
+                let mut j0 = 0.0f32;
+                let mut dot_p = 0.0f32;
+                if lane < d.nv {
+                    j0 = work[j_at + lane];
+                    dot_p = j0 * mat[mat_base + d.m_qacc_con + lane];
                 }
-                sync_cube();
+                let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
+                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                if lane == 0 {
+                    work[base + d.w_row_aux + r * 2] = res;
+                }
+                if bilat || res < 0.0f32 {
+                    let dw = work[base + d.w_row_d + r];
+                    hess_add_rank1_regs_32(mat, mat_base + d.m_hess, dw, j0, 0.0f32, lane, d.nv);
+                }
+            } else if d.nv <= 64usize {
+                let lane1 = lane + 32usize;
+                let j0 = work[j_at + lane];
+                let mut dot_p = j0 * mat[mat_base + d.m_qacc_con + lane];
+                let mut j1 = 0.0f32;
+                if lane1 < d.nv {
+                    j1 = work[j_at + lane1];
+                    dot_p += j1 * mat[mat_base + d.m_qacc_con + lane1];
+                }
+                let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
+                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                if lane == 0 {
+                    work[base + d.w_row_aux + r * 2] = res;
+                }
+                if bilat || res < 0.0f32 {
+                    let dw = work[base + d.w_row_d + r];
+                    hess_add_rank1_regs_32(mat, mat_base + d.m_hess, dw, j0, j1, lane, d.nv);
+                }
+            } else {
+                let mut dot_p = 0.0f32;
+                let mut k = lane;
+                while k < d.nv {
+                    let jk = work[j_at + k];
+                    mat[mat_base + d.m_row_buf + k] = jk;
+                    dot_p += jk * mat[mat_base + d.m_qacc_con + k];
+                    k += 32;
+                }
+                let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
+                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                if lane == 0 {
+                    work[base + d.w_row_aux + r * 2] = res; // save residual for active check
+                }
+                if bilat || res < 0.0f32 {
+                    sync_cube();
+                    let dw = work[base + d.w_row_d + r];
+                    let mut i = lane;
+                    while i < d.nv {
+                        let ji = mat[mat_base + d.m_row_buf + i];
+                        if ji != 0.0f32 {
+                            let row_i = (i * (i + 1)) >> 1usize;
+                            let wji = dw * ji;
+                            let mut j = 0usize;
+                            while j <= i {
+                                let jj = mat[mat_base + d.m_row_buf + j];
+                                if jj != 0.0f32 {
+                                    mat[mat_base + d.m_hess + row_i + j] =
+                                        mat[mat_base + d.m_hess + row_i + j] + wji * jj;
+                                }
+                                j += 1;
+                            }
+                        }
+                        i += 32;
+                    }
+                    sync_cube();
+                }
             }
             r += 1;
         }

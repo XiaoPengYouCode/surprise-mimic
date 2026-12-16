@@ -813,3 +813,94 @@ fn bench_forest_g1_2048_worlds_metal() {
         forest_ms - forest_fwd_ms,
     );
 }
+
+#[test]
+#[ignore = "Metal GPU multi-robot throughput benchmark (run with --ignored --nocapture)"]
+fn bench_forest_multi_robot_2048_worlds_metal() {
+    use std::time::Instant;
+    let device = ForestEngine::default_device().unwrap();
+    let dir = std::env::var("NABLA_EXPORT_DIR").unwrap_or_else(|_| "../../runs/models".to_string());
+    let specs: &[(&str, &str)] = &[
+        ("beni", "base_link"),
+        ("serialleg", "base_link"),
+        ("pm01", "LINK_TORSO_YAW"),
+        ("g1", "torso_link"),
+        ("dr02_pro", "body"),
+    ];
+    let n = 2048usize;
+    let steps = 20usize;
+    for &(name, com_body) in specs {
+        let path = std::path::Path::new(&dir).join(format!("{name}.json"));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("[skip] {name}: missing {}", path.display());
+            continue;
+        };
+        let mut model: EngineModel = serde_json::from_str(&text).unwrap();
+        model.substeps_per_control_step = 4;
+        let layout = Layout::from_model(&model, com_body).unwrap();
+        let forest = ForestEngine::from_model(&device, &model, &layout).unwrap();
+
+        let nq = model.nq();
+        let nv = model.nv();
+        let nu = model.nu();
+        let mut q_data = Vec::with_capacity(n * nq);
+        for w in 0..n {
+            for (i, &v) in model.init_qpos.iter().enumerate().take(nq) {
+                let mut val = v as f32;
+                if i == 2 {
+                    val -= 0.01;
+                } else if i >= 7 {
+                    val += 0.05 * ((w as f32 * 0.13 + i as f32 * 0.37).sin());
+                }
+                q_data.push(val);
+            }
+        }
+        let state = State {
+            qpos: Tensor::from_data(TensorData::new(q_data, [n, nq]), &device),
+            qvel: Tensor::zeros([n, nv], &device),
+            warm: Tensor::zeros([n, nv], &device),
+        };
+        let ctrl = Tensor::zeros([n, nu], &device);
+        let domain = Domain {
+            friction: Tensor::ones([n], &device),
+            com: Tensor::zeros([n, 3], &device),
+        };
+        let dq = Tensor::ones([n, nq], &device);
+        let dv = Tensor::ones([n, nv], &device);
+
+        // Warm up forward, step, and vjp PSOs before timing.
+        let f_w = forest.forward(&state, &ctrl, &domain).unwrap();
+        let (s_w, t_w) = forest.step(&state, &ctrl, &domain).unwrap();
+        let (_, _, du_w) = forest.vjp(&t_w, &domain, &dq, &dv).unwrap();
+        let _ = values(f_w.qpos);
+        let _ = values(s_w.qpos);
+        let _ = values(du_w);
+
+        let t1 = Instant::now();
+        let mut cur = state.clone();
+        for _ in 0..steps {
+            cur = forest.forward(&cur, &ctrl, &domain).unwrap();
+        }
+        let _ = values(cur.qpos);
+        let fwd_ms = t1.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+
+        let t2 = Instant::now();
+        let mut cur = state;
+        let mut last_du = None;
+        for _ in 0..steps {
+            let (next, tape) = forest.step(&cur, &ctrl, &domain).unwrap();
+            let (_, _, du) = forest.vjp(&tape, &domain, &dq, &dv).unwrap();
+            last_du = Some(du);
+            cur = next;
+        }
+        let _ = values(cur.qpos);
+        if let Some(du) = last_du {
+            let _ = values(du);
+        }
+        let total_ms = t2.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+        eprintln!(
+            "2048w {name:<10} (nv={nv:2}, nu={nu:2}, 4 substeps): fwd={fwd_ms:6.2} ms, vjp={:6.2} ms, total={total_ms:6.2} ms",
+            total_ms - fwd_ms
+        );
+    }
+}
