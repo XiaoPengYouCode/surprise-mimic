@@ -112,7 +112,8 @@ pub(crate) struct ForestDims {
     pub disableflags: u32,
     pub substeps: usize,
     pub tape_stride: usize,
-    pub work_stride: usize,
+    pub work_fwd_stride: usize,
+    pub work_vjp_stride: usize,
     pub mat_stride: usize,
     pub use_shared: bool,
     pub sh_len: usize,
@@ -220,43 +221,42 @@ pub(crate) struct ForestDims {
     pub m_aux: usize,      // 32 scalars (broadcasts: nrow, inv_diag, etc.)
 
     // Offsets into per-world device scratch `work: &mut [f32]`.
-    pub w_xpos: usize,         // nb * 3
-    pub w_xquat: usize,        // nb * 4
-    pub w_xipos: usize,        // nb * 3
-    pub w_ximat: usize,        // nb * 9
-    pub w_cvel: usize,         // nb * 6
-    pub w_cdof: usize,         // nv * 6
-    pub w_cdof_dot: usize,     // nv * 6
-    pub w_cinert: usize,       // nb * 10 ([Ixx, Iyy, Izz, Ixy, Ixz, Iyz, hx, hy, hz, m])
-    pub w_crb: usize,          // nb * 10
-    pub w_cacc: usize,         // nb * 6
-    pub w_cfrc: usize,         // nb * 6
-    pub w_bias: usize,         // nv
-    pub w_qacc: usize,         // nv
-    pub w_dir: usize,          // nv
-    pub w_gpos: usize,         // ngeom * 3
-    pub w_gmat: usize,         // ngeom * 9
-    pub w_con_pos: usize,      // max_con * 3
-    pub w_con_norm: usize,     // max_con * 3
-    pub w_con_t1: usize,       // max_con * 3
-    pub w_con_t2: usize,       // max_con * 3
-    pub w_con_dist: usize,     // max_con
-    pub w_con_meta: usize,     // max_con * 4
-    pub w_row_j: usize,        // max_rows * nv
-    pub w_row_aref: usize,     // max_rows
-    pub w_row_d: usize,        // max_rows
-    pub w_row_bilat: usize,    // max_rows (1.0 = bilateral equality, 0.0 = unilateral)
-    pub w_row_meta: usize,     // max_rows * 6
-    pub w_row_aux: usize,      // max_rows * 2
-    pub w_row_act: usize,      // max_rows (previous Newton active-set flags)
-    pub w_floss_act: usize,    // nv when has_frictionloss else 1
-    pub w_ec_j: usize,         // max_ec * 3 * nv
-    pub w_ec_meta: usize,      // max_ec * 6 ([aref0, aref1, aref2, d0, mu1, mu2])
-    pub w_ec_aux: usize,       // max_ec * 6 ([rb0..2, dr0..2])
-    pub w_ec_ci: usize,        // max_ec (contact index ci for elliptic contacts)
-    pub w_t_j: usize,          // nv (scratch tendon Jacobian)
-    pub w_mat_fallback: usize, // only allocated when !use_shared
-    // Extra adjoint scratch (reuses same work buffer in VJP kernel):
+    pub w_xpos: usize,      // nb * 3
+    pub w_xquat: usize,     // nb * 4
+    pub w_xipos: usize,     // nb * 3
+    pub w_ximat: usize,     // nb * 9
+    pub w_cvel: usize,      // nb * 6
+    pub w_cdof: usize,      // nv * 6
+    pub w_cdof_dot: usize,  // nv * 6
+    pub w_cinert: usize,    // nb * 10 ([Ixx, Iyy, Izz, Ixy, Ixz, Iyz, hx, hy, hz, m])
+    pub w_crb: usize,       // nb * 10
+    pub w_cacc: usize,      // nb * 6
+    pub w_cfrc: usize,      // nb * 6
+    pub w_bias: usize,      // nv
+    pub w_dir: usize,       // nv
+    pub w_gpos: usize,      // ngeom * 3
+    pub w_gmat: usize,      // ngeom * 9
+    pub w_con_pos: usize,   // max_con * 3
+    pub w_con_norm: usize,  // max_con * 3
+    pub w_con_t1: usize,    // max_con * 3
+    pub w_con_t2: usize,    // max_con * 3
+    pub w_con_dist: usize,  // max_con
+    pub w_con_meta: usize,  // max_con * 4
+    pub w_row_j: usize,     // max_rows * nv
+    pub w_row_aref: usize,  // max_rows
+    pub w_row_d: usize,     // max_rows
+    pub w_row_bilat: usize, // max_rows (1.0 = bilateral equality, 0.0 = unilateral)
+    pub w_row_meta: usize,  // max_rows * 6
+    pub w_row_aux: usize,   // max_rows * 2
+    pub w_row_act: usize,   // max_rows (previous Newton active-set flags)
+    pub w_floss_act: usize, // nv when has_frictionloss else 1
+    pub w_ec_j: usize,      // max_ec * 3 * nv
+    pub w_ec_meta: usize,   // max_ec * 6 ([aref0, aref1, aref2, d0, mu1, mu2])
+    pub w_ec_aux: usize,    // max_ec * 6 ([rb0..2, dr0..2])
+    pub w_ec_ci: usize,     // max_ec (contact index ci for elliptic contacts)
+    pub w_t_j: usize,       // nv (scratch tendon Jacobian)
+    // Extra adjoint scratch (allocated only in VJP `work_vjp_stride`):
+    pub w_qacc: usize,     // nv
     pub w_lam1: usize,     // nv
     pub w_lam2: usize,     // nv
     pub w_qacc_con: usize, // nv
@@ -970,7 +970,13 @@ impl PackedForestModel {
         f.push(model.options.impratio.max(1e-12) as f32);
         f.push(model.options.noslip_tolerance.max(1e-12) as f32);
 
-        // Compute hot matrix/vector scratch layout (lives in on-chip Shared<[f32]> when nv <= 48).
+        // Compute hot matrix/vector scratch layout (lives in on-chip Shared<[f32]> when nv <= 64).
+        // Alias disjoint lifetimes to maximize Apple Silicon Metal threadgroup occupancy:
+        // - `m_sp_chol` is disjoint from `m_hess` whenever `!has_noslip` (forward uses `m_sp_chol`
+        //   before Newton and after Newton; VJP uses `m_sp_chol` in Stage 2 before Stage 1 `m_hess`).
+        // - `m_scan` (32 f32) is only used inside `detect_and_build_constraints` before `m_row_buf`
+        //   is touched in Newton/VJP Hessian assembly.
+        // - `m_aux` only uses slots +0, +1, +2 (`nrow`, `nec`, `scan_total`).
         let mut ms = 0usize;
         let mut alloc_m = |len: usize| -> usize {
             let at = ms;
@@ -978,8 +984,12 @@ impl PackedForestModel {
             at
         };
         let m_sp_mass = alloc_m(nnz.max(1));
-        let m_sp_chol = alloc_m(nnz.max(1));
-        let m_hess = alloc_m((nv * (nv + 1)) / 2);
+        let m_hess = alloc_m(((nv * (nv + 1)) / 2).max(1));
+        let m_sp_chol = if has_noslip {
+            alloc_m(nnz.max(1))
+        } else {
+            m_hess
+        };
         let m_qacc = alloc_m(nv);
         let m_qacc_sm = alloc_m(nv);
         let m_qacc_con = alloc_m(nv);
@@ -988,15 +998,16 @@ impl PackedForestModel {
         let m_dir = alloc_m(nv);
         let m_q_cur = alloc_m(nq.max(1));
         let m_v_cur = alloc_m(nv.max(1));
-        let m_row_buf = alloc_m(nv.max(1));
-        let m_scan = alloc_m(32);
-        let m_aux = alloc_m(32);
-        // Apple Metal threadgroup memory limit is 32 KB (8192 f32s); packed lower-triangular
-        // Hessian keeps G1 at 6.0 KB (5 concurrent threadgroups/core) and fits up to 64+ DoF.
+        let m_row_buf = alloc_m(nv.max(32));
+        let m_scan = m_row_buf;
+        let m_aux = alloc_m(4);
+        // Apple Metal threadgroup memory limit is 32 KB (8192 f32s); aliased layout keeps G1 at
+        // 5.04 KB (6 concurrent threadgroups/core) and fits up to 64+ DoF.
         let use_shared = nv <= 64 && ms <= 4096;
         let sh_len = if use_shared { ms } else { 32 };
 
-        // Compute per-world device scratch offsets.
+        // Compute per-world device scratch offsets (split forward vs VJP stride so forward
+        // never allocates or touches the 12 adjoint-only buffers).
         let mut ws = 0usize;
         let mut alloc = |len: usize| -> usize {
             let at = ws;
@@ -1015,7 +1026,6 @@ impl PackedForestModel {
         let w_cacc = alloc(nb * 6);
         let w_cfrc = alloc(nb * 6);
         let w_bias = alloc(nv);
-        let w_qacc = alloc(nv);
         let w_dir = alloc(nv);
         let w_gpos = alloc(ngeom.max(1) * 3);
         let w_gmat = alloc(ngeom.max(1) * 9);
@@ -1038,7 +1048,8 @@ impl PackedForestModel {
         let w_ec_aux = alloc((max_ec * 6).max(1));
         let w_ec_ci = alloc(max_ec.max(1));
         let w_t_j = alloc(if has_tendon { nv } else { 1 });
-        let w_mat_fallback = alloc(if use_shared { 1 } else { ms });
+        let work_fwd_stride = alloc(0);
+        let w_qacc = alloc(nv);
         let w_lam1 = alloc(nv);
         let w_lam2 = alloc(nv);
         let w_qacc_con = alloc(nv);
@@ -1050,6 +1061,7 @@ impl PackedForestModel {
         let w_bar_trq = alloc(nb * 3);
         let w_v_u1 = alloc(nb * 6);
         let w_v_u2 = alloc(nb * 6);
+        let work_vjp_stride = ws;
 
         // Tape per substep stores: qpos_in(nq) + qvel_in(nv) + ctrl(nu) + qacc(nv) + qacc_con(nv) + qvel_out(nv)
         let tape_stride = nq + nv + nu + nv + nv + nv;
@@ -1108,7 +1120,8 @@ impl PackedForestModel {
             disableflags: model.options.disableflags as u32,
             substeps: model.substeps_per_control_step.max(1),
             tape_stride,
-            work_stride: ws,
+            work_fwd_stride,
+            work_vjp_stride,
             mat_stride: ms,
             use_shared,
             sh_len,
@@ -1220,7 +1233,6 @@ impl PackedForestModel {
             w_cacc,
             w_cfrc,
             w_bias,
-            w_qacc,
             w_dir,
             w_gpos,
             w_gmat,
@@ -1243,7 +1255,7 @@ impl PackedForestModel {
             w_ec_aux,
             w_ec_ci,
             w_t_j,
-            w_mat_fallback,
+            w_qacc,
             w_lam1,
             w_lam2,
             w_qacc_con,
@@ -1346,12 +1358,14 @@ fn sparse_chol_factor_32(
     lane: usize,
     #[comptime] d: ForestDims,
 ) {
-    let mut p = lane;
-    while p < d.nnz {
-        mat[dst_at + p] = mat[src_at + p];
-        p += 32;
+    if src_at != dst_at {
+        let mut p = lane;
+        while p < d.nnz {
+            mat[dst_at + p] = mat[src_at + p];
+            p += 32;
+        }
+        sync_cube();
     }
-    sync_cube();
     let mut step = 0usize;
     while step < d.nv {
         let i = d.nv - 1 - step;
@@ -1380,17 +1394,17 @@ fn sparse_chol_factor_32(
                 p += 32;
             }
             sync_cube();
+            // Scale row `i` in-place; subsequent iterations `i' < i` never read row `i`,
+            // so a single barrier after the loop suffices.
             let mut p = rs + lane;
             while p < diag_idx {
                 mat[dst_at + p] = mat[dst_at + p] * inv_di;
                 p += 32;
             }
-            sync_cube();
-        } else {
-            sync_cube();
         }
         step += 1;
     }
+    sync_cube();
 }
 
 /// Exact `O(nnz)` 32-lane level-parallel tree `L^T D L x = rhs` solve (`mj_solveM`)
@@ -1411,9 +1425,9 @@ fn sparse_chol_solve_32(
         i += 32;
     }
     sync_cube();
-    // 1. Solve L^T y = rhs (level-by-level leaves-to-root: every DOF at `lv` reads only
-    //    descendants at depth > `lv` via `u_sp_desc_*`, zero conflicts across lanes).
-    let mut step = 0usize;
+    // 1. Solve L^T y = rhs (level-by-level leaves-to-root: leaf level `max_dof_depth` has zero
+    //    descendants, so start at `step = 1` when `max_dof_depth > 0`).
+    let mut step = 1usize;
     while step <= d.max_dof_depth {
         let lv = d.max_dof_depth - step;
         let ls = model_u[d.u_dof_lvl_ptr + lv] as usize;
@@ -4938,10 +4952,11 @@ fn run_forest_substep(
     w: usize,
     lane: usize,
     substep: u32,
-    record: u32,
+    #[comptime] record: bool,
+    #[comptime] compute_contact_forces: bool,
     #[comptime] d: ForestDims,
 ) {
-    let base = w * d.work_stride;
+    let base = w * d.work_fwd_stride;
     let q_off = mat_base + d.m_q_cur;
     let v_off = mat_base + d.m_v_cur;
     let u_off = w * d.nu;
@@ -4957,7 +4972,7 @@ fn run_forest_substep(
     let fric_scale = friction[w];
 
     // Record pre-step qpos/qvel/ctrl into tape before integration overwrites Shared state in-place.
-    if record != 0u32 {
+    if record {
         let t_at = (w * d.substeps + (substep as usize)) * d.tape_stride;
         let off_v = t_at + d.nq;
         let off_u = off_v + d.nv;
@@ -5466,8 +5481,6 @@ fn run_forest_substep(
                     i += 32;
                 }
             }
-            sync_cube();
-
             let mut g_sq_p = 0.0f32;
             let mut i = lane;
             while i < d.nv {
@@ -5477,7 +5490,6 @@ fn run_forest_substep(
                 i += 32;
             }
             let g_sq = plane_sum(g_sq_p);
-            sync_cube();
             if g_sq < 1e-12f32 {
                 break;
             }
@@ -5687,6 +5699,43 @@ fn run_forest_substep(
             }
             sync_cube();
 
+            // Hoist loop-invariant frictionloss parameters into registers for `nv <= 64` so
+            // the 8-iteration line search avoids reloading `model_f` + `Shared` every iteration.
+            let mut fl0 = 0.0f32;
+            let mut dw0 = 0.0f32;
+            let mut rf0 = 0.0f32;
+            let mut r0_base = 0.0f32;
+            let mut d0 = 0.0f32;
+            let mut fl1 = 0.0f32;
+            let mut dw1 = 0.0f32;
+            let mut rf1 = 0.0f32;
+            let mut r1_base = 0.0f32;
+            let mut d1_reg = 0.0f32;
+            if d.has_frictionloss && d.nv <= 64 {
+                if lane < d.nv {
+                    fl0 = model_f[d.f_floss + lane] * jfric_scale;
+                    if fl0 > 0.0f32 {
+                        let aref0 = -model_f[d.f_floss_b + lane] * mat[mat_base + d.m_v_cur + lane];
+                        dw0 = model_f[d.f_floss_dw + lane];
+                        rf0 = fl0 / dw0;
+                        r0_base = mat[mat_base + d.m_qacc + lane] - aref0;
+                        d0 = mat[mat_base + d.m_dir + lane];
+                    }
+                }
+                let lane1 = lane + 32;
+                if lane1 < d.nv {
+                    fl1 = model_f[d.f_floss + lane1] * jfric_scale;
+                    if fl1 > 0.0f32 {
+                        let aref1 =
+                            -model_f[d.f_floss_b + lane1] * mat[mat_base + d.m_v_cur + lane1];
+                        dw1 = model_f[d.f_floss_dw + lane1];
+                        rf1 = fl1 / dw1;
+                        r1_base = mat[mat_base + d.m_qacc + lane1] - aref1;
+                        d1_reg = mat[mat_base + d.m_dir + lane1];
+                    }
+                }
+            }
+
             let mut ls_lo = 0.0f32;
             let mut ls_hi = 2.0f32;
             let mut ls_has_hi = false;
@@ -5733,25 +5782,51 @@ fn run_forest_substep(
                     }
                 }
                 if d.has_frictionloss {
-                    let mut i = lane;
-                    while i < d.nv {
-                        let fl = model_f[d.f_floss + i] * jfric_scale;
-                        if fl > 0.0f32 {
-                            let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
-                            let dw = model_f[d.f_floss_dw + i];
-                            let rf = fl / dw;
-                            let di = mat[mat_base + d.m_dir + i];
-                            let res = (mat[mat_base + d.m_qacc + i] - aref) + alpha * di;
-                            if res <= -rf {
-                                d1_p -= fl * di;
-                            } else if res >= rf {
-                                d1_p += fl * di;
+                    if d.nv <= 64 {
+                        if fl0 > 0.0f32 {
+                            let res = r0_base + alpha * d0;
+                            if res <= -rf0 {
+                                d1_p -= fl0 * d0;
+                            } else if res >= rf0 {
+                                d1_p += fl0 * d0;
                             } else {
-                                d1_p += dw * res * di;
-                                d2_p += dw * di * di;
+                                d1_p += dw0 * res * d0;
+                                d2_p += dw0 * d0 * d0;
                             }
                         }
-                        i += 32;
+                        if fl1 > 0.0f32 {
+                            let res = r1_base + alpha * d1_reg;
+                            if res <= -rf1 {
+                                d1_p -= fl1 * d1_reg;
+                            } else if res >= rf1 {
+                                d1_p += fl1 * d1_reg;
+                            } else {
+                                d1_p += dw1 * res * d1_reg;
+                                d2_p += dw1 * d1_reg * d1_reg;
+                            }
+                        }
+                    } else {
+                        let mut i = lane;
+                        while i < d.nv {
+                            let fl = model_f[d.f_floss + i] * jfric_scale;
+                            if fl > 0.0f32 {
+                                let aref =
+                                    -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
+                                let dw = model_f[d.f_floss_dw + i];
+                                let rf = fl / dw;
+                                let di = mat[mat_base + d.m_dir + i];
+                                let res = (mat[mat_base + d.m_qacc + i] - aref) + alpha * di;
+                                if res <= -rf {
+                                    d1_p -= fl * di;
+                                } else if res >= rf {
+                                    d1_p += fl * di;
+                                } else {
+                                    d1_p += dw * res * di;
+                                    d2_p += dw * di * di;
+                                }
+                            }
+                            i += 32;
+                        }
                     }
                 }
                 let d1 = g0 + alpha * h0 + plane_sum(d1_p);
@@ -6102,34 +6177,62 @@ fn run_forest_substep(
         b += 32;
     }
 
-    // Accumulate per-body normal contact force magnitudes (in Newtons) on the final substep.
-    if (substep as usize) + 1 == d.substeps {
-        let mut r = 0usize;
-        while r < nrow {
-            let tag = work[base + d.w_row_meta + r * 6];
-            if tag >= 0.0f32 {
-                let j_at = base + d.w_row_j + r * d.nv;
-                let mut dot_p = 0.0f32;
-                let mut k = lane;
-                while k < d.nv {
-                    dot_p += work[j_at + k] * mat[mat_base + d.m_qacc_con + k];
-                    k += 32;
-                }
-                let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
-                if lane == 0 && res < 0.0f32 {
-                    let f_n = -work[base + d.w_row_d + r] * res;
-                    let ci = (tag + 0.5f32) as usize;
-                    let b1 = work[base + d.w_con_meta + ci * 4 + 1] as usize;
-                    let b2 = work[base + d.w_con_meta + ci * 4 + 2] as usize;
-                    if b1 > 0 {
-                        contact_forces[w * d.nb + b1] = contact_forces[w * d.nb + b1] + f_n;
+    // Accumulate per-body normal contact force magnitudes (in Newtons) on the final substep
+    // only when requested by the caller (`#[comptime] compute_contact_forces`).
+    if compute_contact_forces && (substep as usize) + 1 == d.substeps {
+        if !d.has_noslip {
+            // Pyramidal residuals `dot(J_r, qacc_con) - aref` are already up to date in
+            // `work[w_row_aux + r * 2]` from warm-start + Newton line-search updates.
+            if lane == 0 {
+                let mut r = 0usize;
+                while r < nrow {
+                    let tag = work[base + d.w_row_meta + r * 6];
+                    if tag >= 0.0f32 {
+                        let res = work[base + d.w_row_aux + r * 2];
+                        if res < 0.0f32 {
+                            let f_n = -work[base + d.w_row_d + r] * res;
+                            let ci = (tag + 0.5f32) as usize;
+                            let b1 = work[base + d.w_con_meta + ci * 4 + 1] as usize;
+                            let b2 = work[base + d.w_con_meta + ci * 4 + 2] as usize;
+                            if b1 > 0 {
+                                contact_forces[w * d.nb + b1] = contact_forces[w * d.nb + b1] + f_n;
+                            }
+                            if b2 > 0 {
+                                contact_forces[w * d.nb + b2] = contact_forces[w * d.nb + b2] + f_n;
+                            }
+                        }
                     }
-                    if b2 > 0 {
-                        contact_forces[w * d.nb + b2] = contact_forces[w * d.nb + b2] + f_n;
-                    }
+                    r += 1;
                 }
             }
-            r += 1;
+        } else {
+            let mut r = 0usize;
+            while r < nrow {
+                let tag = work[base + d.w_row_meta + r * 6];
+                if tag >= 0.0f32 {
+                    let j_at = base + d.w_row_j + r * d.nv;
+                    let mut dot_p = 0.0f32;
+                    let mut k = lane;
+                    while k < d.nv {
+                        dot_p += work[j_at + k] * mat[mat_base + d.m_qacc_con + k];
+                        k += 32;
+                    }
+                    let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
+                    if lane == 0 && res < 0.0f32 {
+                        let f_n = -work[base + d.w_row_d + r] * res;
+                        let ci = (tag + 0.5f32) as usize;
+                        let b1 = work[base + d.w_con_meta + ci * 4 + 1] as usize;
+                        let b2 = work[base + d.w_con_meta + ci * 4 + 2] as usize;
+                        if b1 > 0 {
+                            contact_forces[w * d.nb + b1] = contact_forces[w * d.nb + b1] + f_n;
+                        }
+                        if b2 > 0 {
+                            contact_forces[w * d.nb + b2] = contact_forces[w * d.nb + b2] + f_n;
+                        }
+                    }
+                }
+                r += 1;
+            }
         }
         if d.has_elliptic_cone {
             let mut e = 0usize;
@@ -6180,7 +6283,7 @@ fn run_forest_substep(
     }
 
     // 32-lane parallel post-step tape recording if requested.
-    if record != 0u32 {
+    if record {
         let t_at = (w * d.substeps + (substep as usize)) * d.tape_stride;
         let off_a = t_at + d.nq + d.nv + d.nu;
         let off_ac = off_a + d.nv;
@@ -6218,7 +6321,8 @@ fn k_forest_step(
     tape_buf: &mut [f32],
     contact_forces: &mut [f32],
     nw: u32,
-    record: u32,
+    #[comptime] record: bool,
+    #[comptime] compute_contact_forces: bool,
     #[comptime] d: ForestDims,
 ) {
     let w = CUBE_POS_X as usize;
@@ -6228,10 +6332,12 @@ fn k_forest_step(
     }
     let q_off = w * d.nq;
     let v_off = w * d.nv;
-    let mut b = lane;
-    while b < d.nb {
-        contact_forces[w * d.nb + b] = 0.0f32;
-        b += 32;
+    if compute_contact_forces {
+        let mut b = lane;
+        while b < d.nb {
+            contact_forces[w * d.nb + b] = 0.0f32;
+            b += 32;
+        }
     }
     let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len);
     let shared = shared_mem.as_mut_slice();
@@ -6266,6 +6372,7 @@ fn k_forest_step(
                 lane,
                 sub as u32,
                 record,
+                compute_contact_forces,
                 d,
             );
             sub += 1;
@@ -6313,6 +6420,7 @@ fn k_forest_step(
                 lane,
                 sub as u32,
                 record,
+                compute_contact_forces,
                 d,
             );
             sub += 1;
@@ -6341,7 +6449,7 @@ fn k_forest_step(
 fn accumulate_vjp_rnea(
     model_u: &[u32],
     model_f: &[f32],
-    qvel_in: &[f32],
+    qvel_in: &mut [f32],
     v_off: usize,
     a_at: usize,
     lam_at: usize,
@@ -6696,7 +6804,7 @@ fn accumulate_vjp_rnea(
                         if jt == JTYPE_FREE {
                             if k >= 3 {
                                 let w_d = Vec3::load_mut(work, base + d.w_cdof + dof * 6);
-                                let v_lin = Vec3::load(qvel_in, v_off + da);
+                                let v_lin = Vec3::load_mut(qvel_in, v_off + da);
                                 let d_vlin = w_d.cross(bcv);
                                 bar_v[bv_off + da] = bar_v[bv_off + da] + (d_vlin.x);
                                 bar_v[bv_off + da + 1] = bar_v[bv_off + da + 1] + (d_vlin.y);
@@ -6805,7 +6913,7 @@ fn run_forest_substep_vjp(
     substep: u32,
     #[comptime] d: ForestDims,
 ) {
-    let base = w * d.work_stride;
+    let base = w * d.work_vjp_stride;
     let q_off = w * d.nq;
     let v_off = w * d.nv;
     let u_off = w * d.nu;
@@ -7432,12 +7540,12 @@ fn run_forest_substep_vjp(
     }
     sync_cube();
 
-    // 5. 32-lane parallel Reverse-RNEA.
+    // 5. 32-lane parallel Reverse-RNEA (reads `qvel` from on-chip Shared `m_v_cur`).
     accumulate_vjp_rnea(
         model_u,
         model_f,
-        tape_buf,
-        t_qvel,
+        mat,
+        mat_base + d.m_v_cur,
         base + d.w_qacc_con,
         base + d.w_lam1,
         mass_scale,
@@ -7460,8 +7568,8 @@ fn run_forest_substep_vjp(
         accumulate_vjp_rnea(
             model_u,
             model_f,
-            tape_buf,
-            t_qvel,
+            mat,
+            mat_base + d.m_v_cur,
             base + d.w_dir,
             base + d.w_lam2,
             mass_scale,
@@ -8424,6 +8532,7 @@ pub(crate) fn launch_step(
     contact_forces: &Handle,
     nw: usize,
     record: bool,
+    compute_contact_forces: bool,
 ) -> Result<()> {
     let d = packed.dims;
     let (grid, dim) = grid_warp(nw)?;
@@ -8432,6 +8541,7 @@ pub(crate) fn launch_step(
     } else {
         1
     };
+    let cf_len = if compute_contact_forces { nw * d.nb } else { 1 };
     let mat_len = if d.use_shared { 1 } else { nw * d.mat_stride };
     // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
     unsafe {
@@ -8448,15 +8558,16 @@ pub(crate) fn launch_step(
             buffer_f32(friction.clone(), nw),
             buffer_f32(com.clone(), nw * 3),
             buffer_f32(dr_params.clone(), nw * 6),
-            buffer_f32(work.clone(), nw * d.work_stride),
+            buffer_f32(work.clone(), nw * d.work_fwd_stride),
             buffer_f32(mat_fb.clone(), mat_len),
             buffer_f32(qpos_out.clone(), nw * d.nq),
             buffer_f32(qvel_out.clone(), nw * d.nv),
             buffer_f32(warm_out.clone(), nw * d.nv),
             buffer_f32(tape_buf.clone(), tape_len),
-            buffer_f32(contact_forces.clone(), nw * d.nb),
+            buffer_f32(contact_forces.clone(), cf_len),
             u32::try_from(nw).map_err(|_| Error::Invalid("world batch exceeds u32".into()))?,
-            u32::from(record),
+            record,
+            compute_contact_forces,
             d,
         );
     }
@@ -8497,7 +8608,7 @@ pub(crate) fn launch_vjp(
             buffer_f32(dr_params.clone(), nw * 6),
             buffer_f32(bar_qpos_out.clone(), nw * d.nq),
             buffer_f32(bar_qvel_out.clone(), nw * d.nv),
-            buffer_f32(work.clone(), nw * d.work_stride),
+            buffer_f32(work.clone(), nw * d.work_vjp_stride),
             buffer_f32(mat_fb.clone(), mat_len),
             buffer_f32(bar_qpos_in.clone(), nw * d.nq),
             buffer_f32(bar_qvel_in.clone(), nw * d.nv),

@@ -777,9 +777,12 @@ fn bench_forest_g1_2048_worlds_metal() {
     let dq = Tensor::ones([n, 36], &device);
     let dv = Tensor::ones([n, 35], &device);
 
+    let f_warm = forest.forward(&state, &ctrl, &domain).unwrap();
     let (s_f, t_f) = forest.step(&state, &ctrl, &domain).unwrap();
-    let _ = forest.vjp(&t_f, &domain, &dq, &dv).unwrap();
+    let (_, _, du_w) = forest.vjp(&t_f, &domain, &dq, &dv).unwrap();
+    let _ = values(f_warm.qpos);
     let _ = values(s_f.qpos);
+    let _ = values(du_w);
 
     let steps = 20usize;
     let t1 = Instant::now();
@@ -792,12 +795,17 @@ fn bench_forest_g1_2048_worlds_metal() {
 
     let t2 = Instant::now();
     let mut cur = state;
+    let mut last_du = None;
     for _ in 0..steps {
         let (next, tape) = forest.step(&cur, &ctrl, &domain).unwrap();
-        let _ = forest.vjp(&tape, &domain, &dq, &dv).unwrap();
+        let (_, _, du) = forest.vjp(&tape, &domain, &dq, &dv).unwrap();
+        last_du = Some(du);
         cur = next;
     }
     let _ = values(cur.qpos);
+    if let Some(du) = last_du {
+        let _ = values(du);
+    }
     let forest_ms = t2.elapsed().as_secs_f64() * 1000.0 / steps as f64;
 
     eprintln!(

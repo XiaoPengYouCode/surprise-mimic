@@ -41,6 +41,10 @@ pub struct ForestEngine {
     kin_dims: KinDims,
     packed: PackedForestModel,
     nominal_dr_cache: std::sync::Mutex<Option<(usize, Handle)>>,
+    work_fwd_cache: std::sync::Mutex<Option<(usize, Handle)>>,
+    work_vjp_cache: std::sync::Mutex<Option<(usize, Handle)>>,
+    mat_fb_cache: std::sync::Mutex<Option<(usize, Handle)>>,
+    dummy_handle: Handle,
 }
 
 impl ForestEngine {
@@ -59,6 +63,7 @@ impl ForestEngine {
         let client = cube_device.client();
         let (kin_model, kin_dims) = generic_kinematics::allocate_model(&client, layout);
         let packed = PackedForestModel::upload(&client, model, layout);
+        let dummy_handle = client.create_from_slice(f32::as_bytes(&[0.0f32]));
         Ok(Self {
             device: device.clone().without_autodiff(),
             cube_device: cube_device.clone(),
@@ -70,6 +75,10 @@ impl ForestEngine {
             kin_dims,
             packed,
             nominal_dr_cache: std::sync::Mutex::new(None),
+            work_fwd_cache: std::sync::Mutex::new(None),
+            work_vjp_cache: std::sync::Mutex::new(None),
+            mat_fb_cache: std::sync::Mutex::new(None),
+            dummy_handle,
         })
     }
 
@@ -111,15 +120,6 @@ impl ForestEngine {
             .try_fold(size_of::<f32>(), |size, dim| size.checked_mul(dim))
             .ok_or_else(|| Error::Invalid("forest tensor size overflow".into()))?;
         Ok(self.client.empty(bytes.max(4)))
-    }
-
-    fn allocate_zeros<const D: usize>(&self, shape: [usize; D]) -> Result<Handle> {
-        let count = shape
-            .into_iter()
-            .try_fold(1usize, usize::checked_mul)
-            .ok_or_else(|| Error::Invalid("forest tensor size overflow".into()))?;
-        let zeros = vec![0.0f32; count.max(1)];
-        Ok(self.client.create_from_slice(f32::as_bytes(&zeros)))
     }
 
     fn tensor<const D: usize>(&self, handle: Handle, shape: [usize; D]) -> Tensor<D> {
@@ -177,6 +177,34 @@ impl ForestEngine {
         Ok(handle)
     }
 
+    fn cached_scratch(
+        &self,
+        slot: &std::sync::Mutex<Option<(usize, Handle)>>,
+        n: usize,
+        stride: usize,
+        label: &'static str,
+    ) -> Result<Handle> {
+        let mut cache = slot
+            .lock()
+            .map_err(|_| Error::Kernel(format!("{label} lock poisoned")))?;
+        if let Some((cached_n, handle)) = cache.as_ref()
+            && *cached_n == n
+        {
+            return Ok(handle.clone());
+        }
+        let handle = self.allocate([n, stride])?;
+        *cache = Some((n, handle.clone()));
+        Ok(handle)
+    }
+
+    fn mat_fb_handle(&self, n: usize) -> Result<Handle> {
+        let d = self.packed.dims;
+        if d.use_shared {
+            return Ok(self.dummy_handle.clone());
+        }
+        self.cached_scratch(&self.mat_fb_cache, n, d.mat_stride, "mat_fb_cache")
+    }
+
     /// Advance one control step with optional Sim-to-Real [`PhysicsDr`] multipliers `[N, 6]`
     /// and return both next [`State`] and per-body normal contact forces `[N, nb]`.
     pub fn step_with_dr(
@@ -194,7 +222,7 @@ impl ForestEngine {
             layout_hash: self.layout_hash.clone(),
             data: self.allocate([n, d.substeps, d.tape_stride])?,
         };
-        let out = self.advance_with_dr(state, ctrl, domain, dr, n, Some(&tape))?;
+        let out = self.advance_with_dr(state, ctrl, domain, dr, n, Some(&tape), true)?;
         Ok((out, tape))
     }
 
@@ -207,7 +235,7 @@ impl ForestEngine {
         dr: Option<&PhysicsDr>,
     ) -> Result<StepResult> {
         let n = self.batch_size(&state.qpos)?;
-        self.advance_with_dr(state, ctrl, domain, dr, n, None)
+        self.advance_with_dr(state, ctrl, domain, dr, n, None, true)
     }
 
     /// Reverse-mode VJP matching [`Self::step_with_dr`].
@@ -237,12 +265,13 @@ impl ForestEngine {
         let dqf = self.allocate([n, d.nq])?;
         let dvf = self.allocate([n, d.nv])?;
         let du_handle = if d.nu == 0 {
-            self.allocate([1])?
+            self.dummy_handle.clone()
         } else {
             self.allocate([n, d.nu])?
         };
-        let work = self.allocate([n, d.work_stride])?;
-        let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
+        let work =
+            self.cached_scratch(&self.work_vjp_cache, n, d.work_vjp_stride, "work_vjp_cache")?;
+        let mat_fb = self.mat_fb_handle(n)?;
 
         launch_vjp(
             &self.client,
@@ -280,15 +309,27 @@ impl ForestEngine {
         ctrl: &Tensor<2>,
         domain: &Domain,
     ) -> Result<(State, ForestTape)> {
-        let (res, tape) = self.step_with_dr(state, ctrl, domain, None)?;
+        let n = self.batch_size(&state.qpos)?;
+        let d = self.packed.dims;
+        let tape = ForestTape {
+            worlds: n,
+            device: self.device.clone(),
+            layout_hash: self.layout_hash.clone(),
+            data: self.allocate([n, d.substeps, d.tape_stride])?,
+        };
+        let res = self.advance_with_dr(state, ctrl, domain, None, n, Some(&tape), false)?;
         Ok((res.state, tape))
     }
 
     /// Advance one control step without recording a tape.
     pub fn forward(&self, state: &State, ctrl: &Tensor<2>, domain: &Domain) -> Result<State> {
-        Ok(self.forward_with_dr(state, ctrl, domain, None)?.state)
+        let n = self.batch_size(&state.qpos)?;
+        Ok(self
+            .advance_with_dr(state, ctrl, domain, None, n, None, false)?
+            .state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_with_dr(
         &self,
         state: &State,
@@ -297,12 +338,13 @@ impl ForestEngine {
         dr: Option<&PhysicsDr>,
         n: usize,
         tape: Option<&ForestTape>,
+        compute_contact_forces: bool,
     ) -> Result<StepResult> {
         let d = self.packed.dims;
         let [q0, v0, w0] = self.state_handles(state, n)?;
         let ctrl_h = if d.nu == 0 {
             let _ = checked(ctrl, "ctrl", &[n, 0], &self.device)?;
-            self.allocate_zeros([1])?
+            self.dummy_handle.clone()
         } else {
             checked(ctrl, "ctrl", &[n, d.nu], &self.device)?
         };
@@ -312,11 +354,15 @@ impl ForestEngine {
         let qf = self.allocate([n, d.nq])?;
         let vf = self.allocate([n, d.nv])?;
         let wf = self.allocate([n, d.nv])?;
-        let cf = self.allocate([n, d.nb])?;
-        let work = self.allocate([n, d.work_stride])?;
-        let mat_fb = self.allocate([if d.use_shared { 1 } else { n * d.mat_stride }])?;
-        let empty_tape = self.allocate([1])?;
-        let tape_handle = tape.map_or(&empty_tape, |t| &t.data);
+        let cf = if compute_contact_forces {
+            self.allocate([n, d.nb])?
+        } else {
+            self.dummy_handle.clone()
+        };
+        let work =
+            self.cached_scratch(&self.work_fwd_cache, n, d.work_fwd_stride, "work_fwd_cache")?;
+        let mat_fb = self.mat_fb_handle(n)?;
+        let tape_handle = tape.map_or(&self.dummy_handle, |t| &t.data);
         let record = tape.is_some();
 
         launch_step(
@@ -338,6 +384,7 @@ impl ForestEngine {
             &cf,
             n,
             record,
+            compute_contact_forces,
         )?;
 
         Ok(StepResult {
@@ -346,7 +393,11 @@ impl ForestEngine {
                 qvel: self.tensor(vf, [n, d.nv]),
                 warm: self.tensor(wf, [n, d.nv]),
             },
-            contact_forces: self.tensor(cf, [n, d.nb]),
+            contact_forces: if compute_contact_forces {
+                self.tensor(cf, [n, d.nb])
+            } else {
+                Tensor::zeros([n, d.nb], &self.device)
+            },
         })
     }
 
