@@ -249,11 +249,7 @@ pub(crate) fn register_terms() {
                 let explicit = p.max_steps;
                 Ok(Arc::new(move |view| {
                     let limit = explicit.unwrap_or(view.max_episode_steps);
-                    let flags: Vec<bool> = view.next.steps.iter().map(|&s| s >= limit).collect();
-                    Ok(Tensor::<1, Bool>::from_data(
-                        TensorData::new(flags, [view.num_envs()]),
-                        view.device,
-                    ))
+                    Ok(view.next.steps.clone().greater_equal_elem(i64::from(limit)))
                 }))
             }),
             needs_kinematics: false,
@@ -473,7 +469,7 @@ mod tests {
             com: Tensor::zeros([3, 3], &d),
             bias: Tensor::zeros([3, model.joints()], &d),
             terrain_tiles: vec![0; 3],
-            steps: vec![5, 5, 10],
+            steps: Tensor::from_data(TensorData::new(vec![5i32, 5, 10], [3]), &d),
         };
         let act = Tensor::zeros([3, actions.action_dim()], &d);
         let ctrl = Tensor::zeros([3, actions.num_actuators()], &d);

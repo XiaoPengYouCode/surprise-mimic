@@ -482,7 +482,6 @@ impl BeniOnnxBaseController {
         commands: &CommandManager,
         hidden: &Tensor<2>,
         last_action: &Tensor<2>,
-        device: &Device,
     ) -> LabResult<(Tensor<2>, Tensor<2>, Tensor<2>)> {
         let (_, cmd) =
             commands
@@ -491,9 +490,9 @@ impl BeniOnnxBaseController {
                     field: "commands",
                     reason: "BeniOnnxBaseController requires a MotionCommand term".into(),
                 })?;
-        let next_frames = cmd.next_frames()?;
-        let ref_qpos = cmd.reference_qpos_at(&next_frames, device);
-        let ref_qvel = cmd.reference_qvel_at(&next_frames, device);
+        let next_frames = cmd.next_frames_tensor();
+        let ref_qpos = cmd.reference_qpos_at_tensor(&next_frames);
+        let ref_qvel = cmd.reference_qvel_at_tensor(&next_frames);
         let pos_mask = self.vel_mask.clone() * -1.0 + 1.0;
         let ref_base = part(&ref_qpos, 7, self.model_joints) * pos_mask
             + part(&ref_qvel, 6, self.model_joints) * self.vel_mask.clone();
@@ -520,7 +519,7 @@ impl BaseController for BeniOnnxBaseController {
         let n = qpos.dims()[0];
         let h0 = Tensor::zeros([n, BeniOnnxBase::HIDDEN_DIM], device);
         let a0 = Tensor::zeros([n, BeniOnnxBase::ACT_DIM], device);
-        let (bc, bh, ba) = self.eval_step(qpos, qvel, commands, &h0, &a0, device)?;
+        let (bc, bh, ba) = self.eval_step(qpos, qvel, commands, &h0, &a0)?;
         self.base_ctrl = Some(bc.clone());
         self.base_hidden = Some(bh);
         self.base_last_action = Some(ba);
@@ -539,8 +538,7 @@ impl BaseController for BeniOnnxBaseController {
         let n = qpos.dims()[0];
         let h0 = Tensor::zeros([n, BeniOnnxBase::HIDDEN_DIM], device);
         let a0 = Tensor::zeros([n, BeniOnnxBase::ACT_DIM], device);
-        let (fresh_bc, fresh_bh, fresh_ba) =
-            self.eval_step(qpos, qvel, commands, &h0, &a0, device)?;
+        let (fresh_bc, fresh_bh, fresh_ba) = self.eval_step(qpos, qvel, commands, &h0, &a0)?;
         let bc = match self.base_ctrl.take() {
             Some(cur) => splice_tensor_2(mask, &fresh_bc, cur),
             None => fresh_bc,
@@ -575,7 +573,7 @@ impl BaseController for BeniOnnxBaseController {
             .base_last_action
             .clone()
             .unwrap_or_else(|| Tensor::zeros([n, BeniOnnxBase::ACT_DIM], device));
-        let (bc, bh, ba) = self.eval_step(qpos, qvel, commands, &prev_h, &prev_a, device)?;
+        let (bc, bh, ba) = self.eval_step(qpos, qvel, commands, &prev_h, &prev_a)?;
         self.base_ctrl = Some(bc.clone());
         self.base_hidden = Some(bh);
         self.base_last_action = Some(ba);

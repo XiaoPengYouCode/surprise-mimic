@@ -361,9 +361,15 @@ pub struct BpttRollout {
     pub metrics: BTreeMap<String, f64>,
 }
 
+struct DualStreamStepObs {
+    history: Tensor<2>,
+    dynamic_goal: Tensor<2>,
+    latent: Tensor<2>,
+}
+
 enum StepActorObs {
     Single(Box<Tensor<2>>),
-    DualStream(Box<(Tensor<2>, Tensor<2>)>),
+    DualStream(Box<DualStreamStepObs>),
 }
 
 struct BpttStep<T> {
@@ -381,8 +387,8 @@ struct BpttStep<T> {
 ///
 /// Executes forward windows through [`DiffVecEnv::step_diff`] and exact multi-step reverse-mode
 /// BPTT through [`DiffVecEnv::step_vjp`], [`Learner::value_vjp`],
-/// [`Learner::actor_vjp`] / [`Learner::actor_vjp_obs`] / [`Learner::actor_vjp_recurrent`], and
-/// [`DiffVecEnv::obs_vjp`].
+/// [`Learner::actor_vjp_from_latent`] / [`Learner::actor_vjp_obs`] / [`Learner::actor_vjp_recurrent`],
+/// and [`DiffVecEnv::obs_vjp`].
 #[derive(Clone, Copy, Debug)]
 pub struct BpttRolloutCollector {
     horizon: usize,
@@ -565,6 +571,11 @@ impl BpttRolloutCollector {
             FloatDType::F32
         };
         let is_dual_stream = arch == PolicyArch::MimicDualStream;
+        let static_dim = if is_dual_stream {
+            learner.static_goal_dim()
+        } else {
+            0
+        };
         let initial_hidden = hidden.clone();
 
         let mut discount = Tensor::ones([n], &d);
@@ -592,13 +603,19 @@ impl BpttRolloutCollector {
                 PolicyArch::MimicDualStream => {
                     let history = required_obs(obs, "history")?.clone();
                     let goal = required_obs(obs, "goal")?.clone();
-                    let action = learner.act(&history, &goal)?.inner();
+                    let (action, latent) = learner.act_with_latent(&history, &goal)?;
+                    let goal_dim = goal.dims()[1];
+                    let dynamic_goal = goal.clone().slice_dim(1, static_dim..goal_dim);
                     history_seq.push(history.clone().cast(storage));
-                    goal_seq.push(goal.clone().cast(storage));
+                    goal_seq.push(goal.cast(storage));
                     (
-                        action,
+                        action.inner(),
                         None,
-                        StepActorObs::DualStream(Box::new((history, goal))),
+                        StepActorObs::DualStream(Box::new(DualStreamStepObs {
+                            history,
+                            dynamic_goal,
+                            latent: latent.inner(),
+                        })),
                     )
                 }
                 PolicyArch::Recurrent => {
@@ -687,6 +704,7 @@ impl BpttRolloutCollector {
         let mut raw = Vec::with_capacity(horizon);
         let mut carry: Option<E::StateCotangent> = None;
         let mut d_hidden: Option<Tensor<2>> = None;
+        let d_static_zeros = is_dual_stream.then(|| Tensor::<2>::zeros([n, static_dim], &d));
         let trunc_t: Tensor<2, Bool> =
             Tensor::stack(steps.iter().map(|s| s.truncated.clone()).collect(), 0);
         let any_trunc_per_step: Vec<bool> = trunc_t
@@ -718,9 +736,19 @@ impl BpttRolloutCollector {
             if t > 0 {
                 let clipped_ga = clip_cotangents_grouped(&ga, learner.action_layout())?;
                 match (arch, &step.actor_obs) {
-                    (PolicyArch::MimicDualStream, StepActorObs::DualStream(pair)) => {
-                        let (history, goal) = pair.as_ref();
-                        let (d_hist, d_goal) = learner.actor_vjp(history, goal, &clipped_ga)?;
+                    (PolicyArch::MimicDualStream, StepActorObs::DualStream(dual)) => {
+                        let (d_hist, d_dyn_goal) = learner.actor_vjp_from_latent(
+                            &dual.history,
+                            &dual.latent,
+                            &dual.dynamic_goal,
+                            &clipped_ga,
+                        )?;
+                        let d_static = d_static_zeros.as_ref().ok_or_else(|| {
+                            Error::Invalid(
+                                "missing static goal zero cotangent in BPTT backward".into(),
+                            )
+                        })?;
+                        let d_goal = Tensor::cat(vec![d_static.clone(), d_dyn_goal], 1);
                         let feedback =
                             BTreeMap::from([("history".into(), d_hist), ("goal".into(), d_goal)]);
                         carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);

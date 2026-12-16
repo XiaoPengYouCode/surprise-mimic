@@ -56,9 +56,7 @@ impl Sampler {
                 return Err(Error::Checkpoint("inconsistent sampler bin counts".into()));
             }
             if failures.iter().any(|w| !w.is_finite() || *w < 0.) {
-                return Err(Error::Checkpoint(
-                    "invalid sampler failure weights".into(),
-                ));
+                return Err(Error::Checkpoint("invalid sampler failure weights".into()));
             }
             failures
         } else {

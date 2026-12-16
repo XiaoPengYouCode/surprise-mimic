@@ -1,7 +1,7 @@
 //! Task-agnostic physical and domain-randomization state (`EnvState`) shared by
 //! all managers, MDP terms, and [`crate::envs::env_view::EnvView`].
 
-use burn::tensor::Tensor;
+use burn::tensor::{Int, Tensor};
 
 /// Core batched physical and domain-randomization state for `N` parallel environments.
 ///
@@ -25,15 +25,27 @@ pub struct EnvState {
     pub bias: Tensor<2>,
     /// Active terrain tile index per world (`len == N`).
     pub terrain_tiles: Vec<usize>,
-    /// Episode age in control steps per world (`len == N`).
-    pub steps: Vec<u32>,
+    /// Episode age in control steps per world (`[N]` device-resident integer counter).
+    pub steps: Tensor<1, Int>,
 }
 
 impl EnvState {
     /// Number of parallel environments represented by this state.
     #[must_use]
     pub fn num_envs(&self) -> usize {
-        self.steps.len()
+        self.qpos.dims()[0]
+    }
+
+    /// Reads per-world episode step counters back to host memory (tests and diagnostics only).
+    pub fn steps_vec(&self) -> crate::Result<Vec<u32>> {
+        let raw = self
+            .steps
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<i64>()?;
+        raw.into_iter()
+            .map(|s| u32::try_from(s).map_err(crate::Error::from))
+            .collect()
     }
 
     /// Returns a copy with all tensors detached from any active Burn autodiff graph.

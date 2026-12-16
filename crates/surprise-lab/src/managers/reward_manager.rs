@@ -192,7 +192,7 @@ mod tests {
             com: Tensor::zeros([n, 3], device),
             bias: Tensor::zeros([n, model.joints()], device),
             terrain_tiles: vec![0; n],
-            steps: vec![0; n],
+            steps: Tensor::zeros([n], device),
         }
     }
 

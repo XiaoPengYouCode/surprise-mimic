@@ -6,7 +6,6 @@
 //! `surprise_lab::envs::mdp::terminations` without duplication.
 
 use crate::mdp::commands::MotionCommand;
-use burn::tensor::{Bool, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use surprise_lab::envs::{EnvView, TerminationKind, TerminationTermCfg};
@@ -145,21 +144,8 @@ pub(crate) fn register_terms() {
                 ensure_motion_cmd(ctx, FUNC_CLIP_END)?;
                 Ok(Arc::new(|view| {
                     let cmd = resolve_motion_cmd(view, FUNC_CLIP_END)?;
-                    let target_frames = cmd.target_frames_for_view(view)?;
-                    let flags = target_frames
-                        .iter()
-                        .map(|&f| {
-                            let end = cmd
-                                .library()
-                                .clip_end(f)
-                                .map_err(|err| LabError::Backend(Box::new(err)))?;
-                            Ok(f >= end)
-                        })
-                        .collect::<LabResult<Vec<bool>>>()?;
-                    Ok(Tensor::<1, Bool>::from_data(
-                        TensorData::new(flags, [target_frames.len()]),
-                        view.device,
-                    ))
+                    let target_frames = cmd.target_frames_tensor_for_view(view);
+                    Ok(cmd.at_end_mask(&target_frames))
                 }))
             }),
             needs_kinematics: false,

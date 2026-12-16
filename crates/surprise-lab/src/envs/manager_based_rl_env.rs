@@ -120,8 +120,9 @@ fn leaf<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
     t.clone().inner().autodiff().require_grad()
 }
 
-fn gradient<const D: usize>(t: &Tensor<D>, g: &Gradients) -> Tensor<D> {
-    t.grad(g).unwrap_or_else(|| t.zeros_like().inner())
+fn gradient_opt<const D: usize>(t: &Tensor<D>, g: Option<&Gradients>) -> Tensor<D> {
+    g.and_then(|grads| t.grad(grads))
+        .unwrap_or_else(|| t.zeros_like().inner())
 }
 
 fn dot<const D: usize>(lhs: Tensor<D>, rhs: Tensor<D>) -> Tensor<1> {
@@ -152,6 +153,50 @@ fn param_row(values: &[f64], device: &Device) -> Tensor<2> {
 fn splice_tensor_2(mask: &Tensor<1, Bool>, fresh: &Tensor<2>, current: Tensor<2>) -> Tensor<2> {
     let m = mask.clone().unsqueeze_dim::<2>(1).expand(current.dims());
     current.mask_where(m, fresh.clone())
+}
+
+fn splice_tensor_3(mask: &Tensor<1, Bool>, fresh: &Tensor<3>, current: Tensor<3>) -> Tensor<3> {
+    let m = mask
+        .clone()
+        .unsqueeze_dim::<2>(1)
+        .unsqueeze_dim::<3>(2)
+        .expand(current.dims());
+    current.mask_where(m, fresh.clone())
+}
+
+fn splice_kinematics(
+    mask: &Tensor<1, Bool>,
+    fresh: &surprise_engine::Kinematics,
+    current: surprise_engine::Kinematics,
+) -> surprise_engine::Kinematics {
+    surprise_engine::Kinematics {
+        qpos: splice_tensor_2(mask, &fresh.qpos, current.qpos),
+        xpos: splice_tensor_3(mask, &fresh.xpos, current.xpos),
+        xquat: splice_tensor_3(mask, &fresh.xquat, current.xquat),
+        cvel: splice_tensor_3(mask, &fresh.cvel, current.cvel),
+        subtree_com: splice_tensor_3(mask, &fresh.subtree_com, current.subtree_com),
+    }
+}
+
+fn fk_to_leaves(fk: &surprise_engine::Kinematics) -> KinematicsLeaves {
+    KinematicsLeaves {
+        xpos: fk.xpos.clone(),
+        xquat: fk.xquat.clone(),
+        cvel: fk.cvel.clone(),
+        subtree_com: fk.subtree_com.clone(),
+    }
+}
+
+fn fk_to_diff_leaves(fk: &surprise_engine::Kinematics) -> (Tensor<2>, KinematicsLeaves) {
+    (
+        fk.qpos.clone(),
+        KinematicsLeaves {
+            xpos: leaf(&fk.xpos),
+            xquat: leaf(&fk.xquat),
+            cvel: leaf(&fk.cvel),
+            subtree_com: leaf(&fk.subtree_com),
+        },
+    )
 }
 
 fn mask_rows_zero(mask: &Tensor<1, Bool>, t: &Tensor<2>) -> Tensor<2> {
@@ -296,18 +341,20 @@ fn fold_history_grad(
 
 fn splice_env_state(
     done: &Tensor<1, Bool>,
-    done_vec: &[bool],
+    done_vec: Option<&[bool]>,
     startup: &StartupRandomizationParams,
     preserve_custom_startup: bool,
     reset: &EnvState,
     mut next: EnvState,
 ) -> EnvState {
-    for (i, &is_done) in done_vec.iter().enumerate() {
-        if is_done {
-            next.steps[i] = reset.steps[i];
-            next.terrain_tiles[i] = reset.terrain_tiles[i];
+    if let Some(done_flags) = done_vec {
+        for (i, &is_done) in done_flags.iter().enumerate() {
+            if is_done {
+                next.terrain_tiles[i] = reset.terrain_tiles[i];
+            }
         }
     }
+    next.steps = next.steps.mask_where(done.clone(), reset.steps.clone());
     next.qpos = splice_tensor_2(done, &reset.qpos, next.qpos);
     next.qvel = splice_tensor_2(done, &reset.qvel, next.qvel);
     next.warm = splice_tensor_2(done, &reset.warm, next.warm);
@@ -334,6 +381,7 @@ struct ResetPool {
     sensor_state: SensorState,
     dr: Option<PhysicsDrBatch>,
     obs_frames: BTreeMap<String, ObsHistory>,
+    fk: Option<surprise_engine::Kinematics>,
     reset_obs_key: Key,
     cmd_key: Key,
     command_snap: BTreeMap<String, CommandSnapshot>,
@@ -408,6 +456,8 @@ pub struct ManagerBasedRlEnvTape<T> {
     pub prev_obs_key: Key,
     pub prev_reset_obs_key: Option<Key>,
     pub prev_was_reset: Option<Tensor<1, Bool>>,
+    pub prev_fk: Option<surprise_engine::Kinematics>,
+    pub reached_fk: Option<surprise_engine::Kinematics>,
     pub step_key: Key,
 }
 
@@ -464,6 +514,7 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     episode_spawn_xy: Vec<[f32; 2]>,
     episode_cmd_dist: Vec<f32>,
     reset_pool: Option<ResetPool>,
+    last_fk: Option<surprise_engine::Kinematics>,
     last_obs_key: Key,
     last_reset_obs_key: Option<Key>,
     last_sensor_key: Option<Key>,
@@ -687,7 +738,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             com: Tensor::zeros([num_envs, 3], device),
             bias: Tensor::zeros([num_envs, model.joints()], device),
             terrain_tiles: vec![0; num_envs],
-            steps: vec![0; num_envs],
+            steps: Tensor::zeros([num_envs], device),
         };
         let placeholder_action = actions.reset(num_envs, Key::seed(seed))?;
         let placeholder_sensor = sensors.reset(
@@ -742,6 +793,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             episode_spawn_xy: vec![[0.0, 0.0]; num_envs],
             episode_cmd_dist: vec![0.0; num_envs],
             reset_pool: None,
+            last_fk: None,
             last_obs_key: Key::seed(seed),
             last_reset_obs_key: None,
             last_sensor_key: None,
@@ -794,6 +846,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     }
 
     pub fn state_mut(&mut self) -> &mut EnvState {
+        self.last_fk = None;
         &mut self.state
     }
 
@@ -969,9 +1022,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     /// `OnPolicyRunner`) so parallel worlds do not time out in lockstep during training.
     pub fn randomize_episode_lengths(&mut self, key: Key) -> Result<()> {
         let max_steps = self.max_episode_steps.max(1);
-        self.state.steps = key
+        let vals: Vec<i32> = key
             .randints(u32::try_from(self.num_envs)?, max_steps)
-            .collect();
+            .map(i32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.state.steps = Tensor::from_data(TensorData::new(vals, [self.num_envs]), &self.device);
         Ok(())
     }
 
@@ -1022,6 +1077,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     pub fn refresh_current_obs(&mut self, key: Key) -> Result<ObsBatch> {
         let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
         let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let fk_full = self.compute_state_fk(&self.state)?;
+        let fk_leaves = fk_full.as_ref().map(fk_to_leaves);
         let view = self.make_view(
             &self.state,
             &self.state,
@@ -1030,7 +1087,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             &self.commands,
             Some(&self.sensor_state.readings),
             key,
-            None,
+            fk_leaves.as_ref(),
+            false,
         );
         let frames = self
             .obs
@@ -1043,6 +1101,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 self.histories.insert(name, ObsHistory::reset(frame, len)?);
             }
         }
+        self.last_fk = fk_full;
         self.last_obs_key = key;
         Ok(self.obs_batch_from_buffers())
     }
@@ -1099,6 +1158,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let reset_obs_key = key.child(5);
         let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
         let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let pool_fk = self.compute_state_fk(&state)?;
+        let pool_fk_leaves = pool_fk.as_ref().map(fk_to_leaves);
         let view = self.make_view(
             &state,
             &state,
@@ -1107,7 +1168,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             &pool_commands,
             Some(&sensor_state.readings),
             reset_obs_key,
-            None,
+            pool_fk_leaves.as_ref(),
+            false,
         );
         let raw_frames = self
             .obs
@@ -1131,6 +1193,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             sensor_state,
             dr,
             obs_frames,
+            fk: pool_fk,
             reset_obs_key,
             cmd_key,
             command_snap,
@@ -1157,6 +1220,84 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
     }
 
+    fn compute_state_fk(&self, state: &EnvState) -> Result<Option<surprise_engine::Kinematics>> {
+        if !self.needs_kinematics {
+            return Ok(None);
+        }
+        let phys = Physics {
+            qpos: state.qpos.clone().inner(),
+            qvel: state.qvel.clone().inner(),
+            warm: state.warm.clone().inner(),
+        };
+        let domain = Domain {
+            friction: state.friction.clone().inner(),
+            com: state.com.clone().inner(),
+        };
+        self.backend.kinematics(&phys, &domain)
+    }
+
+    fn can_use_gpu_reset_pool(&self) -> bool {
+        self.reset_pool.is_some()
+            && !self.env_cfg.curriculum.has_terrain_levels()
+            && !self.has_custom_reset_events()
+            && self
+                .base_controller
+                .as_ref()
+                .is_none_or(|bc| bc.supports_gpu_splice())
+            && self.commands.supports_gpu_splice()
+    }
+
+    fn apply_masked_reset_pool_gpu(&mut self, mask: &Tensor<1, Bool>) -> Result<ObsBatch> {
+        let Some(pool) = &self.reset_pool else {
+            return Err(Error::Invalid(
+                "apply_masked_reset_pool_gpu called without reset_pool".into(),
+            ));
+        };
+        let startup = *self.events.startup_params();
+        let preserve_custom = self.has_custom_startup_events();
+
+        self.state = splice_env_state(
+            mask,
+            None,
+            &startup,
+            preserve_custom,
+            &pool.state,
+            self.state.clone(),
+        );
+        self.commands
+            .splice_from_snapshot(mask, &pool.command_snap, &self.device)?;
+        if let (Some(bc), Some(bc_snap)) = (&mut self.base_controller, &pool.base_ctrl_snap) {
+            let spliced = bc.splice_from_snapshot(mask, bc_snap, &self.device)?;
+            if !spliced {
+                return Err(Error::Invalid(
+                    "base_controller claimed supports_gpu_splice but returned false".into(),
+                ));
+            }
+        }
+        self.action_state =
+            self.actions
+                .splice(mask, &pool.action_state, self.action_state.clone())?;
+        self.sensor_state =
+            self.sensors
+                .splice(mask, &pool.sensor_state, self.sensor_state.clone())?;
+        if startup.physics.is_none() {
+            self.dr = match (&self.dr, &pool.dr) {
+                (Some(cur), Some(fresh)) => Some(PhysicsDrBatch {
+                    params: splice_tensor_2(mask, &fresh.params, cur.params.clone()),
+                }),
+                (_, Some(fresh)) => Some(fresh.clone()),
+                _ => None,
+            };
+        }
+        self.histories = Self::splice_histories(&self.histories, mask, &pool.obs_frames);
+        self.last_reset_obs_key = Some(pool.reset_obs_key);
+        self.last_fk = match (self.last_fk.take(), &pool.fk) {
+            (Some(cur_fk), Some(pool_fk)) => Some(splice_kinematics(mask, pool_fk, cur_fk)),
+            _ => None,
+        };
+        Ok(self.obs_batch_from_buffers())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_view<'a>(
         &'a self,
@@ -1168,6 +1309,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         sensors: Option<&'a SensorReadings>,
         obs_key: Key,
         fk_leaves: Option<&'a KinematicsLeaves>,
+        is_post_step: bool,
     ) -> EnvView<'a> {
         EnvView::new(
             &self.model,
@@ -1189,6 +1331,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             fk_leaves,
             &self.kin,
         )
+        .with_post_step(is_post_step)
     }
 
     fn obs_skip_group(&self) -> Option<&'static str> {
@@ -1438,7 +1581,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             com,
             bias,
             terrain_tiles: tile_indices.to_vec(),
-            steps: vec![0; count],
+            steps: Tensor::zeros([count], d),
         })
     }
 
@@ -1538,6 +1681,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let obs_key = reset_key.child(4);
         let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
         let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let reset_fk = self.compute_state_fk(&fresh)?;
+        let reset_fk_leaves = reset_fk.as_ref().map(fk_to_leaves);
         let view = self.make_view(
             &fresh,
             &fresh,
@@ -1546,7 +1691,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             &self.commands,
             Some(&sensor_state.readings),
             obs_key,
-            None,
+            reset_fk_leaves.as_ref(),
+            false,
         );
         let raw_frames = self
             .obs
@@ -1554,6 +1700,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         let histories = self.init_histories_from_frames(raw_frames)?;
 
         self.state = fresh;
+        self.last_fk = reset_fk;
         self.action_state = action_state;
         self.sensor_state = sensor_state;
         self.prev_sensor_state = None;
@@ -1605,6 +1752,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                         Some(&self.sensor_state.readings),
                         reset_key,
                         None,
+                        false,
                     );
                     let (term, _) = self.terminations.compute(&view)?;
                     fell_owned = bool_vec(&term)?;
@@ -1632,9 +1780,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         }
 
         let all_done = done_vec.iter().all(|&d| d);
+        let can_splice_commands = all_done || self.commands.supports_gpu_splice();
         let pool_tiles_match = !self.has_custom_reset_events()
             && self.reset_pool.as_ref().is_some_and(|pool| {
-                (all_done || (!pool.has_pose_override && self.base_controller.is_none()))
+                (all_done
+                    || (self.base_controller.is_none()
+                        && (can_splice_commands || !pool.has_pose_override)))
                     && done_vec.iter().enumerate().all(|(w, &is_done)| {
                         !is_done || pool.spawn_tiles[w] == self.curriculum.spawn_tile_index(w)
                     })
@@ -1646,7 +1797,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         if pool_tiles_match && let Some(pool) = &self.reset_pool {
             self.state = splice_env_state(
                 mask,
-                done_vec,
+                Some(done_vec),
                 &startup,
                 preserve_custom,
                 &pool.state,
@@ -1657,6 +1808,9 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 if let (Some(bc), Some(snap)) = (&mut self.base_controller, &pool.base_ctrl_snap) {
                     *bc = bc.clone_with_snapshot(snap)?;
                 }
+            } else if self.commands.supports_gpu_splice() {
+                self.commands
+                    .splice_from_snapshot(mask, &pool.command_snap, &self.device)?;
             } else {
                 let _ = self.commands.reset_masked(
                     mask,
@@ -1685,6 +1839,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             }
             self.histories = Self::splice_histories(&self.histories, mask, &pool.obs_frames);
             self.last_reset_obs_key = Some(pool.reset_obs_key);
+            self.last_fk = match (self.last_fk.take(), &pool.fk) {
+                (Some(cur_fk), Some(pool_fk)) => Some(splice_kinematics(mask, pool_fk, cur_fk)),
+                _ => None,
+            };
         } else {
             let tile_indices: Vec<usize> = (0..self.num_envs)
                 .map(|w| self.curriculum.spawn_tile_index(w))
@@ -1708,7 +1866,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
             self.state = splice_env_state(
                 mask,
-                done_vec,
+                Some(done_vec),
                 &startup,
                 preserve_custom,
                 &fresh_state,
@@ -1778,6 +1936,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
             let zero_ctrl =
                 Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+            let reset_fk = self.compute_state_fk(&self.state)?;
+            let reset_fk_leaves = reset_fk.as_ref().map(fk_to_leaves);
             let view = self.make_view(
                 &self.state,
                 &self.state,
@@ -1786,7 +1946,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 &self.commands,
                 Some(&self.sensor_state.readings),
                 reset_obs_key,
-                None,
+                reset_fk_leaves.as_ref(),
+                false,
             );
             let raw_frames =
                 self.obs
@@ -1794,6 +1955,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             let fresh_histories = self.init_histories_from_frames(raw_frames)?;
             self.histories = Self::splice_histories(&self.histories, mask, &fresh_histories);
             self.last_reset_obs_key = Some(reset_obs_key);
+            self.last_fk = reset_fk;
         }
 
         if self.env_cfg.curriculum.has_terrain_levels() {
@@ -1824,7 +1986,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             com: prev.com.clone(),
             bias: prev.bias.clone(),
             terrain_tiles: prev.terrain_tiles.clone(),
-            steps: prev.steps.iter().map(|s| s + 1).collect(),
+            steps: prev.steps.clone() + 1,
         }
     }
 
@@ -1928,6 +2090,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         SensorReadings,
         Tensor<1, Bool>,
         Option<BTreeMap<String, CommandSnapshot>>,
+        Option<surprise_engine::Kinematics>,
     )> {
         let next_state = Self::advance_state(
             &self.state,
@@ -1948,6 +2111,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         )?;
         let next_sensor_readings = next_sensor_state.readings.detached();
 
+        let pre_fk_full = self.compute_state_fk(&next_state)?;
+        let pre_fk_leaves = pre_fk_full.as_ref().map(fk_to_leaves);
         let (reward, reward_terms, terminated, truncated, pre_fk) = {
             let mut pre_view = self.make_view(
                 &self.state,
@@ -1957,7 +2122,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 &self.commands,
                 Some(&next_sensor_state.readings),
                 step_key.child(4),
-                None,
+                pre_fk_leaves.as_ref(),
+                true,
             );
             let rew_out = self.rewards.compute(
                 &pre_view,
@@ -2038,6 +2204,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 Some(&self.sensor_state.readings),
                 obs_key,
                 pre_fk.as_ref(),
+                false,
             );
             self.obs
                 .compute_filtered(&obs_view, obs_key, self.obs_skip_group())?
@@ -2078,6 +2245,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     step_key.child(0),
                 )?;
             }
+            let post_fk_full = self.compute_state_fk(&self.state)?;
+            let post_fk_leaves = post_fk_full.as_ref().map(fk_to_leaves);
             let post_frames = {
                 let post_view = self.make_view(
                     &self.state,
@@ -2087,31 +2256,39 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     &self.commands,
                     Some(&self.sensor_state.readings),
                     obs_key,
-                    None,
+                    post_fk_leaves.as_ref(),
+                    false,
                 );
                 self.obs
                     .compute_filtered(&post_view, obs_key, self.obs_skip_group())?
             };
             self.histories = self.push_histories(&self.histories, post_frames)?;
+            self.last_fk = post_fk_full;
         } else {
-            // Zero-overhead reuse of `pre_histories` (no double `observe`).
+            // Zero-overhead reuse of `pre_histories` and `pre_fk_full` (no double `observe` or FK).
             self.histories = pre_histories;
+            self.last_fk = pre_fk_full.clone();
         }
         self.last_obs_key = obs_key;
 
         let obs = if self.auto_reset {
-            let done_vec = bool_vec(&done)?;
-            if done_vec.iter().any(|&d| d) {
-                let term_vec = bool_vec(&terminated)?;
+            if self.can_use_gpu_reset_pool() {
                 self.last_was_reset = Some(done.clone());
-                self.apply_masked_reset(&done, &done_vec, Some(&term_vec), step_key.child(3))?
+                self.apply_masked_reset_pool_gpu(&done)?
             } else {
-                self.last_was_reset = None;
-                self.last_reset_obs_key = None;
-                if state_mutated_by_interval {
-                    self.obs_batch_from_buffers()
+                let done_vec = bool_vec(&done)?;
+                if done_vec.iter().any(|&d| d) {
+                    let term_vec = bool_vec(&terminated)?;
+                    self.last_was_reset = Some(done.clone());
+                    self.apply_masked_reset(&done, &done_vec, Some(&term_vec), step_key.child(3))?
                 } else {
-                    pre_reset_obs.clone()
+                    self.last_was_reset = None;
+                    self.last_reset_obs_key = None;
+                    if state_mutated_by_interval {
+                        self.obs_batch_from_buffers()
+                    } else {
+                        pre_reset_obs.clone()
+                    }
                 }
             }
         } else {
@@ -2136,6 +2313,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             next_sensor_readings,
             done,
             post_cmd_snap,
+            pre_fk_full,
         ))
     }
 }
@@ -2159,7 +2337,6 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
         match env_mask {
             None => self.initialize_or_reset_all(reset_key, false, None, None),
             Some(mask) => {
-                let done_vec = bool_vec(mask)?;
                 if let Some(active) = self.active_mask.take() {
                     self.active_mask = Some(active.bool_or(mask.clone()));
                 }
@@ -2167,7 +2344,12 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
                     Some(prev) => prev.bool_or(mask.clone()),
                     None => mask.clone(),
                 });
-                self.apply_masked_reset(mask, &done_vec, None, reset_key)
+                if self.can_use_gpu_reset_pool() {
+                    self.apply_masked_reset_pool_gpu(mask)
+                } else {
+                    let done_vec = bool_vec(mask)?;
+                    self.apply_masked_reset(mask, &done_vec, None, reset_key)
+                }
             }
         }
     }
@@ -2195,7 +2377,7 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
         let step_res = self
             .backend
             .forward_with_dr(&phys, &ctrl, &domain, dr.as_ref())?;
-        let (out, _, _, _) =
+        let (out, _, _, _, _) =
             self.finish_step(actions, &ctrl, next_action_state, step_res, step_key, false)?;
         Ok(out)
     }
@@ -2258,6 +2440,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         let prev_obs_key = self.last_obs_key;
         let prev_reset_obs_key = self.last_reset_obs_key;
         let prev_was_reset = self.last_was_reset.clone();
+        let prev_fk = self.last_fk.clone();
         let dr = to_engine_dr(self.dr.as_ref());
         let domain = Domain {
             friction: prev_state.friction.clone(),
@@ -2275,7 +2458,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             self.backend
                 .step_with_dr(&phys, &ctrl, &domain, dr.as_ref())?;
         let reached = step_res.state.clone();
-        let (out, next_sensor_readings, done, post_cmd_opt) =
+        let (out, next_sensor_readings, done, post_cmd_opt, reached_fk) =
             self.finish_step(actions, &ctrl, next_action_state, step_res, step_key, true)?;
         let post_command_snap = post_cmd_opt.ok_or_else(|| {
             Error::Invalid("missing post-step command snapshot in step_diff".into())
@@ -2300,6 +2483,8 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             prev_obs_key,
             prev_reset_obs_key,
             prev_was_reset,
+            prev_fk,
+            reached_fk,
             step_key,
         };
         Ok((out, tape))
@@ -2342,15 +2527,14 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             com: tape.prev_state.com.clone(),
         };
         let fk_bundle = if self.needs_kinematics {
-            self.backend.kinematics(&tape.reached, &domain)?.map(|fk| {
-                let leaves = KinematicsLeaves {
-                    xpos: leaf(&fk.xpos),
-                    xquat: leaf(&fk.xquat),
-                    cvel: leaf(&fk.cvel),
-                    subtree_com: leaf(&fk.subtree_com),
-                };
-                (fk.qpos, leaves)
-            })
+            match &tape.reached_fk {
+                Some(fk) => Some(fk_to_diff_leaves(fk)),
+                None => self
+                    .backend
+                    .kinematics(&tape.reached, &domain)?
+                    .as_ref()
+                    .map(fk_to_diff_leaves),
+            }
         } else {
             None
         };
@@ -2366,6 +2550,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             Some(&next_sensors),
             tape.step_key.child(4),
             fk_ref,
+            true,
         );
         let rew_out = self.rewards.compute(
             &reward_view,
@@ -2373,23 +2558,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             false,
         )?;
         let rew = sanitize(rew_out.total);
-        let mut objective = dot(rew, grads.d_reward.clone().inner())
-            + (s.qpos.clone().sum()
-                + s.qvel.clone().sum()
-                + s.previous.clone().sum()
-                + a.clone().sum()
-                + ctrl_leaf.clone().sum()
-                + q.clone().sum()
-                + v.clone().sum())
-                * 0.0;
-        if let Some((_, leaves)) = &fk_bundle {
-            objective = objective
-                + (leaves.xpos.clone().sum()
-                    + leaves.xquat.clone().sum()
-                    + leaves.cvel.clone().sum()
-                    + leaves.subtree_com.clone().sum())
-                    * 0.0;
-        }
+        let mut objective = dot(rew, grads.d_reward.clone().inner());
 
         // Evaluate ONLY observation groups present in `grads.d_obs` and carry generalized
         // history gradients for every group with `history_len > 1`.
@@ -2408,6 +2577,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 Some(&next_sensors),
                 tape.step_key.child(4),
                 fk_ref,
+                false,
             )
         });
 
@@ -2431,8 +2601,13 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             {
                 let slices = split_history_slices(d_grp, grp.history_len, grp.step_dim);
                 let grp_key = tape.step_key.child(4).child(u32::try_from(idx)?);
-                let frame = self.obs.compute_group(group_name, obs_view, grp_key)?;
-                objective = objective + dot(frame, slices[grp.history_len - 1].clone().inner());
+                let obs_dot = self.obs.compute_group_vjp_dot(
+                    group_name,
+                    obs_view,
+                    grp_key,
+                    slices[grp.history_len - 1].clone().inner(),
+                )?;
+                objective = objective + obs_dot;
                 if grp.history_len > 1 {
                     let slots = grp.history_len - 1;
                     if carried.len() == slots {
@@ -2467,28 +2642,35 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             }
         }
 
-        let direct = objective.backward();
-        let mut d_qpos = gradient(&q, &direct);
-        let mut d_qvel = gradient(&v, &direct);
-        let d_action_direct = gradient(&a, &direct);
-        let d_ctrl_direct = gradient(&ctrl_leaf, &direct);
+        let direct = objective.is_tracked().then(|| objective.backward());
+        let mut d_qpos = gradient_opt(&q, direct.as_ref());
+        let mut d_qvel = gradient_opt(&v, direct.as_ref());
+        let d_action_direct = gradient_opt(&a, direct.as_ref());
+        let d_ctrl_direct = gradient_opt(&ctrl_leaf, direct.as_ref());
 
         if let Some((fk_qpos, leaves)) = fk_bundle {
-            let fk_grad = surprise_engine::Kinematics {
-                qpos: fk_qpos.zeros_like().inner(),
-                xpos: gradient(&leaves.xpos, &direct),
-                xquat: gradient(&leaves.xquat, &direct),
-                cvel: gradient(&leaves.cvel, &direct),
-                subtree_com: gradient(&leaves.subtree_com, &direct),
-            };
-            let (dq_fk, dv_fk) = self
-                .backend
-                .kinematics_vjp(&tape.reached, &domain, &fk_grad)?
-                .ok_or_else(|| {
-                    Error::Invalid("backend returned kinematics without kinematics_vjp".into())
-                })?;
-            d_qpos = d_qpos + dq_fk;
-            d_qvel = d_qvel + dv_fk;
+            let g_xpos = direct.as_ref().and_then(|g| leaves.xpos.grad(g));
+            let g_xquat = direct.as_ref().and_then(|g| leaves.xquat.grad(g));
+            let g_cvel = direct.as_ref().and_then(|g| leaves.cvel.grad(g));
+            let g_subtree = direct.as_ref().and_then(|g| leaves.subtree_com.grad(g));
+            if g_xpos.is_some() || g_xquat.is_some() || g_cvel.is_some() || g_subtree.is_some() {
+                let fk_grad = surprise_engine::Kinematics {
+                    qpos: fk_qpos.zeros_like().inner(),
+                    xpos: g_xpos.unwrap_or_else(|| leaves.xpos.zeros_like().inner()),
+                    xquat: g_xquat.unwrap_or_else(|| leaves.xquat.zeros_like().inner()),
+                    cvel: g_cvel.unwrap_or_else(|| leaves.cvel.zeros_like().inner()),
+                    subtree_com: g_subtree
+                        .unwrap_or_else(|| leaves.subtree_com.zeros_like().inner()),
+                };
+                let (dq_fk, dv_fk) = self
+                    .backend
+                    .kinematics_vjp(&tape.reached, &domain, &fk_grad)?
+                    .ok_or_else(|| {
+                        Error::Invalid("backend returned kinematics without kinematics_vjp".into())
+                    })?;
+                d_qpos = d_qpos + dq_fk;
+                d_qvel = d_qvel + dv_fk;
+            }
         }
 
         let (dq_in, dv_in, d_ctrl_phys) = self.backend.vjp_with_dr(
@@ -2500,43 +2682,61 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         )?;
         let d_ctrl = d_ctrl_phys + d_ctrl_direct;
 
-        // Backpropagate through ActionManager (delay, low-pass filter, clip, scale, detached base_ctrl).
-        let a_ctrl = leaf(&tape.raw_action);
-        let act_leaves = ActionState {
-            last_filtered: leaf(&tape.prev_action_state.last_filtered),
-            delay_buffer: tape
+        // Backpropagate through ActionManager: analytical fast path when stateless (no delay or
+        // low-pass filter), otherwise full Burn autodiff through delay ring & EMA filter.
+        let (d_action, action_filter_grad, action_delay_grad) = if self.actions.is_direct_linear() {
+            let d_act_ctrl = self.actions.vjp_direct_with_base(
+                &tape.raw_action,
+                tape.base_ctrl.as_ref(),
+                &d_ctrl,
+            )?;
+            let action_filter_grad = tape.prev_action_state.last_filtered.zeros_like().inner();
+            let action_delay_grad = tape
                 .prev_action_state
                 .delay_buffer
                 .iter()
-                .map(leaf)
-                .collect(),
-            world_delays: tape.prev_action_state.world_delays.clone(),
-        };
-        let (ctrl, next_act_state) =
-            self.actions
-                .process_with_base(&act_leaves, &a_ctrl, tape.base_ctrl.as_ref())?;
-        let mut control_obj = dot(ctrl, d_ctrl.inner())
-            + (a_ctrl.clone().sum() + act_leaves.last_filtered.clone().sum()) * 0.0;
-        for b in &act_leaves.delay_buffer {
-            control_obj = control_obj + b.clone().sum() * 0.0;
-        }
-        if let Some(carry) = next_state_grad {
-            control_obj = control_obj + carry.contribute_action(&next_act_state, &tape.done);
-        }
-        let control = control_obj.backward();
+                .map(|b| b.zeros_like().inner())
+                .collect();
+            (
+                d_action_direct + d_act_ctrl,
+                action_filter_grad,
+                action_delay_grad,
+            )
+        } else {
+            let a_ctrl = leaf(&tape.raw_action);
+            let act_leaves = ActionState {
+                last_filtered: leaf(&tape.prev_action_state.last_filtered),
+                delay_buffer: tape
+                    .prev_action_state
+                    .delay_buffer
+                    .iter()
+                    .map(leaf)
+                    .collect(),
+                world_delays: tape.prev_action_state.world_delays.clone(),
+            };
+            let (ctrl, next_act_state) =
+                self.actions
+                    .process_with_base(&act_leaves, &a_ctrl, tape.base_ctrl.as_ref())?;
+            let mut control_obj = dot(ctrl, d_ctrl.inner());
+            if let Some(carry) = next_state_grad {
+                control_obj = control_obj + carry.contribute_action(&next_act_state, &tape.done);
+            }
+            let control = control_obj.is_tracked().then(|| control_obj.backward());
 
-        let d_action = d_action_direct + gradient(&a_ctrl, &control);
-        let action_filter_grad = gradient(&act_leaves.last_filtered, &control);
-        let action_delay_grad = act_leaves
-            .delay_buffer
-            .iter()
-            .map(|b| gradient(b, &control))
-            .collect();
+            let d_action = d_action_direct + gradient_opt(&a_ctrl, control.as_ref());
+            let action_filter_grad = gradient_opt(&act_leaves.last_filtered, control.as_ref());
+            let action_delay_grad = act_leaves
+                .delay_buffer
+                .iter()
+                .map(|b| gradient_opt(b, control.as_ref()))
+                .collect();
+            (d_action, action_filter_grad, action_delay_grad)
+        };
 
         let state_grad = ManagerBasedCotangent {
-            qpos: gradient(&s.qpos, &direct) + dq_in,
-            qvel: gradient(&s.qvel, &direct) + dv_in,
-            previous: gradient(&s.previous, &direct),
+            qpos: gradient_opt(&s.qpos, direct.as_ref()) + dq_in,
+            qvel: gradient_opt(&s.qvel, direct.as_ref()) + dv_in,
+            previous: gradient_opt(&s.previous, direct.as_ref()),
             action_delay_grad,
             action_filter_grad,
             history_grads: carried_history_grads,
@@ -2647,17 +2847,14 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             com: tape.prev_state.com.clone(),
         };
         let fk_bundle = if any_obs_needs_kin {
-            self.backend
-                .kinematics(&prev_phys, &prev_domain)?
-                .map(|fk| {
-                    let leaves = KinematicsLeaves {
-                        xpos: leaf(&fk.xpos),
-                        xquat: leaf(&fk.xquat),
-                        cvel: leaf(&fk.cvel),
-                        subtree_com: leaf(&fk.subtree_com),
-                    };
-                    (fk.qpos, leaves)
-                })
+            match &tape.prev_fk {
+                Some(fk) => Some(fk_to_diff_leaves(fk)),
+                None => self
+                    .backend
+                    .kinematics(&prev_phys, &prev_domain)?
+                    .as_ref()
+                    .map(fk_to_diff_leaves),
+            }
         } else {
             None
         };
@@ -2675,79 +2872,99 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             Some(&prev_sensors),
             tape.prev_obs_key,
             fk_ref,
+            false,
         );
 
-        let mut obj =
-            (s.qpos.clone().sum() + s.qvel.clone().sum() + s.previous.clone().sum()) * 0.0;
-        for v_leaf in prev_vel_leaves.values() {
-            obj = obj + v_leaf.clone().sum() * 0.0;
-        }
-        if let Some((_, leaves)) = &fk_bundle {
-            obj = obj
-                + (leaves.xpos.clone().sum()
-                    + leaves.xquat.clone().sum()
-                    + leaves.cvel.clone().sum()
-                    + leaves.subtree_com.clone().sum())
-                    * 0.0;
-        }
-
+        let mut obj: Option<Tensor<1>> = None;
         for (idx, group_name, grp_corruption, d_frame) in active_groups {
             let idx_u32 = u32::try_from(idx)?;
             let step_grp_key = tape.prev_obs_key.child(idx_u32);
+            // Additive observation noise only affects derivatives when a term also clips;
+            // otherwise d/dx(scale * (obs + eps)) is independent of eps.
+            let has_clipped_noise = self
+                .obs
+                .group(group_name)
+                .is_some_and(|g| g.terms.iter().any(|t| t.noise > 0.0 && t.clip.is_some()));
             let needs_reset_splice = self.mode == Mode::Train
                 && self.obs.enable_corruption()
                 && grp_corruption
+                && has_clipped_noise
                 && matches!(
                     (&tape.prev_was_reset, tape.prev_reset_obs_key),
                     (Some(_), Some(rk)) if rk != tape.prev_obs_key
                 );
-            let frame = if needs_reset_splice
+            let contrib = if needs_reset_splice
                 && let (Some(reset_mask), Some(reset_key)) =
                     (&tape.prev_was_reset, tape.prev_reset_obs_key)
             {
                 let stepped = self.obs.compute_group(group_name, &view, step_grp_key)?;
                 let reset_grp_key = reset_key.child(idx_u32);
                 let reset_f = self.obs.compute_group(group_name, &view, reset_grp_key)?;
-                splice_tensor_2(reset_mask, &reset_f, stepped)
+                let frame = splice_tensor_2(reset_mask, &reset_f, stepped);
+                dot(frame, d_frame.inner())
             } else {
-                self.obs.compute_group(group_name, &view, step_grp_key)?
+                self.obs
+                    .compute_group_vjp_dot(group_name, &view, step_grp_key, d_frame.inner())?
             };
-            obj = obj + dot(frame, d_frame.inner());
+            obj = Some(match obj {
+                Some(acc) => acc + contrib,
+                None => contrib,
+            });
         }
 
-        let obs_grads = obj.backward();
-        state_grad.qpos = state_grad.qpos + gradient(&s.qpos, &obs_grads);
-        state_grad.qvel = state_grad.qvel + gradient(&s.qvel, &obs_grads);
-        state_grad.previous = state_grad.previous + gradient(&s.previous, &obs_grads);
+        let Some(objective) = obj else {
+            return Ok(state_grad);
+        };
+        if !objective.is_tracked() {
+            return Ok(state_grad);
+        }
+        let obs_grads = objective.backward();
+        if let Some(g) = s.qpos.grad(&obs_grads) {
+            state_grad.qpos = state_grad.qpos + g;
+        }
+        if let Some(g) = s.qvel.grad(&obs_grads) {
+            state_grad.qvel = state_grad.qvel + g;
+        }
+        if let Some(g) = s.previous.grad(&obs_grads) {
+            state_grad.previous = state_grad.previous + g;
+        }
 
         if let Some((fk_qpos, leaves)) = fk_bundle {
-            let fk_grad = surprise_engine::Kinematics {
-                qpos: fk_qpos.zeros_like().inner(),
-                xpos: gradient(&leaves.xpos, &obs_grads),
-                xquat: gradient(&leaves.xquat, &obs_grads),
-                cvel: gradient(&leaves.cvel, &obs_grads),
-                subtree_com: gradient(&leaves.subtree_com, &obs_grads),
-            };
-            let (dq_fk, dv_fk) = self
-                .backend
-                .kinematics_vjp(&prev_phys, &prev_domain, &fk_grad)?
-                .ok_or_else(|| {
-                    Error::Invalid("backend returned kinematics without kinematics_vjp".into())
-                })?;
-            state_grad.qpos = state_grad.qpos + dq_fk;
-            state_grad.qvel = state_grad.qvel + dv_fk;
+            let g_xpos = leaves.xpos.grad(&obs_grads);
+            let g_xquat = leaves.xquat.grad(&obs_grads);
+            let g_cvel = leaves.cvel.grad(&obs_grads);
+            let g_subtree = leaves.subtree_com.grad(&obs_grads);
+            if g_xpos.is_some() || g_xquat.is_some() || g_cvel.is_some() || g_subtree.is_some() {
+                let fk_grad = surprise_engine::Kinematics {
+                    qpos: fk_qpos.zeros_like().inner(),
+                    xpos: g_xpos.unwrap_or_else(|| leaves.xpos.zeros_like().inner()),
+                    xquat: g_xquat.unwrap_or_else(|| leaves.xquat.zeros_like().inner()),
+                    cvel: g_cvel.unwrap_or_else(|| leaves.cvel.zeros_like().inner()),
+                    subtree_com: g_subtree
+                        .unwrap_or_else(|| leaves.subtree_com.zeros_like().inner()),
+                };
+                let (dq_fk, dv_fk) = self
+                    .backend
+                    .kinematics_vjp(&prev_phys, &prev_domain, &fk_grad)?
+                    .ok_or_else(|| {
+                        Error::Invalid("backend returned kinematics without kinematics_vjp".into())
+                    })?;
+                state_grad.qpos = state_grad.qpos + dq_fk;
+                state_grad.qvel = state_grad.qvel + dv_fk;
+            }
         }
 
         for (name, v_leaf) in prev_vel_leaves {
-            let mut g = gradient(&v_leaf, &obs_grads);
-            if let Some(reset_mask) = &tape.prev_was_reset {
-                g = mask_rows_zero(reset_mask, &g);
+            if let Some(mut g) = v_leaf.grad(&obs_grads) {
+                if let Some(reset_mask) = &tape.prev_was_reset {
+                    g = mask_rows_zero(reset_mask, &g);
+                }
+                state_grad
+                    .imu_prev_vel_grad
+                    .entry(name)
+                    .and_modify(|acc| *acc = acc.clone() + g.clone())
+                    .or_insert(g);
             }
-            state_grad
-                .imu_prev_vel_grad
-                .entry(name)
-                .and_modify(|acc| *acc = acc.clone() + g.clone())
-                .or_insert(g);
         }
         Ok(state_grad)
     }
@@ -3000,11 +3217,11 @@ mod tests {
         let step_out = env.step(&zero_act)?;
         assert_eq!(step_out.reward.dims(), [2]);
         assert_eq!(step_out.pre_reset_obs["critic"].dims(), [2, crit_dim]);
-        assert_eq!(env.state().steps, vec![1, 1]);
+        assert_eq!(env.state().steps_vec()?, vec![1, 1]);
         let mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
         let masked_obs = env.reset(Some(&mask))?;
         assert_eq!(masked_obs["policy"].dims(), [2, pol_dim]);
-        assert_eq!(env.state().steps, vec![0, 1]);
+        assert_eq!(env.state().steps_vec()?, vec![0, 1]);
         let _ = env.update_curriculum(1, &BTreeMap::from([("vel/lin_err".into(), 0.25)]));
         let _ = env.drain_metrics();
 
@@ -3722,10 +3939,10 @@ mod tests {
 
         let act_dim = env.action_spec().dim;
         let _ = env.step(&Tensor::zeros([2, act_dim], &d))?;
-        assert_eq!(env.state.steps, vec![1, 1]);
+        assert_eq!(env.state.steps_vec()?, vec![1, 1]);
         let mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
         let _ = env.reset(Some(&mask))?;
-        assert_eq!(env.state.steps, vec![0, 1]);
+        assert_eq!(env.state.steps_vec()?, vec![0, 1]);
 
         assert_eq!(floats(env.state.friction.clone())?, init_friction);
         assert_eq!(floats(env.state.com.clone())?, init_com);
@@ -4155,6 +4372,7 @@ mod tests {
             Some(&recomputed_sensors.readings),
             Key::seed(1),
             None,
+            false,
         );
         let recomputed_critic = env.obs.compute_group("critic", &view, Key::seed(1))?;
         let crit_dim = env.obs.group("critic").unwrap().step_dim;
@@ -4168,6 +4386,358 @@ mod tests {
                 expected[j]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_reset_pool_fk_cache_and_is_post_step_work_end_to_end() -> Result<()> {
+        use crate::managers::command_manager::CommandTerm;
+        use crate::managers::term_registry::{
+            CommandFactory, ObsFactory, RewardFactory, register_command_term, register_obs_term,
+            register_reward_term,
+        };
+
+        #[derive(Clone)]
+        struct PoseOverrideSpliceCmd {
+            tag: Tensor<2>,
+            reset_val: f32,
+        }
+
+        impl CommandTerm for PoseOverrideSpliceCmd {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+
+            fn reset_all(
+                &mut self,
+                num_envs: usize,
+                model: &Model,
+                _mode: Mode,
+                _scale: f32,
+                _key: Key,
+                device: &Device,
+            ) -> Result<Option<CommandResetPose>> {
+                self.reset_val += 1.0;
+                self.tag = Tensor::ones([num_envs, 1], device) * f64::from(self.reset_val);
+                let mut qpos = vec![0.0f32; num_envs * model.qpos()];
+                for w in 0..num_envs {
+                    qpos[w * model.qpos() + 2] = 0.78;
+                    qpos[w * model.qpos() + 3] = 1.0;
+                }
+                Ok(Some(CommandResetPose {
+                    qpos: Tensor::from_data(
+                        TensorData::new(qpos, [num_envs, model.qpos()]),
+                        device,
+                    ),
+                    qvel: Tensor::zeros([num_envs, model.qvel()], device),
+                }))
+            }
+
+            fn reset_masked(
+                &mut self,
+                _mask: &Tensor<1, Bool>,
+                _done_vec: &[bool],
+                _model: &Model,
+                _mode: Mode,
+                _scale: f32,
+                _key: Key,
+                _device: &Device,
+            ) -> Result<Option<CommandResetPose>> {
+                Err(Error::Invalid(
+                    "GPU reset pool fast path must not fall back to reset_masked".into(),
+                ))
+            }
+
+            fn step(
+                &mut self,
+                _done: &Tensor<1, Bool>,
+                _mode: Mode,
+                _scale: f32,
+                _key: Key,
+                _device: &Device,
+            ) -> Result<()> {
+                self.tag = self.tag.clone() + 10.0;
+                Ok(())
+            }
+
+            fn snapshot(&self) -> CommandSnapshot {
+                Box::new((self.tag.clone().inner(), self.reset_val))
+            }
+
+            fn clone_with_snapshot(
+                &self,
+                snapshot: &CommandSnapshot,
+            ) -> Result<Box<dyn CommandTerm>> {
+                let (tag, reset_val) = snapshot
+                    .downcast_ref::<(Tensor<2>, f32)>()
+                    .ok_or_else(|| Error::Invalid("bad PoseOverrideSpliceCmd snapshot".into()))?;
+                Ok(Box::new(Self {
+                    tag: tag.clone(),
+                    reset_val: *reset_val,
+                }))
+            }
+
+            fn supports_gpu_splice(&self) -> bool {
+                true
+            }
+
+            fn splice_from_snapshot(
+                &mut self,
+                mask: &Tensor<1, Bool>,
+                snapshot: &CommandSnapshot,
+                _device: &Device,
+            ) -> Result<bool> {
+                let (snap_tag, _) = snapshot
+                    .downcast_ref::<(Tensor<2>, f32)>()
+                    .ok_or_else(|| Error::Invalid("bad PoseOverrideSpliceCmd snapshot".into()))?;
+                self.tag = splice_tensor_2(mask, snap_tag, self.tag.clone());
+                Ok(true)
+            }
+
+            fn command_tensor(&self) -> Option<Tensor<2>> {
+                Some(self.tag.clone())
+            }
+        }
+
+        struct CountingFkBackend {
+            inner: MockPhysicsBackend,
+            nb: usize,
+            fk_calls: Arc<AtomicUsize>,
+            fk_vjp_calls: Arc<AtomicUsize>,
+        }
+
+        impl PhysicsBackend for CountingFkBackend {
+            type Tape = MockLinearTape;
+
+            fn forward_with_dr(
+                &self,
+                state: &Physics,
+                ctrl: &Tensor<2>,
+                domain: &Domain,
+                dr: Option<&PhysicsDr>,
+            ) -> Result<StepResult> {
+                self.inner.forward_with_dr(state, ctrl, domain, dr)
+            }
+
+            fn step_with_dr(
+                &self,
+                state: &Physics,
+                ctrl: &Tensor<2>,
+                domain: &Domain,
+                dr: Option<&PhysicsDr>,
+            ) -> Result<(StepResult, Self::Tape)> {
+                self.inner.step_with_dr(state, ctrl, domain, dr)
+            }
+
+            fn vjp_with_dr(
+                &self,
+                tape: &Self::Tape,
+                domain: &Domain,
+                dr: Option<&PhysicsDr>,
+                dq_out: &Tensor<2>,
+                dv_out: &Tensor<2>,
+            ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+                self.inner.vjp_with_dr(tape, domain, dr, dq_out, dv_out)
+            }
+
+            fn kinematics(
+                &self,
+                state: &Physics,
+                _domain: &Domain,
+            ) -> Result<Option<surprise_engine::Kinematics>> {
+                self.fk_calls.fetch_add(1, Ordering::SeqCst);
+                let [n, _] = state.qpos.dims();
+                let d = state.qpos.device();
+                let root_xyz = part(&state.qpos, 0, 3)
+                    .unsqueeze_dim::<3>(1)
+                    .repeat_dim(1, self.nb);
+                let root_q = part(&state.qpos, 3, 4)
+                    .unsqueeze_dim::<3>(1)
+                    .repeat_dim(1, self.nb);
+                Ok(Some(surprise_engine::Kinematics {
+                    qpos: state.qpos.clone().inner(),
+                    xpos: root_xyz.inner(),
+                    xquat: root_q.inner(),
+                    cvel: Tensor::zeros([n, self.nb, 6], &d),
+                    subtree_com: Tensor::zeros([n, self.nb, 3], &d),
+                }))
+            }
+
+            fn kinematics_vjp(
+                &self,
+                state: &Physics,
+                _domain: &Domain,
+                grad: &surprise_engine::Kinematics,
+            ) -> Result<Option<(Tensor<2>, Tensor<2>)>> {
+                self.fk_vjp_calls.fetch_add(1, Ordering::SeqCst);
+                let [n, nq] = state.qpos.dims();
+                let [_, nv] = state.qvel.dims();
+                let d = state.qpos.device();
+                // Simple linear propagation of xpos[:, 0, 0..3] into qpos[:, 0..3].
+                let d_root = grad.xpos.clone().sum_dim(1).squeeze_dim::<2>(1);
+                let pad = Tensor::zeros([n, nq - 3], &d);
+                Ok(Some((
+                    crate::utils::geometry::cat(vec![d_root, pad]),
+                    Tensor::zeros([n, nv], &d),
+                )))
+            }
+        }
+
+        let obs_post_step_seen = Arc::new(AtomicUsize::new(0));
+        let rew_post_step_seen = Arc::new(AtomicUsize::new(0));
+        let obs_flag = Arc::clone(&obs_post_step_seen);
+        let rew_flag = Arc::clone(&rew_post_step_seen);
+
+        register_command_term(
+            "test::pose_override_splice",
+            CommandFactory {
+                validate: |_| Ok(()),
+                compile: Arc::new(|ctx, _| {
+                    Ok(Box::new(PoseOverrideSpliceCmd {
+                        tag: Tensor::zeros([1, 1], ctx.device),
+                        reset_val: 0.0,
+                    }))
+                }),
+            },
+        );
+        register_obs_term(
+            "test::fk_root_z_obs",
+            ObsFactory {
+                validate: |_| Ok(()),
+                compile: Arc::new(move |_ctx, _| {
+                    let flag = Arc::clone(&obs_flag);
+                    Ok((
+                        Arc::new(move |view| {
+                            if view.is_post_step {
+                                flag.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let (pos, _) = view.torso_pose()?;
+                            Ok(part(&pos, 2, 1))
+                        }),
+                        1,
+                    ))
+                }),
+                needs_kinematics: true,
+            },
+        );
+        register_reward_term(
+            "test::fk_post_step_rew",
+            RewardFactory {
+                validate: |_| Ok(()),
+                compile: Arc::new(move |_ctx, _| {
+                    let flag = Arc::clone(&rew_flag);
+                    Ok((
+                        Arc::new(move |view| {
+                            if view.is_post_step {
+                                flag.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let (pos, _) = view.torso_pose()?;
+                            Ok(part(&pos, 2, 1).squeeze_dim::<1>(1))
+                        }),
+                        false,
+                    ))
+                }),
+                needs_kinematics: true,
+            },
+        );
+
+        let d = Device::flex();
+        let model = Model::new()?;
+        let nb = model.links.len() + 1;
+        let fk_calls = Arc::new(AtomicUsize::new(0));
+        let fk_vjp_calls = Arc::new(AtomicUsize::new(0));
+        let backend = CountingFkBackend {
+            inner: MockPhysicsBackend {
+                dt: 0.02,
+                vel_decay: 0.95,
+            },
+            nb,
+            fk_calls: Arc::clone(&fk_calls),
+            fk_vjp_calls: Arc::clone(&fk_vjp_calls),
+        };
+
+        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        cfg.commands.terms = vec![crate::envs::CommandTermCfg::new(
+            "pose_cmd",
+            "test::pose_override_splice",
+            serde_json::json!({}),
+        )];
+        for grp in &mut cfg.observations.groups {
+            grp.history_len = 1;
+            grp.terms = vec![crate::envs::ObsTermCfg {
+                name: "fk_z".into(),
+                func: "test::fk_root_z_obs".into(),
+                params: serde_json::json!({}),
+                noise: 0.0,
+                scale: 1.0,
+                clip: None,
+            }];
+        }
+        cfg.rewards.terms = vec![crate::envs::RewardTermCfg::new(
+            "fk_rew",
+            1.0,
+            "test::fk_post_step_rew",
+            serde_json::json!({}),
+        )];
+
+        let mut env = ManagerBasedRlEnv::new(backend, model, cfg, 2, Mode::Eval, 19, &d)?;
+        assert_eq!(fk_calls.load(Ordering::SeqCst), 1); // initial reset FK
+
+        // Prepare reset pool: 1 FK for pool state.
+        env.prepare_reset_pool(Key::seed(20))?;
+        assert!(env.can_use_gpu_reset_pool());
+        assert_eq!(fk_calls.load(Ordering::SeqCst), 2);
+
+        // Force world 0 to fall so it auto-resets via the pure-GPU pool splice.
+        let nq = env.model().qpos();
+        let mut q = floats(env.state.qpos.clone())?;
+        q[2] = 0.05;
+        env.state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), &d);
+
+        let act = Tensor::zeros([2, env.action_spec().dim], &d);
+        let (out, tape) = env.step_diff(&act)?;
+        // Exactly 1 FK in finish_step (shared by pre_view, obs_view, cached in tape.reached_fk & last_fk);
+        // 0 extra FKs for GPU reset pool splice!
+        assert_eq!(fk_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(floats(out.terminated.float())?, vec![1.0, 0.0]);
+        assert_eq!(env.state().steps_vec()?, vec![0, 1]);
+        // World 0 command tag spliced from pool (2.0), world 1 stepped (1.0 + 10.0 = 11.0).
+        let tag_vals = floats(
+            env.commands()
+                .command_tensor("pose_cmd")
+                .ok_or_else(|| Error::Invalid("missing pose_cmd tensor".into()))?,
+        )?;
+        assert_eq!(tag_vals, vec![2.0, 11.0]);
+        assert!(tape.prev_fk.is_some());
+        assert!(tape.reached_fk.is_some());
+
+        // Verify is_post_step: true in reward (step_diff + step_vjp), never true in obs.
+        assert_eq!(obs_post_step_seen.load(Ordering::SeqCst), 0);
+        assert_eq!(rew_post_step_seen.load(Ordering::SeqCst), 1);
+
+        // Backward step_vjp + obs_vjp must perform ZERO additional forward kinematics() calls!
+        let grads = StepGrads {
+            d_obs: BTreeMap::from([("policy".into(), Tensor::ones([2, 1], &d))]),
+            d_reward: Tensor::ones([2], &d),
+        };
+        let (_da, state_grad) = env.step_vjp(&tape, &grads, None)?;
+        let _carried = env.obs_vjp(
+            &tape,
+            &BTreeMap::from([("policy".into(), Tensor::ones([2, 1], &d))]),
+            state_grad,
+        )?;
+        assert_eq!(
+            fk_calls.load(Ordering::SeqCst),
+            3,
+            "step_vjp and obs_vjp must reuse cached tape FK without calling backend.kinematics"
+        );
+        assert_eq!(fk_vjp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(obs_post_step_seen.load(Ordering::SeqCst), 0);
+        assert_eq!(rew_post_step_seen.load(Ordering::SeqCst), 2);
         Ok(())
     }
 }

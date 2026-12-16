@@ -371,6 +371,12 @@ impl Learner {
         self.spec
     }
 
+    /// Width of the static 10-frame reference portion of the actor goal.
+    #[must_use]
+    pub const fn static_goal_dim(&self) -> usize {
+        self.spec.static_goal_dim()
+    }
+
     pub fn robot_metadata(&self) -> Option<&RobotMetadata> {
         self.robot.as_ref()
     }
@@ -556,6 +562,29 @@ impl Learner {
     pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
         self.check_actor_inputs(history, goal)?;
         Ok(self.actor.apply(history, goal, self.precision))
+    }
+
+    /// Runs the live actor at rollout precision, returning `(action, latent)` with the
+    /// encoded static-goal `latent` detached for reuse in [`Self::actor_vjp_from_latent`].
+    pub fn act_with_latent(
+        &self,
+        history: &Tensor<2>,
+        goal: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        self.check_actor_inputs(history, goal)?;
+        let static_dim = self.spec.static_goal_dim();
+        let latent = self
+            .actor
+            .encode(
+                &goal.clone().slice_dim(1, 0..static_dim).without_autodiff(),
+                self.precision,
+            )
+            .without_autodiff();
+        let dynamic_goal = goal.clone().slice_dim(1, static_dim..self.spec.goal_dim);
+        let action = self
+            .actor
+            .decode(&latent, history, &dynamic_goal, self.precision);
+        Ok((action, latent))
     }
 
     /// Runs the EMA actor at rollout precision.
@@ -754,6 +783,41 @@ impl Learner {
         ))
     }
 
+    /// Returns the action cotangent projected into `(history, dynamic_goal)` using a cached
+    /// static-goal `latent`, avoiding re-encoding the constant static goal during BPTT backward.
+    pub fn actor_vjp_from_latent(
+        &self,
+        history: &Tensor<2>,
+        latent: &Tensor<2>,
+        dynamic_goal: &Tensor<2>,
+        cotangent: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        if cotangent.dims() != [history.dims()[0], self.spec.joints] {
+            return Err(Error::ShapeMismatch {
+                context: "actor cotangent",
+                expected: format!("[{}, {}]", history.dims()[0], self.spec.joints),
+                actual: format!("{:?}", cotangent.dims()),
+            });
+        }
+        let h = history.clone().without_autodiff().autodiff().require_grad();
+        let dg = dynamic_goal
+            .clone()
+            .without_autodiff()
+            .autodiff()
+            .require_grad();
+        let lat = latent.clone().without_autodiff();
+        let mut grads = (self.decode(&lat, &h, &dg)? * cotangent.clone().without_autodiff())
+            .sum()
+            .backward();
+        let observation_grad = |grads: &mut _, leaf: &Tensor<2>, name: &'static str| {
+            leaf.grad_remove(grads).ok_or(Error::MissingGradient(name))
+        };
+        Ok((
+            observation_grad(&mut grads, &h, "actor history")?,
+            observation_grad(&mut grads, &dg, "actor dynamic goal")?,
+        ))
+    }
+
     /// Fits the actor and critic with the reference per-update regression sample count.
     pub fn update(
         &mut self,
@@ -868,9 +932,11 @@ impl Learner {
             let perm = critic_key.child(epoch).permutation(rows);
             for ids in perm.chunks_exact(mini) {
                 let model = self.critic.trainable(self.precision);
+                let ids_t = indices(ids, device);
                 let mut gradients = Accumulator::default();
-                for subset in ids.chunks(chunk_rows) {
-                    let ix = indices(subset, device);
+                for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
+                    let row = chunk * chunk_rows;
+                    let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
                     let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
                     let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
                     gradients.add(&loss, model.net.params())?;
@@ -951,19 +1017,20 @@ impl Learner {
             let ids = reg_key
                 .child(step)
                 .regression_indices(regression_rows, t, w);
-            let mask = live.clone().select(0, indices(&ids, &device));
+            let ids_t = indices(&ids, &device);
+            let mask = live.clone().select(0, ids_t.clone());
             let divisor = mask.clone().sum().clamp_min(1.);
             let mut gradients = Accumulator::default();
             for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
-                let ix = indices(subset, &device);
-                let x = obs.clone().select(0, ix.clone()).cast(DType::F32);
+                let row = chunk * chunk_rows;
+                let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
+                let x = obs.clone().select(0, ix.clone());
                 let y = target.clone().select(0, ix);
                 let err = ((model.apply_obs(&x, self.precision) - y)
                     * reg_weight.clone().unsqueeze_dim(0))
                 .square()
                 .mean_dim(1)
                 .squeeze_dim::<1>(1);
-                let row = chunk * chunk_rows;
                 let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
                     / divisor.clone();
                 gradients.add(&loss, model.params())?;
@@ -1177,20 +1244,21 @@ impl Learner {
             let ids = reg_key
                 .child(step)
                 .regression_indices(regression_rows, t, w);
-            let mask = live.clone().select(0, indices(&ids, &device));
+            let ids_t = indices(&ids, &device);
+            let mask = live.clone().select(0, ids_t.clone());
             let divisor = mask.clone().sum().clamp_min(1.);
             let mut gradients = Accumulator::default();
             for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
-                let ix = indices(subset, &device);
-                let x = history.clone().select(0, ix.clone()).cast(DType::F32);
-                let g = goal.clone().select(0, ix.clone()).cast(DType::F32);
+                let row = chunk * chunk_rows;
+                let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
+                let x = history.clone().select(0, ix.clone());
+                let g = goal.clone().select(0, ix.clone());
                 let y = target.clone().select(0, ix);
                 let err = ((model.apply(&x, &g, self.precision) - y)
                     * reg_weight.clone().unsqueeze_dim(0))
                 .square()
                 .mean_dim(1)
                 .squeeze_dim::<1>(1);
-                let row = chunk * chunk_rows;
                 let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
                     / divisor.clone();
                 gradients.add(&loss, model.params())?;
@@ -1966,6 +2034,157 @@ mod tests {
             learner.value_vjp(&obs, &Tensor::ones([3], d)),
             Err(Error::ShapeMismatch {
                 context: "value cotangent",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn act_with_latent_and_vjp_from_latent_match_full_actor_on_cpu() -> Result<()> {
+        check_latent_vjp_parity(&Device::flex())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[test]
+    fn act_with_latent_and_vjp_from_latent_match_full_actor_on_metal() -> Result<()> {
+        check_latent_vjp_parity(&Device::metal(Default::default()))
+    }
+
+    fn check_latent_vjp_parity(d: &Device) -> Result<()> {
+        let spec = PolicySpec::g1();
+        let root = Key::seed(13);
+        let actor = Actor::small_for_test_with_spec(spec, root.child(1), d)?;
+        let ema = actor.clone();
+        let critic = Critic::with_spec(spec, root.child(2), d)?;
+        let actor_opt = Optimizer::new(actor.params(), true);
+        let critic_opt = Optimizer::new(critic.net.params(), false);
+        let mut learner = Learner {
+            spec,
+            action_layout: ActionLayout::uniform_position(spec.joints)?,
+            lr_schedule: LrScheduleCfg::from_scratch(),
+            robot: None,
+            actor,
+            ema,
+            critic,
+            actor_opt,
+            critic_opt,
+            seed: 13,
+            key: root.child(0).child(0).child(0),
+            iteration: 0,
+            env_steps: 0,
+            precision: rollout_precision(d),
+        };
+        assert_eq!(learner.static_goal_dim(), spec.static_goal_dim());
+        assert_eq!(spec.goal_dim - learner.static_goal_dim(), TAIL);
+
+        // Run one update so decoder output weights are non-zero.
+        let batch = WindowBatch {
+            history: Tensor::ones([2, 2, spec.history_dim], d) * 0.1,
+            goal: Tensor::ones([2, 2, spec.goal_dim], d) * 0.2,
+            action: Tensor::zeros([2, 2, spec.joints], d),
+            raw_loss_action_grad: Tensor::ones([2, 2, spec.joints], d),
+            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
+            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
+            reward: Tensor::ones([2, 2], d),
+            terminal: Tensor::zeros([2, 2], d),
+            done: Tensor::zeros([2, 2], d),
+            next_value: Tensor::zeros([2, 2], d),
+        };
+        let scale = Tensor::ones([spec.joints], d);
+        learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
+
+        let n = 4;
+        let h_vals: Vec<f32> = (0..n * spec.history_dim)
+            .map(|i| (i as f32 * 0.031).sin() * 0.5)
+            .collect();
+        let g_vals: Vec<f32> = (0..n * spec.goal_dim)
+            .map(|i| (i as f32 * 0.019).cos() * 0.4)
+            .collect();
+        let cot_vals: Vec<f32> = (0..n * spec.joints)
+            .map(|i| (i as f32 * 0.17).sin() * 0.7)
+            .collect();
+        let h = Tensor::from_data(TensorData::new(h_vals, [n, spec.history_dim]), d);
+        let g = Tensor::from_data(TensorData::new(g_vals, [n, spec.goal_dim]), d);
+        let cotangent = Tensor::from_data(TensorData::new(cot_vals, [n, spec.joints]), d);
+        let static_dim = learner.static_goal_dim();
+        let dyn_goal = g.clone().slice_dim(1, static_dim..spec.goal_dim);
+
+        for precision in [DType::F32, rollout_precision(d)] {
+            learner.precision = precision;
+            let expected_action = learner.act(&h, &g)?;
+            let (actual_action, latent) = learner.act_with_latent(&h, &g)?;
+            assert!(!latent.is_autodiff());
+            assert_eq!(latent.dims(), [n, LATENT]);
+            let act_err = (expected_action - actual_action)
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            assert!(
+                act_err < 1e-6,
+                "precision={precision:?}: action mismatch {act_err}"
+            );
+
+            let (expected_dh, expected_dg) = learner.actor_vjp(&h, &g, &cotangent)?;
+            let expected_ddyn = expected_dg.slice_dim(1, static_dim..spec.goal_dim);
+            let (actual_dh, actual_ddyn) =
+                learner.actor_vjp_from_latent(&h, &latent, &dyn_goal, &cotangent)?;
+
+            assert_eq!(actual_dh.dims(), [n, spec.history_dim]);
+            assert_eq!(actual_ddyn.dims(), [n, spec.goal_dim - static_dim]);
+            assert!(actual_dh.clone().abs().max().into_scalar::<f32>() > 1e-6);
+            assert!(actual_ddyn.clone().abs().max().into_scalar::<f32>() > 1e-6);
+
+            let dh_err = (expected_dh - actual_dh).abs().max().into_scalar::<f32>();
+            let ddyn_err = (expected_ddyn - actual_ddyn)
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            assert!(
+                dh_err < 1e-6,
+                "precision={precision:?}: d_history mismatch {dh_err}"
+            );
+            assert!(
+                ddyn_err < 1e-6,
+                "precision={precision:?}: d_dynamic_goal mismatch {ddyn_err}"
+            );
+        }
+
+        // Shape mismatch checks on actor_vjp_from_latent.
+        let (_, latent) = learner.act_with_latent(&h, &g)?;
+        assert!(matches!(
+            learner.actor_vjp_from_latent(
+                &h,
+                &Tensor::zeros([n, LATENT - 1], d),
+                &dyn_goal,
+                &cotangent,
+            ),
+            Err(Error::ShapeMismatch {
+                context: "decoder latent",
+                ..
+            })
+        ));
+        assert!(matches!(
+            learner.actor_vjp_from_latent(
+                &h,
+                &latent,
+                &Tensor::zeros([n, TAIL - 1], d),
+                &cotangent,
+            ),
+            Err(Error::ShapeMismatch {
+                context: "decoder tail",
+                ..
+            })
+        ));
+        assert!(matches!(
+            learner.actor_vjp_from_latent(
+                &h,
+                &latent,
+                &dyn_goal,
+                &Tensor::zeros([n, spec.joints - 1], d),
+            ),
+            Err(Error::ShapeMismatch {
+                context: "actor cotangent",
                 ..
             })
         ));

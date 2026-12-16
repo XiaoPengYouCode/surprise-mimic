@@ -57,6 +57,23 @@ pub trait BaseController: Send + Sync {
 
     /// Clones this controller restored to a previously captured [`CommandSnapshot`].
     fn clone_with_snapshot(&self, snap: &CommandSnapshot) -> Result<Box<dyn BaseController>>;
+
+    /// Returns `true` when [`Self::splice_from_snapshot`] can update controller state purely on
+    /// GPU without requiring a host `done_vec`.
+    fn supports_gpu_splice(&self) -> bool {
+        false
+    }
+
+    /// Optional zero-sync pure-GPU splice from a pre-sampled [`CommandSnapshot`].
+    /// Returns `Ok(true)` when handled completely on-device.
+    fn splice_from_snapshot(
+        &mut self,
+        _mask: &Tensor<1, Bool>,
+        _snap: &CommandSnapshot,
+        _device: &Device,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Per-environment differentiable action filter and communication delay state.
@@ -453,6 +470,103 @@ impl ActionManager {
     #[must_use]
     pub fn cfg(&self) -> &ActionManagerCfg {
         &self.cfg
+    }
+
+    /// Returns `true` when step delay (`max_steps == 0`) and low-pass filtering
+    /// (`filter.alpha == 1.0`) are both inactive, so [`Self::process_with_base`] reduces
+    /// to a stateless [`Self::map_action_with_base`] whose exact VJP is given by
+    /// [`Self::vjp_direct_with_base`].
+    #[must_use]
+    pub fn is_direct_linear(&self) -> bool {
+        self.cfg.delay.max_steps == 0 && (self.cfg.filter.alpha - 1.0).abs() <= f32::EPSILON
+    }
+
+    /// Exact analytical VJP of [`Self::map_action_with_base`] with respect to `raw_action`
+    /// (`[N, action_dim]`), avoiding Burn autodiff graph construction while matching Burn's
+    /// `max_pair`/`min_pair` boundary subgradients identically.
+    pub fn vjp_direct_with_base(
+        &self,
+        raw_action: &Tensor<2>,
+        base_ctrl: Option<&Tensor<2>>,
+        d_ctrl: &Tensor<2>,
+    ) -> Result<Tensor<2>> {
+        let [n, action_cols] = raw_action.dims();
+        if action_cols != self.action_dim {
+            return Err(Error::ShapeMismatch {
+                context: "ActionManager::vjp_direct_with_base raw_action",
+                expected: format!("[{n}, {}]", self.action_dim),
+                actual: format!("[{n}, {action_cols}]"),
+            });
+        }
+        let [dn, du] = d_ctrl.dims();
+        if dn != n || du != self.num_actuators {
+            return Err(Error::ShapeMismatch {
+                context: "ActionManager::vjp_direct_with_base d_ctrl",
+                expected: format!("[{n}, {}]", self.num_actuators),
+                actual: format!("[{dn}, {du}]"),
+            });
+        }
+        if let Some(bc) = base_ctrl {
+            let [bn, bd] = bc.dims();
+            if bn != n || bd != self.action_dim {
+                return Err(Error::ShapeMismatch {
+                    context: "ActionManager::vjp_direct_with_base base_ctrl",
+                    expected: format!("[{n}, {}]", self.action_dim),
+                    actual: format!("[{bn}, {bd}]"),
+                });
+            }
+        }
+
+        let raw = raw_action.clone().inner();
+        let d_ctrl_inner = d_ctrl.clone().inner();
+
+        let (clipped, clip_zero_mask) = if let Some(clip) = &self.clip {
+            let lo = clip.lo.clone().expand([n, self.action_dim]);
+            let hi = clip.hi.clone().expand([n, self.action_dim]);
+            let below = raw.clone().lower(lo.clone());
+            let u = raw.clone().mask_where(below.clone(), lo);
+            let above = hi.clone().lower(u.clone());
+            let clamped = u.mask_where(above.clone(), hi);
+            let clipped_zero = below.bool_or(above);
+            match &clip.mask {
+                Some(mask) => {
+                    let m = mask.clone().expand([n, self.action_dim]);
+                    (
+                        raw.mask_where(m.clone(), clamped),
+                        Some(clipped_zero.bool_and(m)),
+                    )
+                }
+                None => (clamped, Some(clipped_zero)),
+            }
+        } else {
+            (raw, None)
+        };
+
+        let offset = match base_ctrl {
+            Some(bc) => bc.clone().inner(),
+            None => self.offset.clone(),
+        };
+        let pre_ctrl = clipped * self.scale.clone() + offset;
+
+        let d_scaled = match &self.scatter_mat {
+            Some(mat) => d_ctrl_inner.matmul(mat.clone().transpose()),
+            None => d_ctrl_inner,
+        };
+
+        let ctrl_lo = self.ctrl_lo.clone().expand([n, self.action_dim]);
+        let ctrl_hi = self.ctrl_hi.clone().expand([n, self.action_dim]);
+        let ctrl_below = pre_ctrl.clone().lower(ctrl_lo.clone());
+        let ctrl_u = pre_ctrl.mask_where(ctrl_below.clone(), ctrl_lo);
+        let ctrl_above = ctrl_hi.lower(ctrl_u);
+        let ctrl_clamped = ctrl_below.bool_or(ctrl_above);
+        let d_pre_ctrl = d_scaled.mask_fill(ctrl_clamped, 0.0);
+
+        let d_clipped = d_pre_ctrl * self.scale.clone();
+        let d_raw = match clip_zero_mask {
+            Some(zero_mask) => d_clipped.mask_fill(zero_mask, 0.0),
+            None => d_clipped,
+        };
+        Ok(d_raw)
     }
 
     fn apply_clip(&self, filtered: &Tensor<2>) -> Tensor<2> {
@@ -1424,6 +1538,87 @@ mod tests {
             am.apply_with_base(&st, &raw.inner(), Some(&bad_base)),
             Err(Error::ShapeMismatch { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn vjp_direct_with_base_matches_autodiff_across_interior_clamped_scattered_and_base()
+    -> Result<()> {
+        let d = &Device::flex();
+        let model = underactuated_wheel_legged_model()?;
+
+        // Partial clip + scattered actuators (6 action dims -> 8 actuator slots), no delay/filter.
+        let mut cfg = ActionManagerCfg::wheel_legged();
+        cfg.terms.pop();
+        cfg.upsert(ActionTermCfg {
+            name: "leg_pos".into(),
+            term: ActionTerm::JointPosition {
+                mask: JointMask::ActuatedPositionOnly,
+                scale: Some(1.5),
+                use_default_offset: true,
+                clip: Some([-1.0, 1.0]),
+            },
+        });
+        cfg.upsert(ActionTermCfg {
+            name: "wheel_vel".into(),
+            term: ActionTerm::JointVelocity {
+                mask: JointMask::VelocityOnly,
+                scale: Some(15.0),
+                clip: None,
+            },
+        });
+        let am = ActionManager::compile(&cfg, &model, d)?;
+        assert!(am.is_direct_linear());
+
+        let mut delayed_cfg = cfg.clone();
+        delayed_cfg.delay = ActionDelayCfg::fixed(1);
+        assert!(!ActionManager::compile(&delayed_cfg, &model, d)?.is_direct_linear());
+        let mut filtered_cfg = cfg;
+        filtered_cfg.filter = ActionFilterCfg { alpha: 0.8 };
+        assert!(!ActionManager::compile(&filtered_cfg, &model, d)?.is_direct_linear());
+
+        // Covers: below clip (-2.0), exact clip lo (-1.0), interior (0.3), exact clip hi (1.0),
+        // above clip (2.5), ctrl_lo/ctrl_hi saturation, and unclipped velocity slots.
+        let raw_vals = vec![
+            -2.0f32, -1.0, 0.3, 1.0, 0.5, -0.8, // world 0
+            2.5, -0.2, 0.9, -0.9, -1.5, 2.0, // world 1
+        ];
+        let base_vals = vec![
+            0.0f32, 0.0, 0.2, 1.8, 0.0, 0.0, // world 0 (j3 hits ctrl_hi=2.0)
+            0.0, -1.9, 1.2, -1.5, 0.1, -0.1, // world 1 (j1 hits ctrl_lo=-2.0)
+        ];
+        let d_ctrl_vals = vec![
+            0.7f32, -1.2, 0.4, -0.9, 1.5, 0.3, 9.0, -4.0, // world 0 (slots 6,7 passive)
+            -0.5, 0.8, 1.1, -0.6, -0.4, 1.3, 3.0, 2.0, // world 1
+        ];
+        let raw = Tensor::from_data(TensorData::new(raw_vals, [2, 6]), d);
+        let base = Tensor::from_data(TensorData::new(base_vals, [2, 6]), d);
+        let d_ctrl = Tensor::from_data(TensorData::new(d_ctrl_vals, [2, 8]), d);
+
+        for use_base in [false, true] {
+            let base_opt = use_base.then_some(&base);
+            let analytic = am
+                .vjp_direct_with_base(&raw, base_opt, &d_ctrl)?
+                .try_into_data()?
+                .try_into_vec_as::<f32>()?;
+
+            let leaf_raw = raw.clone().inner().autodiff().require_grad();
+            let ctrl = am.map_action_with_base(&leaf_raw, base_opt)?;
+            let grads = (ctrl * d_ctrl.clone().inner()).sum().backward();
+            let autodiff = leaf_raw
+                .grad(&grads)
+                .ok_or_else(|| Error::Invalid("missing autodiff grad".into()))?
+                .try_into_data()?
+                .try_into_vec_as::<f32>()?;
+
+            assert_eq!(analytic.len(), autodiff.len());
+            for (i, (a, b)) in analytic.iter().zip(autodiff.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "vjp_direct_with_base(use_base={use_base})[{i}] analytic={a} autodiff={b}"
+                );
+            }
+        }
         Ok(())
     }
 }

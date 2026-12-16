@@ -769,8 +769,8 @@ pub(crate) fn register_terms() {
                 Ok((
                     Arc::new(move |view| {
                         let cmd = resolve_motion_cmd(view, FUNC_SOFT_LANDING_ABSORPTION)?;
-                        let target_frames = cmd.target_frames_for_view(view)?;
-                        let settle = cmd.settle_mask_at(&target_frames, view.device);
+                        let target_frames = cmd.target_frames_tensor_for_view(view);
+                        let settle = cmd.settle_mask_at_tensor(&target_frames);
                         let vz = part(&view.next.qvel, 2, 1).squeeze_dim::<1>(1);
                         let actual_z = part(&view.next.qpos, 2, 1).squeeze_dim::<1>(1);
                         let soft_rebound = (relu(vz.clone() - p.rebound_v).square()

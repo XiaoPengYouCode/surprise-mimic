@@ -444,10 +444,12 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
     let step_out = env.step(&zero_act)?;
     assert_eq!(step_out.reward.dims(), [2]);
     assert_eq!(step_out.pre_reset_obs["critic"].dims(), [2, crit_dim]);
-    assert_eq!(env.state().steps, vec![1, 1]);
+    assert_eq!(env.state().steps_vec()?, vec![1, 1]);
     assert_eq!(
-        env.commands().get::<MotionCommand>("motion")?.frames(),
-        &[3, 6]
+        env.commands()
+            .get::<MotionCommand>("motion")?
+            .frames_vec()?,
+        vec![3, 6]
     );
     assert_eq!(
         env.commands_mut()
@@ -491,10 +493,12 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
     // Masked reset resets only world 1.
     let mask = Tensor::from_data(TensorData::new(vec![false, true], [2]), &d);
     let _ = env.reset(Some(&mask))?;
-    assert_eq!(env.state().steps, vec![1, 0]);
+    assert_eq!(env.state().steps_vec()?, vec![1, 0]);
     assert_eq!(
-        env.commands().get::<MotionCommand>("motion")?.frames(),
-        &[3, 5]
+        env.commands()
+            .get::<MotionCommand>("motion")?
+            .frames_vec()?,
+        vec![3, 5]
     );
 
     let make_probe = || -> TestResult<ManagerBasedRlEnv<MockPhysicsBackend>> {
@@ -892,5 +896,271 @@ fn beni_stunts_torso_clearance_and_push_robot_gating() -> TestResult<()> {
         .get_mut::<MotionCommand>("motion")?
         .prepare_reset_frames(&[1, 3])?;
     env_push.prepare_reset_pool(Key::seed(99))?;
+    Ok(())
+}
+
+#[test]
+fn motion_command_gpu_splice_and_reset_pool_parity() -> TestResult<()> {
+    let d = Device::flex();
+    let backend = MockPhysicsBackend {
+        dt: 0.02,
+        vel_decay: 0.95,
+    };
+    let library = Arc::new(fixture(&d)?);
+    let starts = [2u32, 5];
+
+    let build_env = || -> TestResult<ManagerBasedRlEnv<MockPhysicsBackend>> {
+        let model = Model::new()?;
+        let mut options = build_mimic_env_options(Arc::clone(&library), &model, &d, None, None)?;
+        // Omit base_controller so `ManagerBasedRlEnv::can_use_gpu_reset_pool()` takes the
+        // zero-sync GPU `apply_masked_reset_pool_gpu` + `MotionCommand::splice_from_snapshot` path.
+        options.base_controller = None;
+        let mut env = ManagerBasedRlEnv::with_options(
+            backend,
+            model,
+            humanoid_mimic_flat().into_play(),
+            starts.len(),
+            Mode::Eval,
+            42,
+            &d,
+            options,
+        )?;
+        env.commands_mut()
+            .get_mut::<MotionCommand>("motion")?
+            .set_starts(starts.to_vec())?;
+        let _ = env.reset(None)?;
+        Ok(env)
+    };
+
+    let mut env_pooled = build_env()?;
+    let mut env_direct = build_env()?;
+
+    // Verify `MotionCommand::supports_gpu_splice() == true`.
+    assert!(env_pooled.commands().supports_gpu_splice());
+    assert!(surprise_lab::managers::CommandTerm::supports_gpu_splice(
+        env_pooled.commands().get::<MotionCommand>("motion")?
+    ));
+
+    let act_dim = env_pooled.action_spec().dim;
+    let actions = deterministic_weights([2, act_dim], 0.08, &d);
+    let _ = env_pooled.step(&actions)?;
+    let _ = env_direct.step(&actions)?;
+    assert_eq!(
+        env_pooled
+            .commands()
+            .get::<MotionCommand>("motion")?
+            .frames_vec()?,
+        vec![3, 6]
+    );
+    let qpos_before_reset = floats(env_pooled.state().qpos.clone())?;
+    let qvel_before_reset = floats(env_pooled.state().qvel.clone())?;
+
+    // Stage pool reset frames [1, 4]; only env_pooled calls `prepare_reset_pool`.
+    env_pooled
+        .commands_mut()
+        .get_mut::<MotionCommand>("motion")?
+        .prepare_reset_frames(&[1, 4])?;
+    env_pooled.prepare_reset_pool(Key::seed(99))?;
+    env_direct
+        .commands_mut()
+        .get_mut::<MotionCommand>("motion")?
+        .prepare_reset_frames(&[1, 4])?;
+
+    // Reset only world 0; world 1 must stay untouched at frame 6.
+    let mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
+    let obs_pooled = env_pooled.reset(Some(&mask))?;
+    let obs_direct = env_direct.reset(Some(&mask))?;
+
+    assert_eq!(env_pooled.state().steps_vec()?, vec![0, 1]);
+    assert_eq!(env_direct.state().steps_vec()?, vec![0, 1]);
+    assert_eq!(
+        env_pooled
+            .commands()
+            .get::<MotionCommand>("motion")?
+            .frames_vec()?,
+        vec![1, 6]
+    );
+    assert_eq!(
+        env_direct
+            .commands()
+            .get::<MotionCommand>("motion")?
+            .frames_vec()?,
+        vec![1, 6]
+    );
+
+    let nq = env_pooled.model().qpos();
+    let nv = env_pooled.model().qvel();
+    let pooled_qpos = floats(env_pooled.state().qpos.clone())?;
+    let direct_qpos = floats(env_direct.state().qpos.clone())?;
+    let pooled_qvel = floats(env_pooled.state().qvel.clone())?;
+    let direct_qvel = floats(env_direct.state().qvel.clone())?;
+    let ref_qpos_f1 = floats(
+        env_pooled
+            .commands()
+            .get::<MotionCommand>("motion")?
+            .reference_qpos_at(&[1], &d)?,
+    )?;
+    let ref_qvel_f1 = floats(
+        env_pooled
+            .commands()
+            .get::<MotionCommand>("motion")?
+            .reference_qvel_at(&[1], &d)?,
+    )?;
+
+    // World 0 matches reference frame 1; world 1 matches pre-reset state; pooled == direct.
+    for i in 0..nq {
+        assert!(
+            (pooled_qpos[i] - ref_qpos_f1[i]).abs() < 1e-6,
+            "world 0 qpos[{i}] mismatch: {} vs {}",
+            pooled_qpos[i],
+            ref_qpos_f1[i]
+        );
+        assert!(
+            (pooled_qpos[nq + i] - qpos_before_reset[nq + i]).abs() < 1e-6,
+            "world 1 qpos[{i}] unexpectedly changed"
+        );
+        assert!(
+            (pooled_qpos[i] - direct_qpos[i]).abs() < 1e-6
+                && (pooled_qpos[nq + i] - direct_qpos[nq + i]).abs() < 1e-6,
+            "pooled vs direct qpos mismatch at col {i}"
+        );
+    }
+    for i in 0..nv {
+        assert!(
+            (pooled_qvel[i] - ref_qvel_f1[i]).abs() < 1e-6,
+            "world 0 qvel[{i}] mismatch: {} vs {}",
+            pooled_qvel[i],
+            ref_qvel_f1[i]
+        );
+        assert!(
+            (pooled_qvel[nv + i] - qvel_before_reset[nv + i]).abs() < 1e-6,
+            "world 1 qvel[{i}] unexpectedly changed"
+        );
+        assert!(
+            (pooled_qvel[i] - direct_qvel[i]).abs() < 1e-6
+                && (pooled_qvel[nv + i] - direct_qvel[nv + i]).abs() < 1e-6,
+            "pooled vs direct qvel mismatch at col {i}"
+        );
+    }
+    for group in ["history", "goal", "critic"] {
+        let p = floats(obs_pooled[group].clone())?;
+        let dir = floats(obs_direct[group].clone())?;
+        assert_eq!(p.len(), dir.len());
+        for (idx, (&a, &b)) in p.iter().zip(dir.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "obs[{group}][{idx}] pooled={a} vs direct={b}"
+            );
+        }
+    }
+
+    // Step again and confirm batched GPU `drain_window_frames` returns pre-step frames across steps.
+    let _ = env_pooled.step(&actions)?;
+    let drained = env_pooled
+        .commands_mut()
+        .get_mut::<MotionCommand>("motion")?
+        .drain_window_frames();
+    assert_eq!(drained, vec![2, 5, 1, 6]);
+    assert!(
+        env_pooled
+            .commands_mut()
+            .get_mut::<MotionCommand>("motion")?
+            .drain_window_frames()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn motion_goal_vjp_dot_matches_full_autodiff() -> TestResult<()> {
+    let d = Device::flex();
+    let backend = MockPhysicsBackend {
+        dt: 0.02,
+        vel_decay: 0.95,
+    };
+    let starts = [2u32, 5];
+
+    for mode in [Mode::Eval, Mode::Train] {
+        let fast_cfg = match mode {
+            Mode::Eval => humanoid_mimic_flat().into_play(),
+            Mode::Train => humanoid_mimic_flat(),
+        };
+        let mut ref_cfg = fast_cfg.clone();
+        // Adding a non-binding wide clip forces `ObsManager::compute_group_vjp_dot` to skip
+        // the `vjp_dot` fast path and differentiate the full 686-dim `motion_goal` output.
+        let goal_group = ref_cfg
+            .observations
+            .groups
+            .iter_mut()
+            .find(|g| g.name == "goal")
+            .ok_or("missing goal observation group")?;
+        for term in &mut goal_group.terms {
+            term.clip = Some((-1e6, 1e6));
+        }
+
+        let mut env_fast = build_mimic_env(backend, fast_cfg, &starts, mode, 19, &d)?;
+        let mut env_ref = build_mimic_env(backend, ref_cfg, &starts, mode, 19, &d)?;
+
+        let act_dim = env_fast.action_spec().dim;
+        let goal_dim = env_fast
+            .obs_spec()
+            .get("goal")
+            .ok_or("missing goal obs spec")?
+            .dim;
+        let actions = deterministic_weights([2, act_dim], 0.08, &d);
+
+        // Advance one step first so the robot state deviates from the reference pose.
+        let _ = env_fast.step(&actions)?;
+        let _ = env_ref.step(&actions)?;
+
+        let (_, tape_fast) = env_fast.step_diff(&actions)?;
+        let (_, tape_ref) = env_ref.step_diff(&actions)?;
+
+        let zero_grads = StepGrads {
+            d_obs: BTreeMap::new(),
+            d_reward: Tensor::zeros([2], &d),
+        };
+        let (_, sg_fast_init) = env_fast.step_vjp(&tape_fast, &zero_grads, None)?;
+        let (_, sg_ref_init) = env_ref.step_vjp(&tape_ref, &zero_grads, None)?;
+
+        let mut d_obs = BTreeMap::new();
+        d_obs.insert(
+            "goal".into(),
+            deterministic_weights([2, goal_dim], 0.25, &d),
+        );
+
+        let sg_fast = env_fast.obs_vjp(&tape_fast, &d_obs, sg_fast_init)?;
+        let sg_ref = env_ref.obs_vjp(&tape_ref, &d_obs, sg_ref_init)?;
+
+        let fast_dq = floats(sg_fast.qpos)?;
+        let ref_dq = floats(sg_ref.qpos)?;
+        let fast_dv = floats(sg_fast.qvel)?;
+        let ref_dv = floats(sg_ref.qvel)?;
+
+        let max_dq_signal = fast_dq.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_dq_signal > 1e-4,
+            "expected non-zero motion_goal qpos gradient in mode {mode:?}, got {max_dq_signal}"
+        );
+
+        let max_dq_diff = fast_dq
+            .iter()
+            .zip(ref_dq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_dv_diff = fast_dv
+            .iter()
+            .zip(ref_dv.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dq_diff < 1e-6,
+            "motion_goal vjp_dot qpos grad mismatch in {mode:?}: max_diff={max_dq_diff}"
+        );
+        assert!(
+            max_dv_diff < 1e-6,
+            "motion_goal vjp_dot qvel grad mismatch in {mode:?}: max_diff={max_dv_diff}"
+        );
+    }
     Ok(())
 }

@@ -1040,7 +1040,7 @@ mod tests {
             com: Tensor::zeros([2, 3], &d),
             bias: Tensor::zeros([2, model.joints()], &d),
             terrain_tiles: vec![0, 0],
-            steps: vec![0, 0],
+            steps: Tensor::zeros([2], &d),
         };
         let act = Tensor::zeros([2, actions.action_dim()], &d);
         let ctrl = Tensor::zeros([2, actions.num_actuators()], &d);

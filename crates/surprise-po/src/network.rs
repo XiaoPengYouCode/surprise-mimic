@@ -125,6 +125,14 @@ fn truncated_matrix(
     Ok(weights.reshape(shape) * f64::from(scale))
 }
 
+fn cast_if_needed(tensor: Tensor<2>, precision: DType) -> Tensor<2> {
+    if tensor.dtype() == precision {
+        tensor
+    } else {
+        tensor.cast(precision)
+    }
+}
+
 impl Mlp {
     fn new(
         name: &str,
@@ -223,11 +231,11 @@ impl Mlp {
     fn apply(&self, input: &Tensor<2>, precision: DType) -> Tensor<2> {
         let mut x = input.clone();
         for layer in &self.0 {
-            let h = x
-                .cast(precision)
-                .matmul(layer.weight.value.clone().cast(precision))
-                .cast(DType::F32)
-                + layer.bias.value.clone();
+            let h = cast_if_needed(
+                cast_if_needed(x, precision)
+                    .matmul(cast_if_needed(layer.weight.value.clone(), precision)),
+                DType::F32,
+            ) + layer.bias.value.clone();
             x = if let Some((gain, bias)) = &layer.norm {
                 normalized_silu(h, &gain.value, &bias.value)
             } else {
@@ -320,18 +328,16 @@ impl GruCell {
 
     fn step(&self, x: &Tensor<2>, h: &Tensor<2>, precision: DType) -> Tensor<2> {
         let h_dim = self.hidden_dim;
-        let gi = x
-            .clone()
-            .cast(precision)
-            .matmul(self.w_ih.value.clone().cast(precision))
-            .cast(DType::F32)
-            + self.b_ih.value.clone();
-        let gh = h
-            .clone()
-            .cast(precision)
-            .matmul(self.w_hh.value.clone().cast(precision))
-            .cast(DType::F32)
-            + self.b_hh.value.clone();
+        let gi = cast_if_needed(
+            cast_if_needed(x.clone(), precision)
+                .matmul(cast_if_needed(self.w_ih.value.clone(), precision)),
+            DType::F32,
+        ) + self.b_ih.value.clone();
+        let gh = cast_if_needed(
+            cast_if_needed(h.clone(), precision)
+                .matmul(cast_if_needed(self.w_hh.value.clone(), precision)),
+            DType::F32,
+        ) + self.b_hh.value.clone();
         let i_r = gi.clone().slice_dim(1, 0..h_dim);
         let i_z = gi.clone().slice_dim(1, h_dim..2 * h_dim);
         let i_n = gi.slice_dim(1, 2 * h_dim..3 * h_dim);
@@ -503,9 +509,12 @@ impl Actor {
             ActorCore::DualStream { decoder, .. } => decoder.apply(
                 &Tensor::cat(
                     vec![
-                        latent.clone(),
-                        policy_frames(history, self.spec.hist_channels()),
-                        tail.clone(),
+                        cast_if_needed(latent.clone(), precision),
+                        cast_if_needed(
+                            policy_frames(history, self.spec.hist_channels()),
+                            precision,
+                        ),
+                        cast_if_needed(tail.clone(), precision),
                     ],
                     1,
                 ),

@@ -23,6 +23,14 @@ use std::sync::{Arc, Once, OnceLock, PoisonError, RwLock};
 /// Compiled differentiable observation term closure returning `[N, dim]`.
 pub type ObsFn = Arc<dyn Fn(&EnvView<'_>) -> Result<Tensor<2>> + Send + Sync>;
 
+/// Compiled observation VJP-dot closure returning `<obs(view), d_term>` (`[1]` scalar)
+/// directly without materializing detached/constant feature blocks.
+pub type ObsVjpDotFn = Arc<dyn Fn(&EnvView<'_>, Tensor<2>) -> Result<Tensor<1>> + Send + Sync>;
+
+/// Factory closure compiling an optional [`ObsVjpDotFn`] for an observation term.
+pub type ObsVjpDotCompileFn =
+    Arc<dyn Fn(&CompileContext<'_>, &serde_json::Value) -> Result<ObsVjpDotFn> + Send + Sync>;
+
 /// Factory closure compiling a reward term from JSON parameters.
 ///
 /// Returns `(func, scale_by_dt)`.
@@ -140,11 +148,17 @@ pub struct CommandFactory {
     pub compile: CommandCompileFn,
 }
 
+#[derive(Clone)]
+struct RegisteredObsFactory {
+    factory: ObsFactory,
+    compile_vjp_dot: Option<ObsVjpDotCompileFn>,
+}
+
 #[derive(Default)]
 struct RegistryInner {
     rewards: HashMap<String, RewardFactory>,
     terminations: HashMap<String, TerminationFactory>,
-    observations: HashMap<String, ObsFactory>,
+    observations: HashMap<String, RegisteredObsFactory>,
     commands: HashMap<String, CommandFactory>,
 }
 
@@ -176,7 +190,30 @@ pub fn register_termination_term(id: &'static str, factory: TerminationFactory) 
 /// Registers an observation term factory under `id`.
 pub fn register_obs_term(id: &'static str, factory: ObsFactory) {
     let mut guard = registry().write().unwrap_or_else(PoisonError::into_inner);
-    guard.observations.insert(id.to_owned(), factory);
+    guard.observations.insert(
+        id.to_owned(),
+        RegisteredObsFactory {
+            factory,
+            compile_vjp_dot: None,
+        },
+    );
+}
+
+/// Registers an observation term factory under `id` together with an optional [`ObsVjpDotCompileFn`]
+/// fast path used during `obs_vjp` / `step_vjp` when the term has no non-linear post-clipping.
+pub fn register_obs_term_with_vjp_dot(
+    id: &'static str,
+    factory: ObsFactory,
+    compile_vjp_dot: ObsVjpDotCompileFn,
+) {
+    let mut guard = registry().write().unwrap_or_else(PoisonError::into_inner);
+    guard.observations.insert(
+        id.to_owned(),
+        RegisteredObsFactory {
+            factory,
+            compile_vjp_dot: Some(compile_vjp_dot),
+        },
+    );
 }
 
 /// Registers a command term factory under `id`.
@@ -226,7 +263,7 @@ pub fn validate_obs_term(func: &str, params: &serde_json::Value) -> Result<()> {
         guard
             .observations
             .get(func)
-            .map(|f| f.validate)
+            .map(|f| f.factory.validate)
             .ok_or_else(|| Error::UnsupportedTaskTerm {
                 term: func.to_owned(),
                 family: "observation",
@@ -304,8 +341,19 @@ pub fn compile_obs_term(
     func: &str,
     params: &serde_json::Value,
 ) -> Result<(ObsFn, usize, bool)> {
+    let (obs_fn, _vjp_dot, dim, needs_kinematics) = compile_obs_term_full(ctx, func, params)?;
+    Ok((obs_fn, dim, needs_kinematics))
+}
+
+/// Compiles a registered observation term `func`, returning
+/// `(func, vjp_dot, dim, needs_kinematics)`.
+pub fn compile_obs_term_full(
+    ctx: &CompileContext<'_>,
+    func: &str,
+    params: &serde_json::Value,
+) -> Result<(ObsFn, Option<ObsVjpDotFn>, usize, bool)> {
     ensure_builtins();
-    let factory = {
+    let registered = {
         let guard = registry().read().unwrap_or_else(PoisonError::into_inner);
         guard
             .observations
@@ -316,9 +364,13 @@ pub fn compile_obs_term(
                 family: "observation",
             })?
     };
-    (factory.validate)(params)?;
-    let (obs_fn, dim) = (factory.compile)(ctx, params)?;
-    Ok((obs_fn, dim, factory.needs_kinematics))
+    (registered.factory.validate)(params)?;
+    let (obs_fn, dim) = (registered.factory.compile)(ctx, params)?;
+    let vjp_dot = registered
+        .compile_vjp_dot
+        .map(|compile_fn| compile_fn(ctx, params))
+        .transpose()?;
+    Ok((obs_fn, vjp_dot, dim, registered.factory.needs_kinematics))
 }
 
 /// Compiles a registered command term `func`.
@@ -357,6 +409,14 @@ impl TermRegistry {
 
     pub fn register_obs_term(id: &'static str, factory: ObsFactory) {
         register_obs_term(id, factory);
+    }
+
+    pub fn register_obs_term_with_vjp_dot(
+        id: &'static str,
+        factory: ObsFactory,
+        compile_vjp_dot: ObsVjpDotCompileFn,
+    ) {
+        register_obs_term_with_vjp_dot(id, factory, compile_vjp_dot);
     }
 
     pub fn register_command_term(id: &'static str, factory: CommandFactory) {
@@ -401,6 +461,14 @@ impl TermRegistry {
         params: &serde_json::Value,
     ) -> Result<(ObsFn, usize, bool)> {
         compile_obs_term(ctx, func, params)
+    }
+
+    pub fn compile_obs_term_full(
+        ctx: &CompileContext<'_>,
+        func: &str,
+        params: &serde_json::Value,
+    ) -> Result<(ObsFn, Option<ObsVjpDotFn>, usize, bool)> {
+        compile_obs_term_full(ctx, func, params)
     }
 
     pub fn compile_command_term(

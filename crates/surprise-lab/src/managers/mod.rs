@@ -39,9 +39,10 @@ pub use observation_manager::{
 pub use reward_manager::{CompiledRewardTerm, RewardFn, RewardManager, RewardOutput};
 pub use term_registry::{
     CommandCompileFn, CommandFactory, CompileContext, ObsCompileFn, ObsFactory, ObsFn,
-    RewardCompileFn, RewardFactory, TermRegistry, TerminationCompileFn, TerminationFactory,
-    compile_command_term, compile_obs_term, compile_reward_term, compile_termination_term,
-    parse_params, register_command_term, register_obs_term, register_reward_term,
+    ObsVjpDotCompileFn, ObsVjpDotFn, RewardCompileFn, RewardFactory, TermRegistry,
+    TerminationCompileFn, TerminationFactory, compile_command_term, compile_obs_term,
+    compile_obs_term_full, compile_reward_term, compile_termination_term, parse_params,
+    register_command_term, register_obs_term, register_obs_term_with_vjp_dot, register_reward_term,
     register_termination_term, validate_command_term, validate_obs_term, validate_reward_term,
     validate_termination_term,
 };

@@ -13,7 +13,7 @@ use crate::managers::metrics_manager::{
 use crate::managers::observation_manager::TerrainSampler;
 use crate::managers::term_registry::{CommandFactory, parse_params, register_command_term};
 use crate::utils::geometry::{cat, conjugate, part, rotate, unit_root, yaw};
-use burn::tensor::{Bool, Device, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::sync::Arc;
@@ -293,6 +293,40 @@ impl CommandTerm for UniformVelocityCommand {
         }))
     }
 
+    fn supports_gpu_splice(&self) -> bool {
+        true
+    }
+
+    fn splice_from_snapshot(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        snapshot: &CommandSnapshot,
+        _device: &Device,
+    ) -> Result<bool> {
+        let snap_cmds =
+            snapshot
+                .downcast_ref::<Tensor<2>>()
+                .ok_or_else(|| Error::InvalidConfig {
+                    field: "commands.snapshot",
+                    reason: "invalid UniformVelocityCommand snapshot type".into(),
+                })?;
+        let [n] = mask.dims();
+        if self.commands.dims() != [n, 3] || snap_cmds.dims() != [n, 3] {
+            return Err(Error::ShapeMismatch {
+                context: "UniformVelocityCommand::splice_from_snapshot",
+                expected: format!("[{n}, 3]"),
+                actual: format!(
+                    "cur={:?}, snap={:?}",
+                    self.commands.dims(),
+                    snap_cmds.dims()
+                ),
+            });
+        }
+        let mask_2d = mask.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
+        self.commands = self.commands.clone().mask_where(mask_2d, snap_cmds.clone());
+        Ok(true)
+    }
+
     fn command_tensor(&self) -> Option<Tensor<2>> {
         Some(self.commands.clone())
     }
@@ -393,7 +427,7 @@ impl JumpCommandParams {
 #[derive(Clone)]
 struct JumpSnapshot {
     state: Tensor<2>,
-    cooldown: Vec<u32>,
+    cooldown: Tensor<1, Int>,
 }
 
 /// Periodic zero-TO jump command generator (`"lab::jump"`).
@@ -407,7 +441,7 @@ pub struct JumpCommand {
     state: Tensor<2>,
     target_apex: Tensor<1>,
     active_mask: Tensor<1, Bool>,
-    cooldown: Vec<u32>,
+    cooldown: Tensor<1, Int>,
     terrain: Option<TerrainSampler>,
 }
 
@@ -427,7 +461,7 @@ impl JumpCommand {
             state,
             target_apex,
             active_mask,
-            cooldown: vec![0],
+            cooldown: Tensor::zeros([1], device),
             terrain,
         })
     }
@@ -495,7 +529,7 @@ impl JumpCommand {
         let masked_h = target_height.inner().unsqueeze_dim::<2>(1) * active_f.clone();
         let phase = Tensor::zeros([n, 1], &dev);
         self.state = cat(vec![active_f, masked_h, phase]);
-        self.cooldown = vec![0; n];
+        self.cooldown = Tensor::zeros([n], &dev);
         self.sync_views();
         Ok(())
     }
@@ -533,7 +567,7 @@ impl CommandTerm for JumpCommand {
             });
         }
         self.state = Tensor::zeros([num_envs, 3], device);
-        self.cooldown = vec![0; num_envs];
+        self.cooldown = Tensor::zeros([num_envs], device);
         self.sync_views();
         Ok(None)
     }
@@ -541,7 +575,7 @@ impl CommandTerm for JumpCommand {
     fn reset_masked(
         &mut self,
         mask: &Tensor<1, Bool>,
-        done_vec: &[bool],
+        _done_vec: &[bool],
         _model: &Model,
         _mode: Mode,
         _scale: f32,
@@ -559,11 +593,7 @@ impl CommandTerm for JumpCommand {
         }
         let mask_2d = mask.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
         self.state = self.state.clone().mask_fill(mask_2d, 0.0);
-        for (cd, &is_done) in self.cooldown.iter_mut().zip(done_vec.iter()) {
-            if is_done {
-                *cd = 0;
-            }
-        }
+        self.cooldown = self.cooldown.clone().mask_fill(mask.clone(), 0);
         self.sync_views();
         Ok(None)
     }
@@ -597,26 +627,13 @@ impl CommandTerm for JumpCommand {
         let mut next_state = cat(vec![active_col, target_h_col, next_phase])
             .mask_fill(keep.clone().bool_not().expand([n, 3]), 0.0);
 
-        // Update per-world cooldown counters only when cooldown enforcement is configured.
+        // Update per-world cooldown counters purely on-device when cooldown enforcement is configured.
         let cooldown_ready = if self.cfg.min_cooldown_steps > 0 {
-            let finished = was_active
-                .bool_and(keep.bool_not())
-                .squeeze_dim::<1>(1)
-                .try_into_data()?
-                .try_into_vec_as::<bool>()?;
-            let mut ready = Vec::with_capacity(n);
-            for (cd, just_finished) in self.cooldown.iter_mut().zip(finished) {
-                if just_finished {
-                    *cd = self.cfg.min_cooldown_steps;
-                } else if *cd > 0 {
-                    *cd -= 1;
-                }
-                ready.push(*cd == 0);
-            }
-            Some(Tensor::<1, Bool>::from_data(
-                TensorData::new(ready, [n]),
-                device,
-            ))
+            let just_finished = was_active.bool_and(keep.bool_not()).squeeze_dim::<1>(1);
+            let decremented = (self.cooldown.clone() - 1).clamp_min(0);
+            self.cooldown =
+                decremented.mask_fill(just_finished, i64::from(self.cfg.min_cooldown_steps));
+            Some(self.cooldown.clone().equal_elem(0))
         } else {
             None
         };
@@ -679,6 +696,50 @@ impl CommandTerm for JumpCommand {
         };
         cloned.sync_views();
         Ok(Box::new(cloned))
+    }
+
+    fn supports_gpu_splice(&self) -> bool {
+        true
+    }
+
+    fn splice_from_snapshot(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        snapshot: &CommandSnapshot,
+        _device: &Device,
+    ) -> Result<bool> {
+        let snap = snapshot
+            .downcast_ref::<JumpSnapshot>()
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "commands.snapshot",
+                reason: "invalid JumpCommand snapshot type".into(),
+            })?;
+        let [n] = mask.dims();
+        if self.state.dims() != [n, 3]
+            || snap.state.dims() != [n, 3]
+            || self.cooldown.dims() != [n]
+            || snap.cooldown.dims() != [n]
+        {
+            return Err(Error::ShapeMismatch {
+                context: "JumpCommand::splice_from_snapshot",
+                expected: format!("state=[{n}, 3], cooldown=[{n}]"),
+                actual: format!(
+                    "cur=({:?}, {:?}), snap=({:?}, {:?})",
+                    self.state.dims(),
+                    self.cooldown.dims(),
+                    snap.state.dims(),
+                    snap.cooldown.dims()
+                ),
+            });
+        }
+        let mask_2d = mask.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
+        self.state = self.state.clone().mask_where(mask_2d, snap.state.clone());
+        self.cooldown = self
+            .cooldown
+            .clone()
+            .mask_where(mask.clone(), snap.cooldown.clone());
+        self.sync_views();
+        Ok(true)
     }
 
     fn command_tensor(&self) -> Option<Tensor<2>> {
@@ -771,6 +832,19 @@ impl CommandTerm for NullCommand {
 
     fn clone_with_snapshot(&self, _snapshot: &CommandSnapshot) -> Result<Box<dyn CommandTerm>> {
         Ok(Box::new(Self))
+    }
+
+    fn supports_gpu_splice(&self) -> bool {
+        true
+    }
+
+    fn splice_from_snapshot(
+        &mut self,
+        _mask: &Tensor<1, Bool>,
+        _snapshot: &CommandSnapshot,
+        _device: &Device,
+    ) -> Result<bool> {
+        Ok(true)
     }
 }
 
@@ -934,7 +1008,7 @@ mod tests {
             com: Tensor::zeros([4, 3], &d),
             bias: Tensor::zeros([4, model.joints()], &d),
             terrain_tiles: vec![0; 4],
-            steps: vec![0; 4],
+            steps: Tensor::zeros([4], &d),
         };
         let mut metrics = MetricsManager::new(&MetricsManagerCfg::standard_locomotion())?;
         let mut deferred = DeferredMetrics::default();
@@ -981,6 +1055,84 @@ mod tests {
             .try_into_data()?
             .try_into_vec_as::<bool>()?;
         assert_eq!(mask, vec![false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_commands_support_gpu_snapshot_splice() -> Result<()> {
+        let d = Device::flex();
+        let model = Model::new()?;
+
+        // 1. UniformVelocityCommand GPU snapshot splice.
+        let mut vel = UniformVelocityCommand::new(
+            VelocityCommandParams {
+                lin_vel_x: [-1.0, 1.0],
+                lin_vel_y: [-0.5, 0.5],
+                ang_vel_z: [-1.0, 1.0],
+                resample_prob: 0.0,
+                standing_prob: 0.0,
+            },
+            &d,
+        )?;
+        assert!(vel.supports_gpu_splice());
+        vel.set_commands(Tensor::from_data(
+            TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]),
+            &d,
+        ))?;
+        let vel_snap = vel.snapshot();
+        vel.set_commands(Tensor::from_data(
+            TensorData::new(vec![-1.0f32, -2.0, -3.0, -4.0, -5.0, -6.0], [2, 3]),
+            &d,
+        ))?;
+        let mask = Tensor::<1, Bool>::from_data(TensorData::new(vec![true, false], [2]), &d);
+        assert!(vel.splice_from_snapshot(&mask, &vel_snap, &d)?);
+        let spliced_vel = vel
+            .commands()
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        assert_eq!(spliced_vel, vec![1.0, 2.0, 3.0, -4.0, -5.0, -6.0]);
+
+        // 2. JumpCommand GPU snapshot splice (state + cooldown).
+        let mut jmp = JumpCommand::new(
+            JumpCommandParams {
+                target_apex_height: [0.22, 0.42],
+                active_steps: 5,
+                trigger_prob: 0.0,
+                min_cooldown_steps: 3,
+                apex_phase: 0.56,
+                apex_phase_std: 0.09,
+            },
+            None,
+            &d,
+        )?;
+        assert!(jmp.supports_gpu_splice());
+        jmp.reset_all(2, &model, Mode::Eval, 1.0, Key::seed(1), &d)?;
+        let jmp_snap = jmp.snapshot();
+        jmp.set_trigger(
+            Tensor::<1, Bool>::from_data(TensorData::new(vec![true, true], [2]), &d),
+            Tensor::from_data(TensorData::new(vec![0.35f32, 0.40], [2]), &d),
+        )?;
+        assert!(jmp.splice_from_snapshot(&mask, &jmp_snap, &d)?);
+        let active = jmp
+            .active_mask()
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<bool>()?;
+        assert_eq!(active, vec![false, true]);
+        let apex = jmp
+            .target_apex()
+            .clone()
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        assert!(apex[0].abs() < 1e-6);
+        assert!((apex[1] - 0.40).abs() < 1e-6);
+
+        // 3. NullCommand GPU snapshot splice.
+        let mut null_cmd = NullCommand;
+        assert!(null_cmd.supports_gpu_splice());
+        let null_snap = null_cmd.snapshot();
+        assert!(null_cmd.splice_from_snapshot(&mask, &null_snap, &d)?);
         Ok(())
     }
 }

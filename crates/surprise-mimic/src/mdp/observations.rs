@@ -6,7 +6,9 @@ use burn::tensor::{Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use surprise_lab::envs::{EnvView, Mode, ObsTermCfg};
-use surprise_lab::managers::{ObsFactory, parse_params, register_obs_term};
+use surprise_lab::managers::{
+    ObsFactory, parse_params, register_obs_term, register_obs_term_with_vjp_dot,
+};
 use surprise_lab::utils::geometry::{cat, conjugate, gravity, part, rotate, yaw};
 use surprise_lab::utils::randomization::sensor_noise;
 use surprise_lab::{Error as LabError, Result as LabResult};
@@ -166,7 +168,7 @@ pub(crate) fn register_terms() {
         },
     );
 
-    register_obs_term(
+    register_obs_term_with_vjp_dot(
         FUNC_MOTION_GOAL,
         ObsFactory {
             validate: |raw| validate_params(FUNC_MOTION_GOAL, raw),
@@ -186,10 +188,9 @@ pub(crate) fn register_terms() {
                 Ok((
                     Arc::new(move |view| {
                         let cmd = resolve_motion_cmd(view, cmd_name.as_deref())?;
-                        let (pos, ori) = view.torso_pose()?;
-                        let anchor = cmd.anchor_from_torso(pos, ori, view.device);
+                        let (_pos, ori) = view.torso_pose()?;
                         let reference = cmd.static_actor_goal(view.device)?;
-                        let mut orientation = part(&anchor, 3, 6);
+                        let mut orientation = cmd.anchor_ori_from_torso(&ori);
                         let half = f64::from(cmd.anchor_ori_noise());
                         if view.mode == Mode::Train && half > 0.0 {
                             let keys = Keys::root(view.obs_key, view.device)
@@ -203,6 +204,30 @@ pub(crate) fn register_terms() {
             }),
             needs_kinematics: true,
         },
+        Arc::new(|ctx, raw| {
+            let p: MotionObsParams = parse_params(FUNC_MOTION_GOAL, raw)?;
+            if let Some(name) = &p.command_name {
+                let _ = ctx.commands.get::<MotionCommand>(name)?;
+            } else if ctx.commands.first_of_type::<MotionCommand>().is_none() {
+                return Err(LabError::InvalidConfig {
+                    field: "observations.motion_goal",
+                    reason: "observation `mimic::motion_goal` requires a MotionCommand term".into(),
+                });
+            }
+            let dim = ctx.model.goal_dim();
+            let static_dim = dim.checked_sub(6).ok_or_else(|| LabError::InvalidConfig {
+                field: "observations.motion_goal",
+                reason: format!("motion_goal dim must be >= 6, got {dim}"),
+            })?;
+            let cmd_name = p.command_name;
+            Ok(Arc::new(move |view, d_term| {
+                let cmd = resolve_motion_cmd(view, cmd_name.as_deref())?;
+                let (_pos, ori) = view.torso_pose()?;
+                let orientation = cmd.anchor_ori_from_torso(&ori);
+                let d_ori = d_term.slice_dim(1, static_dim..dim);
+                Ok((orientation * d_ori).sum())
+            }))
+        }),
     );
 
     register_obs_term(

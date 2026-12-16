@@ -120,6 +120,10 @@ pub struct EnvView<'a> {
     pub forest: Option<&'a Arc<surprise_engine::ForestEngine>>,
     pub fk_leaves: Option<&'a KinematicsLeaves>,
     pub kin: &'a Kinematics,
+    /// `true` when `next` holds the post-physics state prior to `commands.step()`
+    /// (reward / termination evaluation in `finish_step` and `step_vjp`), and `false`
+    /// when `prev` and `next` share the same step and command frame.
+    pub is_post_step: bool,
     clearance_cache: OnceCell<Option<Tensor<1>>>,
     action_rate_sq_cache: OnceCell<Tensor<1>>,
     raw_fk_cache: OnceCell<KinematicsLeaves>,
@@ -129,7 +133,7 @@ pub struct EnvView<'a> {
 }
 
 impl<'a> EnvView<'a> {
-    /// Constructs a fresh per-step [`EnvView`] with empty lazy caches.
+    /// Constructs a fresh per-step [`EnvView`] with empty lazy caches (`is_post_step = false`).
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
@@ -171,12 +175,20 @@ impl<'a> EnvView<'a> {
             forest,
             fk_leaves,
             kin,
+            is_post_step: false,
             clearance_cache: OnceCell::new(),
             action_rate_sq_cache: OnceCell::new(),
             raw_fk_cache: OnceCell::new(),
             burn_bodies_cache: OnceCell::new(),
             step_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// Sets [`Self::is_post_step`] in builder style.
+    #[must_use]
+    pub fn with_post_step(mut self, is_post_step: bool) -> Self {
+        self.is_post_step = is_post_step;
+        self
     }
 
     /// Lazily computes and caches any plugin-defined step-scoped intermediate on this [`EnvView`],

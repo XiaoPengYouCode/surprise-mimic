@@ -146,20 +146,27 @@ pub fn rotation_error(view: &EnvView<'_>, q: &Tensor<3>, r: &Tensor<3>) -> LabRe
 
 #[derive(Clone)]
 struct MotionCommandSnapshot {
-    frames: Vec<u32>,
+    frames_gpu: Tensor<1, Int>,
+    num_envs: usize,
     noise_keys: Keys,
 }
 
 /// Reference motion trajectory command term (`"mimic::motion"`).
 ///
-/// Tracks per-world clip frame indices, per-world reproducible noise keys, tracked body indices,
-/// optional post-jump settle masks, and pre-step frame logs for BPTT/prioritized sampling.
+/// Tracks per-world clip frame indices purely on-device, per-world reproducible noise keys,
+/// tracked body indices, optional post-jump settle masks, and pre-step frame tensors for
+/// BPTT/prioritized sampling.
 pub struct MotionCommand {
     library: Arc<MotionLibrary>,
-    frames: Vec<u32>,
+    frames_gpu: Tensor<1, Int>,
+    num_envs: usize,
+    clip_end_table: Tensor<1, Int>,
+    goal_offsets: Tensor<2, Int>,
     starts: Vec<u32>,
-    window_frames: Vec<u32>,
+    starts_gpu: Option<Tensor<1, Int>>,
+    window_frame_tensors: Vec<Tensor<1, Int>>,
     reset_pool_frames: Option<Vec<u32>>,
+    reset_pool_frames_gpu: Option<Tensor<1, Int>>,
     tracked_ids: Tensor<1, Int>,
     torso_tracked: usize,
     pelvis_tracked: Option<usize>,
@@ -318,14 +325,35 @@ impl MotionCommand {
             Tensor::from_data(TensorData::new(mask, [total]), device)
         };
 
+        let total_frames = usize::try_from(library.frames)?;
+        // Ensure `frame + 9` never overflows `i32` on GPU index arithmetic.
+        let _ = i32::try_from(library.frames.saturating_add(10))?;
+        let clip_end_table = {
+            let mut ends = Vec::with_capacity(total_frames);
+            for f in 0..library.frames {
+                let end = library.clip_end(f).map_err(mimic_err)?;
+                ends.push(i32::try_from(end)?);
+            }
+            Tensor::from_data(TensorData::new(ends, [total_frames]), device)
+        };
+        let goal_offsets = Tensor::from_data(
+            TensorData::new((0i32..10).collect::<Vec<_>>(), [1, 10]),
+            device,
+        );
+        let frames_gpu = Tensor::zeros([1], device);
         let noise_keys = Keys::root(Key::seed(0), device).split(1)?;
 
         Ok(Self {
             library,
-            frames: Vec::new(),
+            frames_gpu,
+            num_envs: 0,
+            clip_end_table,
+            goal_offsets,
             starts: Vec::new(),
-            window_frames: Vec::new(),
+            starts_gpu: None,
+            window_frame_tensors: Vec::new(),
             reset_pool_frames: None,
+            reset_pool_frames_gpu: None,
             tracked_ids,
             torso_tracked,
             pelvis_tracked,
@@ -344,8 +372,22 @@ impl MotionCommand {
         })
     }
 
-    fn frame_ids(frames: &[u32], device: &Device) -> Tensor<1, Int> {
-        Tensor::from_data(TensorData::new(frames.to_vec(), [frames.len()]), device)
+    fn frame_ids(frames: &[u32], device: &Device) -> LabResult<Tensor<1, Int>> {
+        let ids = frames
+            .iter()
+            .map(|&f| i32::try_from(f))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Tensor::from_data(
+            TensorData::new(ids, [frames.len()]),
+            device,
+        ))
+    }
+
+    fn tensor_to_u32_vec(frames: &Tensor<1, Int>) -> LabResult<Vec<u32>> {
+        let raw = frames.clone().try_into_data()?.try_into_vec_as::<i64>()?;
+        raw.into_iter()
+            .map(|f| u32::try_from(f).map_err(LabError::from))
+            .collect()
     }
 
     /// Reference motion library backing this command term.
@@ -354,32 +396,64 @@ impl MotionCommand {
         &self.library
     }
 
-    /// Active per-world reference frame indices (`len == num_envs`).
+    /// Authoritative device-resident per-world reference frame indices (`[N]`).
     #[must_use]
-    pub fn frames(&self) -> &[u32] {
-        &self.frames
+    pub fn frames_tensor(&self) -> &Tensor<1, Int> {
+        &self.frames_gpu
     }
 
-    /// Advances each active frame index by 1, clamped to its clip end.
+    /// Reads active per-world reference frame indices back to host memory (tests and diagnostics).
+    pub fn frames_vec(&self) -> LabResult<Vec<u32>> {
+        if self.num_envs == 0 {
+            return Ok(Vec::new());
+        }
+        Self::tensor_to_u32_vec(&self.frames_gpu)
+    }
+
+    /// Advances each active frame index by 1 on-device, clamped to its clip end.
+    #[must_use]
+    pub fn next_frames_tensor(&self) -> Tensor<1, Int> {
+        let ends = self
+            .clip_end_table
+            .clone()
+            .select(0, self.frames_gpu.clone());
+        (self.frames_gpu.clone() + 1).min_pair(ends)
+    }
+
+    /// Advances each active frame index by 1, clamped to its clip end, and reads back to host.
     pub fn next_frames(&self) -> LabResult<Vec<u32>> {
-        self.frames
-            .iter()
-            .map(|&f| {
-                let end = self.library.clip_end(f).map_err(mimic_err)?;
-                Ok(f.saturating_add(1).min(end))
-            })
-            .collect()
+        if self.num_envs == 0 {
+            return Ok(Vec::new());
+        }
+        Self::tensor_to_u32_vec(&self.next_frames_tensor())
     }
 
-    /// Reference frames aligned with `view.next`: during a physics step transition
-    /// (`view.next.steps != view.prev.steps`, i.e., `finish_step` / `step_vjp` before
-    /// `CommandManager::step` runs), returns `next_frames()`; otherwise returns `frames()`.
+    /// Reference frames aligned with `view.next` on-device: during a physics step transition
+    /// (`view.is_post_step`, i.e., `finish_step` / `step_vjp` before `CommandManager::step` runs),
+    /// returns `next_frames_tensor()`; otherwise returns `frames_gpu.clone()`.
+    #[must_use]
+    pub fn target_frames_tensor_for_view(&self, view: &EnvView<'_>) -> Tensor<1, Int> {
+        if view.is_post_step {
+            self.next_frames_tensor()
+        } else {
+            self.frames_gpu.clone()
+        }
+    }
+
+    /// Reference frames aligned with `view.next` read back to host memory.
     pub fn target_frames_for_view(&self, view: &EnvView<'_>) -> LabResult<Vec<u32>> {
-        if view.next.steps != view.prev.steps {
+        if view.is_post_step {
             self.next_frames()
         } else {
-            Ok(self.frames.clone())
+            self.frames_vec()
         }
+    }
+
+    /// Per-world boolean mask indicating whether each frame has reached its clip end.
+    #[must_use]
+    pub fn at_end_mask(&self, frames: &Tensor<1, Int>) -> Tensor<1, Bool> {
+        let ends = self.clip_end_table.clone().select(0, frames.clone());
+        frames.clone().equal(ends)
     }
 
     /// Configures start frames for subsequent resets, invalidating any prepared reset pool.
@@ -390,18 +464,21 @@ impl MotionCommand {
                 reason: "start frames must be non-empty".into(),
             });
         }
-        if !self.frames.is_empty() && frames.len() != self.frames.len() {
+        if self.num_envs > 0 && frames.len() != self.num_envs {
             return Err(LabError::ShapeMismatch {
                 context: "MotionCommand::set_starts",
-                expected: format!("len {}", self.frames.len()),
+                expected: format!("len {}", self.num_envs),
                 actual: format!("len {}", frames.len()),
             });
         }
         for &f in &frames {
             self.library.clip_end(f).map_err(mimic_err)?;
         }
+        let tensor = Self::frame_ids(&frames, &self.device)?;
         self.starts = frames;
+        self.starts_gpu = Some(tensor);
         self.reset_pool_frames = None;
+        self.reset_pool_frames_gpu = None;
         Ok(())
     }
 
@@ -413,25 +490,49 @@ impl MotionCommand {
                 reason: "reset pool frames must be non-empty".into(),
             });
         }
-        if !self.frames.is_empty() && frames.len() != self.frames.len() {
+        if self.num_envs > 0 && frames.len() != self.num_envs {
             return Err(LabError::ShapeMismatch {
                 context: "MotionCommand::prepare_reset_frames",
-                expected: format!("len {}", self.frames.len()),
+                expected: format!("len {}", self.num_envs),
                 actual: format!("len {}", frames.len()),
             });
         }
         for &f in frames {
             self.library.clip_end(f).map_err(mimic_err)?;
         }
+        let tensor = Self::frame_ids(frames, &self.device)?;
         let cloned = frames.to_vec();
         self.reset_pool_frames = Some(cloned.clone());
+        self.reset_pool_frames_gpu = Some(tensor.clone());
         self.starts = cloned;
+        self.starts_gpu = Some(tensor);
         Ok(())
     }
 
-    /// Drains pre-step reference frame indices accumulated across `CommandTerm::step` calls.
+    /// Drains pre-step reference frame indices accumulated across `CommandTerm::step` calls
+    /// with a single concatenated GPU->host readback.
     pub fn drain_window_frames(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.window_frames)
+        let tensors = std::mem::take(&mut self.window_frame_tensors);
+        if tensors.is_empty() {
+            return Vec::new();
+        }
+        let combined = if tensors.len() == 1 {
+            match tensors.into_iter().next() {
+                Some(t) => t,
+                None => return Vec::new(),
+            }
+        } else {
+            Tensor::cat(tensors, 0)
+        };
+        let Ok(data) = combined.try_into_data() else {
+            return Vec::new();
+        };
+        let Ok(raw) = data.try_into_vec_as::<i64>() else {
+            return Vec::new();
+        };
+        raw.into_iter()
+            .filter_map(|v| u32::try_from(v).ok())
+            .collect()
     }
 
     #[must_use]
@@ -459,12 +560,16 @@ impl MotionCommand {
         &self.settle_mask
     }
 
-    /// Gathers per-world settle indicators `[N]` at `frames`.
+    /// Gathers per-world settle indicators `[N]` at device-resident `frames`.
     #[must_use]
-    pub fn settle_mask_at(&self, frames: &[u32], device: &Device) -> Tensor<1> {
-        self.settle_mask
-            .clone()
-            .select(0, Self::frame_ids(frames, device))
+    pub fn settle_mask_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<1> {
+        self.settle_mask.clone().select(0, frames.clone())
+    }
+
+    /// Gathers per-world settle indicators `[N]` at `frames`.
+    pub fn settle_mask_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<1>> {
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.settle_mask_at_tensor(&ids))
     }
 
     #[must_use]
@@ -519,89 +624,111 @@ impl MotionCommand {
 
     /// Gathers tracked reference body kinematics `[N, B, 13]` at active `frames`.
     #[must_use]
-    pub fn reference_bodies(&self, device: &Device) -> Tensor<3> {
-        self.reference_bodies_at(&self.frames, device)
+    pub fn reference_bodies(&self, _device: &Device) -> Tensor<3> {
+        self.reference_bodies_at_tensor(&self.frames_gpu)
+    }
+
+    /// Gathers tracked reference body kinematics `[N, B, 13]` at device-resident `frames`.
+    #[must_use]
+    pub fn reference_bodies_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<3> {
+        self.library.bodies.clone().select(0, frames.clone())
     }
 
     /// Gathers tracked reference body kinematics `[N, B, 13]` at arbitrary `frames`.
-    #[must_use]
-    pub fn reference_bodies_at(&self, frames: &[u32], device: &Device) -> Tensor<3> {
-        self.library
-            .bodies
-            .clone()
-            .select(0, Self::frame_ids(frames, device))
+    pub fn reference_bodies_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<3>> {
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.reference_bodies_at_tensor(&ids))
     }
 
     /// Gathers reference generalized positions `[N, nq]` at active `frames`.
     #[must_use]
-    pub fn reference_qpos(&self, device: &Device) -> Tensor<2> {
-        self.reference_qpos_at(&self.frames, device)
+    pub fn reference_qpos(&self, _device: &Device) -> Tensor<2> {
+        self.reference_qpos_at_tensor(&self.frames_gpu)
+    }
+
+    /// Gathers reference generalized positions `[N, nq]` at device-resident `frames`.
+    #[must_use]
+    pub fn reference_qpos_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<2> {
+        self.library.qpos.clone().select(0, frames.clone())
     }
 
     /// Gathers reference generalized positions `[N, nq]` at arbitrary `frames`.
-    #[must_use]
-    pub fn reference_qpos_at(&self, frames: &[u32], device: &Device) -> Tensor<2> {
-        self.library
-            .qpos
-            .clone()
-            .select(0, Self::frame_ids(frames, device))
+    pub fn reference_qpos_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<2>> {
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.reference_qpos_at_tensor(&ids))
     }
 
     /// Gathers reference generalized velocities `[N, nv]` at active `frames`.
     #[must_use]
-    pub fn reference_qvel(&self, device: &Device) -> Tensor<2> {
-        self.reference_qvel_at(&self.frames, device)
+    pub fn reference_qvel(&self, _device: &Device) -> Tensor<2> {
+        self.reference_qvel_at_tensor(&self.frames_gpu)
+    }
+
+    /// Gathers reference generalized velocities `[N, nv]` at device-resident `frames`.
+    #[must_use]
+    pub fn reference_qvel_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<2> {
+        self.library.qvel.clone().select(0, frames.clone())
     }
 
     /// Gathers reference generalized velocities `[N, nv]` at arbitrary `frames`.
-    #[must_use]
-    pub fn reference_qvel_at(&self, frames: &[u32], device: &Device) -> Tensor<2> {
-        self.library
-            .qvel
-            .clone()
-            .select(0, Self::frame_ids(frames, device))
+    pub fn reference_qvel_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<2>> {
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.reference_qvel_at_tensor(&ids))
     }
 
-    /// Reference PD base setpoint `[N, joints]` at `frames`: position joints take `ref_q_joints`,
-    /// while continuous velocity joints (wheels) take `ref_v_joints`.
+    /// Reference PD base setpoint `[N, joints]` at device-resident `frames`: position joints take
+    /// `ref_q_joints`, while continuous velocity joints (wheels) take `ref_v_joints`.
     #[must_use]
-    pub fn base_setpoint_at(&self, frames: &[u32], device: &Device) -> Tensor<2> {
-        let q = part(
-            &self.reference_qpos_at(frames, device),
-            7,
-            self.model_joints,
-        );
+    pub fn base_setpoint_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<2> {
+        let q = part(&self.reference_qpos_at_tensor(frames), 7, self.model_joints);
         if self.has_vel_joints {
-            let v = part(
-                &self.reference_qvel_at(frames, device),
-                6,
-                self.model_joints,
-            );
+            let v = part(&self.reference_qvel_at_tensor(frames), 6, self.model_joints);
             q * self.pos_mask.clone() + v * self.vel_mask.clone()
         } else {
             q
         }
     }
 
+    /// Reference PD base setpoint `[N, joints]` at `frames`: position joints take `ref_q_joints`,
+    /// while continuous velocity joints (wheels) take `ref_v_joints`.
+    pub fn base_setpoint_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<2>> {
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.base_setpoint_at_tensor(&ids))
+    }
+
     /// Ten future reference goal frames `[N, 10 * goal_channels]`, padded at each clip's end.
-    pub fn static_actor_goal(&self, device: &Device) -> LabResult<Tensor<2>> {
-        self.static_actor_goal_at(&self.frames, device)
+    pub fn static_actor_goal(&self, _device: &Device) -> LabResult<Tensor<2>> {
+        Ok(self.static_actor_goal_at_tensor(&self.frames_gpu))
+    }
+
+    /// Ten future reference goal frames `[N, 10 * goal_channels]` for device-resident `frames`,
+    /// padded purely on-device at each clip's end.
+    #[must_use]
+    pub fn static_actor_goal_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<2> {
+        let [n] = frames.dims();
+        let ends = self
+            .clip_end_table
+            .clone()
+            .select(0, frames.clone())
+            .unsqueeze_dim::<2>(1)
+            .expand([n, 10]);
+        let raw_ids = frames.clone().unsqueeze_dim::<2>(1) + self.goal_offsets.clone();
+        let flat_ids = raw_ids.min_pair(ends).reshape([n * 10]);
+        let goal_channels = self.library.goal.dims()[1];
+        self.library
+            .goal
+            .clone()
+            .select(0, flat_ids)
+            .reshape([n, 10 * goal_channels])
     }
 
     /// Ten future reference goal frames `[N, 10 * goal_channels]` for explicit `frames`.
     pub fn static_actor_goal_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<2>> {
-        let mut ids = Vec::with_capacity(frames.len() * 10);
         for &frame in frames {
-            let end = self.library.clip_end(frame).map_err(mimic_err)?;
-            ids.extend((0..10).map(|offset| frame.saturating_add(offset).min(end)));
+            self.library.clip_end(frame).map_err(mimic_err)?;
         }
-        let goal_channels = self.library.goal.dims()[1];
-        Ok(self
-            .library
-            .goal
-            .clone()
-            .select(0, Self::frame_ids(&ids, device))
-            .reshape([frames.len(), 10 * goal_channels]))
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.static_actor_goal_at_tensor(&ids))
     }
 
     /// Extracts `(torso_pos [N, 3], torso_quat [N, 4])` from tracked bodies `[N, B, 13]`.
@@ -633,13 +760,25 @@ impl MotionCommand {
         ])
     }
 
+    /// Computes torso-frame anchor 6D orientation (`[N, 6]`) at active `frames`, matching
+    /// `part(&self.anchor_from_torso(pos, ori, device), 3, 6)` without touching `position`.
+    #[must_use]
+    pub fn anchor_ori_from_torso(&self, orientation: &Tensor<2>) -> Tensor<2> {
+        let reference = self
+            .reference_bodies_at_tensor(&self.frames_gpu)
+            .slice_dim(1, self.torso_tracked..self.torso_tracked + 1)
+            .squeeze_dim::<2>(1);
+        let inv = conjugate(orientation);
+        columns(&multiply(&inv, &part(&reference, 3, 4)))
+    }
+
     /// Computes (and caches per [`EnvView`] step) yaw-aligned actual and reference tracked body
     /// kinematics using [`EnvView::tracked_bodies`] (100% `ForestEngine::kinematics_vjp`-compatible).
     pub fn anchor_aligned_bodies(&self, view: &EnvView<'_>) -> LabResult<AlignedBodies> {
         view.get_or_try_cache(|| {
-            let target_frames = self.target_frames_for_view(view)?;
+            let target_frames = self.target_frames_tensor_for_view(view);
             let actual = view.tracked_bodies(&self.tracked_ids)?;
-            let reference = self.reference_bodies_at(&target_frames, view.device);
+            let reference = self.reference_bodies_at_tensor(&target_frames);
             let (ap, aq) = (part(&actual, 0, 3), part(&actual, 3, 4));
             let (rp, rq) = (part(&reference, 0, 3), part(&reference, 3, 4));
             let av = part(&actual, 7, 3);
@@ -683,8 +822,8 @@ impl MotionCommand {
     }
 
     fn compute_term_errors(&self, view: &EnvView<'_>) -> LabResult<(Tensor<1>, Tensor<1>)> {
-        let target_frames = self.target_frames_for_view(view)?;
-        let reference = self.reference_qpos_at(&target_frames, view.device);
+        let target_frames = self.target_frames_tensor_for_view(view);
+        let reference = self.reference_qpos_at_tensor(&target_frames);
         let z = (part(&view.next.qpos, 2, 1) - part(&reference, 2, 1))
             .abs()
             .squeeze_dim(1);
@@ -695,22 +834,33 @@ impl MotionCommand {
         Ok((z, tilt))
     }
 
-    /// Computes per-world signed joint tracking errors `q_actual - q_ref` (`[N, joints]`),
-    /// masking continuous velocity joints to zero.
+    /// Computes per-world signed joint tracking errors `q_actual - q_ref` (`[N, joints]`) at
+    /// device-resident `frames`, masking continuous velocity joints to zero.
     #[must_use]
-    pub fn joint_tracking_errors(
+    pub fn joint_tracking_errors_at_tensor(
         &self,
         qpos: &Tensor<2>,
-        frames: &[u32],
-        device: &Device,
+        frames: &Tensor<1, Int>,
     ) -> Tensor<2> {
-        let reference = self.reference_qpos_at(frames, device);
+        let reference = self.reference_qpos_at_tensor(frames);
         let joint_err = part(qpos, 7, self.model_joints) - part(&reference, 7, self.model_joints);
         if self.has_vel_joints {
             joint_err * self.pos_mask.clone()
         } else {
             joint_err
         }
+    }
+
+    /// Computes per-world signed joint tracking errors `q_actual - q_ref` (`[N, joints]`),
+    /// masking continuous velocity joints to zero.
+    pub fn joint_tracking_errors(
+        &self,
+        qpos: &Tensor<2>,
+        frames: &[u32],
+        device: &Device,
+    ) -> LabResult<Tensor<2>> {
+        let ids = Self::frame_ids(frames, device)?;
+        Ok(self.joint_tracking_errors_at_tensor(qpos, &ids))
     }
 }
 
@@ -738,16 +888,29 @@ impl CommandTerm for MotionCommand {
                 reason: "MotionCommand::reset_all requires num_envs >= 1".into(),
             });
         }
-        if self.starts.len() != num_envs {
+        let starts_tensor = if self.starts.len() != num_envs {
             self.starts = vec![0; num_envs];
-        }
-        for &f in &self.starts {
-            self.library.clip_end(f).map_err(mimic_err)?;
-        }
-        self.frames = self.starts.clone();
+            let zeros = Tensor::zeros([num_envs], device);
+            self.starts_gpu = Some(zeros.clone());
+            zeros
+        } else {
+            for &f in &self.starts {
+                self.library.clip_end(f).map_err(mimic_err)?;
+            }
+            match &self.starts_gpu {
+                Some(t) if t.dims() == [num_envs] && t.device() == *device => t.clone(),
+                _ => {
+                    let t = Self::frame_ids(&self.starts, device)?;
+                    self.starts_gpu = Some(t.clone());
+                    t
+                }
+            }
+        };
+        self.frames_gpu = starts_tensor;
+        self.num_envs = num_envs;
         self.noise_keys = Keys::root(key.child(5), device).split(num_envs)?;
-        let qpos = self.reference_qpos(device);
-        let qvel = self.reference_qvel(device);
+        let qpos = self.reference_qpos_at_tensor(&self.frames_gpu);
+        let qvel = self.reference_qvel_at_tensor(&self.frames_gpu);
         Ok(Some(CommandResetPose { qpos, qvel }))
     }
 
@@ -762,34 +925,54 @@ impl CommandTerm for MotionCommand {
         device: &Device,
     ) -> LabResult<Option<CommandResetPose>> {
         let [n] = mask.dims();
-        if self.frames.len() != n || done_vec.len() != n {
+        if self.num_envs != n || done_vec.len() != n {
             return Err(LabError::ShapeMismatch {
                 context: "MotionCommand::reset_masked",
-                expected: format!("len {}", self.frames.len()),
+                expected: format!("len {}", self.num_envs),
                 actual: format!("mask={n}, done_vec={}", done_vec.len()),
             });
         }
-        let source = self.reset_pool_frames.as_deref().unwrap_or(&self.starts);
-        if source.len() != n {
-            return Err(LabError::ShapeMismatch {
-                context: "MotionCommand::reset_masked starts",
-                expected: format!("len {n}"),
-                actual: format!("len {}", source.len()),
-            });
-        }
-        let mut reset_frames = Vec::with_capacity(n);
-        for (i, &is_done) in done_vec.iter().enumerate() {
-            let target = source[i];
-            self.library.clip_end(target).map_err(mimic_err)?;
-            reset_frames.push(target);
-            if is_done {
-                self.frames[i] = target;
+        let source_tensor = if let Some(pool_gpu) = &self.reset_pool_frames_gpu
+            && pool_gpu.dims() == [n]
+            && pool_gpu.device() == *device
+        {
+            pool_gpu.clone()
+        } else if let Some(pool) = &self.reset_pool_frames {
+            if pool.len() != n {
+                return Err(LabError::ShapeMismatch {
+                    context: "MotionCommand::reset_masked starts",
+                    expected: format!("len {n}"),
+                    actual: format!("len {}", pool.len()),
+                });
             }
-        }
+            let t = Self::frame_ids(pool, device)?;
+            self.reset_pool_frames_gpu = Some(t.clone());
+            t
+        } else if let Some(starts_gpu) = &self.starts_gpu
+            && starts_gpu.dims() == [n]
+            && starts_gpu.device() == *device
+        {
+            starts_gpu.clone()
+        } else {
+            if self.starts.len() != n {
+                return Err(LabError::ShapeMismatch {
+                    context: "MotionCommand::reset_masked starts",
+                    expected: format!("len {n}"),
+                    actual: format!("len {}", self.starts.len()),
+                });
+            }
+            let t = Self::frame_ids(&self.starts, device)?;
+            self.starts_gpu = Some(t.clone());
+            t
+        };
+        self.frames_gpu = self
+            .frames_gpu
+            .clone()
+            .mask_where(mask.clone(), source_tensor.clone());
         let fresh_keys = Keys::root(key.child(5), device).split(n)?;
         self.noise_keys = self.noise_keys.replace(mask.clone(), &fresh_keys);
-        let qpos = self.reference_qpos_at(&reset_frames, device);
-        let qvel = self.reference_qvel_at(&reset_frames, device);
+        let qpos = self.reference_qpos_at_tensor(&source_tensor);
+        let qvel = self.reference_qvel_at_tensor(&source_tensor);
         Ok(Some(CommandResetPose { qpos, qvel }))
     }
 
@@ -801,18 +984,16 @@ impl CommandTerm for MotionCommand {
         _key: Key,
         _device: &Device,
     ) -> LabResult<()> {
-        self.window_frames.extend_from_slice(&self.frames);
-        for frame in &mut self.frames {
-            let end = self.library.clip_end(*frame).map_err(mimic_err)?;
-            *frame = frame.saturating_add(1).min(end);
-        }
+        self.window_frame_tensors.push(self.frames_gpu.clone());
+        self.frames_gpu = self.next_frames_tensor();
         self.noise_keys = self.noise_keys.child(0)?;
         Ok(())
     }
 
     fn snapshot(&self) -> CommandSnapshot {
         Box::new(MotionCommandSnapshot {
-            frames: self.frames.clone(),
+            frames_gpu: self.frames_gpu.clone(),
+            num_envs: self.num_envs,
             noise_keys: self.noise_keys.clone(),
         })
     }
@@ -826,10 +1007,15 @@ impl CommandTerm for MotionCommand {
             })?;
         Ok(Box::new(Self {
             library: Arc::clone(&self.library),
-            frames: snap.frames.clone(),
+            frames_gpu: snap.frames_gpu.clone(),
+            num_envs: snap.num_envs,
+            clip_end_table: self.clip_end_table.clone(),
+            goal_offsets: self.goal_offsets.clone(),
             starts: self.starts.clone(),
-            window_frames: Vec::new(),
+            starts_gpu: self.starts_gpu.clone(),
+            window_frame_tensors: Vec::new(),
             reset_pool_frames: self.reset_pool_frames.clone(),
+            reset_pool_frames_gpu: self.reset_pool_frames_gpu.clone(),
             tracked_ids: self.tracked_ids.clone(),
             torso_tracked: self.torso_tracked,
             pelvis_tracked: self.pelvis_tracked,
@@ -848,6 +1034,48 @@ impl CommandTerm for MotionCommand {
         }))
     }
 
+    fn supports_gpu_splice(&self) -> bool {
+        true
+    }
+
+    fn splice_from_snapshot(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        snapshot: &CommandSnapshot,
+        _device: &Device,
+    ) -> LabResult<bool> {
+        let snap = snapshot
+            .downcast_ref::<MotionCommandSnapshot>()
+            .ok_or_else(|| LabError::InvalidConfig {
+                field: "commands.snapshot",
+                reason: "invalid MotionCommand snapshot type".into(),
+            })?;
+        let [n] = mask.dims();
+        if self.num_envs != n
+            || snap.num_envs != n
+            || self.frames_gpu.dims() != [n]
+            || snap.frames_gpu.dims() != [n]
+        {
+            return Err(LabError::ShapeMismatch {
+                context: "MotionCommand::splice_from_snapshot",
+                expected: format!("[{n}]"),
+                actual: format!(
+                    "cur={:?} (num_envs={}), snap={:?} (num_envs={})",
+                    self.frames_gpu.dims(),
+                    self.num_envs,
+                    snap.frames_gpu.dims(),
+                    snap.num_envs
+                ),
+            });
+        }
+        self.frames_gpu = self
+            .frames_gpu
+            .clone()
+            .mask_where(mask.clone(), snap.frames_gpu.clone());
+        self.noise_keys = self.noise_keys.replace(mask.clone(), &snap.noise_keys);
+        Ok(true)
+    }
+
     fn record_metrics(
         &self,
         state: &EnvState,
@@ -858,15 +1086,12 @@ impl CommandTerm for MotionCommand {
         if !metrics.tracks_tracking_stats() {
             return;
         }
-        if self.frames.len() != state.num_envs() {
+        if self.num_envs != state.num_envs() {
             return;
         }
-        let Ok(target_frames) = self.next_frames() else {
-            return;
-        };
-        let device = state.qpos.device();
+        let target_frames = self.next_frames_tensor();
         let jerr = self
-            .joint_tracking_errors(&state.qpos, &target_frames, &device)
+            .joint_tracking_errors_at_tensor(&state.qpos, &target_frames)
             .inner();
         let jerr_abs = jerr.clone().abs().mean_dim(1).squeeze_dim::<1>(1);
         let jerr_signed = jerr.mean_dim(1).squeeze_dim::<1>(1);
@@ -905,11 +1130,11 @@ impl MotionReferenceBaseController {
         &self,
         num_envs: usize,
         commands: &CommandManager,
-        device: &Device,
+        _device: &Device,
     ) -> LabResult<Tensor<2>> {
         if let Some((_, cmd)) = commands.first_of_type::<MotionCommand>() {
-            let next_frames = cmd.next_frames()?;
-            Ok(cmd.base_setpoint_at(&next_frames, device).inner())
+            let next_frames = cmd.next_frames_tensor();
+            Ok(cmd.base_setpoint_at_tensor(&next_frames).inner())
         } else {
             Ok(self.model_offset.clone().repeat_dim(0, num_envs).inner())
         }
@@ -974,6 +1199,36 @@ impl BaseController for MotionReferenceBaseController {
             base_ctrl: base_ctrl.clone(),
             model_offset: self.model_offset.clone(),
         }))
+    }
+
+    fn supports_gpu_splice(&self) -> bool {
+        true
+    }
+
+    fn splice_from_snapshot(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        snap: &CommandSnapshot,
+        _device: &Device,
+    ) -> LabResult<bool> {
+        let pool_ctrl =
+            snap.downcast_ref::<Option<Tensor<2>>>()
+                .ok_or_else(|| LabError::InvalidConfig {
+                    field: "base_controller.snapshot",
+                    reason: "invalid MotionReferenceBaseController snapshot type".into(),
+                })?;
+        match (&self.base_ctrl, pool_ctrl) {
+            (Some(cur), Some(fresh)) => {
+                let [n, d] = cur.dims();
+                let m = mask.clone().unsqueeze_dim::<2>(1).expand([n, d]);
+                self.base_ctrl = Some(cur.clone().mask_where(m, fresh.clone()));
+            }
+            (None, Some(fresh)) => {
+                self.base_ctrl = Some(fresh.clone());
+            }
+            _ => {}
+        }
+        Ok(true)
     }
 }
 

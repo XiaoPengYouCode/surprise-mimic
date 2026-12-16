@@ -12,7 +12,7 @@ use crate::envs::manager_based_rl_env_cfg::{
 };
 use crate::envs::vec_env::{Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec};
 use crate::error::{Error, Result};
-use crate::managers::term_registry::{CompileContext, ObsFn, TermRegistry};
+use crate::managers::term_registry::{CompileContext, ObsFn, ObsVjpDotFn, TermRegistry};
 use crate::terrains::GeneratedTerrain;
 use crate::utils::geometry::{cat, part};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
@@ -325,6 +325,7 @@ pub struct CompiledObsTerm {
     pub scale: f32,
     pub clip: Option<(f32, f32)>,
     pub func: ObsFn,
+    pub vjp_dot: Option<ObsVjpDotFn>,
 }
 
 /// Compiled named observation group (e.g., `"policy"`, `"critic"`, `"history"`, `"goal"`).
@@ -388,8 +389,8 @@ fn compile_term(
             reason: format!("invalid clip [{lo}, {hi}] for `{}`", entry.name),
         });
     }
-    let (func, dim, needs_kinematics) =
-        TermRegistry::compile_obs_term(ctx, &entry.func, &entry.params)?;
+    let (func, vjp_dot, dim, needs_kinematics) =
+        TermRegistry::compile_obs_term_full(ctx, &entry.func, &entry.params)?;
     Ok((
         CompiledObsTerm {
             name: entry.name.clone(),
@@ -398,6 +399,7 @@ fn compile_term(
             scale: entry.scale,
             clip,
             func,
+            vjp_dot,
         },
         needs_kinematics,
     ))
@@ -587,6 +589,7 @@ impl ObsManager {
             scale: 1.0,
             clip: None,
             func,
+            vjp_dot: None,
         });
         grp.step_dim = new_step_dim;
         grp.total_dim = new_total_dim;
@@ -676,6 +679,126 @@ impl ObsManager {
         Ok(cat(parts))
     }
 
+    /// Computes `<frame, d_frame>` (`[1]` scalar) for `group_name`, dispatching to each term's
+    /// optional [`CompiledObsTerm::vjp_dot`] hook whenever the term has no non-linear `clip`.
+    ///
+    /// Falls back cleanly to `(compute_group(...) * d_frame).sum()` when no term in the group
+    /// has an eligible `vjp_dot` hook.
+    pub fn compute_group_vjp_dot(
+        &self,
+        group_name: &str,
+        view: &EnvView<'_>,
+        key: Key,
+        d_frame: Tensor<2>,
+    ) -> Result<Tensor<1>> {
+        let grp = self
+            .groups
+            .get(group_name)
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "observations.groups",
+                reason: format!("unknown observation group `{group_name}`"),
+            })?;
+        let n = view.num_envs();
+        let [dn, dd] = d_frame.dims();
+        if dn != n || dd != grp.step_dim {
+            return Err(Error::ShapeMismatch {
+                context: "ObsManager::compute_group_vjp_dot d_frame",
+                expected: format!("[{n}, {}] (`{group_name}`)", grp.step_dim),
+                actual: format!("[{dn}, {dd}]"),
+            });
+        }
+
+        let any_vjp_dot = grp
+            .terms
+            .iter()
+            .any(|t| t.dim > 0 && t.vjp_dot.is_some() && t.clip.is_none());
+        if !any_vjp_dot {
+            let frame = self.compute_group(group_name, view, key)?;
+            return Ok((frame * d_frame).sum());
+        }
+
+        let add_noise = view.mode == Mode::Train && self.enable_corruption && grp.enable_corruption;
+        let split_keys = if add_noise
+            && grp
+                .terms
+                .iter()
+                .any(|t| t.noise > 0.0 && (t.vjp_dot.is_none() || t.clip.is_some()))
+        {
+            Some(Keys::root(key, view.device).split(n)?)
+        } else {
+            None
+        };
+
+        let mut col_offset = 0usize;
+        let mut acc: Option<Tensor<1>> = None;
+        for (idx, term) in grp.terms.iter().enumerate() {
+            if term.dim == 0 {
+                continue;
+            }
+            let d_term = if col_offset == 0 && term.dim == grp.step_dim {
+                d_frame.clone()
+            } else {
+                d_frame
+                    .clone()
+                    .slice_dim(1, col_offset..col_offset + term.dim)
+            };
+            col_offset += term.dim;
+
+            let contrib = if let Some(vjp_dot) = &term.vjp_dot
+                && term.clip.is_none()
+            {
+                let scale = f64::from(term.scale);
+                let d_scaled = if (scale - 1.0).abs() > 1e-6 {
+                    d_term * scale
+                } else {
+                    d_term
+                };
+                (vjp_dot)(view, d_scaled)?
+            } else {
+                let block = (term.func)(view)?;
+                let [rows, cols] = block.dims();
+                if rows != n || cols != term.dim {
+                    return Err(Error::ShapeMismatch {
+                        context: "ObsManager::compute_group_vjp_dot term output",
+                        expected: format!("[{n}, {}] (`{group_name}.{}`)", term.dim, term.name),
+                        actual: format!("[{rows}, {cols}]"),
+                    });
+                }
+                let block = if let Some(keys) = &split_keys
+                    && term.noise > 0.0
+                {
+                    let eps = (keys.child(u32::try_from(idx)?)?.uniform(term.dim)? * 2.0 - 1.0)
+                        * f64::from(term.noise);
+                    block + eps
+                } else {
+                    block
+                };
+                let scale = f64::from(term.scale);
+                let block = if (scale - 1.0).abs() > 1e-6 {
+                    block * scale
+                } else {
+                    block
+                };
+                let block = if let Some((lo, hi)) = term.clip {
+                    block.clamp(f64::from(lo), f64::from(hi))
+                } else {
+                    block
+                };
+                (block * d_term).sum()
+            };
+
+            acc = Some(match acc {
+                Some(prev) => prev + contrib,
+                None => contrib,
+            });
+        }
+
+        acc.ok_or_else(|| Error::InvalidConfig {
+            field: "observations.groups.terms",
+            reason: format!("observation group `{group_name}` produced zero features"),
+        })
+    }
+
     /// Evaluates single-frame observations `[N, step_dim]` for every compiled group except
     /// an optional `skip_group` (e.g., skipping `"critic"` during evaluation).
     pub fn compute_filtered(
@@ -750,7 +873,9 @@ mod tests {
     use crate::managers::action_cfg::ActionManagerCfg;
     use crate::managers::action_manager::ActionManager;
     use crate::managers::command_manager::CommandManager;
-    use crate::managers::term_registry::{ObsFactory, register_obs_term};
+    use crate::managers::term_registry::{
+        ObsFactory, register_obs_term, register_obs_term_with_vjp_dot,
+    };
     use crate::sensors::{SensorManager, SensorManagerCfg};
     use crate::utils::geometry::Kinematics;
     use std::sync::Arc;
@@ -918,7 +1043,7 @@ mod tests {
             com: Tensor::zeros([2, 3], &d),
             bias: Tensor::zeros([2, model.joints()], &d),
             terrain_tiles: vec![0, 0],
-            steps: vec![0, 0],
+            steps: Tensor::zeros([2], &d),
         };
         let act = Tensor::zeros([2, actions.action_dim()], &d);
         let ctrl = Tensor::zeros([2, actions.num_actuators()], &d);
@@ -949,6 +1074,164 @@ mod tests {
         let expected = [0.2f32, 1.0, -1.5, 1.0, 1.5, -0.4, 0.5, 1.0];
         for (got, exp) in pol_vals.iter().zip(expected.iter()) {
             assert!((got - exp).abs() < 1e-5, "got {got}, expected {exp}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compute_group_vjp_dot_uses_custom_hook_and_matches_full_autodiff() -> Result<()> {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        register_obs_term_with_vjp_dot(
+            "test::obs_partial_const",
+            ObsFactory {
+                validate: |_| Ok(()),
+                compile: Arc::new(|_ctx, _params| {
+                    Ok((
+                        Arc::new(|view| {
+                            let const_part = Tensor::ones([view.num_envs(), 4], view.device) * 7.0;
+                            let dyn_part = part(&view.next.qvel, 0, 2);
+                            Ok(cat(vec![const_part, dyn_part]))
+                        }),
+                        6,
+                    ))
+                }),
+                needs_kinematics: false,
+            },
+            Arc::new(move |_ctx, _params| {
+                let counter = Arc::clone(&calls_hook);
+                Ok(Arc::new(move |view, d_term| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Only differentiate the trailing 2 dynamic dims, skipping the 4 constant ones.
+                    let dyn_part = part(&view.next.qvel, 0, 2);
+                    let d_dyn = part(&d_term, 4, 2);
+                    Ok((dyn_part * d_dyn).sum())
+                }))
+            }),
+        );
+
+        let d = Device::flex();
+        let model = Model::new()?;
+        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
+        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, 0.02, &d)?;
+        let commands = CommandManager::new();
+        let extras = BTreeMap::new();
+        let ctx = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            sensors: &sensors,
+            terrain: None,
+            commands: &commands,
+            dt: 0.02,
+            extras: &extras,
+        };
+        #[allow(clippy::needless_update)]
+        let cfg = ObservationManagerCfg {
+            enable_corruption: false,
+            groups: vec![ObsGroupCfg {
+                name: "goal".into(),
+                history_len: 1,
+                enable_corruption: false,
+                terms: vec![ObsTermCfg {
+                    name: "partial".into(),
+                    func: "test::obs_partial_const".into(),
+                    params: serde_json::json!({}),
+                    noise: 0.0,
+                    scale: 2.5,
+                    clip: None,
+                }],
+            }],
+            ..ObservationManagerCfg::default()
+        };
+        let mgr = ObsManager::compile(&cfg, &ctx)?;
+        let nv = model.qvel();
+        let qvel_leaf_a = Tensor::ones([2, nv], &d).inner().autodiff().require_grad();
+        let qvel_leaf_b = Tensor::ones([2, nv], &d).inner().autodiff().require_grad();
+        let make_state = |qvel: Tensor<2>| EnvState {
+            qpos: Tensor::zeros([2, model.qpos()], &d),
+            qvel,
+            warm: Tensor::zeros([2, nv], &d),
+            previous: Tensor::zeros([2, actions.action_dim()], &d),
+            friction: Tensor::ones([2], &d),
+            com: Tensor::zeros([2, 3], &d),
+            bias: Tensor::zeros([2, model.joints()], &d),
+            terrain_tiles: vec![0, 0],
+            steps: Tensor::zeros([2], &d),
+        };
+        let state_a = make_state(qvel_leaf_a.clone());
+        let state_b = make_state(qvel_leaf_b.clone());
+        let act = Tensor::zeros([2, actions.action_dim()], &d);
+        let ctrl = Tensor::zeros([2, actions.num_actuators()], &d);
+        let kin = Kinematics::new(&model, &d)?;
+        let view_a = EnvView::new(
+            &model,
+            &d,
+            Mode::Eval,
+            0.02,
+            100,
+            &state_a,
+            &state_a,
+            &act,
+            &ctrl,
+            &actions,
+            &commands,
+            None,
+            None,
+            Key::seed(3),
+            &[],
+            None,
+            None,
+            &kin,
+        );
+        let view_b = EnvView::new(
+            &model,
+            &d,
+            Mode::Eval,
+            0.02,
+            100,
+            &state_b,
+            &state_b,
+            &act,
+            &ctrl,
+            &actions,
+            &commands,
+            None,
+            None,
+            Key::seed(3),
+            &[],
+            None,
+            None,
+            &kin,
+        );
+        let d_frame = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    0.5f32, -0.2, 0.3, 0.4, 1.5, -2.0, 0.1, 0.2, -0.3, 0.4, -0.7, 3.2,
+                ],
+                [2, 6],
+            ),
+            &d,
+        );
+        let dot_fast = mgr.compute_group_vjp_dot("goal", &view_a, Key::seed(3), d_frame.clone())?;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let g_fast = qvel_leaf_a
+            .grad(&dot_fast.backward())
+            .ok_or_else(|| Error::Invalid("missing fast grad".into()))?;
+
+        let full = mgr.compute_group("goal", &view_b, Key::seed(3))?;
+        let g_full = qvel_leaf_b
+            .grad(&(full * d_frame).sum().backward())
+            .ok_or_else(|| Error::Invalid("missing full grad".into()))?;
+
+        let fa = floats_2d(g_fast)?;
+        let fb = floats_2d(g_full)?;
+        for (i, (a, b)) in fa.iter().zip(fb.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "vjp_dot grad[{i}] mismatch: fast={a} full={b}"
+            );
         }
         Ok(())
     }

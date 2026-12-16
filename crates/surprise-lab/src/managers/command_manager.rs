@@ -79,6 +79,23 @@ pub trait CommandTerm: Send + Sync {
     /// Clones this command term restored to a previously captured [`CommandSnapshot`].
     fn clone_with_snapshot(&self, snapshot: &CommandSnapshot) -> Result<Box<dyn CommandTerm>>;
 
+    /// Returns `true` when this command term supports zero-sync pure-GPU splicing from a
+    /// previously captured [`CommandSnapshot`] via [`Self::splice_from_snapshot`].
+    fn supports_gpu_splice(&self) -> bool {
+        false
+    }
+
+    /// Splices reset worlds (`mask == true`) from `snapshot` directly on `device` without host
+    /// readbacks. Returns `Ok(true)` if spliced, or `Ok(false)` when unsupported.
+    fn splice_from_snapshot(
+        &mut self,
+        _mask: &Tensor<1, Bool>,
+        _snapshot: &CommandSnapshot,
+        _device: &Device,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Optional primary command tensor `[N, C]` exposed directly to observation/reward terms.
     fn command_tensor(&self) -> Option<Tensor<2>> {
         None
@@ -300,6 +317,35 @@ impl CommandManager {
             terms.insert(name.clone(), term.clone_with_snapshot(term_snap)?);
         }
         Ok(Self { terms })
+    }
+
+    /// Returns `true` when every registered command term supports zero-sync GPU snapshot splicing.
+    #[must_use]
+    pub fn supports_gpu_splice(&self) -> bool {
+        self.terms.values().all(|term| term.supports_gpu_splice())
+    }
+
+    /// Splices reset worlds (`mask == true`) for every registered command term from `snap`
+    /// directly on `device` without host readbacks.
+    pub fn splice_from_snapshot(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        snap: &BTreeMap<String, CommandSnapshot>,
+        device: &Device,
+    ) -> Result<()> {
+        for (name, term) in &mut self.terms {
+            let term_snap = snap.get(name).ok_or_else(|| Error::InvalidConfig {
+                field: "commands.snapshot",
+                reason: format!("missing snapshot for command term `{name}`"),
+            })?;
+            if !term.splice_from_snapshot(mask, term_snap, device)? {
+                return Err(Error::InvalidConfig {
+                    field: "commands.splice_from_snapshot",
+                    reason: format!("command term `{name}` does not support GPU snapshot splice"),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Invokes [`CommandTerm::record_metrics`] on every registered command term.

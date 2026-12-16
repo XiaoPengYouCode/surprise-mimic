@@ -145,7 +145,7 @@ mod tests {
             com: Tensor::zeros([3, 3], &d),
             bias: Tensor::zeros([3, model.joints()], &d),
             terrain_tiles: vec![0; 3],
-            steps: vec![0, 5, 10],
+            steps: Tensor::from_data(TensorData::new(vec![0i32, 5, 10], [3]), &d),
         };
         let act = Tensor::zeros([3, actions.action_dim()], &d);
         let ctrl = Tensor::zeros([3, actions.num_actuators()], &d);
@@ -180,16 +180,10 @@ mod tests {
             name: "timeout".into(),
             kind: TerminationKind::TimeOut,
             func: Arc::new(|v| {
-                let flags: Vec<bool> = v
-                    .next
+                Ok(v.next
                     .steps
-                    .iter()
-                    .map(|&s| s >= v.max_episode_steps)
-                    .collect();
-                Ok(Tensor::<1, Bool>::from_data(
-                    TensorData::new(flags, [v.num_envs()]),
-                    v.device,
-                ))
+                    .clone()
+                    .greater_equal_elem(i64::from(v.max_episode_steps)))
             }),
         })?;
 
