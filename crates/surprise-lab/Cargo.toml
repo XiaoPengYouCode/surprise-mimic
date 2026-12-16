@@ -1,0 +1,24 @@
+[package]
+name = "surprise-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Surprise Lab: Isaac Lab-inspired manager-based differentiable RL framework (configs, managers, sensors, terrain, VecEnv/DiffVecEnv, and ManagerBasedRlEnv)."
+
+[features]
+metal = ["surprise-random/metal", "burn/metal", "burn/autodiff"]
+
+[dependencies]
+burn = { workspace = true, features = ["autodiff", "std"] }
+nalgebra = { workspace = true, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+surprise-engine.workspace = true
+surprise-layout.workspace = true
+surprise-model.workspace = true
+surprise-random.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+burn = { workspace = true, features = ["std", "flex", "autodiff"] }

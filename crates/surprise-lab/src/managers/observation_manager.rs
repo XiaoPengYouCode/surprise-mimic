@@ -1,0 +1,955 @@
+//! Composable, formula-free, differentiable observation manager (`ObsManager`) driven by
+//! [`crate::envs::manager_based_rl_env_cfg::ObservationManagerCfg`].
+//!
+//! Compiles arbitrary named observation groups (e.g. `"policy"`, `"critic"`, `"history"`,
+//! `"goal"`, `"privileged"`) via [`crate::managers::term_registry::TermRegistry`], preserving full Burn
+//! autodiff connectivity and evaluating only requested groups during `obs_vjp`.
+
+use crate::assets::model::Model;
+use crate::envs::env_view::EnvView;
+use crate::envs::manager_based_rl_env_cfg::{
+    JointMask, ObsGroupCfg, ObsTermCfg, ObservationManagerCfg,
+};
+use crate::envs::vec_env::{Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec};
+use crate::error::{Error, Result};
+use crate::managers::term_registry::{CompileContext, ObsFn, TermRegistry};
+use crate::terrains::GeneratedTerrain;
+use crate::utils::geometry::{cat, part};
+use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
+use std::collections::{BTreeMap, BTreeSet};
+use surprise_random::{Key, Keys};
+
+/// On-device differentiable heightfield sampler (`[N, P]` world `(x, y)` -> `[N, P]` surface Z).
+#[derive(Clone)]
+pub struct TerrainSampler {
+    flat_z: Tensor<1>,
+    nrow: usize,
+    ncol: usize,
+    rx: f64,
+    ry: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+}
+
+impl TerrainSampler {
+    pub fn from_generated(terrain: &GeneratedTerrain, device: &Device) -> Result<Self> {
+        if terrain.nrow < 2 || terrain.ncol < 2 {
+            return Err(Error::InvalidConfig {
+                field: "terrain.grid",
+                reason: format!(
+                    "TerrainSampler requires nrow >= 2 and ncol >= 2, got {}x{}",
+                    terrain.nrow, terrain.ncol
+                ),
+            });
+        }
+        let expected_len = terrain.nrow.saturating_mul(terrain.ncol);
+        if terrain.data.len() != expected_len {
+            return Err(Error::ShapeMismatch {
+                context: "TerrainSampler::from_generated",
+                expected: format!("len {expected_len} ({}x{})", terrain.nrow, terrain.ncol),
+                actual: format!("len {}", terrain.data.len()),
+            });
+        }
+        let min_z = terrain.pos[2];
+        let elev_z = terrain.size[2];
+        let world_z: Vec<f32> = terrain
+            .data
+            .iter()
+            .map(|&v| (min_z + f64::from(v) * elev_z) as f32)
+            .collect();
+        let rx = terrain.size[0].max(1e-12);
+        let ry = terrain.size[1].max(1e-12);
+        let inv_dx = ((terrain.ncol - 1) as f64) / (2.0 * rx);
+        let inv_dy = ((terrain.nrow - 1) as f64) / (2.0 * ry);
+        let len = world_z.len();
+        Ok(Self {
+            flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
+            nrow: terrain.nrow,
+            ncol: terrain.ncol,
+            rx,
+            ry,
+            inv_dx,
+            inv_dy,
+        })
+    }
+
+    /// Samples world surface Z at batched `(x, y)` coordinates of shape `[N, P]` on-device.
+    pub fn sample_xy(&self, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+        let [n, p] = x.dims();
+        let m = n * p;
+        let max_c = (self.ncol.saturating_sub(1)) as f64 - 1e-4;
+        let max_r = (self.nrow.saturating_sub(1)) as f64 - 1e-4;
+        let fx =
+            ((x.reshape([m]).clamp(-self.rx, self.rx) + self.rx) * self.inv_dx).clamp(0.0, max_c);
+        let fy =
+            ((y.reshape([m]).clamp(-self.ry, self.ry) + self.ry) * self.inv_dy).clamp(0.0, max_r);
+        let c = fx
+            .clone()
+            .int()
+            .clamp(0, i64::try_from(self.ncol.saturating_sub(2)).unwrap_or(0));
+        let r = fy
+            .clone()
+            .int()
+            .clamp(0, i64::try_from(self.nrow.saturating_sub(2)).unwrap_or(0));
+        let u = fx - c.clone().float();
+        let v = fy - r.clone().float();
+        let ncol_i = i64::try_from(self.ncol).unwrap_or(1);
+        let idx00 = r * ncol_i + c;
+        let z00 = self.flat_z.clone().select(0, idx00.clone());
+        let z10 = self.flat_z.clone().select(0, idx00.clone() + 1);
+        let z01 = self.flat_z.clone().select(0, idx00.clone() + ncol_i);
+        let z11 = self.flat_z.clone().select(0, idx00 + (ncol_i + 1));
+        let hx0 = z00.clone() + u.clone() * (z10 - z00);
+        let hx1 = z01.clone() + u * (z11 - z01);
+        (hx0.clone() + v * (hx1 - hx0)).reshape([n, p])
+    }
+
+    /// Samples world surface Z directly underneath each robot root `[N, 1]`.
+    pub fn root_ground_z(&self, qpos: &Tensor<2>) -> Tensor<2> {
+        self.sample_xy(part(qpos, 0, 1), part(qpos, 1, 1))
+    }
+}
+
+/// Precompiled joint index selector shared by observation and reward MDP terms.
+#[derive(Clone)]
+pub enum JointSelection {
+    All(usize),
+    Subset {
+        indices: Box<Tensor<1, Int>>,
+        count: usize,
+    },
+    Empty,
+}
+
+impl JointSelection {
+    /// Compiles a [`JointMask`] against `model` assuming the default `"robot"` articulation.
+    pub fn compile(mask: &JointMask, model: &Model, device: &Device) -> Result<Self> {
+        Self::compile_for_entity(mask, model, "robot", device)
+    }
+
+    /// Compiles a [`JointMask`] against `model` for `active_entity_name`.
+    pub fn compile_for_entity(
+        mask: &JointMask,
+        model: &Model,
+        active_entity_name: &str,
+        device: &Device,
+    ) -> Result<Self> {
+        let nj = model.joints();
+        let selected: Vec<i32> = match mask {
+            JointMask::All => return Ok(Self::All(nj)),
+            JointMask::PositionOnly => model
+                .velocity_joints
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &is_vel)| (!is_vel).then_some(i))
+                .map(|i| i32::try_from(i).map_err(Error::from))
+                .collect::<Result<_>>()?,
+            JointMask::VelocityOnly => model
+                .velocity_joints
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &is_vel)| is_vel.then_some(i))
+                .map(|i| i32::try_from(i).map_err(Error::from))
+                .collect::<Result<_>>()?,
+            JointMask::ActuatedAll => model
+                .actuated_joint_indices
+                .iter()
+                .copied()
+                .map(|i| i32::try_from(i).map_err(Error::from))
+                .collect::<Result<_>>()?,
+            JointMask::ActuatedPositionOnly => model
+                .actuated_joint_indices
+                .iter()
+                .copied()
+                .filter(|&i| !model.velocity_joints[i])
+                .map(|i| i32::try_from(i).map_err(Error::from))
+                .collect::<Result<_>>()?,
+            JointMask::Entity(entity_cfg) => {
+                let joint_ids = entity_cfg.resolve_joints_for_entity(model, active_entity_name)?;
+                joint_ids
+                    .into_iter()
+                    .map(|i| {
+                        if i >= nj {
+                            return Err(Error::IndexOutOfRange {
+                                context: "ObsManager entity joint",
+                                index: i,
+                                len: nj,
+                            });
+                        }
+                        i32::try_from(i).map_err(Error::from)
+                    })
+                    .collect::<Result<_>>()?
+            }
+        };
+        if selected.is_empty() {
+            Ok(Self::Empty)
+        } else if selected.len() == nj
+            && selected
+                .iter()
+                .enumerate()
+                .all(|(pos, &idx)| usize::try_from(idx).is_ok_and(|u| u == pos))
+        {
+            Ok(Self::All(nj))
+        } else {
+            let count = selected.len();
+            let indices = Box::new(Tensor::from_data(
+                TensorData::new(selected, [count]),
+                device,
+            ));
+            Ok(Self::Subset { indices, count })
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Subset { count, .. } => *count,
+            Self::Empty => 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn apply(&self, values: &Tensor<2>) -> Option<Tensor<2>> {
+        match self {
+            Self::All(_) => Some(values.clone()),
+            Self::Subset { indices, .. } => Some(values.clone().select(1, (**indices).clone())),
+            Self::Empty => None,
+        }
+    }
+}
+
+/// Fixed-length ring buffer of observation frames `[N, frame_dim]` ordered oldest-to-newest.
+#[derive(Clone)]
+pub struct ObsHistory {
+    frames: Vec<Tensor<2>>,
+}
+
+impl ObsHistory {
+    /// Initializes a history buffer by filling all `history_len` slots with `initial_frame`.
+    pub fn reset(initial_frame: Tensor<2>, history_len: usize) -> Result<Self> {
+        if history_len == 0 {
+            return Err(Error::InvalidConfig {
+                field: "observations.history_len",
+                reason: "ObsHistory history_len must be >= 1".into(),
+            });
+        }
+        Ok(Self {
+            frames: vec![initial_frame; history_len],
+        })
+    }
+
+    /// Shifts out the oldest frame (index 0) and appends `frame` at the newest slot,
+    /// preserving the Burn autodiff graph through `frame` and retained frames.
+    #[must_use]
+    pub fn push(&self, frame: Tensor<2>) -> Self {
+        let mut frames: Vec<Tensor<2>> = self.frames.iter().skip(1).cloned().collect();
+        frames.push(frame);
+        Self { frames }
+    }
+
+    /// Replaces only the newest frame slot while preserving all older history frames.
+    #[must_use]
+    pub fn replace_latest(&self, frame: Tensor<2>) -> Self {
+        let mut frames = self.frames.clone();
+        if let Some(last) = frames.last_mut() {
+            *last = frame;
+        }
+        Self { frames }
+    }
+
+    /// Splices every history slot per world using `done` (`true` selects `reset`, `false` keeps `self`).
+    #[must_use]
+    pub fn splice(&self, done: &Tensor<1, Bool>, reset: &ObsHistory) -> Self {
+        let mask_2d = done.clone().unsqueeze_dim::<2>(1);
+        let frames = self
+            .frames
+            .iter()
+            .zip(reset.frames.iter())
+            .map(|(cur, rst)| {
+                cur.clone()
+                    .mask_where(mask_2d.clone().expand(cur.dims()), rst.clone())
+            })
+            .collect();
+        Self { frames }
+    }
+
+    /// Concatenates all stacked frames along feature dim 1 into `[N, history_len * frame_dim]`.
+    #[must_use]
+    pub fn flatten(&self) -> Tensor<2> {
+        if self.frames.len() == 1 {
+            self.frames[0].clone()
+        } else {
+            cat(self.frames.clone())
+        }
+    }
+
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[must_use]
+    pub fn frames(&self) -> &[Tensor<2>] {
+        &self.frames
+    }
+}
+
+trait ClipBounds {
+    fn into_pair(self) -> (f32, f32);
+}
+
+impl ClipBounds for [f32; 2] {
+    fn into_pair(self) -> (f32, f32) {
+        (self[0], self[1])
+    }
+}
+
+impl ClipBounds for (f32, f32) {
+    fn into_pair(self) -> (f32, f32) {
+        self
+    }
+}
+
+/// Single compiled observation term inside a [`CompiledObsGroup`].
+#[derive(Clone)]
+pub struct CompiledObsTerm {
+    pub name: String,
+    pub dim: usize,
+    pub noise: f32,
+    pub scale: f32,
+    pub clip: Option<(f32, f32)>,
+    pub func: ObsFn,
+}
+
+/// Compiled named observation group (e.g., `"policy"`, `"critic"`, `"history"`, `"goal"`).
+#[derive(Clone)]
+pub struct CompiledObsGroup {
+    pub name: String,
+    pub history_len: usize,
+    pub enable_corruption: bool,
+    pub step_dim: usize,
+    pub total_dim: usize,
+    pub terms: Vec<CompiledObsTerm>,
+    pub needs_kinematics: bool,
+}
+
+/// Formula-free multi-group observation manager driven by [`ObservationManagerCfg`] and
+/// [`TermRegistry`].
+#[derive(Clone)]
+pub struct ObsManager {
+    groups: BTreeMap<String, CompiledObsGroup>,
+    group_order: Vec<String>,
+    enable_corruption: bool,
+    spec: ObsGroupsSpec,
+    needs_kinematics: bool,
+}
+
+fn compile_term(
+    entry: &ObsTermCfg,
+    group_name: &str,
+    ctx: &CompileContext<'_>,
+) -> Result<(CompiledObsTerm, bool)> {
+    if entry.name.trim().is_empty() {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.terms.name",
+            reason: format!("observation term name must be non-empty in `{group_name}`"),
+        });
+    }
+    if !entry.noise.is_finite() || entry.noise < 0.0 {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.terms.noise",
+            reason: format!(
+                "noise must be finite and >= 0 for `{}` (got {})",
+                entry.name, entry.noise
+            ),
+        });
+    }
+    if !entry.scale.is_finite() || entry.scale <= 0.0 {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.terms.scale",
+            reason: format!(
+                "scale must be finite and > 0 for `{}` (got {})",
+                entry.name, entry.scale
+            ),
+        });
+    }
+    let clip = entry.clip.map(ClipBounds::into_pair);
+    if let Some((lo, hi)) = clip
+        && (!lo.is_finite() || !hi.is_finite() || lo >= hi)
+    {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.terms.clip",
+            reason: format!("invalid clip [{lo}, {hi}] for `{}`", entry.name),
+        });
+    }
+    let (func, dim, needs_kinematics) =
+        TermRegistry::compile_obs_term(ctx, &entry.func, &entry.params)?;
+    Ok((
+        CompiledObsTerm {
+            name: entry.name.clone(),
+            dim,
+            noise: entry.noise,
+            scale: entry.scale,
+            clip,
+            func,
+        },
+        needs_kinematics,
+    ))
+}
+
+fn compile_group(
+    group: &ObsGroupCfg,
+    global_corruption: bool,
+    ctx: &CompileContext<'_>,
+) -> Result<CompiledObsGroup> {
+    if group.name.trim().is_empty() {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.name",
+            reason: "observation group name must be non-empty".into(),
+        });
+    }
+    if group.history_len == 0 {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.history_len",
+            reason: format!("history_len must be >= 1 for `{}`", group.name),
+        });
+    }
+    if group.terms.is_empty() {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.terms",
+            reason: format!(
+                "observation group `{}` must contain at least one term",
+                group.name
+            ),
+        });
+    }
+
+    let mut seen_terms = BTreeSet::new();
+    let mut terms = Vec::with_capacity(group.terms.len());
+    let mut step_dim = 0usize;
+    let mut needs_kinematics = false;
+
+    for entry in &group.terms {
+        if !seen_terms.insert(entry.name.as_str()) {
+            return Err(Error::DuplicateName {
+                kind: "observation term",
+                name: entry.name.clone(),
+            });
+        }
+        let (compiled, term_needs_kin) = compile_term(entry, &group.name, ctx)?;
+        step_dim += compiled.dim;
+        needs_kinematics |= term_needs_kin;
+        terms.push(compiled);
+    }
+
+    if step_dim == 0 {
+        return Err(Error::InvalidConfig {
+            field: "observations.groups.terms",
+            reason: format!(
+                "observation group `{}` resolved to 0 features for robot `{}`",
+                group.name, ctx.model.id
+            ),
+        });
+    }
+
+    let total_dim =
+        step_dim
+            .checked_mul(group.history_len)
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "observations.groups.history_len",
+                reason: format!(
+                    "observation group `{}` total_dim overflow ({step_dim} * {})",
+                    group.name, group.history_len
+                ),
+            })?;
+
+    Ok(CompiledObsGroup {
+        name: group.name.clone(),
+        history_len: group.history_len,
+        enable_corruption: global_corruption && group.enable_corruption,
+        step_dim,
+        total_dim,
+        terms,
+        needs_kinematics,
+    })
+}
+
+impl ObsManager {
+    /// Creates an empty [`ObsManager`] with no compiled groups.
+    #[must_use]
+    pub fn empty(enable_corruption: bool) -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            group_order: Vec::new(),
+            enable_corruption,
+            spec: ObsGroupsSpec::default(),
+            needs_kinematics: false,
+        }
+    }
+
+    /// Compiles every observation group in `cfg.groups` via [`TermRegistry::compile_obs_term`].
+    ///
+    /// Rejects duplicate group names, empty groups, and zero-feature groups.
+    pub fn compile(cfg: &ObservationManagerCfg, ctx: &CompileContext<'_>) -> Result<Self> {
+        cfg.validate()?;
+        let mut groups = BTreeMap::new();
+        let mut group_order = Vec::with_capacity(cfg.groups.len());
+        let mut spec_groups = Vec::with_capacity(cfg.groups.len());
+        let mut needs_kinematics = false;
+
+        for group_cfg in &cfg.groups {
+            if groups.contains_key(&group_cfg.name) {
+                return Err(Error::DuplicateName {
+                    kind: "observation group",
+                    name: group_cfg.name.clone(),
+                });
+            }
+            let compiled = compile_group(group_cfg, cfg.enable_corruption, ctx)?;
+            needs_kinematics |= compiled.needs_kinematics;
+            spec_groups.push(ObsGroupSpec {
+                name: compiled.name.clone(),
+                dim: compiled.total_dim,
+                history_len: compiled.history_len,
+            });
+            group_order.push(compiled.name.clone());
+            groups.insert(compiled.name.clone(), compiled);
+        }
+
+        Ok(Self {
+            groups,
+            group_order,
+            enable_corruption: cfg.enable_corruption,
+            spec: ObsGroupsSpec {
+                groups: spec_groups,
+            },
+            needs_kinematics,
+        })
+    }
+
+    /// Appends a custom compiled observation closure to an existing named `group`, updating
+    /// `step_dim`, `total_dim`, and [`ObsGroupsSpec`] cleanly.
+    pub fn add_custom_term(
+        &mut self,
+        group: &str,
+        name: String,
+        dim: usize,
+        func: ObsFn,
+    ) -> Result<()> {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "observations.custom.name",
+                reason: "custom observation term name must be non-empty".into(),
+            });
+        }
+        if dim == 0 {
+            return Err(Error::InvalidConfig {
+                field: "observations.custom.dim",
+                reason: format!("custom observation term `{name}` dim must be > 0"),
+            });
+        }
+        let grp = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "observations.groups",
+                reason: format!("unknown observation group `{group}`"),
+            })?;
+        if grp.terms.iter().any(|existing| existing.name == name) {
+            return Err(Error::DuplicateName {
+                kind: "observation term",
+                name,
+            });
+        }
+        let new_step_dim = grp
+            .step_dim
+            .checked_add(dim)
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "observations.custom.dim",
+                reason: format!("step_dim overflow adding `{name}` to group `{group}`"),
+            })?;
+        let new_total_dim =
+            new_step_dim
+                .checked_mul(grp.history_len)
+                .ok_or_else(|| Error::InvalidConfig {
+                    field: "observations.custom.dim",
+                    reason: format!("total_dim overflow adding `{name}` to group `{group}`"),
+                })?;
+        grp.terms.push(CompiledObsTerm {
+            name,
+            dim,
+            noise: 0.0,
+            scale: 1.0,
+            clip: None,
+            func,
+        });
+        grp.step_dim = new_step_dim;
+        grp.total_dim = new_total_dim;
+        if let Some(spec_entry) = self.spec.groups.iter_mut().find(|g| g.name == group) {
+            spec_entry.dim = new_total_dim;
+        }
+        Ok(())
+    }
+
+    /// Evaluates a single frame `[N, step_dim]` for ONLY the requested `group_name`.
+    ///
+    /// Preserves full Burn autodiff connectivity and performs zero work on other groups
+    /// (critical for fast `obs_vjp` backpropagation).
+    pub fn compute_group(
+        &self,
+        group_name: &str,
+        view: &EnvView<'_>,
+        key: Key,
+    ) -> Result<Tensor<2>> {
+        let grp = self
+            .groups
+            .get(group_name)
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "observations.groups",
+                reason: format!("unknown observation group `{group_name}`"),
+            })?;
+        let n = view.num_envs();
+        let add_noise = view.mode == Mode::Train && self.enable_corruption && grp.enable_corruption;
+        let split_keys = if add_noise && grp.terms.iter().any(|t| t.noise > 0.0) {
+            Some(Keys::root(key, view.device).split(n)?)
+        } else {
+            None
+        };
+
+        let mut parts = Vec::with_capacity(grp.terms.len());
+        for (idx, term) in grp.terms.iter().enumerate() {
+            if term.dim == 0 {
+                continue;
+            }
+            let block = (term.func)(view)?;
+            let [rows, cols] = block.dims();
+            if rows != n || cols != term.dim {
+                return Err(Error::ShapeMismatch {
+                    context: "ObsManager::compute_group term output",
+                    expected: format!("[{n}, {}] (`{group_name}.{}`)", term.dim, term.name),
+                    actual: format!("[{rows}, {cols}]"),
+                });
+            }
+            let block = if let Some(keys) = &split_keys
+                && term.noise > 0.0
+            {
+                let eps = (keys.child(u32::try_from(idx)?)?.uniform(term.dim)? * 2.0 - 1.0)
+                    * f64::from(term.noise);
+                block + eps
+            } else {
+                block
+            };
+            let scale = f64::from(term.scale);
+            let block = if (scale - 1.0).abs() > 1e-6 {
+                block * scale
+            } else {
+                block
+            };
+            let block = if let Some((lo, hi)) = term.clip {
+                block.clamp(f64::from(lo), f64::from(hi))
+            } else {
+                block
+            };
+            parts.push(block);
+        }
+
+        if parts.is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "observations.groups.terms",
+                reason: format!("observation group `{group_name}` produced zero features"),
+            });
+        }
+        if parts.len() == 1 {
+            return parts
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::InvalidConfig {
+                    field: "observations.groups.terms",
+                    reason: format!("observation group `{group_name}` produced zero features"),
+                });
+        }
+        Ok(cat(parts))
+    }
+
+    /// Evaluates single-frame observations `[N, step_dim]` for every compiled group except
+    /// an optional `skip_group` (e.g., skipping `"critic"` during evaluation).
+    pub fn compute_filtered(
+        &self,
+        view: &EnvView<'_>,
+        key: Key,
+        skip_group: Option<&str>,
+    ) -> Result<BTreeMap<String, Tensor<2>>> {
+        let mut batch = BTreeMap::new();
+        for (idx, name) in self.group_order.iter().enumerate() {
+            if skip_group == Some(name.as_str()) {
+                continue;
+            }
+            let grp_key = key.child(u32::try_from(idx)?);
+            batch.insert(name.clone(), self.compute_group(name, view, grp_key)?);
+        }
+        Ok(batch)
+    }
+
+    /// Evaluates single-frame observations `[N, step_dim]` for every compiled group.
+    pub fn compute_all(&self, view: &EnvView<'_>, key: Key) -> Result<ObsBatch> {
+        self.compute_filtered(view, key, None)
+    }
+
+    /// Ordered [`ObsGroupsSpec`] describing all compiled observation groups and their stacked dims.
+    #[must_use]
+    pub fn spec(&self) -> &ObsGroupsSpec {
+        &self.spec
+    }
+
+    /// Looks up a compiled observation group by name.
+    #[must_use]
+    pub fn group(&self, name: &str) -> Option<&CompiledObsGroup> {
+        self.groups.get(name)
+    }
+
+    /// Group names in deterministic declaration order.
+    #[must_use]
+    pub fn group_names(&self) -> &[String] {
+        &self.group_order
+    }
+
+    /// Returns `true` if any compiled observation term requires rigid-body kinematics.
+    #[must_use]
+    pub fn needs_kinematics(&self) -> bool {
+        self.needs_kinematics
+    }
+
+    /// Returns `true` if observation corruption (training noise) is globally enabled.
+    #[must_use]
+    pub fn enable_corruption(&self) -> bool {
+        self.enable_corruption
+    }
+
+    /// Returns `true` when no observation groups are compiled.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Number of compiled observation groups.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envs::env_state::EnvState;
+    use crate::managers::action_cfg::ActionManagerCfg;
+    use crate::managers::action_manager::ActionManager;
+    use crate::managers::command_manager::CommandManager;
+    use crate::managers::term_registry::{ObsFactory, register_obs_term};
+    use crate::sensors::{SensorManager, SensorManagerCfg};
+    use crate::utils::geometry::Kinematics;
+    use std::sync::Arc;
+
+    fn floats_2d(t: Tensor<2>) -> Result<Vec<f32>> {
+        Ok(t.try_into_data()?.try_into_vec_as::<f32>()?)
+    }
+
+    #[test]
+    fn obs_history_ring_buffer_reset_push_splice_flatten() -> Result<()> {
+        let d = &Device::flex();
+        let frame = |vals: [f32; 12]| Tensor::from_data(TensorData::new(vals.to_vec(), [3, 4]), d);
+
+        let f0 = frame([1.0; 12]);
+        let h0 = ObsHistory::reset(f0, 3)?;
+        assert_eq!(h0.history_len(), 3);
+        let flat0 = h0.flatten();
+        assert_eq!(flat0.dims(), [3, 12]);
+        assert!(floats_2d(flat0)?.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+
+        // Push f1, f2, f3 -> FIFO drops f0 after 3rd push -> [f1, f2, f3]
+        let f1 = frame([2.0; 12]);
+        let f2 = frame([3.0; 12]);
+        let f3 = frame([4.0; 12]);
+        let h1 = h0.push(f1);
+        let h2 = h1.push(f2);
+        let h3 = h2.push(f3);
+        let flat3 = floats_2d(h3.flatten())?;
+        for w in 0..3 {
+            let row = &flat3[w * 12..(w + 1) * 12];
+            assert!(row[0..4].iter().all(|&v| (v - 2.0).abs() < 1e-6));
+            assert!(row[4..8].iter().all(|&v| (v - 3.0).abs() < 1e-6));
+            assert!(row[8..12].iter().all(|&v| (v - 4.0).abs() < 1e-6));
+        }
+
+        // Splice with done = [true, false, true] against reset filled with 9.0
+        let rst = ObsHistory::reset(frame([9.0; 12]), 3)?;
+        let done = Tensor::<1, Bool>::from_bool(TensorData::new(vec![true, false, true], [3]), d);
+        let spliced = h3.splice(&done, &rst);
+        let flat_spliced = floats_2d(spliced.flatten())?;
+        for w in [0usize, 2] {
+            assert!(
+                flat_spliced[w * 12..(w + 1) * 12]
+                    .iter()
+                    .all(|&v| (v - 9.0).abs() < 1e-6)
+            );
+        }
+        let row1 = &flat_spliced[12..24];
+        assert!(row1[0..4].iter().all(|&v| (v - 2.0).abs() < 1e-6));
+        assert!(row1[4..8].iter().all(|&v| (v - 3.0).abs() < 1e-6));
+        assert!(row1[8..12].iter().all(|&v| (v - 4.0).abs() < 1e-6));
+        Ok(())
+    }
+
+    #[test]
+    fn obs_manager_compiles_arbitrary_groups_custom_terms_and_postprocessing() -> Result<()> {
+        register_obs_term(
+            "test::obs_ang_vel",
+            ObsFactory {
+                validate: |_| Ok(()),
+                compile: Arc::new(|_ctx, _params| {
+                    Ok((Arc::new(|view| Ok(part(&view.next.qvel, 3, 3) * 0.5)), 3))
+                }),
+                needs_kinematics: false,
+            },
+        );
+        register_obs_term(
+            "test::obs_kin_flag",
+            ObsFactory {
+                validate: |_| Ok(()),
+                compile: Arc::new(|_ctx, _params| {
+                    Ok((Arc::new(|view| Ok(part(&view.next.qpos, 0, 2))), 2))
+                }),
+                needs_kinematics: true,
+            },
+        );
+
+        let d = Device::flex();
+        let model = Model::new()?;
+        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
+        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, 0.02, &d)?;
+        let commands = CommandManager::new();
+        let extras = BTreeMap::new();
+        let ctx = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            sensors: &sensors,
+            terrain: None,
+            commands: &commands,
+            dt: 0.02,
+            extras: &extras,
+        };
+
+        #[allow(clippy::needless_update)]
+        let cfg = ObservationManagerCfg {
+            enable_corruption: true,
+            groups: vec![
+                ObsGroupCfg {
+                    name: "policy".into(),
+                    history_len: 2,
+                    enable_corruption: true,
+                    terms: vec![ObsTermCfg {
+                        name: "ang_vel".into(),
+                        func: "test::obs_ang_vel".into(),
+                        params: serde_json::json!({}),
+                        noise: 0.1,
+                        scale: 2.0,
+                        clip: None,
+                    }],
+                },
+                ObsGroupCfg {
+                    name: "goal".into(),
+                    history_len: 1,
+                    enable_corruption: false,
+                    terms: vec![ObsTermCfg {
+                        name: "xy".into(),
+                        func: "test::obs_kin_flag".into(),
+                        params: serde_json::json!({}),
+                        noise: 0.0,
+                        scale: 1.0,
+                        clip: None,
+                    }],
+                },
+            ],
+            ..ObservationManagerCfg::default()
+        };
+
+        let mut mgr = ObsManager::compile(&cfg, &ctx)?;
+        assert!(mgr.needs_kinematics());
+        assert_eq!(mgr.group_names(), &["policy", "goal"]);
+        assert_eq!(mgr.spec().get("policy").map(|g| g.dim), Some(6));
+        assert_eq!(mgr.spec().get("goal").map(|g| g.dim), Some(2));
+
+        // Attach clip on policy.ang_vel and a custom term on policy.
+        if let Some(pol) = mgr.groups.get_mut("policy") {
+            pol.terms[0].clip = Some((-1.5, 1.5));
+        }
+        mgr.add_custom_term(
+            "policy",
+            "const_one".into(),
+            1,
+            Arc::new(|view| Ok(Tensor::ones([view.num_envs(), 1], view.device))),
+        )?;
+        assert_eq!(mgr.group("policy").map(|g| g.step_dim), Some(4));
+        assert_eq!(mgr.group("policy").map(|g| g.total_dim), Some(8));
+        assert_eq!(mgr.spec().get("policy").map(|g| g.dim), Some(8));
+
+        let nv = model.qvel();
+        let mut qvel_vec = vec![0.0f32; 2 * nv];
+        qvel_vec[3] = 0.2;
+        qvel_vec[4] = 1.0;
+        qvel_vec[5] = -2.0;
+        qvel_vec[nv + 3] = 3.0;
+        qvel_vec[nv + 4] = -0.4;
+        qvel_vec[nv + 5] = 0.5;
+        let qvel = Tensor::from_data(TensorData::new(qvel_vec, [2, nv]), &d);
+        let state = EnvState {
+            qpos: Tensor::zeros([2, model.qpos()], &d),
+            qvel,
+            warm: Tensor::zeros([2, nv], &d),
+            previous: Tensor::zeros([2, actions.action_dim()], &d),
+            friction: Tensor::ones([2], &d),
+            com: Tensor::zeros([2, 3], &d),
+            bias: Tensor::zeros([2, model.joints()], &d),
+            terrain_tiles: vec![0, 0],
+            steps: vec![0, 0],
+        };
+        let act = Tensor::zeros([2, actions.action_dim()], &d);
+        let ctrl = Tensor::zeros([2, actions.num_actuators()], &d);
+        let kin = Kinematics::new(&model, &d)?;
+        let view = EnvView::new(
+            &model,
+            &d,
+            Mode::Eval,
+            0.02,
+            100,
+            &state,
+            &state,
+            &act,
+            &ctrl,
+            &actions,
+            &commands,
+            None,
+            None,
+            Key::seed(7),
+            &[],
+            None,
+            None,
+            &kin,
+        );
+
+        let batch = mgr.compute_all(&view, Key::seed(7))?;
+        let pol_vals = floats_2d(batch["policy"].clone())?;
+        let expected = [0.2f32, 1.0, -1.5, 1.0, 1.5, -0.4, 0.5, 1.0];
+        for (got, exp) in pol_vals.iter().zip(expected.iter()) {
+            assert!((got - exp).abs() < 1e-5, "got {got}, expected {exp}");
+        }
+        Ok(())
+    }
+}

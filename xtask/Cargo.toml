@@ -7,9 +7,9 @@ publish = false
 
 [features]
 default = ["half-width", "linear-frames"]
-half-width = ["nabla-train/half-width"]
-linear-frames = ["nabla-train/linear-frames"]
-mujoco = ["nabla-train/mujoco"]
+half-width = ["surprise-train/half-width"]
+linear-frames = ["surprise-train/linear-frames"]
+mujoco = ["surprise-train/mujoco"]
 
 [dependencies]
-nabla-train.workspace = true
+surprise-train.workspace = true

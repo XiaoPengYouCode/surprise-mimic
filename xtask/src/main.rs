@@ -1,4 +1,3 @@
-use nabla_train::{RobotConfig, Schedule};
 use std::{
     collections::BTreeSet,
     env,
@@ -7,11 +6,14 @@ use std::{
     process::ExitCode,
     str::FromStr,
 };
+use surprise_train::RobotConfig;
+use surprise_train::on_policy_runner::{Schedule, evaluate_with_robot, record_with_robot, train};
+use surprise_train::registry::list_tasks;
 
 const HELP: &str = "Usage: cargo x <tasks|prepare|export|codegen|train|evaluate|record>
-  tasks     List registered Isaac Lab-style RL tasks and manager presets
+  tasks     List registered Surprise Lab RL tasks and manager presets
   prepare   Download missing G1 motion files
-  export    Export known robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|beni|all)
+  export    Export known robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|beni|serialleg|all)
   codegen   Emit a standalone per-model CubeCL solver module (.rs)
   train     Train or resume a policy on any registered task
   evaluate  Score a saved policy on a task's motion clips
@@ -30,10 +32,16 @@ fn usage(task: &str) -> Option<&'static str> {
             "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
-            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML]\n\n--data is optional/unused for zero-mocap VelocityLocomotion/ManagerBased tasks."
+            "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
+  [--recurrent-hidden N] [--obs-norm | --no-obs-norm]
+  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
+
+--data is optional/unused for zero-mocap tasks."
         }
         "record" => {
-            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML]"
+            "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
+  [--recurrent-hidden N] [--obs-norm | --no-obs-norm]
+  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]"
         }
         "train" => {
             "Usage: cargo x train [--task ID] [--output DIR] [--data DIR]
@@ -41,10 +49,12 @@ fn usage(task: &str) -> Option<&'static str> {
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
+  [--recurrent-hidden N] [--obs-norm | --no-obs-norm]
+  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
 
-Defaults: task auto (Beni->Nabla-Mimic-Beni-Stunts-v0, SerialLeg->Nabla-Velocity-SerialLeg-v0, others->Nabla-Mimic-Humanoid-Flat-v0),
-data directory data (unused for zero-mocap VelocityLocomotion/ManagerBased tasks), output root logs, robot g1, seed 0, chunk rows 1024.
-Use `cargo x tasks` to inspect registered tasks and their default runner settings.
+Defaults: task auto (Beni->Surprise-Mimic-Beni-Stunts-v0, SerialLeg->Surprise-Velocity-SerialLeg-v0, others->Surprise-Mimic-Humanoid-Flat-v0),
+data directory data (unused for zero-mocap tasks), output root logs, robot g1, seed 0, chunk rows from task runner config (default 1024).
+Use `cargo x tasks` to inspect registered Surprise Lab tasks and their default runner settings.
 --until-update is an absolute update number."
         }
         _ => return None,
@@ -58,6 +68,35 @@ fn number<T: FromStr>(flag: &str, value: &OsStr) -> ArgsResult<T> {
         .to_str()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("invalid value for {flag}: {}", value.display()))
+}
+
+fn hidden_widths(flag: &str, value: &OsStr) -> ArgsResult<[usize; 3]> {
+    let raw = value
+        .to_str()
+        .ok_or_else(|| format!("{flag} requires UTF-8 text"))?;
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(format!(
+            "invalid value for {flag}: expected 1 to 3 comma-separated widths, got {raw:?}"
+        ));
+    }
+    let mut widths = [0usize; 3];
+    for (slot, part) in widths.iter_mut().zip(parts) {
+        *slot = part
+            .parse::<usize>()
+            .map_err(|_| format!("invalid width in {flag}: {part:?}"))?;
+    }
+    if widths[0] == 0 {
+        return Err(format!(
+            "invalid value for {flag}: first hidden layer width must be > 0"
+        ));
+    }
+    if widths[1] == 0 && widths[2] > 0 {
+        return Err(format!(
+            "invalid value for {flag}: zero width cannot precede a non-zero layer ({raw:?})"
+        ));
+    }
+    Ok(widths)
 }
 
 enum Task<'a> {
@@ -142,7 +181,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     let mut robot = RobotConfig::default();
     let mut schedule = Schedule {
         seed: 0,
-        chunk_rows: 1024,
+        chunk_rows: None,
         resume: None,
         init_policy: None,
         until_update: None,
@@ -166,6 +205,27 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
                 return Err("--follow takes no value".into());
             }
             follow = true;
+            continue;
+        }
+        if matches!(key, "--obs-norm" | "--no-obs-norm") {
+            if !matches!(command, "train" | "evaluate" | "record") {
+                return Err(format!("unexpected {key} for {command}"));
+            }
+            if inline.is_some() {
+                return Err(format!("{key} takes no value"));
+            }
+            if !seen.insert(key) {
+                return Err(format!("repeated {key}"));
+            }
+            let enable = key == "--obs-norm";
+            if robot
+                .runner_overrides
+                .obs_normalization
+                .is_some_and(|prev| prev != enable)
+            {
+                return Err("--obs-norm conflicts with --no-obs-norm".into());
+            }
+            robot.runner_overrides.obs_normalization = Some(enable);
             continue;
         }
         let value = match inline {
@@ -200,12 +260,21 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             ("train" | "evaluate" | "record", "--base-policy") => {
                 robot.base_policy = Some(Path::new(value));
             }
+            ("train" | "evaluate" | "record", "--recurrent-hidden") => {
+                robot.runner_overrides.recurrent_hidden = Some(number(key, value)?);
+            }
+            ("train" | "evaluate" | "record", "--actor-hidden") => {
+                robot.runner_overrides.actor_hidden = Some(hidden_widths(key, value)?);
+            }
+            ("train" | "evaluate" | "record", "--critic-hidden") => {
+                robot.runner_overrides.critic_hidden = Some(hidden_widths(key, value)?);
+            }
             ("evaluate" | "record", "--checkpoint") => checkpoint = Some(Path::new(value)),
             ("record", "--clips") => {
                 clips = Some(value.to_str().ok_or("--clips requires UTF-8 text")?)
             }
             ("train", "--seed") => schedule.seed = number(key, value)?,
-            ("train", "--chunk-rows") => schedule.chunk_rows = number(key, value)?,
+            ("train", "--chunk-rows") => schedule.chunk_rows = Some(number(key, value)?),
             ("train", "--resume") => schedule.resume = Some(Path::new(value)),
             ("train", "--init-policy") => schedule.init_policy = Some(Path::new(value)),
             ("train", "--until-update") => schedule.until_update = Some(number(key, value)?),
@@ -257,17 +326,16 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
 }
 
 impl Task<'_> {
-    fn run(self) -> nabla_train::Result<()> {
+    fn run(self) -> surprise_train::Result<()> {
         match self {
             Self::Help(text) => println!("{text}"),
             Self::Version => println!("cargo x {}", env!("CARGO_PKG_VERSION")),
             Self::ListTasks => {
-                for t in nabla_train::list_tasks() {
-                    let family = match t.family {
-                        nabla_train::TaskFamily::MotionTracking => "motion_tracking",
-                        nabla_train::TaskFamily::VelocityLocomotion => "velocity_locomotion",
-                        nabla_train::TaskFamily::ManagerBased => "manager_based",
-                        _ => "other",
+                for t in list_tasks() {
+                    let commands = if t.commands.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        t.commands.join(", ")
                     };
                     let pushes = if t.interval_events.is_empty() {
                         "none".to_owned()
@@ -279,13 +347,18 @@ impl Task<'_> {
                     } else {
                         format!("standard + {}", t.extra_rewards.join(", "))
                     };
+                    let recurrent_hidden = match t.runner.recurrent_hidden {
+                        Some(h) if h > 0 => h.to_string(),
+                        _ => "none".to_owned(),
+                    };
                     println!(
-                        "{}  [{family}]\n  robot: {} | worlds={} horizon={} reg_rows={}\n  obs: {} | events(interval): {} | rewards: {}\n  {}\n",
+                        "{}  [commands: {commands}]\n  robot: {} | worlds={} horizon={} reg_rows={} obs_norm={} recurrent_hidden={recurrent_hidden}\n  obs: {} | events(interval): {} | rewards: {}\n  {}\n",
                         t.id,
                         t.default_robot,
                         t.runner.worlds,
                         t.runner.horizon,
                         t.runner.regression_rows,
+                        t.runner.obs_normalization,
                         t.obs_groups.join(", "),
                         pushes,
                         rewards,
@@ -294,7 +367,7 @@ impl Task<'_> {
                 }
             }
             Self::Prepare { data } => {
-                nabla_train::assets::prepare(data, true)?;
+                surprise_train::assets::prepare(data, true)?;
                 println!("All 40 G1 LAFAN1 motion files are present");
             }
             Self::Export {
@@ -302,26 +375,26 @@ impl Task<'_> {
                 assets,
                 output,
             } => {
-                let exported = nabla_train::export_robots(robot, assets, output)?;
+                let exported = surprise_train::export_robots(robot, assets, output)?;
                 for line in exported {
                     println!("Exported {line} -> {}", output.display());
                 }
             }
             Self::Codegen { robot, output } => {
-                let summary = nabla_train::codegen_solver(robot, output)?;
+                let summary = surprise_train::codegen_solver(robot, output)?;
                 println!("Generated {summary} -> {}", output.display());
             }
             Self::Train {
                 data,
                 output,
                 schedule,
-            } => nabla_train::train(data, output, schedule)?,
+            } => train(data, output, schedule)?,
             Self::Evaluate {
                 data,
                 checkpoint,
                 output,
                 robot,
-            } => nabla_train::evaluate_with_robot(data, checkpoint, output, robot)?,
+            } => evaluate_with_robot(data, checkpoint, output, robot)?,
             Self::Record {
                 data,
                 checkpoint,
@@ -329,7 +402,7 @@ impl Task<'_> {
                 output,
                 follow,
                 robot,
-            } => nabla_train::record_with_robot(data, checkpoint, clips, output, follow, robot)?,
+            } => record_with_robot(data, checkpoint, clips, output, follow, robot)?,
         }
         Ok(())
     }
@@ -397,7 +470,7 @@ mod tests {
         assert!(valid(&[
             "train",
             "--task",
-            "Nabla-Mimic-Humanoid-Push-v0",
+            "Surprise-Mimic-Humanoid-Push-v0",
             "--robot",
             "g1",
             "--output",
@@ -406,7 +479,7 @@ mod tests {
         assert!(valid(&[
             "evaluate",
             "--task",
-            "Nabla-Jump-SerialLeg-Rough-v0",
+            "Surprise-Jump-SerialLeg-Rough-v0",
             "--checkpoint",
             "model.bpk",
             "--output",
@@ -415,7 +488,7 @@ mod tests {
         assert!(valid(&[
             "train",
             "--task",
-            "Nabla-Velocity-Flat-v0",
+            "Surprise-Velocity-Flat-v0",
             "--robot",
             "g1",
             "--output",
@@ -424,7 +497,7 @@ mod tests {
         assert!(valid(&[
             "evaluate",
             "--task",
-            "Nabla-Velocity-WheelLegged-v0",
+            "Surprise-Velocity-WheelLegged-v0",
             "--robot",
             "beni",
             "--checkpoint",
@@ -439,5 +512,97 @@ mod tests {
             "--output",
             "g1_solver.rs"
         ]));
+    }
+
+    #[test]
+    fn runner_override_flags_parse_and_validate() {
+        let parse_args = |args: &[&str]| {
+            let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse(&owned).map(|t| match t {
+                Task::Train { schedule, .. } => schedule.robot.runner_overrides,
+                Task::Evaluate { robot, .. } | Task::Record { robot, .. } => robot.runner_overrides,
+                _ => panic!("expected train/evaluate/record task"),
+            })
+        };
+
+        let ov = parse_args(&[
+            "train",
+            "--task",
+            "Surprise-StandUp-SerialLeg-v0",
+            "--recurrent-hidden",
+            "128",
+            "--obs-norm",
+            "--actor-hidden",
+            "256,128",
+            "--critic-hidden",
+            "512,256,128",
+        ])
+        .expect("train runner overrides");
+        assert_eq!(ov.recurrent_hidden, Some(128));
+        assert_eq!(ov.obs_normalization, Some(true));
+        assert_eq!(ov.actor_hidden, Some([256, 128, 0]));
+        assert_eq!(ov.critic_hidden, Some([512, 256, 128]));
+
+        let ev = parse_args(&[
+            "evaluate",
+            "--checkpoint",
+            "model.bpk",
+            "--output",
+            "eval.json",
+            "--recurrent-hidden",
+            "0",
+            "--no-obs-norm",
+            "--actor-hidden",
+            "128",
+        ])
+        .expect("evaluate runner overrides");
+        assert_eq!(ev.recurrent_hidden, Some(0));
+        assert_eq!(ev.obs_normalization, Some(false));
+        assert_eq!(ev.actor_hidden, Some([128, 0, 0]));
+        assert_eq!(ev.critic_hidden, None);
+
+        let rec = parse_args(&[
+            "record",
+            "--checkpoint",
+            "model.bpk",
+            "--clips",
+            "showcase",
+            "--output",
+            "out",
+            "--recurrent-hidden=64",
+            "--obs-norm",
+            "--critic-hidden=256,128",
+        ])
+        .expect("record runner overrides");
+        assert_eq!(rec.recurrent_hidden, Some(64));
+        assert_eq!(rec.obs_normalization, Some(true));
+        assert_eq!(rec.critic_hidden, Some([256, 128, 0]));
+
+        assert!(parse_args(&["train", "--obs-norm", "--no-obs-norm"]).is_err());
+        assert!(parse_args(&["train", "--obs-norm=true"]).is_err());
+        assert!(parse_args(&["train", "--actor-hidden", "1,2,3,4"]).is_err());
+        assert!(parse_args(&["train", "--actor-hidden", "0,128"]).is_err());
+        assert!(parse_args(&["train", "--actor-hidden", "128,0,64"]).is_err());
+    }
+
+    #[test]
+    fn chunk_rows_defaults_to_none_and_parses_override() {
+        let parse_chunk_rows = |args: &[&str]| {
+            let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse(&owned).map(|t| match t {
+                Task::Train { schedule, .. } => schedule.chunk_rows,
+                _ => panic!("expected train task"),
+            })
+        };
+
+        assert_eq!(parse_chunk_rows(&["train"]).expect("default train"), None);
+        assert_eq!(
+            parse_chunk_rows(&["train", "--chunk-rows", "512"]).expect("override chunk-rows"),
+            Some(512)
+        );
+        assert_eq!(
+            parse_chunk_rows(&["train", "--chunk-rows=2048"]).expect("inline chunk-rows"),
+            Some(2048)
+        );
     }
 }

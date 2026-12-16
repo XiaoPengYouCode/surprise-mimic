@@ -1,0 +1,4173 @@
+//! Isaac Lab-aligned [`crate::envs::VecEnv`] and [`crate::envs::DiffVecEnv`] runtime environment.
+//!
+//! [`ManagerBasedRlEnv`] is the single unified runtime for all manager-based RL environments
+//! (locomotion, jump, stand-up, RMA, motion tracking, and custom user tasks). It directly
+//! composes all nine peer managers ([`CommandManager`], [`ActionManager`], [`ObsManager`],
+//! [`SensorManager`], [`EventManager`], [`RewardManager`], [`TerminationManager`],
+//! [`CurriculumManager`], [`MetricsManager`]), per-group [`ObsHistory`] ring buffers,
+//! optional [`BaseController`] residual policies, per-world [`PhysicsDrBatch`], and a
+//! pluggable [`PhysicsBackend`] supporting exact multi-step BPTT.
+
+use crate::assets::model::Model;
+use crate::envs::env_state::EnvState;
+use crate::envs::env_view::{
+    ClearanceTarget, EnvView, KinematicsLeaves, compile_clearance_targets,
+};
+use crate::envs::manager_based_rl_env_cfg::{
+    EventMode, ManagerBasedRlEnvCfg, StartupRandomizationParams,
+};
+use crate::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
+use crate::envs::vec_env::{
+    ActionSpec, CurriculumSnapshot, DiffVecEnv, Mode, ObsBatch, ObsGroupsSpec, StepGrads,
+    StepOutput, VecEnv,
+};
+use crate::error::{Error, Result};
+use crate::managers::action_manager::{ActionManager, ActionState, BaseController};
+use crate::managers::command_manager::{CommandManager, CommandResetPose, CommandSnapshot};
+use crate::managers::curriculum_cfg::CurriculumState;
+use crate::managers::curriculum_manager::{CurriculumManager, EpisodeTerrainStats};
+use crate::managers::custom_terms::{CustomEventEntry, CustomTerms};
+use crate::managers::event_manager::EventManager;
+use crate::managers::metrics_manager::{
+    DeferredMetrics, MetricsManager, masked_max_1d, masked_mean_1d, masked_mean_rows,
+};
+use crate::managers::observation_manager::{ObsHistory, ObsManager, TerrainSampler};
+use crate::managers::reward_manager::{CompiledRewardTerm, RewardManager};
+use crate::managers::term_registry::{self, CompileContext};
+use crate::managers::termination_manager::{CompiledTerminationTerm, TerminationManager};
+use crate::sensors::sensor_manager::{SensorManager, SensorReadings, SensorState};
+use crate::terrains::{GeneratedTerrain, TerrainCfg};
+use crate::utils::geometry::{Kinematics, part};
+use crate::utils::randomization::{PhysicsDrBatch, Randomization};
+use burn::tensor::{Bool, Device, Gradients, Tensor, TensorData};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use surprise_random::{Key, Keys};
+
+pub use surprise_engine::{Domain, PhysicsDr, State as Physics, StepResult};
+
+/// Minimal physics engine abstraction allowing [`ManagerBasedRlEnv`] to run identically
+/// against Metal [`surprise_engine::ForestEngine`] or CPU test doubles.
+pub trait PhysicsBackend {
+    type Tape;
+
+    fn forward_with_dr(
+        &self,
+        state: &Physics,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+    ) -> Result<StepResult>;
+
+    fn step_with_dr(
+        &self,
+        state: &Physics,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+    ) -> Result<(StepResult, Self::Tape)>;
+
+    fn vjp_with_dr(
+        &self,
+        tape: &Self::Tape,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+        dq_out: &Tensor<2>,
+        dv_out: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)>;
+
+    /// Compute forward rigid-body kinematics when supported by the backend (default `Ok(None)`).
+    fn kinematics(
+        &self,
+        _state: &Physics,
+        _domain: &Domain,
+    ) -> Result<Option<surprise_engine::Kinematics>> {
+        Ok(None)
+    }
+
+    /// Backpropagate kinematics sensitivities into `(dq, dv)` when supported (default `Ok(None)`).
+    fn kinematics_vjp(
+        &self,
+        _state: &Physics,
+        _domain: &Domain,
+        _grad: &surprise_engine::Kinematics,
+    ) -> Result<Option<(Tensor<2>, Tensor<2>)>> {
+        Ok(None)
+    }
+}
+
+/// Optional runtime extensions and user hooks passed to [`ManagerBasedRlEnv::with_options`].
+#[derive(Default)]
+pub struct EnvBuildOptions {
+    /// Open extension bag forwarded to [`CompileContext::extras`] so downstream task plugins
+    /// can inject domain-specific runtime resources.
+    pub extras: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    /// User-supplied differentiable observation, reward, termination, and event closures.
+    pub custom: CustomTerms,
+    /// Optional frozen/residual base controller supplying dynamic per-step PD setpoints.
+    pub base_controller: Option<Box<dyn BaseController>>,
+    /// Optional Metal [`surprise_engine::ForestEngine`] handle for lazy [`EnvView`] FK queries.
+    pub forest: Option<Arc<surprise_engine::ForestEngine>>,
+}
+
+fn sanitize(t: Tensor<1>) -> Tensor<1> {
+    let invalid = t.clone().is_finite().bool_not();
+    t.mask_fill(invalid, 0.0)
+}
+
+fn leaf<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+    t.clone().inner().autodiff().require_grad()
+}
+
+fn gradient<const D: usize>(t: &Tensor<D>, g: &Gradients) -> Tensor<D> {
+    t.grad(g).unwrap_or_else(|| t.zeros_like().inner())
+}
+
+fn dot<const D: usize>(lhs: Tensor<D>, rhs: Tensor<D>) -> Tensor<1> {
+    (lhs * rhs).sum()
+}
+
+fn epoch_key(seed: u64, salt: u32, counter: u64) -> Key {
+    Key::seed(seed)
+        .child(salt)
+        .child((counter >> 32) as u32)
+        .child(counter as u32)
+}
+
+fn bool_vec(mask: &Tensor<1, Bool>) -> Result<Vec<bool>> {
+    Ok(mask.clone().try_into_data()?.try_into_vec_as::<bool>()?)
+}
+
+fn read_xy(qpos: &Tensor<2>) -> Result<Vec<[f32; 2]>> {
+    let flat = part(qpos, 0, 2).try_into_data()?.try_into_vec_as::<f32>()?;
+    Ok(flat.as_chunks::<2>().0.to_vec())
+}
+
+fn param_row(values: &[f64], device: &Device) -> Tensor<2> {
+    let data: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+    Tensor::from_data(TensorData::new(data, [1, values.len()]), device)
+}
+
+fn splice_tensor_2(mask: &Tensor<1, Bool>, fresh: &Tensor<2>, current: Tensor<2>) -> Tensor<2> {
+    let m = mask.clone().unsqueeze_dim::<2>(1).expand(current.dims());
+    current.mask_where(m, fresh.clone())
+}
+
+fn mask_rows_zero(mask: &Tensor<1, Bool>, t: &Tensor<2>) -> Tensor<2> {
+    let rows = mask.clone().unsqueeze_dim::<2>(1).expand(t.dims());
+    t.clone().mask_fill(rows, 0.0)
+}
+
+fn to_engine_dr(dr: Option<&PhysicsDrBatch>) -> Option<PhysicsDr> {
+    dr.map(|b| PhysicsDr {
+        params: b.params.clone(),
+    })
+}
+
+fn max_episode_steps_from_cfg(cfg: &ManagerBasedRlEnvCfg) -> u32 {
+    cfg.terminations
+        .terms
+        .iter()
+        .find_map(|entry| {
+            entry
+                .params
+                .get("max_steps")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+        })
+        .unwrap_or(cfg.sim.episode_max_steps)
+}
+
+fn split_history_slices(grad: &Tensor<2>, history_len: usize, frame_dim: usize) -> Vec<Tensor<2>> {
+    if history_len <= 1 {
+        return vec![grad.clone()];
+    }
+    (0..history_len)
+        .map(|slot| {
+            let start = slot * frame_dim;
+            grad.clone().slice_dim(1, start..start + frame_dim)
+        })
+        .collect()
+}
+
+/// Folds a stacked observation gradient (`[N, L * D]`) together with pending gradients from
+/// future steps (`pending`, length `L - 1`, oldest-to-newest) into:
+/// - `d_current_frame`: total sensitivity on the current frame `f_t` (`[N, D]`)
+/// - `next_pending`: updated pending gradients for earlier frames `[f_{t-(L-1)} .. f_{t-1}]`
+///
+/// When `was_reset` is `Some(mask)`, worlds where `mask[i]` is true had all `L` history slots
+/// filled with `f_t` via [`ObsHistory::reset`], so all `L` slices accumulate into `f_t` and
+/// their carried `next_pending` slices are zeroed out.
+fn fold_history_grad(
+    stacked_grad: Option<&Tensor<2>>,
+    pending: Vec<Tensor<2>>,
+    history_len: usize,
+    frame_dim: usize,
+    was_reset: Option<&Tensor<1, Bool>>,
+    num_envs: usize,
+    device: &Device,
+) -> (Option<Tensor<2>>, Vec<Tensor<2>>) {
+    if history_len <= 1 {
+        return (stacked_grad.cloned(), Vec::new());
+    }
+    let slots = history_len - 1;
+    let mut pending = if pending.len() == slots {
+        pending
+    } else {
+        Vec::new()
+    };
+    let incoming = stacked_grad.map(|g| split_history_slices(g, history_len, frame_dim));
+    if incoming.is_none() && pending.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let zero_frame = || Tensor::zeros([num_envs, frame_dim], device);
+    let newest_pending = pending.pop();
+
+    let (d_current, new_pending) = match incoming {
+        Some(slices) => {
+            // Non-reset worlds: only the newest slice hits f_t directly; slices 0..slots shift back.
+            let mut d_frame = slices[slots].clone();
+            if let Some(p) = &newest_pending {
+                d_frame = d_frame + p.clone();
+            }
+
+            let mut next_pending = Vec::with_capacity(slots);
+            for (k, slice) in slices.iter().enumerate().take(slots) {
+                let mut g = slice.clone();
+                if k > 0
+                    && let Some(older) = pending.get(k - 1)
+                {
+                    g = g + older.clone();
+                }
+                next_pending.push(g);
+            }
+
+            if let Some(reset_mask) = was_reset {
+                // Reset worlds had [f_t, f_t, ..., f_t] in obs_t and every pending future slot
+                // destined for frames <= t also originated from f_t: fold all of them into f_t,
+                // and zero their shifted pending slots so nothing leaks across the reset.
+                let mut reset_sum = slices[0].clone();
+                for s in slices.iter().skip(1) {
+                    reset_sum = reset_sum + s.clone();
+                }
+                if let Some(p) = &newest_pending {
+                    reset_sum = reset_sum + p.clone();
+                }
+                for p in &pending {
+                    reset_sum = reset_sum + p.clone();
+                }
+                d_frame = splice_tensor_2(reset_mask, &reset_sum, d_frame);
+                for slot in &mut next_pending {
+                    *slot = mask_rows_zero(reset_mask, slot);
+                }
+            }
+
+            (Some(d_frame), next_pending)
+        }
+        None => {
+            // No new stacked grad at this step, only draining pending gradients from future steps.
+            let mut d_frame = newest_pending;
+            let mut next_pending = Vec::with_capacity(slots);
+            next_pending.push(zero_frame());
+            for p in &pending {
+                next_pending.push(p.clone());
+            }
+            if let Some(reset_mask) = was_reset {
+                let mut reset_sum = d_frame.clone().unwrap_or_else(zero_frame);
+                for p in &pending {
+                    reset_sum = reset_sum + p.clone();
+                }
+                d_frame = Some(match d_frame {
+                    Some(cur) => splice_tensor_2(reset_mask, &reset_sum, cur),
+                    None => reset_sum,
+                });
+                for slot in &mut next_pending {
+                    *slot = mask_rows_zero(reset_mask, slot);
+                }
+            }
+            (d_frame, next_pending)
+        }
+    };
+
+    (d_current, new_pending)
+}
+
+fn splice_env_state(
+    done: &Tensor<1, Bool>,
+    done_vec: &[bool],
+    startup: &StartupRandomizationParams,
+    preserve_custom_startup: bool,
+    reset: &EnvState,
+    mut next: EnvState,
+) -> EnvState {
+    for (i, &is_done) in done_vec.iter().enumerate() {
+        if is_done {
+            next.steps[i] = reset.steps[i];
+            next.terrain_tiles[i] = reset.terrain_tiles[i];
+        }
+    }
+    next.qpos = splice_tensor_2(done, &reset.qpos, next.qpos);
+    next.qvel = splice_tensor_2(done, &reset.qvel, next.qvel);
+    next.warm = splice_tensor_2(done, &reset.warm, next.warm);
+    next.previous = splice_tensor_2(done, &reset.previous, next.previous);
+    if startup.com.is_none() && !preserve_custom_startup {
+        next.com = splice_tensor_2(done, &reset.com, next.com);
+    }
+    if startup.encoder_bias.is_none() && !preserve_custom_startup {
+        next.bias = splice_tensor_2(done, &reset.bias, next.bias);
+    }
+    if startup.friction.is_none() && !preserve_custom_startup {
+        next.friction = next
+            .friction
+            .mask_where(done.clone(), reset.friction.clone());
+    }
+    next
+}
+
+/// Pre-sampled reset bundle cached for one training rollout window to avoid repeated GPU resets
+/// whenever a subset of worlds finishes within the horizon.
+struct ResetPool {
+    state: EnvState,
+    action_state: ActionState,
+    sensor_state: SensorState,
+    dr: Option<PhysicsDrBatch>,
+    obs_frames: BTreeMap<String, ObsHistory>,
+    reset_obs_key: Key,
+    cmd_key: Key,
+    command_snap: BTreeMap<String, CommandSnapshot>,
+    base_ctrl_snap: Option<CommandSnapshot>,
+    has_pose_override: bool,
+    spawn_tiles: Vec<usize>,
+}
+
+/// Differentiable state cotangent carried backward across time steps in [`ManagerBasedRlEnv`].
+#[derive(Clone)]
+pub struct ManagerBasedCotangent {
+    pub qpos: Tensor<2>,
+    pub qvel: Tensor<2>,
+    pub previous: Tensor<2>,
+    pub action_delay_grad: Vec<Tensor<2>>,
+    pub action_filter_grad: Tensor<2>,
+    /// Pending observation history frame gradients `[oldest .. newest]` of length `L - 1`
+    /// keyed by observation group name (generalized for any group with `history_len > 1`).
+    pub history_grads: BTreeMap<String, Vec<Tensor<2>>>,
+    /// Per-IMU world-frame previous linear velocity gradients `[N, 3]` carried from step `t + 1`'s
+    /// `obs_vjp` (`ImuLinAcc`) back into step `t`'s `prev_state` kinematics.
+    pub imu_prev_vel_grad: BTreeMap<String, Tensor<2>>,
+}
+
+impl ManagerBasedCotangent {
+    fn leaves(s: &EnvState) -> EnvState {
+        EnvState {
+            qpos: leaf(&s.qpos),
+            qvel: leaf(&s.qvel),
+            previous: leaf(&s.previous),
+            ..s.clone()
+        }
+    }
+
+    fn contribute_state(&self, s: &EnvState, done: &Tensor<1, Bool>) -> Tensor<1> {
+        dot(s.qpos.clone(), mask_rows_zero(done, &self.qpos))
+            + dot(s.qvel.clone(), mask_rows_zero(done, &self.qvel))
+            + dot(s.previous.clone(), mask_rows_zero(done, &self.previous))
+    }
+
+    fn contribute_action(&self, act: &ActionState, done: &Tensor<1, Bool>) -> Tensor<1> {
+        let mut obj = dot(
+            act.last_filtered.clone(),
+            mask_rows_zero(done, &self.action_filter_grad),
+        );
+        for (buf_t, dbuf) in act.delay_buffer.iter().zip(self.action_delay_grad.iter()) {
+            obj = obj + dot(buf_t.clone(), mask_rows_zero(done, dbuf));
+        }
+        obj
+    }
+}
+
+/// Tape recorded by [`ManagerBasedRlEnv::step_diff`] for [`DiffVecEnv::step_vjp`] and
+/// [`DiffVecEnv::obs_vjp`].
+pub struct ManagerBasedRlEnvTape<T> {
+    pub prev_state: EnvState,
+    pub prev_action_state: ActionState,
+    pub prev_sensor_state: SensorState,
+    pub prev_prev_sensor_state: Option<SensorState>,
+    pub prev_sensor_key: Option<Key>,
+    pub prev_sensor_readings: SensorReadings,
+    pub next_sensor_readings: SensorReadings,
+    pub prev_command_snap: BTreeMap<String, CommandSnapshot>,
+    pub post_command_snap: BTreeMap<String, CommandSnapshot>,
+    pub base_ctrl: Option<Tensor<2>>,
+    pub raw_action: Tensor<2>,
+    pub ctrl: Tensor<2>,
+    pub reached: Physics,
+    pub physics_tape: T,
+    pub dr: Option<PhysicsDr>,
+    pub done: Tensor<1, Bool>,
+    pub prev_obs_key: Key,
+    pub prev_reset_obs_key: Option<Key>,
+    pub prev_was_reset: Option<Tensor<1, Bool>>,
+    pub step_key: Key,
+}
+
+/// Unified Isaac Lab-aligned manager-based vectorized RL environment implementing [`VecEnv`]
+/// and [`DiffVecEnv`].
+///
+/// Directly composes all nine peer managers (`commands`, `actions`, `obs`, `sensors`, `events`,
+/// `rewards`, `terminations`, `curriculum`, `metrics`) alongside batched simulation, action,
+/// sensor, observation-history, and domain-randomization state.
+pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
+    pub backend: B,
+    model: Model,
+    env_cfg: ManagerBasedRlEnvCfg,
+    device: Device,
+    mode: Mode,
+    num_envs: usize,
+    seed: u64,
+    step_count: u64,
+    auto_reset: bool,
+    skip_critic_obs: bool,
+    nominal_z: f64,
+    nominal_qpos: Tensor<2>,
+    soft_lo: Tensor<2>,
+    soft_hi: Tensor<2>,
+    max_episode_steps: u32,
+    action_spec: ActionSpec,
+    kin: Kinematics,
+    clearance_targets: Vec<ClearanceTarget>,
+    forest: Option<Arc<surprise_engine::ForestEngine>>,
+    generated_terrain: Option<GeneratedTerrain>,
+    terrain: Option<TerrainSampler>,
+    needs_kinematics: bool,
+    // The 9 peer managers:
+    commands: CommandManager,
+    actions: ActionManager,
+    base_controller: Option<Box<dyn BaseController>>,
+    obs: ObsManager,
+    histories: BTreeMap<String, ObsHistory>,
+    sensors: SensorManager,
+    events: EventManager,
+    custom_events: Vec<CustomEventEntry>,
+    rewards: RewardManager,
+    terminations: TerminationManager,
+    curriculum: CurriculumManager,
+    metrics: MetricsManager,
+    deferred_metrics: DeferredMetrics,
+    // State & tape buffers:
+    state: EnvState,
+    action_state: ActionState,
+    sensor_state: SensorState,
+    prev_sensor_state: Option<SensorState>,
+    dr: Option<PhysicsDrBatch>,
+    active_mask: Option<Tensor<1, Bool>>,
+    episode_spawn_xy: Vec<[f32; 2]>,
+    episode_cmd_dist: Vec<f32>,
+    reset_pool: Option<ResetPool>,
+    last_obs_key: Key,
+    last_reset_obs_key: Option<Key>,
+    last_sensor_key: Option<Key>,
+    last_was_reset: Option<Tensor<1, Bool>>,
+    reset_epoch: u64,
+    last_lin_vel_err: f32,
+}
+
+impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
+    /// Builds a [`ManagerBasedRlEnv`] with default [`EnvBuildOptions`].
+    pub fn new(
+        backend: B,
+        model: Model,
+        env_cfg: ManagerBasedRlEnvCfg,
+        num_envs: usize,
+        mode: Mode,
+        seed: u64,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::with_options(
+            backend,
+            model,
+            env_cfg,
+            num_envs,
+            mode,
+            seed,
+            device,
+            EnvBuildOptions::default(),
+        )
+    }
+
+    /// Builds a [`ManagerBasedRlEnv`] with explicit [`EnvBuildOptions`] (custom closures,
+    /// plugin `extras`, optional [`BaseController`], and optional Metal `ForestEngine`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        backend: B,
+        model: Model,
+        env_cfg: ManagerBasedRlEnvCfg,
+        num_envs: usize,
+        mode: Mode,
+        seed: u64,
+        device: &Device,
+        options: EnvBuildOptions,
+    ) -> Result<Self> {
+        if num_envs == 0 {
+            return Err(Error::InvalidConfig {
+                field: "num_envs",
+                reason: "ManagerBasedRlEnv requires num_envs >= 1".into(),
+            });
+        }
+        env_cfg.validate()?;
+        if !env_cfg.scene.rigid_objects.is_empty() || env_cfg.scene.articulations.len() != 1 {
+            return Err(Error::InvalidConfig {
+                field: "scene",
+                reason: "multi-entity / rigid-object simulation is not yet supported; scene must declare exactly 1 articulation and 0 rigid_objects".into(),
+            });
+        }
+        let active_entity_name = env_cfg
+            .scene
+            .primary_articulation()
+            .map_or("robot", |a| a.name.as_str());
+
+        for entry in &options.custom.events {
+            if entry.name.trim().is_empty() {
+                return Err(Error::InvalidConfig {
+                    field: "custom_event.name",
+                    reason: "custom event name must be non-empty".into(),
+                });
+            }
+            if let EventMode::Interval { prob_per_step } = entry.mode
+                && (!prob_per_step.is_finite() || prob_per_step <= 0.0 || prob_per_step > 1.0)
+            {
+                return Err(Error::InvalidConfig {
+                    field: "custom_event.mode.prob_per_step",
+                    reason: format!("expected value in (0, 1], got {prob_per_step}"),
+                });
+            }
+        }
+
+        let generated_terrain = env_cfg.terrain.generate()?;
+        let terrain = generated_terrain
+            .as_ref()
+            .map(|t| TerrainSampler::from_generated(t, device))
+            .transpose()?;
+        let (terrain_rows, terrain_cols) = match &env_cfg.terrain {
+            TerrainCfg::Generator(g) => (g.num_rows, g.num_cols),
+            _ => (1, 1),
+        };
+
+        // Compile all 9 peer managers in Isaac Lab order:
+        // 1. Actions
+        let actions = ActionManager::compile_for_entity(
+            &env_cfg.actions,
+            &model,
+            active_entity_name,
+            device,
+        )?;
+        // 2. Sensors
+        let sensors = SensorManager::compile_for_entity(
+            &env_cfg.sensors,
+            &model,
+            terrain.clone(),
+            env_cfg.sim.control_dt,
+            active_entity_name,
+            device,
+        )?;
+        // 3. Events
+        let events = EventManager::compile(&env_cfg.events)?;
+        // 4. Curriculum
+        let curriculum =
+            CurriculumManager::new(&env_cfg.curriculum, num_envs, terrain_rows, terrain_cols)?;
+        // 5. Metrics
+        let metrics = MetricsManager::new(&env_cfg.metrics)?;
+        // 6. Commands
+        let mut commands = CommandManager::new();
+        for entry in &env_cfg.commands.terms {
+            let cmd_ctx = CompileContext {
+                model: &model,
+                device,
+                active_entity_name,
+                actions: &actions,
+                sensors: &sensors,
+                terrain: terrain.as_ref(),
+                commands: &commands,
+                dt: env_cfg.sim.control_dt,
+                extras: &options.extras,
+            };
+            let compiled =
+                term_registry::compile_command_term(&cmd_ctx, &entry.func, &entry.params)?;
+            commands.insert(entry.name.clone(), compiled);
+        }
+
+        // Shared compile context for observations, rewards, and terminations.
+        let ctx = CompileContext {
+            model: &model,
+            device,
+            active_entity_name,
+            actions: &actions,
+            sensors: &sensors,
+            terrain: terrain.as_ref(),
+            commands: &commands,
+            dt: env_cfg.sim.control_dt,
+            extras: &options.extras,
+        };
+        // 7. Observations + custom obs
+        let mut obs = ObsManager::compile(&env_cfg.observations, &ctx)?;
+        for entry in options.custom.obs {
+            obs.add_custom_term(&entry.group, entry.name, entry.dim, entry.func)?;
+        }
+        // 8. Rewards + custom rewards
+        let mut compiled_rewards =
+            Vec::with_capacity(env_cfg.rewards.terms.len() + options.custom.rewards.len());
+        let mut any_reward_needs_kin = false;
+        for entry in &env_cfg.rewards.terms {
+            let (func, scale_by_dt, needs_kin) =
+                term_registry::compile_reward_term(&ctx, &entry.func, &entry.params)?;
+            any_reward_needs_kin |= needs_kin;
+            compiled_rewards.push(CompiledRewardTerm {
+                name: entry.name.clone(),
+                weight: entry.weight,
+                scale_by_dt,
+                func,
+            });
+        }
+        let mut rewards = RewardManager::new(compiled_rewards)?;
+        for entry in options.custom.rewards {
+            rewards.add_term(CompiledRewardTerm {
+                name: entry.name,
+                weight: entry.weight,
+                scale_by_dt: entry.scale_by_dt,
+                func: entry.func,
+            })?;
+        }
+        // 9. Terminations + custom terminations
+        let mut compiled_terms = Vec::with_capacity(
+            env_cfg.terminations.terms.len() + options.custom.terminations.len(),
+        );
+        let mut any_term_needs_kin = false;
+        for entry in &env_cfg.terminations.terms {
+            let (func, needs_kin) =
+                term_registry::compile_termination_term(&ctx, &entry.func, &entry.params)?;
+            any_term_needs_kin |= needs_kin;
+            compiled_terms.push(CompiledTerminationTerm {
+                name: entry.name.clone(),
+                kind: entry.kind,
+                func,
+            });
+        }
+        let mut terminations = TerminationManager::new(compiled_terms)?;
+        for entry in options.custom.terminations {
+            terminations.add_term(CompiledTerminationTerm {
+                name: entry.name,
+                kind: entry.kind,
+                func: entry.func,
+            })?;
+        }
+
+        let needs_kinematics = obs.needs_kinematics() || any_reward_needs_kin || any_term_needs_kin;
+
+        let kin = Kinematics::new(&model, device)?;
+        let clearance_targets = compile_clearance_targets(&model, device);
+        let nominal_z = model.nominal_standing_z();
+        let mut q0 = vec![0.0f32; model.qpos()];
+        q0[2] = nominal_z as f32;
+        q0[3] = 1.0;
+        for (dst, &src) in q0[7..].iter_mut().zip(&model.offset) {
+            *dst = src as f32;
+        }
+        let nominal_qpos = Tensor::from_data(TensorData::new(q0, [1, model.qpos()]), device);
+        let soft_lo = param_row(&model.soft[0], device);
+        let soft_hi = param_row(&model.soft[1], device);
+        let max_episode_steps = max_episode_steps_from_cfg(&env_cfg);
+        let action_spec = actions.action_spec();
+
+        let placeholder_state = EnvState {
+            qpos: nominal_qpos.clone().repeat_dim(0, num_envs),
+            qvel: Tensor::zeros([num_envs, model.qvel()], device),
+            warm: Tensor::zeros([num_envs, model.qvel()], device),
+            previous: Tensor::zeros([num_envs, actions.action_dim()], device),
+            friction: Tensor::ones([num_envs], device) * 0.75,
+            com: Tensor::zeros([num_envs, 3], device),
+            bias: Tensor::zeros([num_envs, model.joints()], device),
+            terrain_tiles: vec![0; num_envs],
+            steps: vec![0; num_envs],
+        };
+        let placeholder_action = actions.reset(num_envs, Key::seed(seed))?;
+        let placeholder_sensor = sensors.reset(
+            &placeholder_state.qpos,
+            &placeholder_state.qvel,
+            mode,
+            Key::seed(seed),
+        )?;
+
+        let mut env = Self {
+            backend,
+            model,
+            env_cfg,
+            device: device.clone(),
+            mode,
+            num_envs,
+            seed,
+            step_count: 0,
+            auto_reset: true,
+            skip_critic_obs: false,
+            nominal_z,
+            nominal_qpos,
+            soft_lo,
+            soft_hi,
+            max_episode_steps,
+            action_spec,
+            kin,
+            clearance_targets,
+            forest: options.forest,
+            generated_terrain,
+            terrain,
+            needs_kinematics,
+            commands,
+            actions,
+            base_controller: options.base_controller,
+            obs,
+            histories: BTreeMap::new(),
+            sensors,
+            events,
+            custom_events: options.custom.events,
+            rewards,
+            terminations,
+            curriculum,
+            metrics,
+            deferred_metrics: DeferredMetrics::default(),
+            state: placeholder_state,
+            action_state: placeholder_action,
+            sensor_state: placeholder_sensor,
+            prev_sensor_state: None,
+            dr: None,
+            active_mask: None,
+            episode_spawn_xy: vec![[0.0, 0.0]; num_envs],
+            episode_cmd_dist: vec![0.0; num_envs],
+            reset_pool: None,
+            last_obs_key: Key::seed(seed),
+            last_reset_obs_key: None,
+            last_sensor_key: None,
+            last_was_reset: None,
+            reset_epoch: 0,
+            last_lin_vel_err: 0.0,
+        };
+
+        let init_key = Key::seed(seed);
+        let _ = env.initialize_or_reset_all(init_key, true, None, None)?;
+        Ok(env)
+    }
+
+    // -----------------------------------------------------------------------
+    // Public ergonomic accessors & controls
+    // -----------------------------------------------------------------------
+
+    #[must_use]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn env_cfg(&self) -> &ManagerBasedRlEnvCfg {
+        &self.env_cfg
+    }
+
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &EnvState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut EnvState {
+        &mut self.state
+    }
+
+    #[must_use]
+    pub fn commands(&self) -> &CommandManager {
+        &self.commands
+    }
+
+    pub fn commands_mut(&mut self) -> &mut CommandManager {
+        &mut self.commands
+    }
+
+    #[must_use]
+    pub fn actions(&self) -> &ActionManager {
+        &self.actions
+    }
+
+    #[must_use]
+    pub fn obs(&self) -> &ObsManager {
+        &self.obs
+    }
+
+    #[must_use]
+    pub fn sensors(&self) -> &SensorManager {
+        &self.sensors
+    }
+
+    #[must_use]
+    pub fn events(&self) -> &EventManager {
+        &self.events
+    }
+
+    #[must_use]
+    pub fn rewards(&self) -> &RewardManager {
+        &self.rewards
+    }
+
+    pub fn rewards_mut(&mut self) -> &mut RewardManager {
+        &mut self.rewards
+    }
+
+    #[must_use]
+    pub fn terminations(&self) -> &TerminationManager {
+        &self.terminations
+    }
+
+    pub fn terminations_mut(&mut self) -> &mut TerminationManager {
+        &mut self.terminations
+    }
+
+    #[must_use]
+    pub fn curriculum(&self) -> &CurriculumManager {
+        &self.curriculum
+    }
+
+    pub fn curriculum_mut(&mut self) -> &mut CurriculumManager {
+        &mut self.curriculum
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> &MetricsManager {
+        &self.metrics
+    }
+
+    #[must_use]
+    pub fn action_state(&self) -> &ActionState {
+        &self.action_state
+    }
+
+    #[must_use]
+    pub fn sensor_state(&self) -> &SensorState {
+        &self.sensor_state
+    }
+
+    #[must_use]
+    pub fn dr(&self) -> Option<&PhysicsDrBatch> {
+        self.dr.as_ref()
+    }
+
+    #[must_use]
+    pub fn nominal_z(&self) -> f64 {
+        self.nominal_z
+    }
+
+    #[must_use]
+    pub fn max_episode_steps(&self) -> u32 {
+        self.max_episode_steps
+    }
+
+    #[must_use]
+    pub fn generated_terrain(&self) -> Option<&GeneratedTerrain> {
+        self.generated_terrain.as_ref()
+    }
+
+    #[must_use]
+    pub fn step_count(&self) -> u64 {
+        self.step_count
+    }
+
+    #[must_use]
+    pub fn action_scales(&self) -> &[f64] {
+        self.actions.action_scales()
+    }
+
+    /// Returns the per-action scale tensor used by learners for regression weighting.
+    #[must_use]
+    pub fn action_scale(&self) -> Tensor<1> {
+        self.actions.action_scale_tensor()
+    }
+
+    #[must_use]
+    pub fn action_velocity_flags(&self) -> &[bool] {
+        self.actions.action_velocity_flags()
+    }
+
+    /// Returns the current stacked observation batch without mutating environment state.
+    #[must_use]
+    pub fn current_obs(&self) -> ObsBatch {
+        self.obs_batch_from_buffers()
+    }
+
+    /// Returns the current batched generalized coordinates `[num_envs, nq]`.
+    #[must_use]
+    pub fn current_qpos(&self) -> &Tensor<2> {
+        &self.state.qpos
+    }
+
+    /// Returns the mean body-frame 2D linear velocity tracking error recorded on the last drain.
+    #[must_use]
+    pub fn last_lin_vel_err(&self) -> f32 {
+        self.last_lin_vel_err
+    }
+
+    /// Configures whether completed worlds automatically reset inside `step` / `step_diff`.
+    /// Disable for deterministic evaluation or `--follow` trajectory recording.
+    pub fn set_auto_reset(&mut self, enabled: bool) {
+        self.auto_reset = enabled;
+        self.active_mask = if enabled {
+            None
+        } else {
+            Some(Self::all_active_mask(self.num_envs, &self.device))
+        };
+    }
+
+    /// Builder-style configuration for [`Self::set_auto_reset`].
+    #[must_use]
+    pub fn with_auto_reset(mut self, enabled: bool) -> Self {
+        self.set_auto_reset(enabled);
+        self
+    }
+
+    /// Configures whether the `"critic"` observation group is skipped during forward steps and
+    /// resets (useful during evaluation or rollout recording where only actor observations are
+    /// consumed).
+    pub fn set_skip_critic_obs(&mut self, skip: bool) {
+        if self.skip_critic_obs != skip {
+            self.skip_critic_obs = skip;
+            self.reset_pool = None;
+            if skip {
+                self.histories.remove("critic");
+            }
+        }
+    }
+
+    /// Builder-style configuration for [`Self::set_skip_critic_obs`].
+    #[must_use]
+    pub fn with_skip_critic_obs(mut self, skip: bool) -> Self {
+        self.set_skip_critic_obs(skip);
+        self
+    }
+
+    /// Randomizes initial episode ages in `0..max_episode_steps` (matching `rsl_rl`
+    /// `OnPolicyRunner`) so parallel worlds do not time out in lockstep during training.
+    pub fn randomize_episode_lengths(&mut self, key: Key) -> Result<()> {
+        let max_steps = self.max_episode_steps.max(1);
+        self.state.steps = key
+            .randints(u32::try_from(self.num_envs)?, max_steps)
+            .collect();
+        Ok(())
+    }
+
+    /// Overwrites the active velocity commands `[num_envs, 3]` on the first registered
+    /// [`UniformVelocityCommand`]. Call [`Self::refresh_current_obs`] if you want
+    /// [`Self::current_obs`] to reflect the new command immediately before the next step.
+    pub fn set_velocity_commands(&mut self, cmd: Tensor<2>) -> Result<()> {
+        let [rows, cols] = cmd.dims();
+        if rows != self.num_envs || cols != 3 {
+            return Err(Error::ShapeMismatch {
+                context: "ManagerBasedRlEnv::set_velocity_commands",
+                expected: format!("[{}, 3]", self.num_envs),
+                actual: format!("[{rows}, {cols}]"),
+            });
+        }
+        let (_, vel_cmd) = self
+            .commands
+            .first_of_type_mut::<UniformVelocityCommand>()
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "commands",
+                reason: "no UniformVelocityCommand registered in CommandManager".into(),
+            })?;
+        vel_cmd.set_commands(cmd)
+    }
+
+    /// Resets all worlds with an explicit `[num_envs, 3]` velocity command tensor and optional
+    /// terrain tile spawn override (used by deterministic evaluation and trajectory recording).
+    pub fn reset_with_velocity_commands(
+        &mut self,
+        cmd: Tensor<2>,
+        tile_override: Option<usize>,
+    ) -> Result<ObsBatch> {
+        let [rows, cols] = cmd.dims();
+        if rows != self.num_envs || cols != 3 {
+            return Err(Error::ShapeMismatch {
+                context: "ManagerBasedRlEnv::reset_with_velocity_commands",
+                expected: format!("[{}, 3]", self.num_envs),
+                actual: format!("[{rows}, {cols}]"),
+            });
+        }
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        let reset_key = epoch_key(self.seed, 1000, self.reset_epoch);
+        self.initialize_or_reset_all(reset_key, false, Some(cmd), tile_override)
+    }
+
+    /// Re-evaluates all observation groups from the current state/commands/sensors without
+    /// advancing physics, replacing the newest frame in each history buffer.
+    pub fn refresh_current_obs(&mut self, key: Key) -> Result<ObsBatch> {
+        let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+        let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let view = self.make_view(
+            &self.state,
+            &self.state,
+            &zero_act,
+            &zero_ctrl,
+            &self.commands,
+            Some(&self.sensor_state.readings),
+            key,
+            None,
+        );
+        let frames = self
+            .obs
+            .compute_filtered(&view, key, self.obs_skip_group())?;
+        for (name, frame) in frames {
+            if let Some(hist) = self.histories.get_mut(&name) {
+                *hist = hist.replace_latest(frame);
+            } else {
+                let len = self.obs.group(&name).map_or(1, |g| g.history_len);
+                self.histories.insert(name, ObsHistory::reset(frame, len)?);
+            }
+        }
+        self.last_obs_key = key;
+        Ok(self.obs_batch_from_buffers())
+    }
+
+    /// Pre-samples one reset batch on the current curriculum tiles to reuse across `done` splices
+    /// within the upcoming rollout window, eliminating redundant GPU resets whenever a world's
+    /// curriculum tile has not changed mid-window.
+    pub fn prepare_reset_pool(&mut self, key: Key) -> Result<()> {
+        let spawn_tiles: Vec<usize> = (0..self.num_envs)
+            .map(|w| self.curriculum.spawn_tile_index(w))
+            .collect();
+        let cmd_key = key.child(7);
+        let mut pool_commands = self.commands.at_snapshot(&self.commands.snapshot())?;
+        let pose_override = pool_commands.reset_all(
+            self.num_envs,
+            &self.model,
+            self.mode,
+            self.curriculum.command_vel_scale(),
+            cmd_key,
+            &self.device,
+        )?;
+        let has_pose_override = pose_override.is_some();
+        let mut state = self.sample_reset_state(
+            &spawn_tiles,
+            pose_override,
+            self.curriculum.dr_scale(),
+            key.child(1),
+        )?;
+
+        let startup = self.events.startup_params();
+        let preserve_custom = self.has_custom_startup_events();
+        if startup.friction.is_some() || preserve_custom {
+            state.friction = self.state.friction.clone();
+        }
+        if startup.com.is_some() || preserve_custom {
+            state.com = self.state.com.clone();
+        }
+        if startup.encoder_bias.is_some() || preserve_custom {
+            state.bias = self.state.bias.clone();
+        }
+
+        let base_ctrl_snap = if let Some(bc) = &self.base_controller {
+            let mut pool_bc = bc.clone_with_snapshot(&bc.snapshot())?;
+            let _ = pool_bc.reset_all(&state.qpos, &state.qvel, &pool_commands, &self.device)?;
+            Some(pool_bc.snapshot())
+        } else {
+            None
+        };
+
+        let action_state = self.actions.reset(self.num_envs, key.child(2))?;
+        let sensor_state = self
+            .sensors
+            .reset(&state.qpos, &state.qvel, self.mode, key.child(3))?;
+        let reset_obs_key = key.child(5);
+        let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+        let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let view = self.make_view(
+            &state,
+            &state,
+            &zero_act,
+            &zero_ctrl,
+            &pool_commands,
+            Some(&sensor_state.readings),
+            reset_obs_key,
+            None,
+        );
+        let raw_frames = self
+            .obs
+            .compute_filtered(&view, reset_obs_key, self.obs_skip_group())?;
+        let obs_frames = self.init_histories_from_frames(raw_frames)?;
+        let dr = self
+            .events
+            .sample_reset_physics_dr(
+                self.num_envs,
+                self.mode,
+                self.curriculum.dr_scale(),
+                key.child(4),
+                &self.device,
+            )?
+            .map(|d| PhysicsDrBatch { params: d.params });
+        let command_snap = pool_commands.snapshot();
+
+        self.reset_pool = Some(ResetPool {
+            state,
+            action_state,
+            sensor_state,
+            dr,
+            obs_frames,
+            reset_obs_key,
+            cmd_key,
+            command_snap,
+            base_ctrl_snap,
+            has_pose_override,
+            spawn_tiles,
+        });
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    fn all_active_mask(num_envs: usize, device: &Device) -> Tensor<1, Bool> {
+        Tensor::from_data(TensorData::new(vec![true; num_envs], [num_envs]), device)
+    }
+
+    fn relative_root_z(&self, qpos: &Tensor<2>) -> Tensor<1> {
+        let z = part(qpos, 2, 1);
+        match &self.terrain {
+            Some(t) => (z - t.root_ground_z(qpos)).squeeze_dim::<1>(1),
+            None => z.squeeze_dim::<1>(1),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_view<'a>(
+        &'a self,
+        prev: &'a EnvState,
+        next: &'a EnvState,
+        action: &'a Tensor<2>,
+        ctrl: &'a Tensor<2>,
+        commands: &'a CommandManager,
+        sensors: Option<&'a SensorReadings>,
+        obs_key: Key,
+        fk_leaves: Option<&'a KinematicsLeaves>,
+    ) -> EnvView<'a> {
+        EnvView::new(
+            &self.model,
+            &self.device,
+            self.mode,
+            self.env_cfg.sim.control_dt,
+            self.max_episode_steps,
+            prev,
+            next,
+            action,
+            ctrl,
+            &self.actions,
+            commands,
+            sensors,
+            self.terrain.as_ref(),
+            obs_key,
+            &self.clearance_targets,
+            self.forest.as_ref(),
+            fk_leaves,
+            &self.kin,
+        )
+    }
+
+    fn obs_skip_group(&self) -> Option<&'static str> {
+        self.skip_critic_obs.then_some("critic")
+    }
+
+    fn init_histories_from_frames(&self, frames: ObsBatch) -> Result<BTreeMap<String, ObsHistory>> {
+        let mut histories = BTreeMap::new();
+        for (name, frame) in frames {
+            let len = self.obs.group(&name).map_or(1, |g| g.history_len);
+            histories.insert(name, ObsHistory::reset(frame, len)?);
+        }
+        Ok(histories)
+    }
+
+    fn push_histories(
+        &self,
+        histories: &BTreeMap<String, ObsHistory>,
+        frames: ObsBatch,
+    ) -> Result<BTreeMap<String, ObsHistory>> {
+        let mut next = BTreeMap::new();
+        for (name, frame) in frames {
+            let updated = match histories.get(&name) {
+                Some(hist) => hist.push(frame),
+                None => {
+                    let len = self.obs.group(&name).map_or(1, |g| g.history_len);
+                    ObsHistory::reset(frame, len)?
+                }
+            };
+            next.insert(name, updated);
+        }
+        Ok(next)
+    }
+
+    fn flatten_histories(histories: &BTreeMap<String, ObsHistory>) -> ObsBatch {
+        histories
+            .iter()
+            .map(|(name, hist)| (name.clone(), hist.flatten()))
+            .collect()
+    }
+
+    fn splice_histories(
+        current: &BTreeMap<String, ObsHistory>,
+        mask: &Tensor<1, Bool>,
+        reset: &BTreeMap<String, ObsHistory>,
+    ) -> BTreeMap<String, ObsHistory> {
+        current
+            .iter()
+            .map(|(name, hist)| {
+                let spliced = match reset.get(name) {
+                    Some(rst) => hist.splice(mask, rst),
+                    None => hist.clone(),
+                };
+                (name.clone(), spliced)
+            })
+            .collect()
+    }
+
+    fn obs_batch_from_buffers(&self) -> ObsBatch {
+        Self::flatten_histories(&self.histories)
+    }
+
+    fn has_custom_startup_events(&self) -> bool {
+        self.custom_events
+            .iter()
+            .any(|e| matches!(e.mode, EventMode::Startup))
+    }
+
+    fn has_custom_reset_events(&self) -> bool {
+        self.custom_events
+            .iter()
+            .any(|e| matches!(e.mode, EventMode::Reset))
+    }
+
+    fn has_custom_interval_events(&self) -> bool {
+        self.custom_events.iter().any(|e| {
+            matches!(e.mode, EventMode::Interval { .. })
+                && (self.mode == Mode::Train || e.preserve_on_play)
+        })
+    }
+
+    fn apply_custom_startup_events(&self, state: &mut EnvState, key: Key) -> Result<()> {
+        for (idx, entry) in self.custom_events.iter().enumerate() {
+            if matches!(entry.mode, EventMode::Startup)
+                && (self.mode == Mode::Train || entry.preserve_on_play)
+            {
+                (entry.func)(state, None, key.child(u32::try_from(idx)?))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_custom_reset_events(
+        &self,
+        state: &mut EnvState,
+        env_mask: Option<&Tensor<1, Bool>>,
+        key: Key,
+    ) -> Result<()> {
+        for (idx, entry) in self.custom_events.iter().enumerate() {
+            if matches!(entry.mode, EventMode::Reset)
+                && (self.mode == Mode::Train || entry.preserve_on_play)
+            {
+                (entry.func)(state, env_mask, key.child(u32::try_from(idx)?))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_custom_interval_events(
+        &self,
+        state: &mut EnvState,
+        done: &Tensor<1, Bool>,
+        key: Key,
+    ) -> Result<()> {
+        if !self.has_custom_interval_events() {
+            return Ok(());
+        }
+        let n = state.num_envs();
+        let not_done = done.clone().bool_not();
+        let keys = Keys::root(key.child(109), &self.device).split(n)?;
+        for (idx, entry) in self.custom_events.iter().enumerate() {
+            if let EventMode::Interval { prob_per_step } = entry.mode
+                && (self.mode == Mode::Train || entry.preserve_on_play)
+            {
+                let idx_u32 = u32::try_from(idx)?;
+                let fire = if prob_per_step >= 1.0 {
+                    not_done.clone()
+                } else {
+                    keys.child(idx_u32)?
+                        .uniform(1)?
+                        .squeeze_dim::<1>(1)
+                        .lower_elem(f64::from(prob_per_step))
+                        .bool_and(not_done.clone())
+                };
+                (entry.func)(state, Some(&fire), key.child(113).child(idx_u32))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sample_reset_state(
+        &self,
+        tile_indices: &[usize],
+        pose_override: Option<CommandResetPose>,
+        dr_scale: f32,
+        key: Key,
+    ) -> Result<EnvState> {
+        let count = self.num_envs;
+        let d = &self.device;
+        let joints = self.model.joints();
+        let action_dim = self.actions.action_dim();
+
+        let (base_qpos, base_qvel) = match pose_override {
+            Some(pose) => (pose.qpos, pose.qvel),
+            None => {
+                let qpos = if let Some(terrain) = &self.generated_terrain
+                    && !terrain.spawns.is_empty()
+                {
+                    let nq = self.model.qpos();
+                    let mut rows = Vec::with_capacity(count * nq);
+                    let n_spawns = terrain.spawns.len();
+                    for &tile in tile_indices.iter().take(count) {
+                        let sp = terrain.spawns[tile % n_spawns];
+                        rows.push(sp[0] as f32);
+                        rows.push(sp[1] as f32);
+                        rows.push((sp[2] + self.nominal_z) as f32);
+                        rows.push(1.0);
+                        rows.push(0.0);
+                        rows.push(0.0);
+                        rows.push(0.0);
+                        for &v in &self.model.offset {
+                            rows.push(v as f32);
+                        }
+                    }
+                    Tensor::from_data(TensorData::new(rows, [count, nq]), d)
+                } else {
+                    self.nominal_qpos.clone().repeat_dim(0, count)
+                };
+                let qvel = Tensor::zeros([count, self.model.qvel()], d);
+                (qpos, qvel)
+            }
+        };
+
+        let keys = Keys::root(key, d).split(count)?;
+        let (qpos, qvel, friction, com, bias) = match self.mode {
+            Mode::Train => {
+                let mut params = self.events.reset_params().scaled(dr_scale);
+                let startup = self.events.startup_params().scaled(dr_scale);
+                if let Some(f) = startup.friction {
+                    params.friction = f;
+                }
+                if let Some(c) = startup.com {
+                    params.com = c;
+                }
+                if let Some(b) = startup.encoder_bias {
+                    params.encoder_bias = b;
+                }
+                if self.model.has_closed_chain {
+                    // Preserve exact closed-chain joint closure on reset; root pose/vel/DR still randomize.
+                    params.joints = 0.0;
+                }
+                let r = Randomization::sample(
+                    &keys,
+                    base_qpos,
+                    base_qvel,
+                    &self.soft_lo,
+                    &self.soft_hi,
+                    self.model.height_scale as f32,
+                    &params,
+                )?;
+                (r.qpos, r.qvel, r.friction, r.com, r.bias)
+            }
+            Mode::Eval => {
+                if let Some(eval_params) = self.events.eval_reset_params() {
+                    let mut params = *eval_params;
+                    if self.model.has_closed_chain {
+                        params.joints = 0.0;
+                    }
+                    let r = Randomization::sample(
+                        &keys,
+                        base_qpos,
+                        base_qvel,
+                        &self.soft_lo,
+                        &self.soft_hi,
+                        self.model.height_scale as f32,
+                        &params,
+                    )?;
+                    (r.qpos, r.qvel, r.friction, r.com, r.bias)
+                } else {
+                    (
+                        base_qpos,
+                        base_qvel,
+                        Tensor::ones([count], d) * 0.75,
+                        Tensor::zeros([count, 3], d),
+                        Tensor::zeros([count, joints], d),
+                    )
+                }
+            }
+        };
+
+        Ok(EnvState {
+            qpos,
+            qvel,
+            warm: Tensor::zeros([count, self.model.qvel()], d),
+            previous: Tensor::zeros([count, action_dim], d),
+            friction,
+            com,
+            bias,
+            terrain_tiles: tile_indices.to_vec(),
+            steps: vec![0; count],
+        })
+    }
+
+    fn initialize_or_reset_all(
+        &mut self,
+        reset_key: Key,
+        run_startup: bool,
+        vel_cmd_override: Option<Tensor<2>>,
+        tile_override: Option<usize>,
+    ) -> Result<ObsBatch> {
+        let tile_indices: Vec<usize> = if let Some(tile_idx) = tile_override
+            && let Some(terrain) = &self.generated_terrain
+            && !terrain.spawns.is_empty()
+        {
+            vec![tile_idx.min(terrain.spawns.len() - 1); self.num_envs]
+        } else {
+            (0..self.num_envs)
+                .map(|w| self.curriculum.spawn_tile_index(w))
+                .collect()
+        };
+
+        let pose_override = self.commands.reset_all(
+            self.num_envs,
+            &self.model,
+            self.mode,
+            self.curriculum.command_vel_scale(),
+            reset_key.child(7),
+            &self.device,
+        )?;
+        if let Some(cmd) = vel_cmd_override {
+            self.set_velocity_commands(cmd)?;
+        }
+
+        let mut fresh = self.sample_reset_state(
+            &tile_indices,
+            pose_override,
+            self.curriculum.dr_scale(),
+            reset_key.child(0),
+        )?;
+
+        let startup = *self.events.startup_params();
+        let preserve_custom = self.has_custom_startup_events();
+        let dr = if run_startup {
+            self.apply_custom_startup_events(&mut fresh, reset_key.child(5))?;
+            self.events
+                .sample_startup_physics_dr(
+                    self.num_envs,
+                    self.mode,
+                    self.curriculum.dr_scale(),
+                    reset_key.child(3),
+                    &self.device,
+                )?
+                .map(|d| PhysicsDrBatch { params: d.params })
+        } else {
+            if startup.friction.is_some() || preserve_custom {
+                fresh.friction = self.state.friction.clone();
+            }
+            if startup.com.is_some() || preserve_custom {
+                fresh.com = self.state.com.clone();
+            }
+            if startup.encoder_bias.is_some() || preserve_custom {
+                fresh.bias = self.state.bias.clone();
+            }
+            if startup.physics.is_some() {
+                self.dr.clone()
+            } else if self.mode == Mode::Eval {
+                None
+            } else {
+                self.events
+                    .sample_reset_physics_dr(
+                        self.num_envs,
+                        self.mode,
+                        self.curriculum.dr_scale(),
+                        reset_key.child(3),
+                        &self.device,
+                    )?
+                    .map(|d| PhysicsDrBatch { params: d.params })
+            }
+        };
+
+        self.apply_custom_reset_events(&mut fresh, None, reset_key.child(6))?;
+
+        if let Some(bc) = &mut self.base_controller {
+            let _ = bc.reset_all(&fresh.qpos, &fresh.qvel, &self.commands, &self.device)?;
+        }
+
+        let action_state = self.actions.reset(self.num_envs, reset_key.child(1))?;
+        let sensor_state =
+            self.sensors
+                .reset(&fresh.qpos, &fresh.qvel, self.mode, reset_key.child(2))?;
+        let episode_spawn_xy = if self.env_cfg.curriculum.has_terrain_levels() {
+            read_xy(&fresh.qpos)?
+        } else {
+            vec![[0.0, 0.0]; self.num_envs]
+        };
+
+        let obs_key = reset_key.child(4);
+        let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+        let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let view = self.make_view(
+            &fresh,
+            &fresh,
+            &zero_act,
+            &zero_ctrl,
+            &self.commands,
+            Some(&sensor_state.readings),
+            obs_key,
+            None,
+        );
+        let raw_frames = self
+            .obs
+            .compute_filtered(&view, obs_key, self.obs_skip_group())?;
+        let histories = self.init_histories_from_frames(raw_frames)?;
+
+        self.state = fresh;
+        self.action_state = action_state;
+        self.sensor_state = sensor_state;
+        self.prev_sensor_state = None;
+        self.last_sensor_key = None;
+        self.dr = dr;
+        self.episode_spawn_xy = episode_spawn_xy;
+        self.episode_cmd_dist.fill(0.0);
+        self.histories = histories;
+        self.last_obs_key = obs_key;
+        self.last_reset_obs_key = Some(obs_key);
+        self.last_was_reset = Some(Self::all_active_mask(self.num_envs, &self.device));
+        self.metrics.clear();
+        self.deferred_metrics.clear();
+        self.active_mask = if self.auto_reset {
+            None
+        } else {
+            Some(Self::all_active_mask(self.num_envs, &self.device))
+        };
+        Ok(self.obs_batch_from_buffers())
+    }
+
+    fn apply_masked_reset(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        done_vec: &[bool],
+        fell_flags: Option<&[bool]>,
+        reset_key: Key,
+    ) -> Result<ObsBatch> {
+        if !done_vec.iter().any(|&d| d) {
+            return Ok(self.obs_batch_from_buffers());
+        }
+
+        if self.env_cfg.curriculum.has_terrain_levels() {
+            let cur_xy = read_xy(&self.state.qpos)?;
+            let fell_owned;
+            let fell_slice = match fell_flags {
+                Some(f) => f,
+                None => {
+                    let zero_act =
+                        Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+                    let zero_ctrl =
+                        Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+                    let view = self.make_view(
+                        &self.state,
+                        &self.state,
+                        &zero_act,
+                        &zero_ctrl,
+                        &self.commands,
+                        Some(&self.sensor_state.readings),
+                        reset_key,
+                        None,
+                    );
+                    let (term, _) = self.terminations.compute(&view)?;
+                    fell_owned = bool_vec(&term)?;
+                    &fell_owned
+                }
+            };
+            let mut completed = Vec::new();
+            for (w, &is_done) in done_vec.iter().enumerate() {
+                if is_done {
+                    let dx = cur_xy[w][0] - self.episode_spawn_xy[w][0];
+                    let dy = cur_xy[w][1] - self.episode_spawn_xy[w][1];
+                    completed.push((
+                        w,
+                        EpisodeTerrainStats {
+                            distance_traveled: (dx * dx + dy * dy).sqrt(),
+                            commanded_distance: self.episode_cmd_dist[w],
+                            fell: fell_slice.get(w).copied().unwrap_or(false),
+                        },
+                    ));
+                }
+            }
+            if !completed.is_empty() {
+                self.curriculum.on_episode_end(&completed);
+            }
+        }
+
+        let all_done = done_vec.iter().all(|&d| d);
+        let pool_tiles_match = !self.has_custom_reset_events()
+            && self.reset_pool.as_ref().is_some_and(|pool| {
+                (all_done || (!pool.has_pose_override && self.base_controller.is_none()))
+                    && done_vec.iter().enumerate().all(|(w, &is_done)| {
+                        !is_done || pool.spawn_tiles[w] == self.curriculum.spawn_tile_index(w)
+                    })
+            });
+
+        let startup = *self.events.startup_params();
+        let preserve_custom = self.has_custom_startup_events();
+
+        if pool_tiles_match && let Some(pool) = &self.reset_pool {
+            self.state = splice_env_state(
+                mask,
+                done_vec,
+                &startup,
+                preserve_custom,
+                &pool.state,
+                self.state.clone(),
+            );
+            if all_done {
+                self.commands = self.commands.at_snapshot(&pool.command_snap)?;
+                if let (Some(bc), Some(snap)) = (&mut self.base_controller, &pool.base_ctrl_snap) {
+                    *bc = bc.clone_with_snapshot(snap)?;
+                }
+            } else {
+                let _ = self.commands.reset_masked(
+                    mask,
+                    done_vec,
+                    &self.model,
+                    self.mode,
+                    self.curriculum.command_vel_scale(),
+                    pool.cmd_key,
+                    &self.device,
+                )?;
+            }
+            self.action_state =
+                self.actions
+                    .splice(mask, &pool.action_state, self.action_state.clone())?;
+            self.sensor_state =
+                self.sensors
+                    .splice(mask, &pool.sensor_state, self.sensor_state.clone())?;
+            if startup.physics.is_none() {
+                self.dr = match (&self.dr, &pool.dr) {
+                    (Some(cur), Some(fresh)) => Some(PhysicsDrBatch {
+                        params: splice_tensor_2(mask, &fresh.params, cur.params.clone()),
+                    }),
+                    (_, Some(fresh)) => Some(fresh.clone()),
+                    _ => None,
+                };
+            }
+            self.histories = Self::splice_histories(&self.histories, mask, &pool.obs_frames);
+            self.last_reset_obs_key = Some(pool.reset_obs_key);
+        } else {
+            let tile_indices: Vec<usize> = (0..self.num_envs)
+                .map(|w| self.curriculum.spawn_tile_index(w))
+                .collect();
+            let pose_override = self.commands.reset_masked(
+                mask,
+                done_vec,
+                &self.model,
+                self.mode,
+                self.curriculum.command_vel_scale(),
+                reset_key.child(7),
+                &self.device,
+            )?;
+            let fresh_state = self.sample_reset_state(
+                &tile_indices,
+                pose_override,
+                self.curriculum.dr_scale(),
+                reset_key.child(0),
+            )?;
+            let fresh_action = self.actions.reset(self.num_envs, reset_key.child(1))?;
+
+            self.state = splice_env_state(
+                mask,
+                done_vec,
+                &startup,
+                preserve_custom,
+                &fresh_state,
+                self.state.clone(),
+            );
+            for (idx, entry) in self.custom_events.iter().enumerate() {
+                if matches!(entry.mode, EventMode::Reset)
+                    && (self.mode == Mode::Train || entry.preserve_on_play)
+                {
+                    (entry.func)(
+                        &mut self.state,
+                        Some(mask),
+                        reset_key.child(6).child(u32::try_from(idx)?),
+                    )?;
+                }
+            }
+
+            if let Some(bc) = &mut self.base_controller {
+                let _ = bc.reset_masked(
+                    mask,
+                    done_vec,
+                    &self.state.qpos,
+                    &self.state.qvel,
+                    &self.commands,
+                    &self.device,
+                )?;
+            }
+
+            let fresh_sensor = self.sensors.reset(
+                &self.state.qpos,
+                &self.state.qvel,
+                self.mode,
+                reset_key.child(2),
+            )?;
+            self.action_state =
+                self.actions
+                    .splice(mask, &fresh_action, self.action_state.clone())?;
+            self.sensor_state =
+                self.sensors
+                    .splice(mask, &fresh_sensor, self.sensor_state.clone())?;
+
+            if startup.physics.is_none() {
+                if let Some(fresh_dr) = self.events.sample_reset_physics_dr(
+                    self.num_envs,
+                    self.mode,
+                    self.curriculum.dr_scale(),
+                    reset_key.child(3),
+                    &self.device,
+                )? {
+                    match &mut self.dr {
+                        Some(cur_dr) => {
+                            cur_dr.params =
+                                splice_tensor_2(mask, &fresh_dr.params, cur_dr.params.clone());
+                        }
+                        None => {
+                            self.dr = Some(PhysicsDrBatch {
+                                params: fresh_dr.params,
+                            });
+                        }
+                    }
+                } else {
+                    self.dr = None;
+                }
+            }
+
+            let reset_obs_key = reset_key.child(4);
+            let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+            let zero_ctrl =
+                Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+            let view = self.make_view(
+                &self.state,
+                &self.state,
+                &zero_act,
+                &zero_ctrl,
+                &self.commands,
+                Some(&self.sensor_state.readings),
+                reset_obs_key,
+                None,
+            );
+            let raw_frames =
+                self.obs
+                    .compute_filtered(&view, reset_obs_key, self.obs_skip_group())?;
+            let fresh_histories = self.init_histories_from_frames(raw_frames)?;
+            self.histories = Self::splice_histories(&self.histories, mask, &fresh_histories);
+            self.last_reset_obs_key = Some(reset_obs_key);
+        }
+
+        if self.env_cfg.curriculum.has_terrain_levels() {
+            let updated_xy = read_xy(&self.state.qpos)?;
+            for (w, &is_done) in done_vec.iter().enumerate() {
+                if is_done {
+                    self.episode_spawn_xy[w] = updated_xy[w];
+                    self.episode_cmd_dist[w] = 0.0;
+                }
+            }
+        }
+
+        Ok(self.obs_batch_from_buffers())
+    }
+
+    fn advance_state(
+        prev: &EnvState,
+        actions: &Tensor<2>,
+        physics: (Tensor<2>, Tensor<2>, Tensor<2>),
+    ) -> EnvState {
+        let (qpos, qvel, warm) = physics;
+        EnvState {
+            qpos,
+            qvel,
+            warm,
+            previous: actions.clone(),
+            friction: prev.friction.clone(),
+            com: prev.com.clone(),
+            bias: prev.bias.clone(),
+            terrain_tiles: prev.terrain_tiles.clone(),
+            steps: prev.steps.iter().map(|s| s + 1).collect(),
+        }
+    }
+
+    fn record_step_metrics(
+        &mut self,
+        next_state: &EnvState,
+        next_sensor_state: &SensorState,
+        actions: &Tensor<2>,
+        reward_terms: Vec<(String, Tensor<1>)>,
+    ) {
+        let active_mask = self.active_mask.as_ref();
+        if self.metrics.tracks_reward_breakdown() && !reward_terms.is_empty() {
+            let mut names = Vec::with_capacity(reward_terms.len());
+            let mut vals = Vec::with_capacity(reward_terms.len());
+            for (name, contrib) in reward_terms {
+                names.push(format!("reward/{name}"));
+                vals.push(contrib.inner());
+            }
+            let stacked: Tensor<2> = Tensor::stack(vals, 0);
+            let means = masked_mean_rows(&stacked, active_mask);
+            self.deferred_metrics.record_mean_batch(names, means);
+        }
+
+        // Delegate command-owned metrics (vel/lin_err, vel/ang_err, jump/*, tracking/*).
+        self.commands.record_metrics(
+            next_state,
+            active_mask,
+            &self.metrics,
+            &mut self.deferred_metrics,
+        );
+
+        // If JumpStats metrics are enabled without a JumpCommand, still record root height stats.
+        if self.metrics.tracks_jump() && self.commands.first_of_type::<JumpCommand>().is_none() {
+            let root_h = self.relative_root_z(&next_state.qpos);
+            self.deferred_metrics.record_mean_tensor(
+                "jump/root_height_mean",
+                masked_mean_1d(&root_h, active_mask),
+            );
+            self.deferred_metrics
+                .record_max_tensor("jump/root_height_max", masked_max_1d(&root_h, active_mask));
+        }
+
+        if self.metrics.tracks_contact()
+            && let Some(c) = next_sensor_state.readings.contact(None)
+        {
+            let forces = c.forces.clone().mean_dim(1).squeeze_dim::<1>(1).inner();
+            let in_contact = c.in_contact.clone().mean_dim(1).squeeze_dim::<1>(1).inner();
+            let air_time = c.air_time.clone().mean_dim(1).squeeze_dim::<1>(1).inner();
+            let stacked: Tensor<2> = Tensor::stack(vec![forces, in_contact, air_time], 0);
+            let means = masked_mean_rows(&stacked, active_mask);
+            self.deferred_metrics.record_mean_batch(
+                vec![
+                    "contact/force_mean".to_owned(),
+                    "contact/frac".to_owned(),
+                    "contact/air_time_mean".to_owned(),
+                ],
+                means,
+            );
+        }
+
+        if self.metrics.tracks_action_energy() {
+            let action_rate_sq = (actions.clone() - self.state.previous.clone())
+                .square()
+                .mean_dim(1)
+                .squeeze_dim::<1>(1);
+            self.deferred_metrics.record_mean_tensor(
+                "energy/action_rate_sq",
+                masked_mean_1d(&action_rate_sq, active_mask),
+            );
+        }
+
+        if self.metrics.tracks_curriculum() {
+            let c = self.curriculum.snapshot();
+            self.metrics
+                .record_scalar("curriculum/mean_terrain_level", c.mean_terrain_level);
+            self.metrics
+                .record_scalar("curriculum/command_vel_scale", c.command_vel_scale);
+            self.metrics
+                .record_scalar("curriculum/dr_scale", c.dr_scale);
+            self.metrics
+                .record_max_scalar("curriculum/max_terrain_level", c.max_terrain_level as f64);
+        }
+
+        const MAX_DEFERRED_METRIC_TENSORS: usize = 256;
+        if self.deferred_metrics.pending_tensors() >= MAX_DEFERRED_METRIC_TENSORS {
+            let _ = self.deferred_metrics.flush_into(&mut self.metrics);
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_step(
+        &mut self,
+        actions: &Tensor<2>,
+        ctrl: &Tensor<2>,
+        next_action_state: ActionState,
+        step_res: StepResult,
+        step_key: Key,
+        capture_post_cmd_snap: bool,
+    ) -> Result<(
+        StepOutput,
+        SensorReadings,
+        Tensor<1, Bool>,
+        Option<BTreeMap<String, CommandSnapshot>>,
+    )> {
+        let next_state = Self::advance_state(
+            &self.state,
+            actions,
+            (
+                step_res.state.qpos,
+                step_res.state.qvel,
+                step_res.state.warm,
+            ),
+        );
+        let next_sensor_state = self.sensors.update(
+            &self.sensor_state,
+            &next_state.qpos,
+            &next_state.qvel,
+            Some(&step_res.contact_forces),
+            self.mode,
+            step_key.child(0),
+        )?;
+        let next_sensor_readings = next_sensor_state.readings.detached();
+
+        let (reward, reward_terms, terminated, truncated, pre_fk) = {
+            let mut pre_view = self.make_view(
+                &self.state,
+                &next_state,
+                actions,
+                ctrl,
+                &self.commands,
+                Some(&next_sensor_state.readings),
+                step_key.child(4),
+                None,
+            );
+            let rew_out = self.rewards.compute(
+                &pre_view,
+                Some(self.curriculum.reward_multipliers()),
+                self.metrics.tracks_reward_breakdown(),
+            )?;
+            let (term, trunc) = self.terminations.compute(&pre_view)?;
+            let pre_fk = pre_view.take_kinematics_leaves();
+            (
+                sanitize(rew_out.total),
+                rew_out.breakdown,
+                term,
+                trunc,
+                pre_fk,
+            )
+        };
+        let done = terminated.clone().bool_or(truncated.clone());
+
+        if self.env_cfg.curriculum.has_terrain_levels()
+            && let Some((_, vel_cmd)) = self.commands.first_of_type::<UniformVelocityCommand>()
+        {
+            let dt = self.env_cfg.sim.control_dt as f32;
+            let cmd_flat = part(vel_cmd.commands(), 0, 2)
+                .try_into_data()?
+                .try_into_vec_as::<f32>()?;
+            for (dist, pair) in self
+                .episode_cmd_dist
+                .iter_mut()
+                .zip(cmd_flat.as_chunks::<2>().0)
+            {
+                let vx = pair[0];
+                let vy = pair[1];
+                *dist += (vx * vx + vy * vy).sqrt() * dt;
+            }
+        }
+
+        self.record_step_metrics(&next_state, &next_sensor_state, actions, reward_terms);
+        if let Some(prev) = self.active_mask.take() {
+            self.active_mask = Some(prev.bool_and(done.clone().bool_not()));
+        }
+
+        self.prev_sensor_state = Some(self.sensor_state.detached());
+        self.last_sensor_key = Some(step_key.child(0));
+        self.state = next_state;
+        self.action_state = next_action_state;
+        self.sensor_state = next_sensor_state;
+
+        // Advance command generators (resampling, jump phase tick, motion frame advance) and
+        // optional residual base controller on the post-physics state.
+        self.commands.step(
+            &done,
+            self.mode,
+            self.curriculum.command_vel_scale(),
+            step_key.child(1),
+            &self.device,
+        )?;
+        let post_cmd_snap = capture_post_cmd_snap.then(|| self.commands.snapshot());
+
+        if let Some(bc) = &mut self.base_controller {
+            let _ = bc.step(
+                &self.state.qpos,
+                &self.state.qvel,
+                &self.commands,
+                &self.device,
+            )?;
+        }
+
+        // Compute pre-reset post-step observations once (reused directly for `obs` whenever
+        // neither an interval push nor an auto-reset mutates state!).
+        let obs_key = step_key.child(4);
+        let pre_frames = {
+            let obs_view = self.make_view(
+                &self.state,
+                &self.state,
+                actions,
+                ctrl,
+                &self.commands,
+                Some(&self.sensor_state.readings),
+                obs_key,
+                pre_fk.as_ref(),
+            );
+            self.obs
+                .compute_filtered(&obs_view, obs_key, self.obs_skip_group())?
+        };
+        let pre_histories = self.push_histories(&self.histories, pre_frames)?;
+        let pre_reset_obs = Self::flatten_histories(&pre_histories);
+
+        // Apply optional interval perturbations (PushRobot & custom interval events).
+        let mut state_mutated_by_interval = false;
+        if self.mode == Mode::Train && !self.events.interval_pushes().is_empty() {
+            let rel_z = self.relative_root_z(&self.state.qpos);
+            self.state.qvel = self.events.apply_interval_pushes(
+                &self.state.qvel,
+                &self.state.qpos,
+                &done,
+                Some(&rel_z),
+                self.model.height_scale as f32,
+                step_key.child(2),
+                &self.device,
+            )?;
+            state_mutated_by_interval = true;
+        }
+        if self.has_custom_interval_events() {
+            let mut next_state_mut = self.state.clone();
+            self.apply_custom_interval_events(&mut next_state_mut, &done, step_key.child(5))?;
+            self.state = next_state_mut;
+            state_mutated_by_interval = true;
+        }
+
+        if state_mutated_by_interval {
+            if let Some(prev_sensor) = &self.prev_sensor_state {
+                self.sensors.refresh_kinematics_in_place(
+                    &mut self.sensor_state,
+                    prev_sensor,
+                    &self.state.qpos,
+                    &self.state.qvel,
+                    self.mode,
+                    step_key.child(0),
+                )?;
+            }
+            let post_frames = {
+                let post_view = self.make_view(
+                    &self.state,
+                    &self.state,
+                    actions,
+                    ctrl,
+                    &self.commands,
+                    Some(&self.sensor_state.readings),
+                    obs_key,
+                    None,
+                );
+                self.obs
+                    .compute_filtered(&post_view, obs_key, self.obs_skip_group())?
+            };
+            self.histories = self.push_histories(&self.histories, post_frames)?;
+        } else {
+            // Zero-overhead reuse of `pre_histories` (no double `observe`).
+            self.histories = pre_histories;
+        }
+        self.last_obs_key = obs_key;
+
+        let obs = if self.auto_reset {
+            let done_vec = bool_vec(&done)?;
+            if done_vec.iter().any(|&d| d) {
+                let term_vec = bool_vec(&terminated)?;
+                self.last_was_reset = Some(done.clone());
+                self.apply_masked_reset(&done, &done_vec, Some(&term_vec), step_key.child(3))?
+            } else {
+                self.last_was_reset = None;
+                self.last_reset_obs_key = None;
+                if state_mutated_by_interval {
+                    self.obs_batch_from_buffers()
+                } else {
+                    pre_reset_obs.clone()
+                }
+            }
+        } else {
+            self.last_was_reset = None;
+            self.last_reset_obs_key = None;
+            if state_mutated_by_interval {
+                self.obs_batch_from_buffers()
+            } else {
+                pre_reset_obs.clone()
+            }
+        };
+
+        Ok((
+            StepOutput {
+                obs,
+                pre_reset_obs,
+                reward,
+                terminated,
+                truncated,
+                metrics: BTreeMap::new(),
+            },
+            next_sensor_readings,
+            done,
+            post_cmd_snap,
+        ))
+    }
+}
+
+impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
+    fn num_envs(&self) -> usize {
+        self.num_envs
+    }
+
+    fn obs_spec(&self) -> &ObsGroupsSpec {
+        self.obs.spec()
+    }
+
+    fn action_spec(&self) -> &ActionSpec {
+        &self.action_spec
+    }
+
+    fn reset(&mut self, env_mask: Option<&Tensor<1, Bool>>) -> Result<ObsBatch> {
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        let reset_key = epoch_key(self.seed, 1000, self.reset_epoch);
+        match env_mask {
+            None => self.initialize_or_reset_all(reset_key, false, None, None),
+            Some(mask) => {
+                let done_vec = bool_vec(mask)?;
+                if let Some(active) = self.active_mask.take() {
+                    self.active_mask = Some(active.bool_or(mask.clone()));
+                }
+                self.last_was_reset = Some(match self.last_was_reset.take() {
+                    Some(prev) => prev.bool_or(mask.clone()),
+                    None => mask.clone(),
+                });
+                self.apply_masked_reset(mask, &done_vec, None, reset_key)
+            }
+        }
+    }
+
+    fn step(&mut self, actions: &Tensor<2>) -> Result<StepOutput> {
+        self.step_count = self.step_count.wrapping_add(1);
+        let step_key = epoch_key(self.seed, 2000, self.step_count);
+        let domain = Domain {
+            friction: self.state.friction.clone(),
+            com: self.state.com.clone(),
+        };
+        let phys = Physics {
+            qpos: self.state.qpos.clone(),
+            qvel: self.state.qvel.clone(),
+            warm: self.state.warm.clone(),
+        };
+        let base_ctrl = self
+            .base_controller
+            .as_ref()
+            .and_then(|bc| bc.current_base_ctrl().cloned());
+        let (ctrl, next_action_state) =
+            self.actions
+                .process_with_base(&self.action_state, actions, base_ctrl.as_ref())?;
+        let dr = to_engine_dr(self.dr.as_ref());
+        let step_res = self
+            .backend
+            .forward_with_dr(&phys, &ctrl, &domain, dr.as_ref())?;
+        let (out, _, _, _) =
+            self.finish_step(actions, &ctrl, next_action_state, step_res, step_key, false)?;
+        Ok(out)
+    }
+
+    fn update_curriculum(
+        &mut self,
+        update_idx: u64,
+        metrics: &BTreeMap<String, f64>,
+    ) -> CurriculumSnapshot {
+        self.curriculum.on_update(update_idx, metrics)
+    }
+
+    fn curriculum_state(&self) -> Option<CurriculumState> {
+        Some(self.curriculum.state_dict())
+    }
+
+    fn load_curriculum_state(&mut self, state: &CurriculumState) -> Result<()> {
+        self.curriculum.load_state_dict(state)?;
+        self.reset_pool = None;
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        let reset_key = epoch_key(self.seed, 1000, self.reset_epoch);
+        let _ = self.initialize_or_reset_all(reset_key, true, None, None)?;
+        Ok(())
+    }
+
+    fn drain_metrics(&mut self) -> BTreeMap<String, f64> {
+        let _ = self.deferred_metrics.flush_into(&mut self.metrics);
+        let out = self.metrics.drain();
+        if let Some(&err) = out.get("vel/lin_err") {
+            self.last_lin_vel_err = err as f32;
+        }
+        out
+    }
+}
+
+impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
+    type Tape = ManagerBasedRlEnvTape<B::Tape>;
+    type StateCotangent = ManagerBasedCotangent;
+
+    fn step_diff(&mut self, actions: &Tensor<2>) -> Result<(StepOutput, Self::Tape)> {
+        if self.sensors.has_delayed_imu() {
+            return Err(Error::UnsupportedDiffFeature {
+                feature: "Imu(delay_steps > 0)",
+                reason: "delayed IMU BPTT cotangent buffering is not yet implemented; set delay_steps: 0 for differentiable training",
+            });
+        }
+        self.step_count = self.step_count.wrapping_add(1);
+        let step_key = epoch_key(self.seed, 2000, self.step_count);
+        let prev_state = self.state.detached();
+        let prev_action_state = self.action_state.clone();
+        let prev_sensor_state = self.sensor_state.detached();
+        let prev_prev_sensor_state = self.prev_sensor_state.clone();
+        let prev_sensor_key = self.last_sensor_key;
+        let prev_sensor_readings = self.sensor_state.readings.detached();
+        let prev_command_snap = self.commands.snapshot();
+        let base_ctrl = self
+            .base_controller
+            .as_ref()
+            .and_then(|bc| bc.current_base_ctrl().map(|t| t.clone().inner()));
+        let prev_obs_key = self.last_obs_key;
+        let prev_reset_obs_key = self.last_reset_obs_key;
+        let prev_was_reset = self.last_was_reset.clone();
+        let dr = to_engine_dr(self.dr.as_ref());
+        let domain = Domain {
+            friction: prev_state.friction.clone(),
+            com: prev_state.com.clone(),
+        };
+        let phys = Physics {
+            qpos: prev_state.qpos.clone(),
+            qvel: prev_state.qvel.clone(),
+            warm: prev_state.warm.clone(),
+        };
+        let (ctrl, next_action_state) =
+            self.actions
+                .process_with_base(&prev_action_state, actions, base_ctrl.as_ref())?;
+        let (step_res, physics_tape) =
+            self.backend
+                .step_with_dr(&phys, &ctrl, &domain, dr.as_ref())?;
+        let reached = step_res.state.clone();
+        let (out, next_sensor_readings, done, post_cmd_opt) =
+            self.finish_step(actions, &ctrl, next_action_state, step_res, step_key, true)?;
+        let post_command_snap = post_cmd_opt.ok_or_else(|| {
+            Error::Invalid("missing post-step command snapshot in step_diff".into())
+        })?;
+        let tape = ManagerBasedRlEnvTape {
+            prev_state,
+            prev_action_state,
+            prev_sensor_state,
+            prev_prev_sensor_state,
+            prev_sensor_key,
+            prev_sensor_readings,
+            next_sensor_readings,
+            prev_command_snap,
+            post_command_snap,
+            base_ctrl,
+            raw_action: actions.clone(),
+            ctrl: ctrl.inner().autodiff(),
+            reached,
+            physics_tape,
+            dr,
+            done,
+            prev_obs_key,
+            prev_reset_obs_key,
+            prev_was_reset,
+            step_key,
+        };
+        Ok((out, tape))
+    }
+
+    fn step_vjp(
+        &self,
+        tape: &Self::Tape,
+        grads: &StepGrads,
+        next_state_grad: Option<&Self::StateCotangent>,
+    ) -> Result<(Tensor<2>, Self::StateCotangent)> {
+        let s = ManagerBasedCotangent::leaves(&tape.prev_state);
+        let a = leaf(&tape.raw_action);
+        let ctrl_leaf = leaf(&tape.ctrl);
+        let q = leaf(&tape.reached.qpos);
+        let v = leaf(&tape.reached.qvel);
+        let next = Self::advance_state(&s, &a, (q.clone(), v.clone(), tape.reached.warm.clone()));
+
+        let prev_imu_vels = if self.sensors.has_differentiable_kinematics() {
+            Some(self.sensors.eval_imu_lin_vels(&s.qpos, &s.qvel))
+        } else {
+            None
+        };
+        let next_sensors = if self.sensors.has_differentiable_kinematics() {
+            self.sensors.recompute_kinematic_readings(
+                &tape.prev_sensor_state,
+                &next.qpos,
+                &next.qvel,
+                &tape.next_sensor_readings,
+                prev_imu_vels.as_ref(),
+                self.mode,
+                tape.step_key.child(0),
+            )?
+        } else {
+            tape.next_sensor_readings.clone()
+        };
+
+        let domain = Domain {
+            friction: tape.prev_state.friction.clone(),
+            com: tape.prev_state.com.clone(),
+        };
+        let fk_bundle = if self.needs_kinematics {
+            self.backend.kinematics(&tape.reached, &domain)?.map(|fk| {
+                let leaves = KinematicsLeaves {
+                    xpos: leaf(&fk.xpos),
+                    xquat: leaf(&fk.xquat),
+                    cvel: leaf(&fk.cvel),
+                    subtree_com: leaf(&fk.subtree_com),
+                };
+                (fk.qpos, leaves)
+            })
+        } else {
+            None
+        };
+        let fk_ref = fk_bundle.as_ref().map(|(_, leaves)| leaves);
+
+        let prev_commands = self.commands.at_snapshot(&tape.prev_command_snap)?;
+        let reward_view = self.make_view(
+            &s,
+            &next,
+            &a,
+            &ctrl_leaf,
+            &prev_commands,
+            Some(&next_sensors),
+            tape.step_key.child(4),
+            fk_ref,
+        );
+        let rew_out = self.rewards.compute(
+            &reward_view,
+            Some(self.curriculum.reward_multipliers()),
+            false,
+        )?;
+        let rew = sanitize(rew_out.total);
+        let mut objective = dot(rew, grads.d_reward.clone().inner())
+            + (s.qpos.clone().sum()
+                + s.qvel.clone().sum()
+                + s.previous.clone().sum()
+                + a.clone().sum()
+                + ctrl_leaf.clone().sum()
+                + q.clone().sum()
+                + v.clone().sum())
+                * 0.0;
+        if let Some((_, leaves)) = &fk_bundle {
+            objective = objective
+                + (leaves.xpos.clone().sum()
+                    + leaves.xquat.clone().sum()
+                    + leaves.cvel.clone().sum()
+                    + leaves.subtree_com.clone().sum())
+                    * 0.0;
+        }
+
+        // Evaluate ONLY observation groups present in `grads.d_obs` and carry generalized
+        // history gradients for every group with `history_len > 1`.
+        let post_commands = if grads.d_obs.is_empty() {
+            None
+        } else {
+            Some(self.commands.at_snapshot(&tape.post_command_snap)?)
+        };
+        let post_obs_view = post_commands.as_ref().map(|cmds| {
+            self.make_view(
+                &next,
+                &next,
+                &a,
+                &ctrl_leaf,
+                cmds,
+                Some(&next_sensors),
+                tape.step_key.child(4),
+                fk_ref,
+            )
+        });
+
+        let mut carried_history_grads: BTreeMap<String, Vec<Tensor<2>>> = BTreeMap::new();
+        for (idx, group_name) in self.obs.group_names().iter().enumerate() {
+            let Some(grp) = self.obs.group(group_name) else {
+                continue;
+            };
+            let mut carried: Vec<Tensor<2>> = next_state_grad
+                .and_then(|c| c.history_grads.get(group_name))
+                .map(|pending| {
+                    pending
+                        .iter()
+                        .map(|g| mask_rows_zero(&tape.done, g))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if let Some(d_grp) = grads.d_obs.get(group_name)
+                && let Some(obs_view) = &post_obs_view
+            {
+                let slices = split_history_slices(d_grp, grp.history_len, grp.step_dim);
+                let grp_key = tape.step_key.child(4).child(u32::try_from(idx)?);
+                let frame = self.obs.compute_group(group_name, obs_view, grp_key)?;
+                objective = objective + dot(frame, slices[grp.history_len - 1].clone().inner());
+                if grp.history_len > 1 {
+                    let slots = grp.history_len - 1;
+                    if carried.len() == slots {
+                        for (dst, src) in carried.iter_mut().zip(slices.iter().take(slots)) {
+                            *dst = dst.clone() + src.clone();
+                        }
+                    } else {
+                        carried = slices.into_iter().take(slots).collect();
+                    }
+                }
+            }
+
+            if !carried.is_empty() {
+                carried_history_grads.insert(group_name.clone(), carried);
+            }
+        }
+
+        // Carry masked state cotangent from step `t + 1`.
+        if let Some(carry) = next_state_grad {
+            objective = objective + carry.contribute_state(&next, &tape.done);
+            // Carry step `t + 1` `obs_vjp` (`ImuLinAcc`) previous-velocity sensitivity back into
+            // step `t`'s `prev_state` IMU linear velocity `v_imu(s.qpos, s.qvel)`.
+            if !carry.imu_prev_vel_grad.is_empty()
+                && let Some(prev_vels) = &prev_imu_vels
+            {
+                for (name, d_prev_vel) in &carry.imu_prev_vel_grad {
+                    if let Some(v_prev) = prev_vels.get(name) {
+                        objective =
+                            objective + dot(v_prev.clone(), mask_rows_zero(&tape.done, d_prev_vel));
+                    }
+                }
+            }
+        }
+
+        let direct = objective.backward();
+        let mut d_qpos = gradient(&q, &direct);
+        let mut d_qvel = gradient(&v, &direct);
+        let d_action_direct = gradient(&a, &direct);
+        let d_ctrl_direct = gradient(&ctrl_leaf, &direct);
+
+        if let Some((fk_qpos, leaves)) = fk_bundle {
+            let fk_grad = surprise_engine::Kinematics {
+                qpos: fk_qpos.zeros_like().inner(),
+                xpos: gradient(&leaves.xpos, &direct),
+                xquat: gradient(&leaves.xquat, &direct),
+                cvel: gradient(&leaves.cvel, &direct),
+                subtree_com: gradient(&leaves.subtree_com, &direct),
+            };
+            let (dq_fk, dv_fk) = self
+                .backend
+                .kinematics_vjp(&tape.reached, &domain, &fk_grad)?
+                .ok_or_else(|| {
+                    Error::Invalid("backend returned kinematics without kinematics_vjp".into())
+                })?;
+            d_qpos = d_qpos + dq_fk;
+            d_qvel = d_qvel + dv_fk;
+        }
+
+        let (dq_in, dv_in, d_ctrl_phys) = self.backend.vjp_with_dr(
+            &tape.physics_tape,
+            &domain,
+            tape.dr.as_ref(),
+            &d_qpos,
+            &d_qvel,
+        )?;
+        let d_ctrl = d_ctrl_phys + d_ctrl_direct;
+
+        // Backpropagate through ActionManager (delay, low-pass filter, clip, scale, detached base_ctrl).
+        let a_ctrl = leaf(&tape.raw_action);
+        let act_leaves = ActionState {
+            last_filtered: leaf(&tape.prev_action_state.last_filtered),
+            delay_buffer: tape
+                .prev_action_state
+                .delay_buffer
+                .iter()
+                .map(leaf)
+                .collect(),
+            world_delays: tape.prev_action_state.world_delays.clone(),
+        };
+        let (ctrl, next_act_state) =
+            self.actions
+                .process_with_base(&act_leaves, &a_ctrl, tape.base_ctrl.as_ref())?;
+        let mut control_obj = dot(ctrl, d_ctrl.inner())
+            + (a_ctrl.clone().sum() + act_leaves.last_filtered.clone().sum()) * 0.0;
+        for b in &act_leaves.delay_buffer {
+            control_obj = control_obj + b.clone().sum() * 0.0;
+        }
+        if let Some(carry) = next_state_grad {
+            control_obj = control_obj + carry.contribute_action(&next_act_state, &tape.done);
+        }
+        let control = control_obj.backward();
+
+        let d_action = d_action_direct + gradient(&a_ctrl, &control);
+        let action_filter_grad = gradient(&act_leaves.last_filtered, &control);
+        let action_delay_grad = act_leaves
+            .delay_buffer
+            .iter()
+            .map(|b| gradient(b, &control))
+            .collect();
+
+        let state_grad = ManagerBasedCotangent {
+            qpos: gradient(&s.qpos, &direct) + dq_in,
+            qvel: gradient(&s.qvel, &direct) + dv_in,
+            previous: gradient(&s.previous, &direct),
+            action_delay_grad,
+            action_filter_grad,
+            history_grads: carried_history_grads,
+            imu_prev_vel_grad: BTreeMap::new(),
+        };
+        Ok((d_action, state_grad))
+    }
+
+    fn obs_vjp(
+        &self,
+        tape: &Self::Tape,
+        d_obs: &ObsBatch,
+        mut state_grad: Self::StateCotangent,
+    ) -> Result<Self::StateCotangent> {
+        // Fold generalized history gradients for EVERY group that has either an incoming
+        // `d_obs` entry or pending `history_grads` from future steps (zero work on untouched groups).
+        let mut active_groups: Vec<(usize, &str, bool, Tensor<2>)> = Vec::new();
+        for (idx, group_name) in self.obs.group_names().iter().enumerate() {
+            let Some(grp) = self.obs.group(group_name) else {
+                continue;
+            };
+            let incoming = d_obs.get(group_name);
+            let pending = state_grad
+                .history_grads
+                .remove(group_name)
+                .unwrap_or_default();
+            if incoming.is_none() && pending.is_empty() {
+                continue;
+            }
+            let (d_frame, next_pending) = fold_history_grad(
+                incoming,
+                pending,
+                grp.history_len,
+                grp.step_dim,
+                tape.prev_was_reset.as_ref(),
+                self.num_envs,
+                &self.device,
+            );
+            if !next_pending.is_empty() {
+                state_grad
+                    .history_grads
+                    .insert(group_name.clone(), next_pending);
+            }
+            if let Some(d_f) = d_frame {
+                active_groups.push((idx, group_name.as_str(), grp.enable_corruption, d_f));
+            }
+        }
+
+        if active_groups.is_empty() {
+            return Ok(state_grad);
+        }
+
+        let s = ManagerBasedCotangent::leaves(&tape.prev_state);
+        let mut prev_vel_leaves: BTreeMap<String, Tensor<2>> = BTreeMap::new();
+        let prev_sensors = if self.sensors.has_differentiable_kinematics() {
+            if let (Some(pp_state), Some(sensor_key)) =
+                (&tape.prev_prev_sensor_state, tape.prev_sensor_key)
+            {
+                for name in self.sensors.zero_delay_imu_names() {
+                    let v_prev = pp_state
+                        .imu_prev_vels()
+                        .get(name)
+                        .unwrap_or(&pp_state.prev_root_vel_world);
+                    prev_vel_leaves.insert(name.to_owned(), leaf(v_prev));
+                }
+                let stepped = self.sensors.recompute_kinematic_readings(
+                    pp_state,
+                    &s.qpos,
+                    &s.qvel,
+                    &tape.prev_sensor_readings,
+                    Some(&prev_vel_leaves),
+                    self.mode,
+                    sensor_key,
+                )?;
+                if let Some(reset_mask) = &tape.prev_was_reset {
+                    let static_r = self.sensors.recompute_static_kinematic_readings(
+                        &tape.prev_sensor_state,
+                        &s.qpos,
+                        &s.qvel,
+                        &tape.prev_sensor_readings,
+                    )?;
+                    stepped.splice(reset_mask, &static_r)
+                } else {
+                    stepped
+                }
+            } else {
+                self.sensors.recompute_static_kinematic_readings(
+                    &tape.prev_sensor_state,
+                    &s.qpos,
+                    &s.qvel,
+                    &tape.prev_sensor_readings,
+                )?
+            }
+        } else {
+            tape.prev_sensor_readings.clone()
+        };
+
+        let any_obs_needs_kin = active_groups
+            .iter()
+            .any(|(_, name, _, _)| self.obs.group(name).is_some_and(|g| g.needs_kinematics));
+        let prev_phys = Physics {
+            qpos: tape.prev_state.qpos.clone(),
+            qvel: tape.prev_state.qvel.clone(),
+            warm: tape.prev_state.warm.clone(),
+        };
+        let prev_domain = Domain {
+            friction: tape.prev_state.friction.clone(),
+            com: tape.prev_state.com.clone(),
+        };
+        let fk_bundle = if any_obs_needs_kin {
+            self.backend
+                .kinematics(&prev_phys, &prev_domain)?
+                .map(|fk| {
+                    let leaves = KinematicsLeaves {
+                        xpos: leaf(&fk.xpos),
+                        xquat: leaf(&fk.xquat),
+                        cvel: leaf(&fk.cvel),
+                        subtree_com: leaf(&fk.subtree_com),
+                    };
+                    (fk.qpos, leaves)
+                })
+        } else {
+            None
+        };
+        let fk_ref = fk_bundle.as_ref().map(|(_, leaves)| leaves);
+
+        let prev_commands = self.commands.at_snapshot(&tape.prev_command_snap)?;
+        let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+        let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+        let view = self.make_view(
+            &s,
+            &s,
+            &zero_act,
+            &zero_ctrl,
+            &prev_commands,
+            Some(&prev_sensors),
+            tape.prev_obs_key,
+            fk_ref,
+        );
+
+        let mut obj =
+            (s.qpos.clone().sum() + s.qvel.clone().sum() + s.previous.clone().sum()) * 0.0;
+        for v_leaf in prev_vel_leaves.values() {
+            obj = obj + v_leaf.clone().sum() * 0.0;
+        }
+        if let Some((_, leaves)) = &fk_bundle {
+            obj = obj
+                + (leaves.xpos.clone().sum()
+                    + leaves.xquat.clone().sum()
+                    + leaves.cvel.clone().sum()
+                    + leaves.subtree_com.clone().sum())
+                    * 0.0;
+        }
+
+        for (idx, group_name, grp_corruption, d_frame) in active_groups {
+            let idx_u32 = u32::try_from(idx)?;
+            let step_grp_key = tape.prev_obs_key.child(idx_u32);
+            let needs_reset_splice = self.mode == Mode::Train
+                && self.obs.enable_corruption()
+                && grp_corruption
+                && matches!(
+                    (&tape.prev_was_reset, tape.prev_reset_obs_key),
+                    (Some(_), Some(rk)) if rk != tape.prev_obs_key
+                );
+            let frame = if needs_reset_splice
+                && let (Some(reset_mask), Some(reset_key)) =
+                    (&tape.prev_was_reset, tape.prev_reset_obs_key)
+            {
+                let stepped = self.obs.compute_group(group_name, &view, step_grp_key)?;
+                let reset_grp_key = reset_key.child(idx_u32);
+                let reset_f = self.obs.compute_group(group_name, &view, reset_grp_key)?;
+                splice_tensor_2(reset_mask, &reset_f, stepped)
+            } else {
+                self.obs.compute_group(group_name, &view, step_grp_key)?
+            };
+            obj = obj + dot(frame, d_frame.inner());
+        }
+
+        let obs_grads = obj.backward();
+        state_grad.qpos = state_grad.qpos + gradient(&s.qpos, &obs_grads);
+        state_grad.qvel = state_grad.qvel + gradient(&s.qvel, &obs_grads);
+        state_grad.previous = state_grad.previous + gradient(&s.previous, &obs_grads);
+
+        if let Some((fk_qpos, leaves)) = fk_bundle {
+            let fk_grad = surprise_engine::Kinematics {
+                qpos: fk_qpos.zeros_like().inner(),
+                xpos: gradient(&leaves.xpos, &obs_grads),
+                xquat: gradient(&leaves.xquat, &obs_grads),
+                cvel: gradient(&leaves.cvel, &obs_grads),
+                subtree_com: gradient(&leaves.subtree_com, &obs_grads),
+            };
+            let (dq_fk, dv_fk) = self
+                .backend
+                .kinematics_vjp(&prev_phys, &prev_domain, &fk_grad)?
+                .ok_or_else(|| {
+                    Error::Invalid("backend returned kinematics without kinematics_vjp".into())
+                })?;
+            state_grad.qpos = state_grad.qpos + dq_fk;
+            state_grad.qvel = state_grad.qvel + dv_fk;
+        }
+
+        for (name, v_leaf) in prev_vel_leaves {
+            let mut g = gradient(&v_leaf, &obs_grads);
+            if let Some(reset_mask) = &tape.prev_was_reset {
+                g = mask_rows_zero(reset_mask, &g);
+            }
+            state_grad
+                .imu_prev_vel_grad
+                .entry(name)
+                .and_modify(|acc| *acc = acc.clone() + g.clone())
+                .or_insert(g);
+        }
+        Ok(state_grad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::{FootCapsule, Link, RobotSpec};
+    use crate::envs::{EventTerm, EventTermCfg, mdp};
+    use crate::managers::{ActionDelayCfg, ActionFilterCfg, MetricKind, MetricTermCfg};
+    use crate::sensors::{SensorKind, SensorManagerCfg, SensorTermCfg};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct MockLinearTape {
+        w_ctrl: Tensor<2>,
+        a_qv: Tensor<2>,
+        motor_scale: Option<Tensor<2>>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct MockPhysicsBackend {
+        dt: f32,
+        vel_decay: f32,
+    }
+
+    impl MockPhysicsBackend {
+        fn build_mats(
+            nq: usize,
+            nv: usize,
+            nu: usize,
+            dt: f32,
+            device: &Device,
+        ) -> (Tensor<2>, Tensor<2>) {
+            let mut w = vec![0.0f32; nu * nv];
+            for u in 0..nu {
+                let j = u % (nv - 6).max(1);
+                w[u * nv + 6 + j] = 0.25;
+                w[u * nv] = 0.015 * if u % 2 == 0 { 1.0 } else { -0.5 };
+                w[u * nv + 1] = 0.01 * if u % 3 == 0 { 1.0 } else { -0.4 };
+                w[u * nv + 5] = 0.02 * if u % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            let mut a = vec![0.0f32; nv * nq];
+            for c in 0..3.min(nv).min(nq) {
+                a[c * nq + c] = dt;
+            }
+            let nj = (nv.saturating_sub(6)).min(nq.saturating_sub(7));
+            for j in 0..nj {
+                a[(6 + j) * nq + 7 + j] = dt;
+            }
+            (
+                Tensor::from_data(TensorData::new(w, [nu, nv]), device),
+                Tensor::from_data(TensorData::new(a, [nv, nq]), device),
+            )
+        }
+    }
+
+    impl PhysicsBackend for MockPhysicsBackend {
+        type Tape = MockLinearTape;
+
+        fn forward_with_dr(
+            &self,
+            state: &Physics,
+            ctrl: &Tensor<2>,
+            domain: &Domain,
+            dr: Option<&PhysicsDr>,
+        ) -> Result<StepResult> {
+            let (res, _) = self.step_with_dr(state, ctrl, domain, dr)?;
+            Ok(res)
+        }
+
+        fn step_with_dr(
+            &self,
+            state: &Physics,
+            ctrl: &Tensor<2>,
+            _domain: &Domain,
+            dr: Option<&PhysicsDr>,
+        ) -> Result<(StepResult, Self::Tape)> {
+            let [n, nq] = state.qpos.dims();
+            let [_, nv] = state.qvel.dims();
+            let [_, nu] = ctrl.dims();
+            let device = ctrl.device();
+            let (w_ctrl, a_qv) = Self::build_mats(nq, nv, nu, self.dt, &device);
+            let motor_scale = dr.map(|d| part(&d.params, 3, 1));
+            let eff_ctrl = match &motor_scale {
+                Some(s) => ctrl.clone() * s.clone(),
+                None => ctrl.clone(),
+            };
+            let qvel_next =
+                state.qvel.clone() * f64::from(self.vel_decay) + eff_ctrl.matmul(w_ctrl.clone());
+            let qpos_next = state.qpos.clone() + qvel_next.clone().matmul(a_qv.clone());
+            Ok((
+                StepResult {
+                    state: Physics {
+                        qpos: qpos_next,
+                        qvel: qvel_next,
+                        warm: state.warm.clone(),
+                    },
+                    contact_forces: Tensor::ones([n, 2], &device),
+                },
+                MockLinearTape {
+                    w_ctrl,
+                    a_qv,
+                    motor_scale,
+                },
+            ))
+        }
+
+        fn vjp_with_dr(
+            &self,
+            tape: &Self::Tape,
+            _domain: &Domain,
+            _dr: Option<&PhysicsDr>,
+            dq_out: &Tensor<2>,
+            dv_out: &Tensor<2>,
+        ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+            let dv_total = dv_out.clone() + dq_out.clone().matmul(tape.a_qv.clone().transpose());
+            let dq_in = dq_out.clone();
+            let dv_in = dv_total.clone() * f64::from(self.vel_decay);
+            let mut d_ctrl = dv_total.matmul(tape.w_ctrl.clone().transpose());
+            if let Some(s) = &tape.motor_scale {
+                d_ctrl = d_ctrl * s.clone();
+            }
+            Ok((dq_in, dv_in, d_ctrl))
+        }
+    }
+
+    fn floats<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>> {
+        Ok(t.try_into_data()?.try_into_vec_as::<f32>()?)
+    }
+
+    fn deterministic_weights(shape: [usize; 2], scale: f32, device: &Device) -> Tensor<2> {
+        let count = shape[0] * shape[1];
+        let vals: Vec<f32> = (0..count)
+            .map(|i| (((i * 17 + 5) % 19) as f32 - 9.0) * 0.1 * scale)
+            .collect();
+        Tensor::from_data(TensorData::new(vals, shape), device)
+    }
+
+    fn with_history_lens(
+        mut cfg: ManagerBasedRlEnvCfg,
+        history_len: usize,
+    ) -> ManagerBasedRlEnvCfg {
+        for group in &mut cfg.observations.groups {
+            if group.name == "policy" || group.name == "critic" {
+                group.history_len = history_len;
+            }
+        }
+        cfg
+    }
+
+    fn synthetic_serialleg_spec(with_feet: bool) -> RobotSpec {
+        let mut links = Vec::with_capacity(11);
+        links.push(Link {
+            name: "base_link".into(),
+            parent: 0,
+            offset: [0.0; 3],
+            rotation: [1.0, 0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            joint: "root".into(),
+            limit: [-1.0, 1.0],
+            stiffness: 0.0,
+            damping: 0.0,
+            effort: 0.0,
+            armature: 0.01,
+        });
+        for i in 1..=10 {
+            links.push(Link {
+                name: format!("link_{i}"),
+                parent: 0,
+                offset: [0.0, if i <= 5 { 0.12 } else { -0.12 }, -0.1],
+                rotation: [1.0, 0.0, 0.0, 0.0],
+                axis: [0.0, 1.0, 0.0],
+                joint: format!("j_{i}"),
+                limit: [-2.0, 2.0],
+                stiffness: 60.0,
+                damping: 3.0,
+                effort: 20.0,
+                armature: 0.01,
+            });
+        }
+        let default_pose = vec![-0.17, -1.23, 0.0, -1.47, 1.38, 0.17, 1.23, 0.0, 1.47, -1.38];
+        let mut vel = vec![false; 10];
+        vel[2] = true;
+        vel[7] = true;
+        let feet = if with_feet {
+            vec![
+                FootCapsule {
+                    body: 3,
+                    points: [[0.0, 0.0, 0.0], [0.0, 0.0, -0.02]],
+                    radius: 0.04,
+                },
+                FootCapsule {
+                    body: 8,
+                    points: [[0.0, 0.0, 0.0], [0.0, 0.0, -0.02]],
+                    radius: 0.04,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        RobotSpec {
+            id: "test_serialleg".into(),
+            name: "Test SerialLeg".into(),
+            joints: 10,
+            qpos: 17,
+            qvel: 16,
+            links,
+            feet,
+            tracked: vec![0],
+            tracked_bodies: vec!["base_link".into()],
+            joint_names: (1..=10).map(|i| format!("j_{i}")).collect(),
+            joint_limits: vec![[-2.0, 2.0]; 10],
+            torso: 0,
+            default_pose,
+            velocity_joints: vel,
+            action_scales: Some(vec![
+                0.25, 0.25, 15.0, 0.25, 0.25, 0.25, 0.25, 15.0, 0.25, 0.25,
+            ]),
+            position_step_delta: None,
+            velocity_step_delta: None,
+            clearance_boxes: Vec::new(),
+            actuated_joint_indices: vec![0, 2, 3, 5, 7, 8],
+            actuator_slots: vec![0, 1, 2, 3, 4, 5],
+            num_actuators: 8,
+            init_root_z: Some(0.22),
+            has_closed_chain: true,
+        }
+    }
+
+    #[test]
+    fn manager_env_reset_step_and_vjp_match_finite_differences() -> Result<()> {
+        let d = Device::flex();
+        let cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Eval, 7, &d)?;
+        let init_obs = env.reset(None)?;
+        let pol_dim = env.obs().group("policy").unwrap().total_dim;
+        let crit_dim = env.obs().group("critic").unwrap().total_dim;
+        let act_dim = env.action_spec().dim;
+        assert_eq!(init_obs["policy"].dims(), [2, pol_dim]);
+        assert_eq!(init_obs["critic"].dims(), [2, crit_dim]);
+
+        // Verify partial reset via mask and step() advance.
+        let zero_act = Tensor::zeros([2, act_dim], &d);
+        let step_out = env.step(&zero_act)?;
+        assert_eq!(step_out.reward.dims(), [2]);
+        assert_eq!(step_out.pre_reset_obs["critic"].dims(), [2, crit_dim]);
+        assert_eq!(env.state().steps, vec![1, 1]);
+        let mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
+        let masked_obs = env.reset(Some(&mask))?;
+        assert_eq!(masked_obs["policy"].dims(), [2, pol_dim]);
+        assert_eq!(env.state().steps, vec![0, 1]);
+        let _ = env.update_curriculum(1, &BTreeMap::from([("vel/lin_err".into(), 0.25)]));
+        let _ = env.drain_metrics();
+
+        let _ = env.reset(None)?;
+        let saved_state = env.state.clone();
+        let saved_action_state = env.action_state.clone();
+        let saved_sensor_state = env.sensor_state.clone();
+        let saved_step_count = env.step_count;
+
+        let actions_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.37).sin() * 0.15)
+            .collect();
+        let actions = Tensor::from_data(TensorData::new(actions_vec.clone(), [2, act_dim]), &d);
+
+        let w_pol = deterministic_weights([2, pol_dim], 0.25, &d);
+        let w_crit = deterministic_weights([2, crit_dim], 0.15, &d);
+        let w_rew = Tensor::from_data(TensorData::new(vec![1.2f32, -0.7], [2]), &d);
+
+        let (diff_out, tape) = env.step_diff(&actions)?;
+        assert_eq!(floats(diff_out.terminated.clone().float())?, vec![0.0, 0.0]);
+        assert_eq!(floats(diff_out.truncated.clone().float())?, vec![0.0, 0.0]);
+
+        let mut d_obs = BTreeMap::new();
+        d_obs.insert("policy".into(), w_pol.clone());
+        d_obs.insert("critic".into(), w_crit.clone());
+        let grads = StepGrads {
+            d_obs,
+            d_reward: w_rew.clone(),
+        };
+        let (da, _state_grad) = env.step_vjp(&tape, &grads, None)?;
+        let analytic = floats(da)?;
+        assert!(analytic.iter().all(|v| v.is_finite()));
+
+        let eval_obj = |a_vec: Vec<f32>| -> Result<f32> {
+            let mut probe = ManagerBasedRlEnv::new(
+                backend,
+                Model::new()?,
+                ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+                2,
+                Mode::Eval,
+                7,
+                &d,
+            )?;
+            probe.state = saved_state.clone();
+            probe.action_state = saved_action_state.clone();
+            probe.sensor_state = saved_sensor_state.clone();
+            probe.step_count = saved_step_count;
+            let a_t = Tensor::from_data(TensorData::new(a_vec, [2, act_dim]), &d);
+            let out = probe.step(&a_t)?;
+            let scalar = (out.obs["policy"].clone() * w_pol.clone()).sum()
+                + (out.obs["critic"].clone() * w_crit.clone()).sum()
+                + (out.reward * w_rew.clone()).sum();
+            Ok(scalar.into_scalar::<f32>())
+        };
+
+        let eps = 1e-3f32;
+        for idx in [0usize, 3, 12, act_dim + 2, act_dim + 15] {
+            let mut ap = actions_vec.clone();
+            let mut am = actions_vec.clone();
+            ap[idx] += eps;
+            am[idx] -= eps;
+            let fd = (eval_obj(ap)? - eval_obj(am)?) / (2.0 * eps);
+            assert!(
+                (analytic[idx] - fd).abs() < 5e-3,
+                "ManagerBasedRlEnv step_vjp[{idx}] analytic={} fd={fd}",
+                analytic[idx]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manager_env_multistep_bptt_with_delay_filter_and_history_matches_fd() -> Result<()> {
+        let d = Device::flex();
+        let make_cfg = || {
+            let mut cfg = with_history_lens(ManagerBasedRlEnvCfg::velocity_flat().into_play(), 3);
+            cfg.actions.delay = ActionDelayCfg::fixed(1);
+            cfg.actions.filter = ActionFilterCfg { alpha: 0.6 };
+            cfg
+        };
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.92,
+        };
+        let mut env =
+            ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 31, &d)?;
+        let pol_dim = env.obs().group("policy").unwrap().total_dim;
+        let crit_dim = env.obs().group("critic").unwrap().total_dim;
+        let act_dim = env.action_spec().dim;
+
+        // Warm up 1 step so initial history and delay buffer are non-trivial.
+        let _ = env.reset(None)?;
+        let warm_a = deterministic_weights([2, act_dim], 0.1, &d);
+        let init_obs = env.step(&warm_a)?.obs;
+
+        let saved_state = env.state.clone();
+        let saved_action_state = env.action_state.clone();
+        let saved_sensor_state = env.sensor_state.clone();
+        let saved_histories = env.histories.clone();
+        let saved_step_count = env.step_count;
+        let saved_last_obs_key = env.last_obs_key;
+        let saved_last_was_reset = env.last_was_reset.clone();
+
+        let w_pi = deterministic_weights([pol_dim, act_dim], 0.08, &d);
+        let u0_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.27).sin() * 0.12)
+            .collect();
+        let u1_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.43).cos() * 0.10)
+            .collect();
+        let u2_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.61).sin() * 0.08)
+            .collect();
+
+        let w_rew = [
+            Tensor::from_data(TensorData::new(vec![0.7f32, -0.5], [2]), &d),
+            Tensor::from_data(TensorData::new(vec![-0.4f32, 0.9], [2]), &d),
+            Tensor::from_data(TensorData::new(vec![1.1f32, 0.6], [2]), &d),
+        ];
+        let w_final_crit = deterministic_weights([2, crit_dim], 0.12, &d);
+
+        let u_seq = [
+            Tensor::from_data(TensorData::new(u0_vec.clone(), [2, act_dim]), &d),
+            Tensor::from_data(TensorData::new(u1_vec.clone(), [2, act_dim]), &d),
+            Tensor::from_data(TensorData::new(u2_vec.clone(), [2, act_dim]), &d),
+        ];
+        let mut obs = init_obs;
+        let mut tapes = Vec::with_capacity(3);
+        for u_t in &u_seq {
+            let a_t = obs["policy"].clone().matmul(w_pi.clone()) + u_t.clone();
+            let (out, tape) = env.step_diff(&a_t)?;
+            tapes.push(tape);
+            obs = out.obs;
+        }
+
+        let mut carry: Option<ManagerBasedCotangent> = None;
+        let mut d_u = Vec::with_capacity(3);
+        for t in (0..3).rev() {
+            let mut d_obs = BTreeMap::new();
+            if t == 2 {
+                d_obs.insert("critic".into(), w_final_crit.clone());
+            }
+            let grads = StepGrads {
+                d_obs,
+                d_reward: w_rew[t].clone(),
+            };
+            let (ga, state_grad) = env.step_vjp(&tapes[t], &grads, carry.as_ref())?;
+            d_u.push(ga.clone());
+            if t > 0 {
+                let d_pol_obs = ga.matmul(w_pi.clone().transpose());
+                let feedback = BTreeMap::from([("policy".into(), d_pol_obs)]);
+                carry = Some(env.obs_vjp(&tapes[t], &feedback, state_grad)?);
+            }
+        }
+        d_u.reverse();
+        let analytic_du0 = floats(d_u[0].clone())?;
+        assert!(analytic_du0.iter().all(|v| v.is_finite()));
+
+        let eval_window = |u0_cand: Vec<f32>| -> Result<f32> {
+            let mut probe =
+                ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 31, &d)?;
+            probe.state = saved_state.clone();
+            probe.action_state = saved_action_state.clone();
+            probe.sensor_state = saved_sensor_state.clone();
+            probe.histories = saved_histories.clone();
+            probe.step_count = saved_step_count;
+            probe.last_obs_key = saved_last_obs_key;
+            probe.last_was_reset = saved_last_was_reset.clone();
+
+            let u_cand = [
+                Tensor::from_data(TensorData::new(u0_cand, [2, act_dim]), &d),
+                Tensor::from_data(TensorData::new(u1_vec.clone(), [2, act_dim]), &d),
+                Tensor::from_data(TensorData::new(u2_vec.clone(), [2, act_dim]), &d),
+            ];
+            let mut cur_obs = probe.current_obs();
+            let mut total = Tensor::zeros([1], &d);
+            for t in 0..3 {
+                let a_t = cur_obs["policy"].clone().matmul(w_pi.clone()) + u_cand[t].clone();
+                let out = probe.step(&a_t)?;
+                total = total + (out.reward * w_rew[t].clone()).sum();
+                if t == 2 {
+                    total =
+                        total + (out.pre_reset_obs["critic"].clone() * w_final_crit.clone()).sum();
+                }
+                cur_obs = out.obs;
+            }
+            Ok(total.into_scalar::<f32>())
+        };
+
+        let eps = 1e-3f32;
+        for idx in [0usize, 5, 11, act_dim + 2, act_dim + 13] {
+            let mut up = u0_vec.clone();
+            let mut um = u0_vec.clone();
+            up[idx] += eps;
+            um[idx] -= eps;
+            let fd = (eval_window(up)? - eval_window(um)?) / (2.0 * eps);
+            assert!(
+                (analytic_du0[idx] - fd).abs() < 5e-3,
+                "3-step BPTT dL/du0[{idx}] analytic={} fd={fd}",
+                analytic_du0[idx]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manager_env_bptt_masks_gradients_across_episode_reset() -> Result<()> {
+        let d = Device::flex();
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(
+            backend,
+            Model::new()?,
+            ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+            2,
+            Mode::Eval,
+            53,
+            &d,
+        )?;
+        let _ = env.reset(None)?;
+        let act_dim = env.action_spec().dim;
+        let nq = env.model().qpos();
+
+        let mut q = floats(env.state.qpos.clone())?;
+        q[2] = 0.05;
+        env.state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), &d);
+
+        let a0 = deterministic_weights([2, act_dim], 0.15, &d);
+        let a1 = deterministic_weights([2, act_dim], 0.12, &d);
+        let (out0, tape0) = env.step_diff(&a0)?;
+        assert_eq!(floats(out0.terminated.float())?, vec![1.0, 0.0]);
+        let (_out1, tape1) = env.step_diff(&a1)?;
+
+        let grads1 = StepGrads {
+            d_obs: BTreeMap::new(),
+            d_reward: Tensor::ones([2], &d),
+        };
+        let (_da1, carry1) = env.step_vjp(&tape1, &grads1, None)?;
+
+        let grads0 = StepGrads {
+            d_obs: BTreeMap::new(),
+            d_reward: Tensor::zeros([2], &d),
+        };
+        let (da0, _) = env.step_vjp(&tape0, &grads0, Some(&carry1))?;
+        let da0_vals = floats(da0)?;
+        let w0_norm: f32 = da0_vals[..act_dim].iter().map(|v| v.abs()).sum();
+        let w1_norm: f32 = da0_vals[act_dim..].iter().map(|v| v.abs()).sum();
+        assert!(
+            w0_norm < 1e-6,
+            "world 0 leaked gradient across episode reset: norm={w0_norm}"
+        );
+        assert!(
+            w1_norm > 1e-4,
+            "world 1 failed to carry multi-step gradient into step 0: norm={w1_norm}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fold_history_grad_accumulates_all_pending_slots_on_reset() -> Result<()> {
+        let d = Device::flex();
+        let stacked = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0,
+                ],
+                [2, 6],
+            ),
+            &d,
+        );
+        let pending = vec![
+            Tensor::from_data(TensorData::new(vec![7.0f32, 8.0, 70.0, 80.0], [2, 2]), &d),
+            Tensor::from_data(TensorData::new(vec![9.0f32, 10.0, 90.0, 100.0], [2, 2]), &d),
+        ];
+        let reset_mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
+
+        let (d_cur, next_pending) =
+            fold_history_grad(Some(&stacked), pending, 3, 2, Some(&reset_mask), 2, &d);
+        let cur = floats(d_cur.ok_or_else(|| Error::Invalid("missing d_cur".into()))?)?;
+        assert_eq!(cur, vec![25.0, 30.0, 140.0, 160.0]);
+        assert_eq!(next_pending.len(), 2);
+        assert_eq!(floats(next_pending[0].clone())?, vec![0.0, 0.0, 10.0, 20.0]);
+        assert_eq!(
+            floats(next_pending[1].clone())?,
+            vec![0.0, 0.0, 100.0, 120.0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn torque_l2_with_delay_filter_step_vjp_matches_finite_differences() -> Result<()> {
+        let d = Device::flex();
+        let make_cfg = || {
+            let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+            cfg.actions.delay = ActionDelayCfg::fixed(1);
+            cfg.actions.filter = ActionFilterCfg { alpha: 0.5 };
+            cfg.rewards.terms = vec![
+                mdp::rewards::torque_l2("torque_l2", -1e-2),
+                mdp::rewards::action_l2("action_l2", -0.1),
+            ];
+            cfg
+        };
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env =
+            ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 61, &d)?;
+        let act_dim = env.action_spec().dim;
+        let _ = env.reset(None)?;
+
+        let saved_state = env.state.clone();
+        let saved_action_state = env.action_state.clone();
+        let saved_sensor_state = env.sensor_state.clone();
+        let saved_step_count = env.step_count;
+
+        let a0_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.31).sin() * 0.25)
+            .collect();
+        let a1_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.47).cos() * 0.20)
+            .collect();
+        let a0 = Tensor::from_data(TensorData::new(a0_vec.clone(), [2, act_dim]), &d);
+        let a1 = Tensor::from_data(TensorData::new(a1_vec.clone(), [2, act_dim]), &d);
+        let w_rew = Tensor::from_data(TensorData::new(vec![1.0f32, -0.6], [2]), &d);
+
+        let (_, tape0) = env.step_diff(&a0)?;
+        let (_, tape1) = env.step_diff(&a1)?;
+
+        let grads1 = StepGrads {
+            d_obs: BTreeMap::new(),
+            d_reward: w_rew.clone(),
+        };
+        let (_, carry1) = env.step_vjp(&tape1, &grads1, None)?;
+        let grads0 = StepGrads {
+            d_obs: BTreeMap::new(),
+            d_reward: w_rew.clone(),
+        };
+        let (da0, _) = env.step_vjp(&tape0, &grads0, Some(&carry1))?;
+        let analytic = floats(da0)?;
+
+        let eval_two_steps = |a0_cand: Vec<f32>| -> Result<f32> {
+            let mut probe =
+                ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 61, &d)?;
+            probe.state = saved_state.clone();
+            probe.action_state = saved_action_state.clone();
+            probe.sensor_state = saved_sensor_state.clone();
+            probe.step_count = saved_step_count;
+            let t0 = Tensor::from_data(TensorData::new(a0_cand, [2, act_dim]), &d);
+            let t1 = Tensor::from_data(TensorData::new(a1_vec.clone(), [2, act_dim]), &d);
+            let o0 = probe.step(&t0)?;
+            let o1 = probe.step(&t1)?;
+            Ok(((o0.reward + o1.reward) * w_rew.clone())
+                .sum()
+                .into_scalar::<f32>())
+        };
+
+        let eps = 1e-3f32;
+        for idx in [0usize, 3, 10, act_dim + 1, act_dim + 8] {
+            let mut ap = a0_vec.clone();
+            let mut am = a0_vec.clone();
+            ap[idx] += eps;
+            am[idx] -= eps;
+            let fd = (eval_two_steps(ap)? - eval_two_steps(am)?) / (2.0 * eps);
+            assert!(
+                (analytic[idx] - fd).abs() < 5e-3,
+                "TorqueL2+delay+filter step_vjp[{idx}] analytic={} fd={fd}",
+                analytic[idx]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manager_env_imu_and_sensor_height_scan_bptt_matches_fd() -> Result<()> {
+        let d = Device::flex();
+        let make_cfg = || {
+            let mut cfg = ManagerBasedRlEnvCfg::velocity_rough().into_play();
+            cfg.sensors = SensorManagerCfg {
+                sensors: vec![
+                    SensorTermCfg {
+                        name: "torso_imu".into(),
+                        kind: SensorKind::Imu {
+                            body_name: Some("torso_link".into()),
+                            lin_acc_noise: 0.0,
+                            ang_vel_noise: 0.0,
+                            lin_acc_bias: 0.0,
+                            ang_vel_bias: 0.0,
+                            delay_steps: 0,
+                        },
+                    },
+                    SensorTermCfg {
+                        name: "height_scan".into(),
+                        kind: SensorKind::HeightScan {
+                            size: [1.0, 0.8],
+                            resolution: 0.25,
+                            offset: 0.75,
+                        },
+                    },
+                ],
+            };
+            let sensor_terms = vec![
+                mdp::observations::imu_lin_acc("imu_lin_acc", 0.1, Some("torso_imu".into())),
+                mdp::observations::imu_ang_vel("imu_ang_vel", 0.5, Some("torso_imu".into())),
+                mdp::observations::imu_projected_gravity("imu_proj_grav", Some("torso_imu".into())),
+                mdp::observations::sensor_height_scan("sensor_scan", Some("height_scan".into())),
+            ];
+            for group in &mut cfg.observations.groups {
+                group.history_len = 1;
+                group.enable_corruption = false;
+                group.terms = sensor_terms.clone();
+            }
+            cfg
+        };
+
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.94,
+        };
+        let mut env =
+            ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 73, &d)?;
+        let pol_dim = env.obs().group("policy").unwrap().total_dim;
+        let crit_dim = env.obs().group("critic").unwrap().total_dim;
+        let act_dim = env.action_spec().dim;
+        assert_eq!(pol_dim, 29);
+        assert_eq!(crit_dim, 29);
+
+        let _ = env.reset(None)?;
+        let warm_a = deterministic_weights([2, act_dim], 0.15, &d);
+        let init_obs = env.step(&warm_a)?.obs;
+
+        let saved_state = env.state.clone();
+        let saved_action_state = env.action_state.clone();
+        let saved_sensor_state = env.sensor_state.clone();
+        let saved_prev_sensor_state = env.prev_sensor_state.clone();
+        let saved_last_sensor_key = env.last_sensor_key;
+        let saved_histories = env.histories.clone();
+        let saved_step_count = env.step_count;
+        let saved_last_obs_key = env.last_obs_key;
+        let saved_last_reset_obs_key = env.last_reset_obs_key;
+        let saved_last_was_reset = env.last_was_reset.clone();
+
+        let w_pi = deterministic_weights([pol_dim, act_dim], 0.08, &d);
+        let u0_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.33).sin() * 0.14)
+            .collect();
+        let u1_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.51).cos() * 0.11)
+            .collect();
+        let u2_vec: Vec<f32> = (0..2 * act_dim)
+            .map(|i| ((i as f32) * 0.29).sin() * 0.09)
+            .collect();
+        let w_rew = [
+            Tensor::from_data(TensorData::new(vec![0.8f32, -0.6], [2]), &d),
+            Tensor::from_data(TensorData::new(vec![-0.5f32, 1.0], [2]), &d),
+            Tensor::from_data(TensorData::new(vec![0.7f32, 0.4], [2]), &d),
+        ];
+        let w_final_crit = deterministic_weights([2, crit_dim], 0.25, &d);
+
+        let u_seq = [
+            Tensor::from_data(TensorData::new(u0_vec.clone(), [2, act_dim]), &d),
+            Tensor::from_data(TensorData::new(u1_vec.clone(), [2, act_dim]), &d),
+            Tensor::from_data(TensorData::new(u2_vec.clone(), [2, act_dim]), &d),
+        ];
+        let mut obs = init_obs;
+        let mut tapes = Vec::with_capacity(3);
+        for u_t in &u_seq {
+            let a_t = obs["policy"].clone().matmul(w_pi.clone()) + u_t.clone();
+            let (out, tape) = env.step_diff(&a_t)?;
+            tapes.push(tape);
+            obs = out.obs;
+        }
+
+        let mut carry: Option<ManagerBasedCotangent> = None;
+        let mut d_u = Vec::with_capacity(3);
+        for t in (0..3).rev() {
+            let mut d_obs = BTreeMap::new();
+            if t == 2 {
+                d_obs.insert("critic".into(), w_final_crit.clone());
+            }
+            let grads = StepGrads {
+                d_obs,
+                d_reward: w_rew[t].clone(),
+            };
+            let (ga, state_grad) = env.step_vjp(&tapes[t], &grads, carry.as_ref())?;
+            d_u.push(ga.clone());
+            if t > 0 {
+                let d_pol_obs = ga.matmul(w_pi.clone().transpose());
+                let feedback = BTreeMap::from([("policy".into(), d_pol_obs)]);
+                carry = Some(env.obs_vjp(&tapes[t], &feedback, state_grad)?);
+            }
+        }
+        d_u.reverse();
+        let analytic_du0 = floats(d_u[0].clone())?;
+        assert!(analytic_du0.iter().all(|v| v.is_finite()));
+        let grad_norm: f32 = analytic_du0.iter().map(|v| v.abs()).sum();
+        assert!(
+            grad_norm > 1e-3,
+            "expected non-zero kinematic sensor BPTT gradient, got norm={grad_norm}"
+        );
+
+        let eval_three_steps = |u0_cand: Vec<f32>| -> Result<f32> {
+            let mut probe =
+                ManagerBasedRlEnv::new(backend, Model::new()?, make_cfg(), 2, Mode::Eval, 73, &d)?;
+            probe.state = saved_state.clone();
+            probe.action_state = saved_action_state.clone();
+            probe.sensor_state = saved_sensor_state.clone();
+            probe.prev_sensor_state = saved_prev_sensor_state.clone();
+            probe.last_sensor_key = saved_last_sensor_key;
+            probe.histories = saved_histories.clone();
+            probe.step_count = saved_step_count;
+            probe.last_obs_key = saved_last_obs_key;
+            probe.last_reset_obs_key = saved_last_reset_obs_key;
+            probe.last_was_reset = saved_last_was_reset.clone();
+
+            let u_cand = [
+                Tensor::from_data(TensorData::new(u0_cand, [2, act_dim]), &d),
+                Tensor::from_data(TensorData::new(u1_vec.clone(), [2, act_dim]), &d),
+                Tensor::from_data(TensorData::new(u2_vec.clone(), [2, act_dim]), &d),
+            ];
+            let mut cur_obs = probe.current_obs();
+            let mut total = Tensor::zeros([1], &d);
+            for t in 0..3 {
+                let a_t = cur_obs["policy"].clone().matmul(w_pi.clone()) + u_cand[t].clone();
+                let out = probe.step(&a_t)?;
+                total = total + (out.reward * w_rew[t].clone()).sum();
+                if t == 2 {
+                    total =
+                        total + (out.pre_reset_obs["critic"].clone() * w_final_crit.clone()).sum();
+                }
+                cur_obs = out.obs;
+            }
+            Ok(total.into_scalar::<f32>())
+        };
+
+        let eps = 1e-3f32;
+        for idx in [0usize, 12, 13, 14, act_dim + 1, act_dim + 13] {
+            let mut up = u0_vec.clone();
+            let mut um = u0_vec.clone();
+            up[idx] += eps;
+            um[idx] -= eps;
+            let fd = (eval_three_steps(up)? - eval_three_steps(um)?) / (2.0 * eps);
+            assert!(
+                (analytic_du0[idx] - fd).abs() < 1e-2,
+                "kinematic sensor BPTT dL/du0[{idx}] analytic={} fd={fd}",
+                analytic_du0[idx]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn step_diff_rejects_delayed_imu_instead_of_silently_detaching() -> Result<()> {
+        let d = Device::flex();
+        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        cfg.sensors = SensorManagerCfg {
+            sensors: vec![SensorTermCfg {
+                name: "delayed_imu".into(),
+                kind: SensorKind::Imu {
+                    body_name: None,
+                    lin_acc_noise: 0.0,
+                    ang_vel_noise: 0.0,
+                    lin_acc_bias: 0.0,
+                    ang_vel_bias: 0.0,
+                    delay_steps: 2,
+                },
+            }],
+        };
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Eval, 17, &d)?;
+        let zero_act = Tensor::zeros([2, env.action_spec().dim], &d);
+
+        let _ = env.step(&zero_act)?;
+        assert_eq!(env.step_count(), 1);
+
+        let err = env
+            .step_diff(&zero_act)
+            .err()
+            .ok_or_else(|| Error::Invalid("expected UnsupportedDiffFeature error".into()))?;
+        assert!(matches!(
+            err,
+            Error::UnsupportedDiffFeature {
+                feature: "Imu(delay_steps > 0)",
+                ..
+            }
+        ));
+        assert_eq!(env.step_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn standup_preserve_on_play_perturbs_eval_reset_while_velocity_flat_stays_nominal() -> Result<()>
+    {
+        let d = Device::flex();
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+
+        let standup = ManagerBasedRlEnv::new(
+            backend,
+            Model::from_spec(&synthetic_serialleg_spec(true))?,
+            ManagerBasedRlEnvCfg::standup_serialleg().into_play(),
+            8,
+            Mode::Eval,
+            707,
+            &d,
+        )?;
+        assert!(standup.events().eval_reset_params().is_some());
+        let nq_st = standup.model().qpos();
+        let q_st = floats(standup.current_qpos().clone())?;
+        let mut max_pos_dev = 0.0_f32;
+        let mut max_ori_dev = 0.0_f32;
+        for w in 0..8 {
+            let base = w * nq_st;
+            max_pos_dev = max_pos_dev
+                .max(q_st[base].abs())
+                .max(q_st[base + 1].abs())
+                .max((q_st[base + 2] - standup.nominal_z() as f32).abs());
+            max_ori_dev = max_ori_dev.max((1.0 - q_st[base + 3].abs()).abs());
+        }
+        assert!(
+            max_pos_dev > 1e-3,
+            "expected StandUp Mode::Eval to perturb root position, max_pos_dev={max_pos_dev}"
+        );
+        assert!(
+            max_ori_dev > 1e-3,
+            "expected StandUp Mode::Eval to perturb root orientation, max_ori_dev={max_ori_dev}"
+        );
+
+        let vel = ManagerBasedRlEnv::new(
+            backend,
+            Model::new()?,
+            ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+            4,
+            Mode::Eval,
+            707,
+            &d,
+        )?;
+        assert!(vel.events().eval_reset_params().is_none());
+        let nq_vel = vel.model().qpos();
+        let q_vel = floats(vel.current_qpos().clone())?;
+        for w in 0..4 {
+            let base = w * nq_vel;
+            assert!(q_vel[base].abs() < 1e-6);
+            assert!(q_vel[base + 1].abs() < 1e-6);
+            assert!((q_vel[base + 2] - vel.nominal_z() as f32).abs() < 1e-5);
+            assert!((q_vel[base + 3] - 1.0).abs() < 1e-6);
+            assert!(q_vel[base + 4].abs() < 1e-6);
+            assert!(q_vel[base + 5].abs() < 1e-6);
+            assert!(q_vel[base + 6].abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_events_preserve_friction_com_bias_and_physics_dr_across_masked_resets() -> Result<()>
+    {
+        let d = Device::flex();
+        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat();
+        cfg.events.upsert(EventTermCfg {
+            name: "foot_friction".into(),
+            mode: EventMode::Startup,
+            term: EventTerm::RandomizeFriction { min: 0.3, max: 1.3 },
+            preserve_on_play: false,
+        });
+        cfg.events.upsert(EventTermCfg {
+            name: "base_com".into(),
+            mode: EventMode::Startup,
+            term: EventTerm::RandomizeComOffset {
+                range: [0.05, 0.05, 0.05],
+            },
+            preserve_on_play: false,
+        });
+        cfg.events.upsert(EventTermCfg {
+            name: "encoder_bias".into(),
+            mode: EventMode::Startup,
+            term: EventTerm::RandomizeEncoderBias { range: 0.02 },
+            preserve_on_play: false,
+        });
+        cfg.events.upsert(EventTermCfg {
+            name: "phys_dr".into(),
+            mode: EventMode::Startup,
+            term: EventTerm::RandomizePhysics {
+                mass_scale: [0.8, 1.2],
+                kp_scale: [0.85, 1.15],
+                kv_scale: [0.85, 1.15],
+                motor_strength_scale: [0.85, 1.15],
+                joint_friction_scale: [0.5, 1.5],
+                restitution_range: [0.0, 0.1],
+            },
+            preserve_on_play: false,
+        });
+
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Train, 123, &d)?;
+        let init_friction = floats(env.state.friction.clone())?;
+        let init_com = floats(env.state.com.clone())?;
+        let init_bias = floats(env.state.bias.clone())?;
+        let init_dr = floats(
+            env.dr
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
+                .params
+                .clone(),
+        )?;
+
+        let act_dim = env.action_spec().dim;
+        let _ = env.step(&Tensor::zeros([2, act_dim], &d))?;
+        assert_eq!(env.state.steps, vec![1, 1]);
+        let mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
+        let _ = env.reset(Some(&mask))?;
+        assert_eq!(env.state.steps, vec![0, 1]);
+
+        assert_eq!(floats(env.state.friction.clone())?, init_friction);
+        assert_eq!(floats(env.state.com.clone())?, init_com);
+        assert_eq!(floats(env.state.bias.clone())?, init_bias);
+        assert_eq!(
+            floats(
+                env.dr
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
+                    .params
+                    .clone()
+            )?,
+            init_dr
+        );
+
+        // Pool-backed masked reset also preserves Startup DR fields.
+        env.prepare_reset_pool(Key::seed(777))?;
+        let _ = env.reset(Some(&mask))?;
+        assert_eq!(floats(env.state.friction.clone())?, init_friction);
+        assert_eq!(floats(env.state.com.clone())?, init_com);
+        assert_eq!(floats(env.state.bias.clone())?, init_bias);
+        assert_eq!(
+            floats(
+                env.dr
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
+                    .params
+                    .clone()
+            )?,
+            init_dr
+        );
+
+        // Full reset preserves Startup DR fields.
+        let _ = env.reset(None)?;
+        assert_eq!(floats(env.state.friction.clone())?, init_friction);
+        assert_eq!(floats(env.state.com.clone())?, init_com);
+        assert_eq!(floats(env.state.bias.clone())?, init_bias);
+        assert_eq!(
+            floats(
+                env.dr
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
+                    .params
+                    .clone()
+            )?,
+            init_dr
+        );
+
+        // Restoring curriculum state re-runs startup initialization with a fresh epoch key.
+        let saved_curr = env
+            .curriculum_state()
+            .ok_or_else(|| Error::Invalid("missing curriculum_state".into()))?;
+        env.load_curriculum_state(&saved_curr)?;
+        assert_ne!(floats(env.state.friction.clone())?, init_friction);
+        assert_ne!(
+            floats(
+                env.dr
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("missing resampled PhysicsDr".into()))?
+                    .params
+                    .clone()
+            )?,
+            init_dr
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_events_respect_mode_eval_and_preserve_startup_state_across_masked_reset() -> Result<()>
+    {
+        let d = Device::flex();
+        let train_only_calls = Arc::new(AtomicUsize::new(0));
+        let preserved_startup_calls = Arc::new(AtomicUsize::new(0));
+        let preserved_reset_calls = Arc::new(AtomicUsize::new(0));
+        let preserved_interval_calls = Arc::new(AtomicUsize::new(0));
+
+        let t1 = Arc::clone(&train_only_calls);
+        let t2 = Arc::clone(&train_only_calls);
+        let t3 = Arc::clone(&train_only_calls);
+        let ps = Arc::clone(&preserved_startup_calls);
+        let pr = Arc::clone(&preserved_reset_calls);
+        let pi = Arc::clone(&preserved_interval_calls);
+
+        let options = EnvBuildOptions {
+            custom: CustomTerms {
+                events: vec![
+                    CustomEventEntry {
+                        name: "train_startup".into(),
+                        mode: EventMode::Startup,
+                        preserve_on_play: false,
+                        func: Arc::new(move |_state, _mask, _| {
+                            t1.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    },
+                    CustomEventEntry {
+                        name: "train_reset".into(),
+                        mode: EventMode::Reset,
+                        preserve_on_play: false,
+                        func: Arc::new(move |_state, _mask, _| {
+                            t2.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    },
+                    CustomEventEntry {
+                        name: "train_interval".into(),
+                        mode: EventMode::Interval { prob_per_step: 1.0 },
+                        preserve_on_play: false,
+                        func: Arc::new(move |_state, _mask, _| {
+                            t3.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    },
+                    CustomEventEntry {
+                        name: "eval_startup".into(),
+                        mode: EventMode::Startup,
+                        preserve_on_play: true,
+                        func: Arc::new(move |state, _mask, _| {
+                            ps.fetch_add(1, Ordering::SeqCst);
+                            state.friction =
+                                Tensor::ones([state.num_envs()], &state.friction.device()) * 1.15;
+                            Ok(())
+                        }),
+                    },
+                    CustomEventEntry {
+                        name: "eval_reset".into(),
+                        mode: EventMode::Reset,
+                        preserve_on_play: true,
+                        func: Arc::new(move |_state, _mask, _| {
+                            pr.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    },
+                    CustomEventEntry {
+                        name: "eval_interval".into(),
+                        mode: EventMode::Interval { prob_per_step: 1.0 },
+                        preserve_on_play: true,
+                        func: Arc::new(move |_state, _mask, _| {
+                            pi.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }),
+                    },
+                ],
+                ..CustomTerms::default()
+            },
+            ..EnvBuildOptions::default()
+        };
+
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::with_options(
+            backend,
+            Model::new()?,
+            ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+            2,
+            Mode::Eval,
+            101,
+            &d,
+            options,
+        )?;
+        assert_eq!(train_only_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(preserved_startup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preserved_reset_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preserved_interval_calls.load(Ordering::SeqCst), 0);
+        assert!((floats(env.state.friction.clone())?[0] - 1.15).abs() < 1e-6);
+
+        let act_dim = env.action_spec().dim;
+        let _ = env.step(&Tensor::zeros([2, act_dim], &d))?;
+        assert_eq!(train_only_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(preserved_interval_calls.load(Ordering::SeqCst), 1);
+
+        let mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
+        let _ = env.reset(Some(&mask))?;
+        assert_eq!(train_only_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(preserved_startup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preserved_reset_calls.load(Ordering::SeqCst), 2);
+        assert!((floats(env.state.friction.clone())?[0] - 1.15).abs() < 1e-6);
+
+        let _ = env.reset(None)?;
+        assert_eq!(train_only_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(preserved_startup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preserved_reset_calls.load(Ordering::SeqCst), 3);
+        assert!((floats(env.state.friction.clone())?[0] - 1.15).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_all_preserves_startup_dr_while_load_curriculum_reinitializes() -> Result<()> {
+        let d = Device::flex();
+        let mut cfg = ManagerBasedRlEnvCfg::velocity_rough();
+        cfg.events.upsert(EventTermCfg {
+            name: "foot_friction".into(),
+            mode: EventMode::Startup,
+            term: EventTerm::RandomizeFriction { min: 0.3, max: 1.3 },
+            preserve_on_play: false,
+        });
+        cfg.events.upsert(EventTermCfg {
+            name: "phys_dr".into(),
+            mode: EventMode::Startup,
+            term: EventTerm::RandomizePhysics {
+                mass_scale: [0.8, 1.2],
+                kp_scale: [0.85, 1.15],
+                kv_scale: [0.85, 1.15],
+                motor_strength_scale: [0.85, 1.15],
+                joint_friction_scale: [0.5, 1.5],
+                restitution_range: [0.0, 0.1],
+            },
+            preserve_on_play: false,
+        });
+
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Train, 303, &d)?;
+        let init_friction = floats(env.state.friction.clone())?;
+        let init_dr = floats(
+            env.dr
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
+                .params
+                .clone(),
+        )?;
+
+        let _ = env.reset(None)?;
+        assert_eq!(floats(env.state.friction.clone())?, init_friction);
+        assert_eq!(
+            floats(
+                env.dr
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
+                    .params
+                    .clone()
+            )?,
+            init_dr
+        );
+
+        env.prepare_reset_pool(Key::seed(404))?;
+        assert!(env.reset_pool.is_some());
+
+        let mut restored = env
+            .curriculum_state()
+            .ok_or_else(|| Error::Invalid("missing curriculum_state".into()))?;
+        restored.terrain_levels = vec![1, 2];
+        restored.dr_scale = 1.0;
+        env.load_curriculum_state(&restored)?;
+
+        assert!(env.reset_pool.is_none());
+        assert_eq!(env.curriculum.terrain_levels(), &[1, 2]);
+        assert_ne!(floats(env.state.friction.clone())?, init_friction);
+        assert_ne!(
+            floats(
+                env.dr
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("missing reinitialized PhysicsDr".into()))?
+                    .params
+                    .clone()
+            )?,
+            init_dr
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eval_mode_masks_dead_and_nan_worlds_from_drain_metrics() -> Result<()> {
+        let d = Device::flex();
+        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        cfg.metrics.upsert(MetricTermCfg {
+            name: "jump".into(),
+            kind: MetricKind::JumpStats,
+        });
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Eval, 505, &d)?
+            .with_auto_reset(false);
+        let _ = env.reset(None)?;
+
+        let act_dim = env.action_spec().dim;
+        let nq = env.model().qpos();
+        let nv = env.model().qvel();
+        let zero_act = Tensor::zeros([2, act_dim], &d);
+
+        // Step 0: world 0 falls below height threshold while world 1 remains upright.
+        let mut q = floats(env.state.qpos.clone())?;
+        q[2] = 0.05;
+        env.state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), &d);
+
+        let out0 = env.step(&zero_act)?;
+        assert!(out0.metrics.is_empty());
+        assert_eq!(floats(out0.terminated.float())?, vec![1.0, 0.0]);
+        let step0_metrics = env.drain_metrics();
+        assert!(step0_metrics.contains_key("jump/root_height_mean"));
+        assert!(step0_metrics["jump/root_height_mean"] < 0.6);
+
+        // Step 1: dead world 0 gets extreme finite height & velocity; must be masked out.
+        let mut q1 = floats(env.state.qpos.clone())?;
+        q1[2] = 10_000.0;
+        env.state.qpos = Tensor::from_data(TensorData::new(q1, [2, nq]), &d);
+        let mut v1 = floats(env.state.qvel.clone())?;
+        v1[0] = 500.0;
+        v1[2] = 0.0;
+        env.state.qvel = Tensor::from_data(TensorData::new(v1, [2, nv]), &d);
+
+        let out1 = env.step(&zero_act)?;
+        assert!(out1.metrics.is_empty());
+
+        let drained_huge = env.drain_metrics();
+        assert!(
+            drained_huge.values().all(|v| v.is_finite()),
+            "non-finite drained metrics: {drained_huge:?}"
+        );
+        let nominal_z = env.nominal_z();
+        assert!(
+            (drained_huge["jump/root_height_mean"] - nominal_z).abs() < 0.05,
+            "dead world corrupted jump/root_height_mean: got {}, expected ~{nominal_z}",
+            drained_huge["jump/root_height_mean"]
+        );
+        assert!(
+            (drained_huge["jump/root_height_max"] - nominal_z).abs() < 0.05,
+            "dead world corrupted jump/root_height_max: got {}, expected ~{nominal_z}",
+            drained_huge["jump/root_height_max"]
+        );
+        assert!(
+            drained_huge["vel/lin_err"] < 1.0,
+            "dead world corrupted vel/lin_err: {}",
+            drained_huge["vel/lin_err"]
+        );
+
+        // Step 2: corrupt dead world 0 with NaN state/velocities; world 1 stays healthy.
+        let mut v_nan = floats(env.state.qvel.clone())?;
+        for slot in &mut v_nan[..nv] {
+            *slot = f32::NAN;
+        }
+        env.state.qvel = Tensor::from_data(TensorData::new(v_nan, [2, nv]), &d);
+
+        let out2 = env.step(&zero_act)?;
+        assert!(out2.metrics.is_empty());
+
+        let drained_nan = env.drain_metrics();
+        assert!(!drained_nan.is_empty());
+        assert!(
+            drained_nan.values().all(|v| v.is_finite()),
+            "non-finite drained metrics after NaN dead world: {drained_nan:?}"
+        );
+        assert!(drained_nan.contains_key("reward/track_lin_vel_xy"));
+        assert!(drained_nan.contains_key("vel/lin_err"));
+        assert!(drained_nan.contains_key("vel/ang_err"));
+        assert!(drained_nan.contains_key("energy/action_rate_sq"));
+        assert!(drained_nan.contains_key("jump/root_height_mean"));
+        assert!(drained_nan.contains_key("jump/root_height_max"));
+        assert!(
+            (drained_nan["jump/root_height_max"] - nominal_z).abs() < 0.05,
+            "NaN dead world corrupted jump/root_height_max: got {}, expected ~{nominal_z}",
+            drained_nan["jump/root_height_max"]
+        );
+
+        // Step 3: terminate world 1 as well, then drain.
+        let mut q3 = floats(env.state.qpos.clone())?;
+        q3[nq + 2] = 0.05;
+        env.state.qpos = Tensor::from_data(TensorData::new(q3, [2, nq]), &d);
+        let _ = env.step(&zero_act)?;
+        let _ = env.drain_metrics();
+
+        // Step 4: both worlds inactive; GPU-derived metrics must be skipped cleanly.
+        let _ = env.step(&zero_act)?;
+        let all_dead = env.drain_metrics();
+        assert!(!all_dead.contains_key("reward/track_lin_vel_xy"));
+        assert!(!all_dead.contains_key("vel/lin_err"));
+        assert!(!all_dead.contains_key("jump/root_height_mean"));
+        assert!(!all_dead.contains_key("jump/root_height_max"));
+        assert!(!all_dead.contains_key("energy/action_rate_sq"));
+
+        // Full reset clears queued deferred metrics and restores active_mask.
+        let _ = env.reset(None)?;
+        assert!(env.drain_metrics().is_empty());
+        let _ = env.step(&zero_act)?;
+        let post_reset = env.drain_metrics();
+        assert!(post_reset.contains_key("vel/lin_err"));
+        assert!(post_reset.values().all(|v| v.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_reset_pool_aligns_obs_with_curriculum_tiles() -> Result<()> {
+        let d = Device::flex();
+        let cfg = ManagerBasedRlEnvCfg::velocity_rough().into_play();
+        let backend = MockPhysicsBackend {
+            dt: 0.02,
+            vel_decay: 0.95,
+        };
+        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Eval, 77, &d)?;
+        let act_dim = env.action_spec().dim;
+        let nq = env.model().qpos();
+
+        env.curriculum_mut().on_episode_end(&[(
+            0,
+            EpisodeTerrainStats {
+                distance_traveled: 10.0,
+                commanded_distance: 10.0,
+                fell: false,
+            },
+        )]);
+        env.prepare_reset_pool(Key::seed(88))?;
+
+        let mut q = floats(env.state.qpos.clone())?;
+        q[2] = -5.0;
+        env.state.qpos = Tensor::from_data(TensorData::new(q, [2, nq]), &d);
+
+        let out = env.step(&Tensor::zeros([2, act_dim], &d))?;
+        assert_eq!(floats(out.terminated.float())?, vec![1.0, 0.0]);
+
+        let recomputed_sensors =
+            env.sensors
+                .reset(&env.state.qpos, &env.state.qvel, Mode::Eval, Key::seed(1))?;
+        let zero_act = Tensor::zeros([2, act_dim], &d);
+        let zero_ctrl = Tensor::zeros([2, env.actions.num_actuators()], &d);
+        let view = env.make_view(
+            &env.state,
+            &env.state,
+            &zero_act,
+            &zero_ctrl,
+            &env.commands,
+            Some(&recomputed_sensors.readings),
+            Key::seed(1),
+            None,
+        );
+        let recomputed_critic = env.obs.compute_group("critic", &view, Key::seed(1))?;
+        let crit_dim = env.obs.group("critic").unwrap().step_dim;
+        let got = floats(out.obs["critic"].clone())?;
+        let expected = floats(recomputed_critic)?;
+        for j in 0..crit_dim {
+            assert!(
+                (got[j] - expected[j]).abs() < 1e-4,
+                "world 0 reset-pool critic[{j}] mismatch after curriculum spawn: got={} expected={}",
+                got[j],
+                expected[j]
+            );
+        }
+        Ok(())
+    }
+}

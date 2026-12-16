@@ -1,0 +1,12 @@
+[package]
+name = "surprise-codegen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+surprise-layout = { path = "../surprise-layout" }
+surprise-model = { path = "../surprise-model" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

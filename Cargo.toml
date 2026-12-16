@@ -1,15 +1,15 @@
 [workspace]
 members = [
-    "crates/nabla-codegen",
-    "crates/nabla-engine",
-    "crates/nabla-env",
-    "crates/nabla-mimic",
-    "crates/nabla-layout",
-    "crates/nabla-model",
-    "crates/nabla-po",
-    "crates/nabla-random",
-    "crates/nabla-sim",
-    "crates/nabla-train",
+    "crates/surprise-codegen",
+    "crates/surprise-engine",
+    "crates/surprise-lab",
+    "crates/surprise-layout",
+    "crates/surprise-mimic",
+    "crates/surprise-model",
+    "crates/surprise-po",
+    "crates/surprise-random",
+    "crates/surprise-sim",
+    "crates/surprise-train",
     "xtask",
 ]
 resolver = "3"
@@ -27,24 +27,25 @@ burn-cubecl = { version = "=0.22.1", default-features = false }
 burn-dispatch = { version = "=0.22.1", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cubecl = { version = "=0.11.4", default-features = false }
-nabla-codegen = { path = "crates/nabla-codegen" }
-nabla-engine = { path = "crates/nabla-engine" }
-nabla-env = { path = "crates/nabla-env" }
-nabla-layout = { path = "crates/nabla-layout" }
-nabla-mimic = { path = "crates/nabla-mimic" }
-nabla-model = { path = "crates/nabla-model" }
-nabla-po = { path = "crates/nabla-po", default-features = false }
-nabla-random = { path = "crates/nabla-random" }
-nabla-train = { path = "crates/nabla-train", default-features = false }
 nalgebra = { version = "0.35", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+surprise-codegen = { path = "crates/surprise-codegen" }
+surprise-engine = { path = "crates/surprise-engine" }
+surprise-lab = { path = "crates/surprise-lab" }
+surprise-layout = { path = "crates/surprise-layout" }
+surprise-mimic = { path = "crates/surprise-mimic" }
+surprise-model = { path = "crates/surprise-model" }
+surprise-po = { path = "crates/surprise-po", default-features = false }
+surprise-random = { path = "crates/surprise-random" }
+surprise-train = { path = "crates/surprise-train", default-features = false }
 tempfile = "3"
+thiserror = "2"
 toml = "0.8"
 
 [patch.crates-io]
 # Metal BF16 inputs with FP32 accumulation: https://github.com/tracel-ai/cubecl/issues/1951
-# Pin the CubeCL crates imported by Nabla, Burn and CubeK so they share types.
+# Pin the CubeCL crates imported by Surprise Lab, Burn and CubeK so they share types.
 cubecl = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
 cubecl-common = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }
 cubecl-environment = { git = "https://github.com/XiaoPengYouCode/cubecl.git", rev = "3ee27398b2bc8f93215868a7599b809760633331" }

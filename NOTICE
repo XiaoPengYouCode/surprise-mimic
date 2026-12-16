@@ -55,7 +55,7 @@ https://github.com/sailab-ai/NablaEngine/blob/8050a65daa71fbbcfe84b1b74d85443c2d
 
 The Unitree G1 robot description and visual meshes come from MuJoCo Menagerie.
 The BSD 3-Clause license and copyright notice are in
-crates/nabla-mimic/assets/UNITREE-LICENSE.
+crates/surprise-lab/assets/UNITREE-LICENSE.
 
 The reference motions come from Ubisoft La Forge's LAFAN1 dataset, retargeted
 to G1. The original data is licensed under CC BY-NC-ND 4.0.
@@ -63,7 +63,7 @@ The trainer downloads the CSVs from lvhaidong/LAFAN1_Retargeting_Dataset.
 https://github.com/ubisoft/ubisoft-laforge-animation-dataset
 https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/07ff8845a94d59d4195a8ac04fe918d4e6338239
 
-The initialization and optimizer ports in crates/nabla-po follow JAX (Copyright The JAX Authors, https://github.com/jax-ml/jax) and Optax (Copyright Google LLC, https://github.com/google-deepmind/optax), licensed under the Apache License, Version 2.0.
+The initialization and optimizer ports in crates/surprise-po follow JAX (Copyright The JAX Authors, https://github.com/jax-ml/jax) and Optax (Copyright Google LLC, https://github.com/google-deepmind/optax), licensed under the Apache License, Version 2.0.
 
 rsl_rl (BSD 3-Clause)
 

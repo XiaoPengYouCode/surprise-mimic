@@ -1,7 +1,7 @@
 [robot]
 id = "g1"
 display_name = "Unitree G1"
-relative_asset = "crates/nabla-model/tests/fixtures/g1_mjx_feet.xml"
+relative_asset = "crates/surprise-model/tests/fixtures/g1_mjx_feet.xml"
 com_body = "torso_link"
 expected_dof = 29
 

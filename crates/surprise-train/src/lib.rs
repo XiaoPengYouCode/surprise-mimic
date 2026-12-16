@@ -1,0 +1,471 @@
+//! Data preparation, training, evaluation, and recording on the unified Surprise Lab runtime.
+
+pub mod assets;
+pub mod checkpoint;
+mod continuation;
+pub mod error;
+pub mod on_policy_runner;
+mod probe_random;
+pub mod registry;
+pub mod sampler;
+pub mod sim_engine;
+
+pub use error::{Error, Result};
+
+use crate::registry::{RunnerCfg, RunnerOverrides};
+use crate::sim_engine::SimEngine;
+use burn::tensor::Device;
+use std::{fs, path::Path, sync::Arc};
+use surprise_engine::ForestEngine;
+use surprise_lab::assets::{Model, RobotSpec};
+use surprise_lab::envs::{
+    EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, PhysicsBackend, VecEnv,
+};
+use surprise_lab::managers::CustomTerms;
+use surprise_lab::terrains::GeneratedTerrain;
+use surprise_layout::Layout;
+use surprise_mimic::base_policy::BeniOnnxBase;
+use surprise_mimic::motion::MotionLibrary;
+use surprise_mimic::tracking_env_cfg::build_mimic_env_options;
+use surprise_model::{EngineModel, GeomType, HFieldData, RobotProfile};
+use surprise_po::{ActionKind, ActionLayout, PolicySpec};
+
+const G1_ENGINE_MODEL_JSON: &str =
+    include_str!("../../surprise-layout/tests/fixtures/g1_model.json");
+
+/// Robot and task selection for training, evaluation, and recording.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RobotConfig<'a> {
+    /// Registered Surprise Lab task ID (e.g., `Surprise-Mimic-Humanoid-Push-v0`).
+    /// When omitted, defaults to `Surprise-Mimic-Beni-Stunts-v0` for `beni`,
+    /// `Surprise-Velocity-SerialLeg-v0` for `serialleg`, and
+    /// `Surprise-Mimic-Humanoid-Flat-v0` otherwise.
+    pub task: Option<&'a str>,
+    /// Robot identifier (`"g1"` by default, or any robot id matching `model_json`).
+    pub robot: Option<&'a str>,
+    /// Optional path to an exported [`EngineModel`] JSON file (`OUT.json`).
+    pub model_json: Option<&'a Path>,
+    /// Optional path to a declarative per-robot TOML profile (`configs/robots/<id>.toml`).
+    pub robot_config: Option<&'a Path>,
+    /// Optional path to a pretrained upright base policy ONNX file (e.g. Open-Beni `policy.onnx`)
+    /// used for Residual RL.
+    pub base_policy: Option<&'a Path>,
+    /// Optional runner/policy overrides (`--recurrent-hidden`, `--obs-norm`, `--actor-hidden`, `--critic-hidden`).
+    pub runner_overrides: RunnerOverrides,
+}
+
+impl RobotConfig<'_> {
+    #[must_use]
+    pub fn robot_name(&self) -> &str {
+        self.robot.unwrap_or("g1")
+    }
+}
+
+/// Derives the [`PolicySpec`] directly from a compiled [`ManagerBasedRlEnv`]'s observation
+/// groups and action dimensions:
+/// - Dual-stream `MimicDualStream` when both `"history"` and `"goal"` groups exist.
+/// - Single-stream `FeedForward` or `Recurrent` (honoring `runner_cfg`) using `"policy"`.
+pub(crate) fn policy_spec_for_env<B: PhysicsBackend>(
+    env: &ManagerBasedRlEnv<B>,
+    runner_cfg: &RunnerCfg,
+) -> Result<PolicySpec> {
+    let critic_dim = env
+        .obs()
+        .group("critic")
+        .ok_or_else(|| {
+            Error::Invalid("environment missing required `critic` observation group".into())
+        })?
+        .total_dim;
+    let act_dim = env.action_spec().dim;
+    if let (Some(history), Some(goal)) = (env.obs().group("history"), env.obs().group("goal")) {
+        Ok(PolicySpec::mimic(
+            history.total_dim,
+            goal.total_dim,
+            critic_dim,
+            act_dim,
+        ))
+    } else {
+        let policy_dim = env
+            .obs()
+            .group("policy")
+            .ok_or_else(|| {
+                Error::Invalid(
+                    "environment must define either (`history`, `goal`) or `policy` observation group"
+                        .into(),
+                )
+            })?
+            .total_dim;
+        Ok(runner_cfg.policy_spec(policy_dim, critic_dim, act_dim))
+    }
+}
+
+fn action_layout_from_parts(
+    vel_flags: &[bool],
+    scales: &[f64],
+    model: &Model,
+) -> Result<ActionLayout> {
+    let kinds: Vec<ActionKind> = vel_flags
+        .iter()
+        .map(|&is_vel| {
+            if is_vel {
+                ActionKind::Velocity
+            } else {
+                ActionKind::Position
+            }
+        })
+        .collect();
+    Ok(ActionLayout::from_kinds_and_scales(
+        &kinds,
+        scales,
+        model.position_step_delta,
+        model.velocity_step_delta,
+    )?)
+}
+
+/// Derives the SurprisePO [`ActionLayout`] directly from a compiled [`ManagerBasedRlEnv`].
+pub(crate) fn action_layout_for_env<B: PhysicsBackend>(
+    env: &ManagerBasedRlEnv<B>,
+) -> Result<ActionLayout> {
+    action_layout_from_parts(
+        env.action_velocity_flags(),
+        env.action_scales(),
+        env.model(),
+    )
+}
+
+const DEFAULT_CONTROL_DT: f64 = 0.02;
+
+fn normalize_control_substeps(model: &mut EngineModel, control_dt: f64) -> Result<()> {
+    let dt = model.options.timestep;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err(Error::Invalid(format!("invalid model timestep {dt}")));
+    }
+    if !control_dt.is_finite() || control_dt <= 0.0 {
+        return Err(Error::Invalid(format!(
+            "invalid environment control_dt {control_dt}"
+        )));
+    }
+    let expected = (control_dt / dt).round().max(1.0) as usize;
+    if (dt * model.substeps_per_control_step as f64 - control_dt).abs() > 1e-4 {
+        model.substeps_per_control_step = expected;
+    }
+    Ok(())
+}
+
+fn load_engine_model_raw(robot: RobotConfig<'_>) -> Result<EngineModel> {
+    let model: EngineModel = if let Some(path) = robot.model_json {
+        let text = fs::read_to_string(path)
+            .map_err(|source| Error::file("reading robot model", path, source))?;
+        let mut model: EngineModel = serde_json::from_str(&text)?;
+        if let Some(name) = robot.robot {
+            model.robot = name.to_owned();
+        }
+        model
+    } else {
+        let name = robot.robot_name();
+        let canonical = surprise_model::preset(name).map_or(name, |p| p.id);
+        let cached = Path::new("runs/models").join(format!("{canonical}.json"));
+        if canonical == "g1" {
+            serde_json::from_str(G1_ENGINE_MODEL_JSON)?
+        } else if cached.is_file() {
+            let text = fs::read_to_string(&cached)
+                .map_err(|source| Error::file("reading cached robot model", &cached, source))?;
+            serde_json::from_str(&text)?
+        } else if cfg!(feature = "mujoco") && Path::new("assets/robots").exists() {
+            surprise_model::export_known_robot(canonical, Path::new("assets/robots"))?
+        } else {
+            return Err(Error::Invalid(format!(
+                "robot {name:?} requires --model PATH or a cached runs/models/{canonical}.json (generate via `cargo x export --robot {canonical}` with --features mujoco)"
+            )));
+        }
+    };
+    Ok(model)
+}
+
+/// Export one or all known humanoid robots (`g1`, `rp1`, `rpo`, `dr02_std`, `dr02_pro`,
+/// `a3`, `pm01`) into `output_dir` as `<id>.json` and `<id>.xml`.
+pub fn export_robots(robot: &str, assets_root: &Path, output_dir: &Path) -> Result<Vec<String>> {
+    fs::create_dir_all(output_dir)?;
+    let targets: Vec<&str> = if robot.eq_ignore_ascii_case("all") {
+        surprise_model::KNOWN_ROBOTS.to_vec()
+    } else {
+        let p = surprise_model::preset(robot).ok_or_else(|| {
+            Error::Invalid(format!(
+                "unknown robot {robot:?}; expected \"all\" or one of {:?}",
+                surprise_model::KNOWN_ROBOTS
+            ))
+        })?;
+        vec![p.id]
+    };
+    let mut exported = Vec::with_capacity(targets.len());
+    for id in targets {
+        let model = surprise_model::export_known_robot(id, assets_root)?;
+        let json = serde_json::to_string_pretty(&model)?;
+        let xml = model.to_mjcf_xml();
+        let json_path = output_dir.join(format!("{id}.json"));
+        let xml_path = output_dir.join(format!("{id}.xml"));
+        fs::write(&json_path, json)
+            .map_err(|source| Error::file("writing exported JSON", &json_path, source))?;
+        fs::write(&xml_path, xml)
+            .map_err(|source| Error::file("writing exported XML", &xml_path, source))?;
+        exported.push(format!(
+            "{id} ({} DoF, nb={}, npair={}, foot_pairs={})",
+            model.nu(),
+            model.nbody(),
+            model.npair(),
+            model.foot_pairs.len()
+        ));
+    }
+    Ok(exported)
+}
+
+fn load_robot_profile(robot: RobotConfig<'_>, model: &EngineModel) -> Result<Option<RobotProfile>> {
+    if let Some(path) = robot.robot_config {
+        Ok(Some(RobotProfile::load_from_path(path)?))
+    } else {
+        Ok(RobotProfile::load_for_robot(&model.robot)?)
+    }
+}
+
+/// Generate a standalone compilable per-model Rust/CubeCL solver module (`*.rs`).
+pub fn codegen_solver(robot: RobotConfig<'_>, output: &Path) -> Result<String> {
+    let mut model = load_engine_model_raw(robot)?;
+    normalize_control_substeps(&mut model, DEFAULT_CONTROL_DT)?;
+    let profile = load_robot_profile(robot, &model)?;
+    let com_body = if let Some(p) = &profile {
+        p.robot.com_body.as_str()
+    } else {
+        default_com_body(&model)?
+    };
+    let layout = Layout::from_model(&model, com_body)?;
+    let src = surprise_codegen::emit_cubecl_solver_module(&model, &layout);
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(output, &src)
+        .map_err(|source| Error::file("writing generated CubeCL solver", output, source))?;
+    Ok(format!(
+        "{} (nb={}, nv={}, nnz={}, bytes={})",
+        model.robot,
+        layout.topology.body_count(),
+        layout.nv,
+        layout.sparse_pattern().nnz(),
+        src.len()
+    ))
+}
+
+fn default_com_body(model: &EngineModel) -> Result<&str> {
+    let preferred = [
+        "torso_link",
+        "torso",
+        "trunk",
+        "chest",
+        "base_link",
+        "pelvis",
+    ];
+    for candidate in preferred {
+        if let Some(body) = model
+            .bodies
+            .iter()
+            .skip(1)
+            .find(|b| b.name.split('/').next_back() == Some(candidate))
+        {
+            return Ok(body.name.split('/').next_back().unwrap_or(&body.name));
+        }
+    }
+    if let Some(body) = model.bodies.iter().skip(1).find(|b| {
+        let lower = b.name.to_lowercase();
+        lower.contains("torso") || lower.contains("trunk") || lower.contains("chest")
+    }) {
+        return Ok(body.name.split('/').next_back().unwrap_or(&body.name));
+    }
+    if let Some(shoulder) = model
+        .bodies
+        .iter()
+        .skip(1)
+        .find(|b| b.name.to_lowercase().contains("shoulder"))
+        && let Some(parent) = model.bodies.get(shoulder.parent)
+        && shoulder.parent > 0
+    {
+        return Ok(parent.name.split('/').next_back().unwrap_or(&parent.name));
+    }
+    model
+        .bodies
+        .get(1)
+        .map(|b| b.name.split('/').next_back().unwrap_or(&b.name))
+        .ok_or_else(|| Error::Invalid("EngineModel has no movable root body".into()))
+}
+
+struct SharedRuntime {
+    device: Device,
+    engine_model: EngineModel,
+    env_cfg: ManagerBasedRlEnvCfg,
+    forest: Arc<ForestEngine>,
+    model: Model,
+    is_g1: bool,
+}
+
+fn build_shared_runtime(
+    robot: RobotConfig<'_>,
+    env_cfg: ManagerBasedRlEnvCfg,
+    play: bool,
+) -> Result<SharedRuntime> {
+    if !cfg!(target_os = "macos") {
+        return Err(Error::Invalid(
+            "Differentiable physics requires an Apple Metal GPU".into(),
+        ));
+    }
+    let device = ForestEngine::default_device()?;
+    let mut engine_model = load_engine_model_raw(robot)?;
+    let profile = load_robot_profile(robot, &engine_model)?;
+    let env_cfg = if play { env_cfg.into_play() } else { env_cfg };
+    normalize_control_substeps(&mut engine_model, env_cfg.sim.control_dt)?;
+    if let Some(terrain) = env_cfg.terrain.generate()? {
+        inject_hfield_terrain(&mut engine_model, &terrain)?;
+    }
+    let com_body = if let Some(p) = &profile {
+        p.robot.com_body.as_str()
+    } else {
+        default_com_body(&engine_model)?
+    };
+    let layout = Layout::from_model(&engine_model, com_body)?;
+    let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
+    let is_g1 =
+        engine_model.robot == "g1" && robot.model_json.is_none() && robot.robot_config.is_none();
+    let spec = if is_g1 {
+        RobotSpec::g1()?
+    } else {
+        let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
+        if let Some(p) = &profile {
+            base.with_profile(p)?
+        } else {
+            base
+        }
+    };
+    let model = Model::from_spec(&spec)?;
+    Ok(SharedRuntime {
+        device,
+        engine_model,
+        env_cfg,
+        forest,
+        model,
+        is_g1,
+    })
+}
+
+/// Builds the single unified [`ManagerBasedRlEnv<SimEngine>`] for any registered task
+/// (motion-tracking, velocity locomotion, jump, stand-up, RMA, or custom user tasks),
+/// also returning any loaded residual [`BeniOnnxBase`] handle for lightweight probe/eval reuse.
+pub(crate) fn build_env_runtime_with_base(
+    data: Option<&Path>,
+    robot: RobotConfig<'_>,
+    env_cfg: ManagerBasedRlEnvCfg,
+    num_envs: usize,
+    mode: Mode,
+    seed: u64,
+    custom: CustomTerms,
+) -> Result<(
+    Device,
+    ManagerBasedRlEnv<SimEngine>,
+    Option<Arc<BeniOnnxBase>>,
+)> {
+    registry::ensure_plugins_registered();
+    let play = mode == Mode::Eval;
+    let shared = build_shared_runtime(robot, env_cfg, play)?;
+    let (options, base_policy) = if registry::is_motion_tracking_cfg(&shared.env_cfg) {
+        let data_dir = data.ok_or_else(|| {
+            Error::Invalid(format!(
+                "motion-tracking task `{}` requires a motion data directory (--data)",
+                shared.env_cfg.task_id
+            ))
+        })?;
+        let library = if shared.is_g1 {
+            MotionLibrary::load(data_dir, &shared.device)?
+        } else {
+            MotionLibrary::load_for_model(data_dir, &shared.model, &shared.device)?
+        };
+        let base_policy = if let Some(onnx_path) = robot.base_policy {
+            Some(Arc::new(BeniOnnxBase::load(
+                onnx_path,
+                &shared.model,
+                &shared.engine_model,
+                &shared.device,
+            )?))
+        } else {
+            None
+        };
+        let mut options = build_mimic_env_options(
+            Arc::new(library),
+            &shared.model,
+            &shared.device,
+            base_policy.clone(),
+            Some(shared.forest.clone()),
+        )?;
+        options.custom = custom;
+        (options, base_policy)
+    } else {
+        (
+            EnvBuildOptions {
+                forest: Some(shared.forest.clone()),
+                custom,
+                ..EnvBuildOptions::default()
+            },
+            None,
+        )
+    };
+    let device = shared.device;
+    let env = ManagerBasedRlEnv::with_options(
+        SimEngine::new(shared.forest),
+        shared.model,
+        shared.env_cfg,
+        num_envs,
+        mode,
+        seed,
+        &device,
+        options,
+    )?;
+    Ok((device, env, base_policy))
+}
+
+/// Builds the single unified [`ManagerBasedRlEnv<SimEngine>`] for any registered task.
+pub(crate) fn build_env_runtime(
+    data: Option<&Path>,
+    robot: RobotConfig<'_>,
+    env_cfg: ManagerBasedRlEnvCfg,
+    num_envs: usize,
+    mode: Mode,
+    seed: u64,
+    custom: CustomTerms,
+) -> Result<(Device, ManagerBasedRlEnv<SimEngine>)> {
+    let (device, env, _) =
+        build_env_runtime_with_base(data, robot, env_cfg, num_envs, mode, seed, custom)?;
+    Ok((device, env))
+}
+
+fn inject_hfield_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Result<()> {
+    let floor = model
+        .geoms
+        .iter_mut()
+        .find(|g| g.body == 0 && g.kind == GeomType::Plane)
+        .ok_or_else(|| {
+            Error::Invalid(
+                "cannot inject heightfield terrain: model has no world Plane floor".into(),
+            )
+        })?;
+    let hf_id = model.hfields.len();
+    model.hfields.push(HFieldData {
+        name: "terrain_hfield".into(),
+        nrow: terrain.nrow,
+        ncol: terrain.ncol,
+        size: terrain.size,
+        data: terrain.data.iter().map(|&v| f64::from(v)).collect(),
+    });
+    floor.kind = GeomType::Hfield;
+    floor.dataid = i32::try_from(hf_id)?;
+    floor.pos = terrain.pos;
+    floor.quat = [1.0, 0.0, 0.0, 0.0];
+    floor.size = [terrain.size[0], terrain.size[1], terrain.size[2]];
+    Ok(())
+}

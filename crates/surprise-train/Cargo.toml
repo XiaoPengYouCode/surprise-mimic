@@ -1,0 +1,39 @@
+[package]
+name = "surprise-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["half-width", "linear-frames"]
+half-width = ["surprise-po/half-width"]
+linear-frames = ["surprise-po/linear-frames"]
+mujoco = ["surprise-model/mujoco"]
+
+[dependencies]
+chrono.workspace = true
+surprise-random.workspace = true
+burn = { workspace = true, features = ["std", "autodiff", "store"] }
+surprise-codegen.workspace = true
+surprise-engine.workspace = true
+surprise-lab.workspace = true
+surprise-layout.workspace = true
+surprise-mimic.workspace = true
+surprise-model.workspace = true
+surprise-po.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+surprise-lab = { workspace = true, features = ["metal"] }
+surprise-mimic = { workspace = true, features = ["metal"] }
+surprise-po = { workspace = true, features = ["metal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+burn = { workspace = true, features = ["autotune"] }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["flex"] }
