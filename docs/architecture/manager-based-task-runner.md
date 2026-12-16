@@ -24,7 +24,8 @@ crates/surprise-lab/src/                 # Mirrors upstream isaaclab
 ├── lib.rs                               # Subpackage module tree + Error / Result (no flat re-exports)
 ├── error.rs                             # Typed Error / Result
 ├── envs/                                # ManagerBasedRlEnv, ManagerBasedRlEnvCfg, EnvCfgBuilder,
-│   │                                    # EnvState, EnvView, VecEnv, DiffVecEnv
+│   │                                    # WeightedTerm, LocomotionVelocityEnvCfg, EnvState, EnvView,
+│   │                                    # VecEnv, DiffVecEnv
 │   └── mdp/                             # Domain-agnostic MDP terms ("lab::*")
 │       ├── commands.rs                  # Velocity2dCommand, NullCommand
 │       ├── observations.rs              # Proprio, height_scan, joint_pos_sin_cos, ...
@@ -43,7 +44,7 @@ crates/surprise-lab/src/                 # Mirrors upstream isaaclab
 
 crates/surprise-mimic/src/               # Mirrors upstream BeyondMimic
 ├── lib.rs                               # Subpackage module tree + Error / Result (no flat re-exports)
-├── tracking_env_cfg.rs                  # 4 Surprise-Mimic-* presets, register_plugin,
+├── tracking_env_cfg.rs                  # TrackingEnvCfg + 4 Surprise-Mimic-* presets, register_plugin,
 │                                        # build_mimic_env_options (mirrors tracking_env_cfg.py)
 ├── mdp/                                 # Motion-tracking MDP terms ("mimic::*")
 │   ├── commands.rs                      # MotionCommand, MotionReferenceBaseController
@@ -127,6 +128,33 @@ cargo x evaluate \
   --robot-config configs/robots/beni.toml \
   --checkpoint logs/ckpt/<run>/model_1999.bpk \
   --output runs/eval_beni_vel.json
+```
+
+## Typed Task Configurations (`TrackingEnvCfg` & `LocomotionVelocityEnvCfg`)
+
+To mirror Isaac Lab's `@configclass` inheritance pattern in Rust, Surprise Lab provides strongly-typed per-task configuration structs on top of `ManagerBasedRlEnvCfg`:
+
+- **`surprise_mimic::tracking_env_cfg::TrackingEnvCfg`** (1:1 mirror of BeyondMimic's `tracking_env_cfg.py`) — owns typed `TrackingRewardsCfg`, `TrackingTerminationsCfg`, `MotionCommandParams`, `history_len`, and `enable_corruption`, plus composable helpers (`enable_grounded_shaping`, `enable_upright_push`).
+- **`surprise_lab::envs::LocomotionVelocityEnvCfg`** (mirror of Isaac Lab's `velocity_env_cfg.py`) — owns typed velocity command, observation, reward, and termination sub-configs for zero-mocap locomotion presets.
+
+Every parameterized reward term is modeled as `Option<WeightedTerm<P>>` (from `surprise_lab::envs::WeightedTerm`), and parameter-free terms as `Option<f64>` or `bool`. Instead of string-keyed patching or ad-hoc CLI `--set` overrides, task authors mutate fields directly, disable any term with `= None` (or `false`), compose presets in plain Rust with compile-time checking, and lower into `ManagerBasedRlEnvCfg` via `into_env_cfg()` / `From<...> for ManagerBasedRlEnvCfg` (or `.into_play()` for clean evaluation):
+
+```rust
+use surprise_lab::envs::ManagerBasedRlEnvCfg;
+use surprise_mimic::tracking_env_cfg::TrackingEnvCfg;
+
+let mut cfg = TrackingEnvCfg::flat();
+cfg.task_id = "Surprise-Mimic-Humanoid-GroundedPush-v0".into();
+cfg.enable_grounded_shaping();
+cfg.enable_upright_push();
+if let Some(foot_pos) = cfg.rewards.foot_pos.as_mut() {
+    foot_pos.weight = 1.2;
+    foot_pos.params.std = 0.10;
+}
+cfg.rewards.term_barrier = None; // disable term cleanly without string keys
+
+let train_cfg: ManagerBasedRlEnvCfg = cfg.clone().into();
+let play_cfg: ManagerBasedRlEnvCfg = cfg.into_play();
 ```
 
 ## Authoring Custom Tasks (`EnvCfgBuilder` & `register_env_task`)

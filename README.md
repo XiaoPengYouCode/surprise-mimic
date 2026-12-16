@@ -91,8 +91,8 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 
 | Crate | Responsibility |
 | --- | --- |
-| [`surprise-lab`](crates/surprise-lab) | Unified manager-based RL environment (`ManagerBasedRlEnv`), 9 peer runtime managers, `TermRegistry`, built-in `mdp::*` terms, and procedural terrain |
-| [`surprise-mimic`](crates/surprise-mimic) | Motion-tracking task plugin (`MotionCommand`, `mimic::*` MDP terms, `MotionLibrary`, ONNX base controller, and `Surprise-Mimic-*` presets) |
+| [`surprise-lab`](crates/surprise-lab) | Unified manager-based RL environment (`ManagerBasedRlEnv`), typed task configs (`LocomotionVelocityEnvCfg`), 9 peer runtime managers, `TermRegistry`, built-in `mdp::*` terms, and procedural terrain |
+| [`surprise-mimic`](crates/surprise-mimic) | Motion-tracking task plugin (`TrackingEnvCfg`, `MotionCommand`, `mimic::*` MDP terms, `MotionLibrary`, ONNX base controller, and `Surprise-Mimic-*` presets) |
 | [`surprise-train`](crates/surprise-train) | Unified on-policy BPTT runner, task registry, model export, checkpoints, evaluation, and rollout recording |
 | [`surprise-po`](crates/surprise-po) | Burn actor/critic networks (`MimicDualStream`, `FeedForward`, `Recurrent`), action-target regression, and Burnpack checkpoints |
 | [`surprise-engine`](crates/surprise-engine) | Multi-robot differentiable CubeCL Metal physics solver (`ForestEngine`) and generic kinematics |

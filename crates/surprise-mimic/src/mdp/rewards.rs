@@ -55,6 +55,16 @@ pub struct FootLandingImpactParams {
     pub vel_tol: f64,
 }
 
+impl Default for FootLandingImpactParams {
+    fn default() -> Self {
+        Self {
+            height: 0.06,
+            height_scale: 0.015,
+            vel_tol: 0.15,
+        }
+    }
+}
+
 /// Parameters for `"mimic::term_barrier"`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TermBarrierParams {
@@ -62,6 +72,17 @@ pub struct TermBarrierParams {
     pub height_scale: f64,
     pub tilt_margin: f64,
     pub tilt_scale: f64,
+}
+
+impl Default for TermBarrierParams {
+    fn default() -> Self {
+        Self {
+            height_margin: 0.08,
+            height_scale: 0.17,
+            tilt_margin: 0.10,
+            tilt_scale: 0.70,
+        }
+    }
 }
 
 /// Parameters for `"mimic::soft_landing_absorption"`.
@@ -78,6 +99,24 @@ pub struct SoftLandingAbsorptionParams {
     pub leg_speed_limit: f64,
     pub leg_speed_scale: f64,
     pub leg_speed_w: f64,
+}
+
+impl Default for SoftLandingAbsorptionParams {
+    fn default() -> Self {
+        Self {
+            rebound_v: 0.05,
+            rebound_std: 0.25,
+            rebound_w: 0.025,
+            overshoot_z: 0.118,
+            overshoot_std: 0.020,
+            overshoot_w: 0.020,
+            calm_std: 0.35,
+            calm_w: 0.015,
+            leg_speed_limit: 28.0,
+            leg_speed_scale: 12.0,
+            leg_speed_w: -0.008,
+        }
+    }
 }
 
 fn validate_std(func: &str, raw: &serde_json::Value) -> LabResult<()> {

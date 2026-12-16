@@ -8,11 +8,11 @@
 //! can register domain-specific MDP terms without modifying `surprise-lab`.
 
 use crate::envs::mdp;
-use crate::envs::mdp::commands::{JumpCommandParams, VelocityCommandParams};
+use crate::envs::velocity_env_cfg::LocomotionVelocityEnvCfg;
 use crate::error::{Error, Result};
 use crate::managers::action_cfg::{ActionManagerCfg, ActionTerm};
 use crate::managers::curriculum_cfg::{CurriculumManagerCfg, CurriculumTerm};
-use crate::managers::metrics_cfg::{MetricKind, MetricTermCfg, MetricsManagerCfg};
+use crate::managers::metrics_cfg::MetricsManagerCfg;
 use crate::managers::term_registry;
 use crate::scene::{InteractiveSceneCfg, SceneEntityCfg};
 use crate::sensors::{ContactBodyFilter, SensorKind, SensorManagerCfg};
@@ -1372,142 +1372,14 @@ impl ManagerBasedRlEnvCfg {
     /// (`Surprise-Velocity-Flat-v0`).
     #[must_use]
     pub fn velocity_flat() -> Self {
-        let sim = SimCfg::default();
-        let policy_terms = vec![
-            mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
-            mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
-            mdp::observations::joint_pos_rel("joint_pos", JointMask::PositionOnly).with_noise(0.01),
-            mdp::observations::joint_vel("joint_vel", 0.2, JointMask::All).with_noise(0.10),
-            mdp::observations::last_action("last_action"),
-            mdp::observations::velocity_command("velocity_command", None),
-        ];
-        let mut critic_terms = policy_terms.clone();
-        for t in &mut critic_terms {
-            t.noise = 0.0;
-        }
-        critic_terms.extend([
-            mdp::observations::base_lin_vel("base_lin_vel", 1.0),
-            mdp::observations::root_height("root_height"),
-            mdp::observations::domain_context("domain_context"),
-        ]);
-        let mut events = EventManagerCfg::standard_reset_dr();
-        events.upsert(EventTermCfg::new(
-            "push_robot",
-            EventMode::Interval {
-                prob_per_step: 0.008,
-            },
-            EventTerm::PushRobot {
-                lin_vel: [0.40, 0.40, 0.08],
-                ang_vel: [0.35, 0.35, 0.40],
-                gate: PushGate::UprightGrounded {
-                    min_up_z: 0.80,
-                    min_z: 0.10,
-                    max_z: 1.50,
-                },
-            },
-        ));
-        Self {
-            task_id: crate::registry::TASK_VELOCITY_FLAT.into(),
-            sim,
-            scene: InteractiveSceneCfg::default(),
-            terrain: TerrainCfg::Plane,
-            actions: ActionManagerCfg::model_default(),
-            sensors: SensorManagerCfg::standard_locomotion(),
-            commands: CommandManagerCfg {
-                terms: vec![mdp::commands::velocity_2d(
-                    "base_velocity",
-                    VelocityCommandParams {
-                        lin_vel_x: [-0.8, 1.2],
-                        lin_vel_y: [-0.4, 0.4],
-                        ang_vel_z: [-1.0, 1.0],
-                        resample_prob: 0.005,
-                        standing_prob: 0.15,
-                    },
-                )],
-            },
-            observations: ObservationManagerCfg {
-                enable_corruption: true,
-                groups: vec![
-                    ObsGroupCfg {
-                        name: "policy".into(),
-                        history_len: 1,
-                        enable_corruption: true,
-                        terms: policy_terms,
-                    },
-                    ObsGroupCfg {
-                        name: "critic".into(),
-                        history_len: 1,
-                        enable_corruption: false,
-                        terms: critic_terms,
-                    },
-                ],
-            },
-            events,
-            rewards: RewardManagerCfg {
-                terms: vec![
-                    mdp::rewards::track_lin_vel_xy("track_lin_vel_xy", 2.0, 0.5, None),
-                    mdp::rewards::track_ang_vel_z("track_ang_vel_z", 1.0, 0.5, None),
-                    mdp::rewards::base_height_target("base_height", 1.0, 0.0, 0.15),
-                    mdp::rewards::flat_orientation_l2("flat_orientation", -2.0),
-                    mdp::rewards::lin_vel_z_l2("lin_vel_z", -0.5),
-                    mdp::rewards::ang_vel_xy_l2("ang_vel_xy", -0.05),
-                    mdp::rewards::joint_pos_default_l2(
-                        "joint_posture",
-                        -0.25,
-                        JointMask::PositionOnly,
-                    ),
-                    mdp::rewards::action_smoothness_l2("action_smoothness", -0.05),
-                    mdp::rewards::joint_pos_limits("joint_limit", -2.0),
-                    mdp::rewards::alive_bonus("alive", 0.5),
-                ],
-            },
-            terminations: TerminationManagerCfg {
-                terms: vec![
-                    mdp::terminations::base_height_below_ratio("base_height_below", 0.55),
-                    mdp::terminations::base_tilt_exceeds("base_tilt", 0.6),
-                    mdp::terminations::non_finite_state("non_finite"),
-                    mdp::terminations::time_out("time_out", Some(sim.episode_max_steps)),
-                ],
-            },
-            curriculum: CurriculumManagerCfg::default(),
-            metrics: MetricsManagerCfg::standard_locomotion(),
-        }
+        LocomotionVelocityEnvCfg::velocity_flat().into_env_cfg()
     }
 
     /// Zero-mocap wheel-legged velocity locomotion with 360-degree `sin/cos` wheel joint encoding
     /// and upper-body floor clearance guard (`Surprise-Velocity-WheelLegged-v0`).
     #[must_use]
     pub fn velocity_wheel_legged() -> Self {
-        let mut cfg = Self::velocity_flat();
-        cfg.task_id = crate::registry::TASK_VELOCITY_WHEEL_LEGGED.into();
-        cfg.commands = CommandManagerCfg {
-            terms: vec![mdp::commands::velocity_2d(
-                "base_velocity",
-                VelocityCommandParams {
-                    lin_vel_x: [-1.5, 1.5],
-                    lin_vel_y: [0.0, 0.0],
-                    ang_vel_z: [-2.0, 2.0],
-                    resample_prob: 0.005,
-                    standing_prob: 0.15,
-                },
-            )],
-        };
-        for group in &mut cfg.observations.groups {
-            group.terms.insert(
-                3,
-                mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
-            );
-        }
-        cfg.rewards.upsert(mdp::rewards::torso_clearance_penalty(
-            "torso_clearance",
-            -1.0,
-            0.014,
-            0.08,
-            0.16,
-        ));
-        cfg.terminations
-            .upsert(mdp::terminations::torso_clearance("torso_clearance", 0.002));
-        cfg
+        LocomotionVelocityEnvCfg::velocity_wheel_legged().into_env_cfg()
     }
 
     /// Zero-mocap closed-chain wheel-legged velocity locomotion for SE3 SerialLeg
@@ -1515,132 +1387,14 @@ impl ManagerBasedRlEnvCfg {
     /// + 360-degree wheel `sin/cos`, while critic observes all joints including passive knees/couplers.
     #[must_use]
     pub fn velocity_serialleg() -> Self {
-        let sim = SimCfg::default();
-        let policy_terms = vec![
-            mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
-            mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
-            mdp::observations::joint_pos_rel("actuated_leg_pos", JointMask::ActuatedPositionOnly)
-                .with_noise(0.01),
-            mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
-            mdp::observations::joint_vel("actuated_joint_vel", 0.2, JointMask::ActuatedAll)
-                .with_noise(0.10),
-            mdp::observations::last_action("last_action"),
-            mdp::observations::velocity_command("velocity_command", None),
-        ];
-        let critic_terms = vec![
-            mdp::observations::projected_gravity("projected_gravity"),
-            mdp::observations::base_ang_vel("base_ang_vel", 0.5),
-            mdp::observations::joint_pos_rel("all_joint_pos", JointMask::All),
-            mdp::observations::joint_pos_sin_cos("wheel_pos_sincos", JointMask::VelocityOnly),
-            mdp::observations::joint_vel("all_joint_vel", 0.2, JointMask::All),
-            mdp::observations::last_action("last_action"),
-            mdp::observations::velocity_command("velocity_command", None),
-            mdp::observations::base_lin_vel("base_lin_vel", 1.0),
-            mdp::observations::root_height("root_height"),
-            mdp::observations::domain_context("domain_context"),
-        ];
-        let mut events = EventManagerCfg::standard_reset_dr();
-        events.upsert(EventTermCfg::new(
-            "push_robot",
-            EventMode::Interval {
-                prob_per_step: 0.008,
-            },
-            EventTerm::PushRobot {
-                lin_vel: [0.35, 0.35, 0.05],
-                ang_vel: [0.30, 0.30, 0.35],
-                gate: PushGate::UprightGrounded {
-                    min_up_z: 0.80,
-                    min_z: 0.14,
-                    max_z: 0.40,
-                },
-            },
-        ));
-        Self {
-            task_id: crate::registry::TASK_VELOCITY_SERIALLEG.into(),
-            sim,
-            scene: InteractiveSceneCfg::default(),
-            terrain: TerrainCfg::Plane,
-            actions: ActionManagerCfg::model_default(),
-            sensors: SensorManagerCfg::standard_locomotion(),
-            commands: CommandManagerCfg {
-                terms: vec![mdp::commands::velocity_2d(
-                    "base_velocity",
-                    VelocityCommandParams {
-                        lin_vel_x: [-1.5, 1.5],
-                        lin_vel_y: [0.0, 0.0],
-                        ang_vel_z: [-2.0, 2.0],
-                        resample_prob: 0.005,
-                        standing_prob: 0.15,
-                    },
-                )],
-            },
-            observations: ObservationManagerCfg {
-                enable_corruption: true,
-                groups: vec![
-                    ObsGroupCfg {
-                        name: "policy".into(),
-                        history_len: 1,
-                        enable_corruption: true,
-                        terms: policy_terms,
-                    },
-                    ObsGroupCfg {
-                        name: "critic".into(),
-                        history_len: 1,
-                        enable_corruption: false,
-                        terms: critic_terms,
-                    },
-                ],
-            },
-            events,
-            rewards: RewardManagerCfg {
-                terms: vec![
-                    mdp::rewards::track_lin_vel_xy("track_lin_vel_xy", 2.5, 0.5, None),
-                    mdp::rewards::track_ang_vel_z("track_ang_vel_z", 1.2, 0.5, None),
-                    mdp::rewards::base_height_target("base_height", 1.5, 0.0, 0.08),
-                    mdp::rewards::flat_orientation_l2("flat_orientation", -3.0),
-                    mdp::rewards::lin_vel_z_l2("lin_vel_z", -0.5),
-                    mdp::rewards::ang_vel_xy_l2("ang_vel_xy", -0.08),
-                    mdp::rewards::joint_pos_default_l2(
-                        "joint_posture",
-                        -0.30,
-                        JointMask::ActuatedPositionOnly,
-                    ),
-                    mdp::rewards::action_smoothness_l2("action_smoothness", -0.05),
-                    mdp::rewards::joint_pos_limits("joint_limit", -2.0),
-                    mdp::rewards::alive_bonus("alive", 0.5),
-                ],
-            },
-            terminations: TerminationManagerCfg {
-                terms: vec![
-                    mdp::terminations::base_height_below_ratio("base_height_below", 0.55),
-                    mdp::terminations::base_tilt_exceeds("base_tilt", 0.80),
-                    mdp::terminations::non_finite_state("non_finite"),
-                    mdp::terminations::time_out("time_out", Some(sim.episode_max_steps)),
-                ],
-            },
-            curriculum: CurriculumManagerCfg::default(),
-            metrics: MetricsManagerCfg::standard_locomotion(),
-        }
+        LocomotionVelocityEnvCfg::velocity_serialleg().into_env_cfg()
     }
 
     /// Zero-mocap rough-terrain velocity locomotion for humanoids (`Surprise-Velocity-Rough-v0`):
     /// uses Isaac Lab-style multi-tile curriculum heightfield + asymmetric `HeightScan` critic.
     #[must_use]
     pub fn velocity_rough() -> Self {
-        let mut cfg = Self::velocity_flat();
-        cfg.task_id = crate::registry::TASK_VELOCITY_ROUGH.into();
-        cfg.terrain = TerrainCfg::rough_locomotion();
-        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
-        if let Some(critic) = cfg.observations.group_mut("critic") {
-            critic.terms.push(mdp::observations::height_scan(
-                "height_scan",
-                [1.2, 0.8],
-                0.2,
-                0.75,
-                true,
-            ));
-        }
-        cfg
+        LocomotionVelocityEnvCfg::velocity_rough().into_env_cfg()
     }
 
     /// Zero-mocap rough-terrain closed-chain velocity locomotion for SE3 SerialLeg
@@ -1648,284 +1402,33 @@ impl ManagerBasedRlEnvCfg {
     /// asymmetric `HeightScan` critic across random cobbles, waves, 14° slopes, and bumps.
     #[must_use]
     pub fn velocity_serialleg_rough() -> Self {
-        let mut cfg = Self::velocity_serialleg();
-        cfg.task_id = crate::registry::TASK_VELOCITY_SERIALLEG_ROUGH.into();
-        cfg.terrain = TerrainCfg::serialleg_rough();
-        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
-        cfg.rewards.upsert(mdp::rewards::action_smoothness_l2(
-            "action_smoothness",
-            -0.15,
-        ));
-        if let Some(critic) = cfg.observations.group_mut("critic") {
-            critic.terms.push(mdp::observations::height_scan(
-                "height_scan",
-                [1.0, 0.6],
-                0.2,
-                0.22,
-                true,
-            ));
-        }
-        cfg
+        LocomotionVelocityEnvCfg::velocity_serialleg_rough().into_env_cfg()
     }
 
     /// Zero-TO differentiable jumping + locomotion for SE3 SerialLeg (`Surprise-Jump-SerialLeg-v0`).
     #[must_use]
     pub fn jump_serialleg() -> Self {
-        let mut cfg = Self::velocity_serialleg();
-        cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG.into();
-        cfg.commands = CommandManagerCfg {
-            terms: vec![
-                mdp::commands::velocity_2d(
-                    "base_velocity",
-                    VelocityCommandParams {
-                        lin_vel_x: [-0.9, 1.0],
-                        lin_vel_y: [0.0, 0.0],
-                        ang_vel_z: [-1.5, 1.5],
-                        resample_prob: 0.005,
-                        standing_prob: 0.35,
-                    },
-                ),
-                mdp::commands::jump(
-                    "jump",
-                    JumpCommandParams {
-                        target_apex_height: [0.22, 0.42],
-                        active_steps: 50,
-                        trigger_prob: 0.03,
-                        min_cooldown_steps: 0,
-                        apex_phase: 0.56,
-                        apex_phase_std: 0.09,
-                    },
-                ),
-            ],
-        };
-        for group in &mut cfg.observations.groups {
-            group
-                .terms
-                .push(mdp::observations::jump_command("jump_command", None));
-        }
-        cfg.rewards.upsert(mdp::rewards::jump_apex_height(
-            "jump_apex_height",
-            35.0,
-            0.28,
-            0.09,
-            None,
-        ));
-        cfg.rewards.upsert(mdp::rewards::action_smoothness_l2(
-            "action_smoothness",
-            -0.10,
-        ));
-        // Allow deep pre-jump crouching (~0.10 m) without triggering a false fall kill.
-        cfg.terminations
-            .upsert(mdp::terminations::base_height_below_ratio(
-                "base_height_below",
-                0.42,
-            ));
-        cfg
+        LocomotionVelocityEnvCfg::jump_serialleg().into_env_cfg()
     }
 
     /// Zero-TO rough-terrain running + jumping for SE3 SerialLeg (`Surprise-Jump-SerialLeg-Rough-v0`).
     #[must_use]
     pub fn jump_serialleg_rough() -> Self {
-        let mut cfg = Self::jump_serialleg();
-        cfg.task_id = crate::registry::TASK_JUMP_SERIALLEG_ROUGH.into();
-        cfg.terrain = TerrainCfg::serialleg_rough();
-        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
-        cfg.metrics.upsert(MetricTermCfg {
-            name: "jump".into(),
-            kind: MetricKind::JumpStats,
-        });
-        cfg.rewards.upsert(mdp::rewards::action_smoothness_l2(
-            "action_smoothness",
-            -0.12,
-        ));
-        if let Some(critic) = cfg.observations.group_mut("critic") {
-            critic.terms.push(mdp::observations::height_scan(
-                "height_scan",
-                [1.0, 0.6],
-                0.2,
-                0.22,
-                true,
-            ));
-        }
-        cfg
+        LocomotionVelocityEnvCfg::jump_serialleg_rough().into_env_cfg()
     }
 
     /// Command-free upright stand-up & balance recovery task for SE3 SerialLeg
-    /// (`Surprise-StandUp-SerialLeg-v0`), authored via [`crate::envs::builder::EnvCfgBuilder`].
+    /// (`Surprise-StandUp-SerialLeg-v0`).
     #[must_use]
     pub fn standup_serialleg() -> Self {
-        use crate::envs::builder::{
-            EventManagerBuilder, ObsGroupBuilder, RewardManagerBuilder, TerminationManagerBuilder,
-        };
-        let sim = SimCfg {
-            control_dt: 0.02,
-            episode_max_steps: 250,
-            eval_horizon: None,
-        };
-        let policy_group = ObsGroupBuilder::new("policy")
-            .history_len(1)
-            .corruption(true)
-            .noisy_term(
-                mdp::observations::projected_gravity("projected_gravity"),
-                0.05,
-            )
-            .noisy_term(mdp::observations::base_ang_vel("base_ang_vel", 0.5), 0.10)
-            .noisy_term(
-                mdp::observations::joint_pos_rel(
-                    "actuated_leg_pos",
-                    JointMask::ActuatedPositionOnly,
-                ),
-                0.01,
-            )
-            .term(mdp::observations::joint_pos_sin_cos(
-                "wheel_pos_sincos",
-                JointMask::VelocityOnly,
-            ))
-            .noisy_term(
-                mdp::observations::joint_vel("actuated_joint_vel", 0.2, JointMask::ActuatedAll),
-                0.10,
-            )
-            .term(mdp::observations::last_action("last_action"))
-            .build();
-        let critic_group = ObsGroupBuilder::new("critic")
-            .history_len(1)
-            .corruption(false)
-            .term(mdp::observations::projected_gravity("projected_gravity"))
-            .term(mdp::observations::base_ang_vel("base_ang_vel", 0.5))
-            .term(mdp::observations::joint_pos_rel(
-                "all_joint_pos",
-                JointMask::All,
-            ))
-            .term(mdp::observations::joint_pos_sin_cos(
-                "wheel_pos_sincos",
-                JointMask::VelocityOnly,
-            ))
-            .term(mdp::observations::joint_vel(
-                "all_joint_vel",
-                0.2,
-                JointMask::All,
-            ))
-            .term(mdp::observations::last_action("last_action"))
-            .term(mdp::observations::base_lin_vel("base_lin_vel", 1.0))
-            .term(mdp::observations::root_height("root_height"))
-            .term(mdp::observations::domain_context("domain_context"))
-            .build();
-
-        Self::builder(crate::registry::TASK_STANDUP_SERIALLEG)
-            .sim(sim)
-            .terrain(TerrainCfg::Plane)
-            .actions(ActionManagerCfg::model_default())
-            .sensors(SensorManagerCfg::standard_locomotion())
-            .command(mdp::commands::null("null"))
-            .obs_corruption(true)
-            .obs_group(policy_group)
-            .obs_group(critic_group)
-            .events(
-                EventManagerBuilder::standard_reset_dr()
-                    .on_reset_preserve_on_play(
-                        "reset_pose",
-                        EventTerm::ResetPoseNoise {
-                            pos: [0.05, 0.05, 0.02],
-                            rot_axis: [0.45, 0.45, 0.40],
-                            joints: 0.0,
-                        },
-                    )
-                    .on_interval(
-                        "push_robot",
-                        0.01,
-                        EventTerm::PushRobot {
-                            lin_vel: [0.35, 0.35, 0.05],
-                            ang_vel: [0.35, 0.35, 0.35],
-                            gate: PushGate::Always,
-                        },
-                    )
-                    .build(),
-            )
-            .rewards(
-                RewardManagerBuilder::new()
-                    .term(mdp::rewards::base_height_target(
-                        "base_height",
-                        2.5,
-                        0.0,
-                        0.08,
-                    ))
-                    .term(mdp::rewards::flat_orientation_l2("flat_orientation", -4.0))
-                    .term(mdp::rewards::lin_vel_z_l2("lin_vel_z", -0.5))
-                    .term(mdp::rewards::ang_vel_xy_l2("ang_vel_xy", -0.1))
-                    .term(mdp::rewards::joint_pos_default_l2(
-                        "joint_posture",
-                        -0.4,
-                        JointMask::ActuatedPositionOnly,
-                    ))
-                    .term(mdp::rewards::action_smoothness_l2(
-                        "action_smoothness",
-                        -0.08,
-                    ))
-                    .term(mdp::rewards::action_l2("action_l2", -0.02))
-                    .term(mdp::rewards::torque_l2("torque_l2", -1e-4))
-                    .term(mdp::rewards::joint_acc_l2("joint_acc_l2", -2e-4))
-                    .term(mdp::rewards::joint_pos_limits("joint_limit", -2.0))
-                    .term(mdp::rewards::alive_bonus("alive", 1.0))
-                    .build(),
-            )
-            .terminations(
-                TerminationManagerBuilder::new()
-                    .term(mdp::terminations::base_height_below_ratio(
-                        "base_height_below",
-                        0.30,
-                    ))
-                    .term(mdp::terminations::base_tilt_exceeds("base_tilt", 0.92))
-                    .term(mdp::terminations::non_finite_state("non_finite"))
-                    .term(mdp::terminations::time_out(
-                        "time_out",
-                        Some(sim.episode_max_steps),
-                    ))
-                    .build(),
-            )
-            .metrics(MetricsManagerCfg::standard_locomotion())
-            .build_unchecked()
+        LocomotionVelocityEnvCfg::standup_serialleg().into_env_cfg()
     }
 
     /// Isaac Lab / `mjlab` sim-to-real RMA locomotion showcase for SE3 SerialLeg
     /// (`Surprise-Locomotion-SerialLeg-Rma-v0`).
     #[must_use]
     pub fn locomotion_serialleg_rma() -> Self {
-        let mut cfg = Self::velocity_serialleg_rough()
-            .into_builder()
-            .task_id(crate::registry::TASK_LOCOMOTION_SERIALLEG_RMA)
-            .sensors(SensorManagerCfg::standard_locomotion().with_illegal_contact(1.0))
-            .action_delay(crate::managers::action_cfg::ActionDelayCfg::fixed(1))
-            .event(EventTermCfg::new(
-                "randomize_physics",
-                EventMode::Reset,
-                EventTerm::RandomizePhysics {
-                    mass_scale: [0.85, 1.15],
-                    kp_scale: [0.85, 1.15],
-                    kv_scale: [0.85, 1.15],
-                    motor_strength_scale: [0.85, 1.15],
-                    joint_friction_scale: [0.5, 1.5],
-                    restitution_range: [0.0, 0.05],
-                },
-            ))
-            .reward(mdp::rewards::feet_air_time(
-                "feet_air_time",
-                0.25,
-                0.15,
-                None,
-            ))
-            .reward(mdp::rewards::action_l2("action_l2", -0.01))
-            .reward(mdp::rewards::torque_l2("torque_l2", -1e-4))
-            .reward(mdp::rewards::joint_acc_l2("joint_acc_l2", -1e-4))
-            .termination(mdp::terminations::illegal_contact(
-                "illegal_contact",
-                2500.0,
-                Some("contact_illegal".into()),
-            ))
-            .build_unchecked();
-        if let Some(policy) = cfg.observations.group_mut("policy") {
-            policy.history_len = 5;
-        }
-        cfg
+        LocomotionVelocityEnvCfg::locomotion_serialleg_rma().into_env_cfg()
     }
 
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),
