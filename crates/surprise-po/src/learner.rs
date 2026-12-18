@@ -1,7 +1,9 @@
 use crate::random::Key;
 use burn::tensor::{Bool, DType, Device, Tensor, TensorData};
 
-use crate::network::{Actor, Critic, LATENT, TAIL};
+use crate::network::{
+    Actor, Critic, FRAMES, LATENT, TAIL, expand_policy_frame_grad, policy_frames,
+};
 use crate::optim::{Accumulator, LrScheduleCfg, Optimizer, ema};
 use crate::window::{ActionLayout, action_targets_grouped, indices};
 use crate::{Error, PolicyArch, PolicySpec, Result, RobotMetadata, td_lambda};
@@ -73,13 +75,20 @@ impl WindowBatch {
                 actual: format!("{:?}", spec.arch()),
             });
         }
+        let compact_hist = FRAMES * spec.hist_channels();
+        let hist_w = self.history.dims()[2];
+        let expected_hist = if hist_w == compact_hist {
+            compact_hist
+        } else {
+            spec.history_dim
+        };
         validate_window_dims(
             &self.reward,
             &self.terminal,
             &self.done,
             &self.next_value,
             &[
-                ("window history", &self.history, spec.history_dim),
+                ("window history", &self.history, expected_hist),
                 ("window goal", &self.goal, spec.goal_dim),
                 ("window action", &self.action, spec.joints),
                 (
@@ -92,6 +101,15 @@ impl WindowBatch {
             ],
         )
     }
+}
+
+/// Compact per-step dual-stream outputs with knot frames already extracted (for `linear-frames`).
+pub struct CompactActorStep {
+    pub action: Tensor<2>,
+    pub latent: Tensor<2>,
+    pub history_frames: Tensor<2>,
+    pub goal_compact: Tensor<2>,
+    pub dynamic_goal: Tensor<2>,
 }
 
 /// A time-major rollout consumed by one feed-forward learner update (non-Mimic tasks).
@@ -587,6 +605,41 @@ impl Learner {
         Ok((action, latent))
     }
 
+    /// Runs the live dual-stream actor and returns compact knot-extracted history/goal tensors
+    /// so BPTT rollouts avoid storing or re-slicing unused intermediate frames under `linear-frames`.
+    pub fn act_with_latent_compact(
+        &self,
+        history: &Tensor<2>,
+        goal: &Tensor<2>,
+    ) -> Result<CompactActorStep> {
+        self.check_actor_inputs(history, goal)?;
+        let static_dim = self.spec.static_goal_dim();
+        let history_frames = policy_frames(history, self.spec.hist_channels());
+        let static_goal = goal.clone().slice_dim(1, 0..static_dim).without_autodiff();
+        let dynamic_goal = goal.clone().slice_dim(1, static_dim..self.spec.goal_dim);
+        let latent = self
+            .actor
+            .encode_frames(&static_goal, self.precision)
+            .without_autodiff();
+        let action =
+            self.actor
+                .decode_frames(&latent, &history_frames, &dynamic_goal, self.precision);
+        Ok(CompactActorStep {
+            action,
+            latent,
+            history_frames,
+            goal_compact: goal.clone(),
+            dynamic_goal,
+        })
+    }
+
+    /// Pre-allocates the zero gap tensor used by [`Self::actor_vjp_from_latent_compact`] to expand
+    /// 4-knot history gradients back to the full 10-frame history width.
+    #[must_use]
+    pub fn history_gap_zeros(&self, batch: usize, device: &Device) -> Tensor<2> {
+        Tensor::zeros([batch, 2 * self.spec.hist_channels()], (device, DType::F32))
+    }
+
     /// Runs the EMA actor at rollout precision.
     pub fn ema_act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
         self.check_actor_inputs(history, goal)?;
@@ -818,6 +871,71 @@ impl Learner {
         ))
     }
 
+    /// Like [`Self::actor_vjp_from_latent`], but takes knot-extracted `history_frames` directly
+    /// and expands the resulting gradient back to the full 10-frame history width.
+    pub fn actor_vjp_from_latent_compact(
+        &self,
+        history_frames: &Tensor<2>,
+        latent: &Tensor<2>,
+        dynamic_goal: &Tensor<2>,
+        cotangent: &Tensor<2>,
+        zeros_gap: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        let batch = history_frames.dims()[0];
+        let compact_hist = FRAMES * self.spec.hist_channels();
+        if history_frames.dims() != [batch, compact_hist] {
+            return Err(Error::ShapeMismatch {
+                context: "compact actor history",
+                expected: format!("[{batch}, {compact_hist}]"),
+                actual: format!("{:?}", history_frames.dims()),
+            });
+        }
+        if latent.dims() != [batch, LATENT] {
+            return Err(Error::ShapeMismatch {
+                context: "actor latent",
+                expected: format!("[{batch}, {LATENT}]"),
+                actual: format!("{:?}", latent.dims()),
+            });
+        }
+        if dynamic_goal.dims() != [batch, TAIL] {
+            return Err(Error::ShapeMismatch {
+                context: "actor dynamic goal",
+                expected: format!("[{batch}, {TAIL}]"),
+                actual: format!("{:?}", dynamic_goal.dims()),
+            });
+        }
+        if cotangent.dims() != [batch, self.spec.joints] {
+            return Err(Error::ShapeMismatch {
+                context: "actor cotangent",
+                expected: format!("[{batch}, {}]", self.spec.joints),
+                actual: format!("{:?}", cotangent.dims()),
+            });
+        }
+        let h = history_frames
+            .clone()
+            .without_autodiff()
+            .autodiff()
+            .require_grad();
+        let dg = dynamic_goal
+            .clone()
+            .without_autodiff()
+            .autodiff()
+            .require_grad();
+        let lat = latent.clone().without_autodiff();
+        let out = self.actor.decode_frames(&lat, &h, &dg, self.precision);
+        let mut grads = (out * cotangent.clone().without_autodiff())
+            .sum()
+            .backward();
+        let d_h_compact = h
+            .grad_remove(&mut grads)
+            .ok_or(Error::MissingGradient("actor history"))?;
+        let d_dg = dg
+            .grad_remove(&mut grads)
+            .ok_or(Error::MissingGradient("actor dynamic goal"))?;
+        let d_h = expand_policy_frame_grad(&d_h_compact, self.spec.hist_channels(), zeros_gap);
+        Ok((d_h, d_dg))
+    }
+
     /// Fits the actor and critic with the reference per-update regression sample count.
     pub fn update(
         &mut self,
@@ -920,6 +1038,7 @@ impl Learner {
             .clone()
             .without_autodiff()
             .reshape([m, self.spec.critic_dim]);
+        let pre_norm = self.critic.normalize(&pre).cast(self.precision);
         let post = critic_post
             .clone()
             .without_autodiff()
@@ -937,13 +1056,18 @@ impl Learner {
                 for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
                     let row = chunk * chunk_rows;
                     let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
-                    let pred = model.value(&pre.clone().select(0, ix.clone()), self.precision);
+                    let pred = model
+                        .value_normalized(&pre_norm.clone().select(0, ix.clone()), self.precision);
                     let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
                     gradients.add(&loss, model.net.params())?;
                     losses.push(loss.without_autodiff());
                 }
-                self.critic_opt
-                    .step(self.critic.net.params_mut(), gradients, &self.lr_schedule)?;
+                self.critic_opt.step(
+                    self.critic.net.params_mut(),
+                    gradients,
+                    &self.lr_schedule,
+                    self.precision,
+                )?;
             }
         }
         let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
@@ -1036,8 +1160,12 @@ impl Learner {
                 gradients.add(&loss, model.params())?;
                 losses.push(loss.without_autodiff());
             }
-            self.actor_opt
-                .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
+            self.actor_opt.step(
+                self.actor.params_mut(),
+                gradients,
+                &self.lr_schedule,
+                self.precision,
+            )?;
         }
         let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
@@ -1147,8 +1275,12 @@ impl Learner {
                     losses.push(loss.without_autodiff());
                 }
             }
-            self.actor_opt
-                .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
+            self.actor_opt.step(
+                self.actor.params_mut(),
+                gradients,
+                &self.lr_schedule,
+                self.precision,
+            )?;
         }
         let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
@@ -1225,12 +1357,19 @@ impl Learner {
             &self.lr_schedule,
         )?;
         let reg_weight = self.regression_weight(&scale, &device);
-        let history = batch
+        let compact_hist = FRAMES * spec.hist_channels();
+        let hist_w = batch.history.dims()[2];
+        let history_raw = batch
             .history
             .clone()
             .without_autodiff()
-            .reshape([m, spec.history_dim])
+            .reshape([m, hist_w])
             .cast(self.precision);
+        let history = if hist_w == compact_hist {
+            history_raw
+        } else {
+            policy_frames(&history_raw, spec.hist_channels())
+        };
         let goal = batch
             .goal
             .clone()
@@ -1254,7 +1393,7 @@ impl Learner {
                 let x = history.clone().select(0, ix.clone());
                 let g = goal.clone().select(0, ix.clone());
                 let y = target.clone().select(0, ix);
-                let err = ((model.apply(&x, &g, self.precision) - y)
+                let err = ((model.apply_compact(&x, &g, self.precision) - y)
                     * reg_weight.clone().unsqueeze_dim(0))
                 .square()
                 .mean_dim(1)
@@ -1264,8 +1403,12 @@ impl Learner {
                 gradients.add(&loss, model.params())?;
                 losses.push(loss.without_autodiff());
             }
-            self.actor_opt
-                .step(self.actor.params_mut(), gradients, &self.lr_schedule)?;
+            self.actor_opt.step(
+                self.actor.params_mut(),
+                gradients,
+                &self.lr_schedule,
+                self.precision,
+            )?;
         }
         let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
@@ -2113,6 +2256,7 @@ mod tests {
         for precision in [DType::F32, rollout_precision(d)] {
             learner.precision = precision;
             let expected_action = learner.act(&h, &g)?;
+            let expected_action_ref = expected_action.clone();
             let (actual_action, latent) = learner.act_with_latent(&h, &g)?;
             assert!(!latent.is_autodiff());
             assert_eq!(latent.dims(), [n, LATENT]);
@@ -2135,8 +2279,11 @@ mod tests {
             assert!(actual_dh.clone().abs().max().into_scalar::<f32>() > 1e-6);
             assert!(actual_ddyn.clone().abs().max().into_scalar::<f32>() > 1e-6);
 
-            let dh_err = (expected_dh - actual_dh).abs().max().into_scalar::<f32>();
-            let ddyn_err = (expected_ddyn - actual_ddyn)
+            let dh_err = (expected_dh.clone() - actual_dh.clone())
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            let ddyn_err = (expected_ddyn.clone() - actual_ddyn.clone())
                 .abs()
                 .max()
                 .into_scalar::<f32>();
@@ -2147,6 +2294,29 @@ mod tests {
             assert!(
                 ddyn_err < 1e-6,
                 "precision={precision:?}: d_dynamic_goal mismatch {ddyn_err}"
+            );
+
+            let compact = learner.act_with_latent_compact(&h, &g)?;
+            let gap_zeros = learner.history_gap_zeros(n, d);
+            let (compact_dh, compact_ddyn) = learner.actor_vjp_from_latent_compact(
+                &compact.history_frames,
+                &compact.latent,
+                &compact.dynamic_goal,
+                &cotangent,
+                &gap_zeros,
+            )?;
+            let c_act_err = (compact.action - expected_action_ref.clone())
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            let c_dh_err = (compact_dh - actual_dh).abs().max().into_scalar::<f32>();
+            let c_ddyn_err = (compact_ddyn - actual_ddyn)
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            assert!(
+                c_act_err < 1e-6 && c_dh_err < 1e-6 && c_ddyn_err < 1e-6,
+                "precision={precision:?}: compact mismatch act={c_act_err} dh={c_dh_err} ddyn={c_ddyn_err}"
             );
         }
 

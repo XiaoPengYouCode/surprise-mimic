@@ -147,6 +147,10 @@ impl LrScheduleCfg {
 }
 
 pub(crate) fn ema<const D: usize>(old: &Tensor<D>, new: &Tensor<D>, decay: f64) -> Tensor<D> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    if let Some(out) = crate::cube_ops::try_ema(old, new, decay) {
+        return out;
+    }
     old.clone() * decay + new.clone() * (1.0 - decay)
 }
 
@@ -154,20 +158,32 @@ fn nesterov(m: &Tensor<2>, g: &Tensor<2>, beta: f64, t: f64) -> Tensor<2> {
     m.clone() * (beta / (1. - beta.powf(t + 1.))) + g.clone() * ((1. - beta) / (1. - beta.powf(t)))
 }
 
-fn orthogonalize(moment: Tensor<2>) -> Tensor<2> {
+fn orthogonalize(moment: Tensor<2>, precision: DType) -> Tensor<2> {
     let [rows, cols] = moment.dims();
     let transposed = rows > cols;
-    let mut x = if transposed {
+    let x = if transposed {
         moment.transpose()
     } else {
         moment
     };
     let norm = x.clone().square().sum().sqrt().unsqueeze_dim(0);
-    x = x / (norm + 1e-8);
-    for _ in 0..5 {
-        let a = x.clone().matmul(x.clone().transpose());
-        let b = a.clone() * -4.775 + a.clone().matmul(a) * 2.0315;
-        x = x.clone() * 3.4445 + b.matmul(x);
+    let mut x = x / (norm + 1e-8);
+    if precision != DType::F32 {
+        x = x.cast(precision);
+        for _ in 0..5 {
+            let a = x.clone().matmul(x.clone().transpose());
+            let aa = a.clone().matmul(a.clone());
+            let b = (a.cast(DType::F32) * -4.775 + aa.cast(DType::F32) * 2.0315).cast(precision);
+            let bx = b.matmul(x.clone());
+            x = (x.cast(DType::F32) * 3.4445 + bx.cast(DType::F32)).cast(precision);
+        }
+        x = x.cast(DType::F32);
+    } else {
+        for _ in 0..5 {
+            let a = x.clone().matmul(x.clone().transpose());
+            let b = a.clone() * -4.775 + a.clone().matmul(a) * 2.0315;
+            x = x.clone() * 3.4445 + b.matmul(x);
+        }
     }
     let scale = 0.1 * (rows.max(cols) as f64).sqrt();
     if transposed {
@@ -244,17 +260,66 @@ impl Optimizer {
         params: impl Iterator<Item = &'a mut Parameter>,
         grad: Accumulator,
         schedule: &LrScheduleCfg,
+        precision: DType,
     ) -> Result<()> {
-        let norms = grad.sums.iter().map(|g| g.clone().square().sum()).collect();
+        self.step_with_grads(params, grad.sums, schedule, precision, true)
+    }
+
+    pub(crate) fn step_with_grads<'a>(
+        &mut self,
+        params: impl Iterator<Item = &'a mut Parameter>,
+        grad_sums: Vec<Tensor<2>>,
+        schedule: &LrScheduleCfg,
+        precision: DType,
+        #[allow(unused_variables)] allow_fused_metal: bool,
+    ) -> Result<()> {
+        let lr = schedule.rate(self.count, self.actor);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+        if allow_fused_metal
+            && matches!(precision, DType::F32 | DType::BF16)
+            && let Some(norm_cube) = crate::cube_ops::global_grad_norm(&grad_sums)
+        {
+            self.count += 1;
+            let t = f64::from(self.count);
+            for ((p, g), slot) in params.zip(grad_sums).zip(&mut self.state) {
+                match (slot, p.role) {
+                    (Moment::Muon(m), ParameterRole::Muon) => {
+                        let (p_new, m_new) = crate::cube_ops::muon_step_fused(
+                            &p.value, &g, m, &norm_cube, t, lr, precision,
+                        );
+                        *m = m_new;
+                        p.value = p_new;
+                    }
+                    (Moment::Adam(m, v), ParameterRole::Adam(mult)) => {
+                        let b1 = 0.9f64;
+                        let b2 = if self.actor { 0.95f64 } else { 0.999f64 };
+                        let (p_new, m_new, v_new) = crate::cube_ops::adam_step_fused(
+                            &p.value, &g, m, v, &norm_cube, b1, b2, t, lr, mult, self.actor,
+                        );
+                        *m = m_new;
+                        **v = v_new;
+                        p.value = p_new;
+                    }
+                    _ => {
+                        return Err(Error::Invalid(format!(
+                            "inconsistent optimizer state for {}",
+                            p.name
+                        )));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let norms = grad_sums.iter().map(|g| g.clone().square().sum()).collect();
         let norm = Tensor::cat(norms, 0)
             .sum()
             .sqrt()
             .clamp_min(1.)
             .unsqueeze_dim(0);
-        let lr = schedule.rate(self.count, self.actor);
         self.count += 1;
         let t = f64::from(self.count);
-        for ((p, g), slot) in params.zip(grad.sums).zip(&mut self.state) {
+        for ((p, g), slot) in params.zip(grad_sums).zip(&mut self.state) {
             let mut g = g / norm.clone();
             if self.actor {
                 g = g.clamp(-0.1, 0.1);
@@ -262,7 +327,7 @@ impl Optimizer {
             let update = match (slot, p.role) {
                 (Moment::Muon(m), ParameterRole::Muon) => {
                     *m = ema(m, &g, 0.95);
-                    orthogonalize(nesterov(m, &g, 0.95, t))
+                    orthogonalize(nesterov(m, &g, 0.95, t), precision)
                 }
                 (Moment::Adam(m, v), ParameterRole::Adam(mult)) => {
                     let b1 = 0.9f64;
@@ -307,7 +372,7 @@ mod tests {
             0.70554125,
             -0.07039049,
         ];
-        let got = orthogonalize(input)
+        let got = orthogonalize(input, DType::F32)
             .into_data()
             .try_into_vec::<f32>()
             .unwrap();

@@ -247,6 +247,34 @@ pub fn clip_cotangents(rows: &Tensor<2>) -> Result<Tensor<2>> {
     if rows.dims()[0] == 0 {
         return Ok(rows.clone());
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    if crate::cube_clip::supported(rows) {
+        if !rows.is_autodiff() {
+            return Ok(crate::cube_clip::clip_rows_no_autodiff(rows));
+        }
+        let batch = rows.dims()[0];
+        let norms = rows.clone().square().sum_dim(1).sqrt();
+        let cap_t = crate::cube_clip::median_cap(&norms);
+        let active = cap_t.clone().greater_equal_elem(0.0);
+        let safe_cap = cap_t.mask_fill(active.clone().bool_not(), 0.0);
+        let nan = norms.clone().is_nan();
+        // The median is fixed for reverse mode. Keep the derivative of the row's own norm.
+        let scale = ((norms + 1e-30).recip() * safe_cap.autodiff())
+            .clamp_max(1.)
+            .mask_fill(nan, f32::NAN)
+            .mask_fill(active.bool_not().expand([batch, 1]), 1.0);
+        return Ok(rows.clone() * scale);
+    }
+    clip_cotangents_reference(rows)
+}
+
+pub(crate) fn clip_cotangents_reference(rows: &Tensor<2>) -> Result<Tensor<2>> {
+    if rows.dtype() != DType::F32 {
+        return Err(Error::Invalid("action cotangents must be FP32".into()));
+    }
+    if rows.dims()[0] == 0 {
+        return Ok(rows.clone());
+    }
     let norms = rows.clone().square().sum_dim(1).sqrt();
     let data = norms.clone().without_autodiff().try_into_data()?;
     let values = data.try_into_vec::<f32>()?;
@@ -333,6 +361,20 @@ pub fn td_lambda(
             });
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    if let Some(out) = crate::cube_ops::try_td_lambda(reward, terminal, done, next_value) {
+        return Ok(out);
+    }
+    Ok(td_lambda_reference(reward, terminal, done, next_value))
+}
+
+pub(crate) fn td_lambda_reference(
+    reward: &Tensor<2>,
+    terminal: &Tensor<2, Bool>,
+    done: &Tensor<2, Bool>,
+    next_value: &Tensor<2>,
+) -> Tensor<2> {
+    let [horizon, _] = reward.dims();
     let row = |tensor: &Tensor<2>, time| {
         tensor
             .clone()
@@ -358,7 +400,7 @@ pub fn td_lambda(
         targets.push(next.clone());
     }
     targets.reverse();
-    Ok(Tensor::stack(targets, 0))
+    Tensor::stack(targets, 0)
 }
 
 #[cfg(test)]

@@ -7,13 +7,19 @@ mod checkpoint;
 pub use checkpoint::Checkpoint;
 #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
 mod cube_activation;
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+mod cube_clip;
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+mod cube_ops;
 mod learner;
 mod network;
 mod optim;
 pub use surprise_random as random;
 mod window;
 
-pub use learner::{ActorPolicy, FeedForwardBatch, Learner, RecurrentBatch, Update, WindowBatch};
+pub use learner::{
+    ActorPolicy, CompactActorStep, FeedForwardBatch, Learner, RecurrentBatch, Update, WindowBatch,
+};
 pub use network::{ACTOR_HIDDEN, DEFAULT_CRITIC_HIDDEN, DEFAULT_FF_ACTOR_HIDDEN};
 pub use optim::LrScheduleCfg;
 pub use window::{
@@ -21,9 +27,10 @@ pub use window::{
     clip_cotangents, clip_cotangents_grouped, td_lambda,
 };
 
+pub const GOAL_FRAMES: usize = 4;
 pub const HISTORY_DIM: usize = 930;
-pub const GOAL_DIM: usize = 686;
-pub const CRITIC_DIM: usize = 825;
+pub const GOAL_DIM: usize = 278;
+pub const CRITIC_DIM: usize = 417;
 pub const JOINTS: usize = 29;
 pub const HORIZON: usize = 64;
 pub const WORLDS: usize = 2048;
@@ -68,8 +75,8 @@ impl PolicySpec {
     pub const fn for_joints(joints: usize) -> Self {
         Self::mimic(
             10 * (3 * joints + 6),
-            10 * (2 * joints + 10) + 6,
-            24 * joints + 129,
+            GOAL_FRAMES * (2 * joints + 10) + 6,
+            12 * joints + 69,
             joints,
         )
     }
@@ -163,14 +170,14 @@ impl PolicySpec {
         }
     }
 
-    /// Width of the static 10-frame reference portion of the actor goal.
+    /// Width of the static 4-knot reference portion of the actor goal.
     pub const fn static_goal_dim(self) -> usize {
         self.goal_dim.saturating_sub(network::TAIL)
     }
 
     /// Per-frame reference feature width.
     pub const fn ref_channels(self) -> usize {
-        self.static_goal_dim() / 10
+        self.static_goal_dim() / GOAL_FRAMES
     }
 
     /// Per-frame proprioception history width.
@@ -265,10 +272,10 @@ impl PolicySpec {
                         actual: self.history_dim.to_string(),
                     });
                 }
-                if !self.static_goal_dim().is_multiple_of(10) {
+                if !self.static_goal_dim().is_multiple_of(GOAL_FRAMES) {
                     return Err(Error::ShapeMismatch {
                         context: "MimicDualStream static_goal_dim",
-                        expected: "multiple of 10".into(),
+                        expected: "multiple of 4".into(),
                         actual: self.static_goal_dim().to_string(),
                     });
                 }
