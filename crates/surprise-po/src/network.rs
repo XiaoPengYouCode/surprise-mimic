@@ -17,7 +17,7 @@ pub const ACTOR_HIDDEN: [usize; 4] = if cfg!(feature = "half-width") {
 } else {
     [2048, 1024, 512, 256]
 };
-const FRAMES: usize = if cfg!(feature = "linear-frames") {
+pub(crate) const FRAMES: usize = if cfg!(feature = "linear-frames") {
     4
 } else {
     10
@@ -28,7 +28,7 @@ const fn actor_dims(input: usize, output: usize) -> [usize; 6] {
     [input, a, b, c, d, output]
 }
 pub(crate) const fn encoder_dims(spec: PolicySpec) -> [usize; 6] {
-    actor_dims(FRAMES * spec.ref_channels(), LATENT)
+    actor_dims(spec.static_goal_dim(), LATENT)
 }
 pub(crate) const fn decoder_dims(spec: PolicySpec) -> [usize; 6] {
     actor_dims(LATENT + FRAMES * spec.hist_channels() + TAIL, spec.joints)
@@ -36,7 +36,7 @@ pub(crate) const fn decoder_dims(spec: PolicySpec) -> [usize; 6] {
 
 const KNOTS: [usize; 4] = [0, 3, 6, 9];
 
-fn policy_frames(input: &Tensor<2>, channels: usize) -> Tensor<2> {
+pub(crate) fn policy_frames(input: &Tensor<2>, channels: usize) -> Tensor<2> {
     if cfg!(feature = "linear-frames") {
         Tensor::cat(
             KNOTS
@@ -47,6 +47,29 @@ fn policy_frames(input: &Tensor<2>, channels: usize) -> Tensor<2> {
         )
     } else {
         input.clone()
+    }
+}
+
+pub(crate) fn expand_policy_frame_grad(
+    compact_grad: &Tensor<2>,
+    channels: usize,
+    zeros_gap: &Tensor<2>,
+) -> Tensor<2> {
+    if cfg!(feature = "linear-frames") {
+        Tensor::cat(
+            vec![
+                compact_grad.clone().narrow(1, 0, channels),
+                zeros_gap.clone(),
+                compact_grad.clone().narrow(1, channels, channels),
+                zeros_gap.clone(),
+                compact_grad.clone().narrow(1, 2 * channels, channels),
+                zeros_gap.clone(),
+                compact_grad.clone().narrow(1, 3 * channels, channels),
+            ],
+            1,
+        )
+    } else {
+        compact_grad.clone()
     }
 }
 
@@ -231,27 +254,37 @@ impl Mlp {
     fn apply(&self, input: &Tensor<2>, precision: DType) -> Tensor<2> {
         let mut x = input.clone();
         for layer in &self.0 {
-            let h = cast_if_needed(
-                cast_if_needed(x, precision)
-                    .matmul(cast_if_needed(layer.weight.value.clone(), precision)),
-                DType::F32,
-            ) + layer.bias.value.clone();
+            let prod = cast_if_needed(x, precision)
+                .matmul(cast_if_needed(layer.weight.value.clone(), precision));
             x = if let Some((gain, bias)) = &layer.norm {
-                normalized_silu(h, &gain.value, &bias.value)
+                normalized_silu_fused(prod, &layer.bias.value, &gain.value, &bias.value, precision)
             } else {
-                h
+                cast_if_needed(prod, DType::F32) + layer.bias.value.clone()
             };
         }
         x
     }
 }
 
-fn normalized_silu(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor<2>) -> Tensor<2> {
+fn normalized_silu_fused(
+    prod: Tensor<2>,
+    lin_bias: &Tensor<2>,
+    gain: &Tensor<2>,
+    norm_bias: &Tensor<2>,
+    #[allow(unused_variables)] out_dtype: DType,
+) -> Tensor<2> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    if crate::cube_activation::supported(&h) {
-        return crate::cube_activation::apply(h, gain.clone(), bias.clone());
+    if crate::cube_activation::supported_fused(&prod, lin_bias, gain, norm_bias, out_dtype) {
+        return crate::cube_activation::apply_fused(
+            prod,
+            lin_bias.clone(),
+            gain.clone(),
+            norm_bias.clone(),
+            out_dtype,
+        );
     }
-    reference_activation(h, gain, bias)
+    let h = cast_if_needed(prod, DType::F32) + lin_bias.clone();
+    reference_activation(h, gain, norm_bias)
 }
 
 pub(super) fn reference_activation(h: Tensor<2>, gain: &Tensor<2>, bias: &Tensor<2>) -> Tensor<2> {
@@ -371,16 +404,13 @@ impl Actor {
         spec.validate()?;
         let core = match spec.arch() {
             PolicyArch::MimicDualStream => {
-                let mut enc_dims = encoder_dims(spec);
+                let enc_dims = encoder_dims(spec);
                 let mut dec_dims = decoder_dims(spec);
-                enc_dims[0] = spec.static_goal_dim();
                 dec_dims[0] = LATENT + spec.history_dim + TAIL;
-                let mut encoder = Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?;
+                let encoder = Mlp::new("['enc']", &enc_dims, 1., true, key.child(0), device)?;
                 let mut decoder = Mlp::new("['dec']", &dec_dims, 0., true, key.child(1), device)?;
                 #[cfg(feature = "linear-frames")]
                 {
-                    let w = &mut encoder.0[0].weight.value;
-                    *w = fold_interpolation(w, 0, spec.ref_channels(), 0);
                     let w = &mut decoder.0[0].weight.value;
                     *w = fold_interpolation(w, LATENT, spec.hist_channels(), TAIL);
                 }
@@ -487,13 +517,40 @@ impl Actor {
         }
     }
 
-    pub(crate) fn encode(&self, goal: &Tensor<2>, precision: DType) -> Tensor<2> {
+    pub(crate) fn encode_frames(&self, ref_frames: &Tensor<2>, precision: DType) -> Tensor<2> {
         match &self.core {
-            ActorCore::DualStream { encoder, .. } => encoder
-                .apply(&policy_frames(goal, self.spec.ref_channels()), precision)
-                .tanh(),
+            ActorCore::DualStream { encoder, .. } => encoder.apply(ref_frames, precision).tanh(),
             ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
-                unreachable!("encode() is only valid for MimicDualStream actors")
+                unreachable!("encode_frames() is only valid for MimicDualStream actors")
+            }
+        }
+    }
+
+    pub(crate) fn encode(&self, goal: &Tensor<2>, precision: DType) -> Tensor<2> {
+        self.encode_frames(goal, precision)
+    }
+
+    pub(crate) fn decode_frames(
+        &self,
+        latent: &Tensor<2>,
+        hist_frames: &Tensor<2>,
+        tail: &Tensor<2>,
+        precision: DType,
+    ) -> Tensor<2> {
+        match &self.core {
+            ActorCore::DualStream { decoder, .. } => decoder.apply(
+                &Tensor::cat(
+                    vec![
+                        cast_if_needed(latent.clone(), precision),
+                        cast_if_needed(hist_frames.clone(), precision),
+                        cast_if_needed(tail.clone(), precision),
+                    ],
+                    1,
+                ),
+                precision,
+            ),
+            ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
+                unreachable!("decode_frames() is only valid for MimicDualStream actors")
             }
         }
     }
@@ -505,25 +562,28 @@ impl Actor {
         tail: &Tensor<2>,
         precision: DType,
     ) -> Tensor<2> {
-        match &self.core {
-            ActorCore::DualStream { decoder, .. } => decoder.apply(
-                &Tensor::cat(
-                    vec![
-                        cast_if_needed(latent.clone(), precision),
-                        cast_if_needed(
-                            policy_frames(history, self.spec.hist_channels()),
-                            precision,
-                        ),
-                        cast_if_needed(tail.clone(), precision),
-                    ],
-                    1,
-                ),
-                precision,
-            ),
-            ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
-                unreachable!("decode() is only valid for MimicDualStream actors")
-            }
-        }
+        self.decode_frames(
+            latent,
+            &policy_frames(history, self.spec.hist_channels()),
+            tail,
+            precision,
+        )
+    }
+
+    pub(crate) fn apply_compact(
+        &self,
+        hist_frames: &Tensor<2>,
+        goal: &Tensor<2>,
+        precision: DType,
+    ) -> Tensor<2> {
+        let static_dim = self.spec.static_goal_dim();
+        let latent = self.encode_frames(&goal.clone().slice_dim(1, 0..static_dim), precision);
+        self.decode_frames(
+            &latent,
+            hist_frames,
+            &goal.clone().slice_dim(1, static_dim..self.spec.goal_dim),
+            precision,
+        )
     }
 
     pub(crate) fn apply(
@@ -599,12 +659,18 @@ impl Critic {
         }
     }
 
-    pub(crate) fn value(&self, obs: &Tensor<2>, precision: DType) -> Tensor<1> {
+    pub(crate) fn normalize(&self, obs: &Tensor<2>) -> Tensor<2> {
         let x = (obs.clone() - self.mean.clone().unsqueeze_dim(0))
             / (self.var.clone().unsqueeze_dim(0) + 1e-5).sqrt();
-        self.net
-            .apply(&x.clamp(-10., 10.), precision)
-            .squeeze_dim(1)
+        x.clamp(-10., 10.)
+    }
+
+    pub(crate) fn value_normalized(&self, obs_norm: &Tensor<2>, precision: DType) -> Tensor<1> {
+        self.net.apply(obs_norm, precision).squeeze_dim(1)
+    }
+
+    pub(crate) fn value(&self, obs: &Tensor<2>, precision: DType) -> Tensor<1> {
+        self.value_normalized(&self.normalize(obs), precision)
     }
 }
 

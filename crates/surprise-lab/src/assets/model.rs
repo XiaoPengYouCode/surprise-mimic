@@ -266,14 +266,14 @@ impl Model {
         10 * self.proprio_channels()
     }
 
-    /// Total actor goal input width (10 reference frames + 6 orientation channels).
+    /// Total actor goal input width (4 knot reference frames `[0, 3, 6, 9]` + 6 orientation channels).
     pub fn goal_dim(&self) -> usize {
-        10 * self.goal_channels() + 6
+        4 * self.goal_channels() + 6
     }
 
     /// Total critic input width derived from joint count.
     pub fn critic_dim(&self) -> usize {
-        24 * self.joints() + 129
+        12 * self.joints() + 69
     }
 
     pub fn bodies(&self, qpos: &[f64], qvel: &[f64]) -> Vec<Body> {

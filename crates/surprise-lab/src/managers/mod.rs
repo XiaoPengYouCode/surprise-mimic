@@ -34,16 +34,20 @@ pub use metrics_manager::{
     masked_mean_rows,
 };
 pub use observation_manager::{
-    CompiledObsGroup, CompiledObsTerm, JointSelection, ObsHistory, ObsManager, TerrainSampler,
+    CompiledObsGroup, CompiledObsTerm, FusedObsEvaluator, FusedObsVjp, JointSelection, ObsHistory,
+    ObsManager, TerrainSampler,
 };
-pub use reward_manager::{CompiledRewardTerm, RewardFn, RewardManager, RewardOutput};
+pub use reward_manager::{
+    CompiledRewardTerm, FusedRewardEvaluator, FusedRewardVjp, RewardFn, RewardManager, RewardOutput,
+};
 pub use term_registry::{
-    CommandCompileFn, CommandFactory, CompileContext, ObsCompileFn, ObsFactory, ObsFn,
-    ObsVjpDotCompileFn, ObsVjpDotFn, RewardCompileFn, RewardFactory, TermRegistry,
-    TerminationCompileFn, TerminationFactory, compile_command_term, compile_obs_term,
-    compile_obs_term_full, compile_reward_term, compile_termination_term, parse_params,
-    register_command_term, register_obs_term, register_obs_term_with_vjp_dot, register_reward_term,
-    register_termination_term, validate_command_term, validate_obs_term, validate_reward_term,
-    validate_termination_term,
+    CommandCompileFn, CommandFactory, CompileContext, FusedObsCompileFn, FusedRewardCompileFn,
+    ObsCompileFn, ObsFactory, ObsFn, ObsVjpDotCompileFn, ObsVjpDotFn, RewardCompileFn,
+    RewardFactory, TermRegistry, TerminationCompileFn, TerminationFactory, compile_command_term,
+    compile_fused_obs, compile_fused_reward, compile_obs_term, compile_obs_term_full,
+    compile_reward_term, compile_termination_term, parse_params, register_command_term,
+    register_fused_obs_compiler, register_fused_reward_compiler, register_obs_term,
+    register_obs_term_with_vjp_dot, register_reward_term, register_termination_term,
+    validate_command_term, validate_obs_term, validate_reward_term, validate_termination_term,
 };
 pub use termination_manager::{CompiledTerminationTerm, TerminationFn, TerminationManager};

@@ -4,19 +4,21 @@
 use crate::mdp::commands::MotionCommand;
 use burn::tensor::{Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use surprise_lab::envs::{EnvView, Mode, ObsTermCfg};
+use surprise_lab::envs::{EnvView, Mode, ObsTermCfg, ObservationManagerCfg};
 use surprise_lab::managers::{
-    ObsFactory, parse_params, register_obs_term, register_obs_term_with_vjp_dot,
+    CompileContext, FusedObsEvaluator, FusedObsVjp, ObsFactory, parse_params,
+    register_fused_obs_compiler, register_obs_term, register_obs_term_with_vjp_dot,
 };
 use surprise_lab::utils::geometry::{cat, conjugate, gravity, part, rotate, yaw};
 use surprise_lab::utils::randomization::sensor_noise;
 use surprise_lab::{Error as LabError, Result as LabResult};
-use surprise_random::Keys;
+use surprise_random::{Key, Keys};
 
 /// Registry function ID for single-frame proprioceptive actor observation (`"history"` group).
 pub const FUNC_PROPRIO: &str = "mimic::proprio";
-/// Registry function ID for 10-frame reference motion goal + torso anchor orientation (`"goal"` group).
+/// Registry function ID for 4-knot reference motion goal (`[0, 3, 6, 9]`) + torso anchor orientation (`"goal"` group).
 pub const FUNC_MOTION_GOAL: &str = "mimic::motion_goal";
 /// Registry function ID for privileged asymmetric motion-tracking critic observation (`"critic"` group).
 pub const FUNC_MOTION_CRITIC: &str = "mimic::motion_critic";
@@ -279,4 +281,241 @@ pub(crate) fn register_terms() {
             needs_kinematics: true,
         },
     );
+
+    register_fused_obs_compiler(Arc::new(try_compile_fused_tracking_obs));
+}
+
+struct FusedTrackingObs {
+    history_group: Option<String>,
+    goal_group: Option<String>,
+    critic_group: Option<String>,
+    command_name: Option<String>,
+    joint_offset: Tensor<1>,
+    nj: usize,
+    torso_body_id: usize,
+    torso_tracked: usize,
+}
+
+impl FusedObsEvaluator for FusedTrackingObs {
+    fn compute_filtered(
+        &self,
+        view: &EnvView<'_>,
+        _key: Key,
+        skip_group: Option<&str>,
+    ) -> LabResult<Option<BTreeMap<String, Tensor<2>>>> {
+        let Some(fk) = view.kinematics_leaves()? else {
+            return Ok(None);
+        };
+        let cmd = resolve_motion_cmd(view, self.command_name.as_deref())?;
+        if cmd.has_vel_joints() {
+            return Ok(None);
+        }
+        let want_history = self
+            .history_group
+            .as_deref()
+            .is_some_and(|name| skip_group != Some(name));
+        let want_goal = self
+            .goal_group
+            .as_deref()
+            .is_some_and(|name| skip_group != Some(name));
+        let want_critic = self
+            .critic_group
+            .as_deref()
+            .is_some_and(|name| skip_group != Some(name));
+
+        let sn = cmd.sensor_noise();
+        let inputs = surprise_engine::TrackingObsInputs {
+            qpos: &view.next.qpos,
+            qvel: &view.next.qvel,
+            previous: &view.next.previous,
+            bias: &view.next.bias,
+            com: &view.next.com,
+            friction: &view.next.friction,
+            xpos: &fk.xpos,
+            xquat: &fk.xquat,
+            joint_offset: &self.joint_offset,
+            ref_bodies_lib: &cmd.library().bodies,
+            ref_qpos_lib: &cmd.library().qpos,
+            ref_goal_lib: &cmd.library().goal,
+            frames: cmd.frames_gpu(),
+            clip_end: cmd.clip_end_table(),
+            noise_keys: Some(cmd.noise_keys().as_u32_tensor()),
+        };
+        let cfg = surprise_engine::TrackingObsConfig {
+            nj: self.nj,
+            torso_body_id: self.torso_body_id,
+            torso_tracked: self.torso_tracked,
+            goal_knots: 4,
+            goal_stride: 3,
+            obs_key: view.obs_key.words(),
+            apply_train_noise: view.mode == Mode::Train,
+            sn_joint_pos: sn.joint_pos,
+            sn_joint_vel_ang_vel: sn.joint_vel_and_ang_vel,
+            sn_gravity: sn.gravity,
+            sn_prev_action: sn.previous_action,
+            anchor_ori_noise: cmd.anchor_ori_noise(),
+            want_history,
+            want_goal,
+            want_critic,
+        };
+        let Some(out) = surprise_engine::tracking_obs_forward(&inputs, &cfg) else {
+            return Ok(None);
+        };
+
+        let mut batch = BTreeMap::new();
+        if let (Some(name), Some(t)) = (&self.history_group, out.history) {
+            batch.insert(name.clone(), t);
+        }
+        if let (Some(name), Some(t)) = (&self.goal_group, out.goal) {
+            batch.insert(name.clone(), t);
+        }
+        if let (Some(name), Some(t)) = (&self.critic_group, out.critic) {
+            batch.insert(name.clone(), t);
+        }
+        Ok(Some(batch))
+    }
+
+    fn vjp(
+        &self,
+        view: &EnvView<'_>,
+        d_frames: &BTreeMap<String, Tensor<2>>,
+    ) -> LabResult<Option<FusedObsVjp>> {
+        if d_frames.is_empty() {
+            return Ok(None);
+        }
+        let cmd = resolve_motion_cmd(view, self.command_name.as_deref())?;
+        if cmd.has_vel_joints() {
+            return Ok(None);
+        }
+        let mut d_history: Option<&Tensor<2>> = None;
+        let mut d_goal: Option<&Tensor<2>> = None;
+        for (name, grad) in d_frames {
+            if self.history_group.as_deref() == Some(name.as_str()) {
+                d_history = Some(grad);
+            } else if self.goal_group.as_deref() == Some(name.as_str()) {
+                d_goal = Some(grad);
+            } else {
+                // Critic or unrecognized group falls back cleanly to Burn autodiff.
+                return Ok(None);
+            }
+        }
+        let fk_opt = if d_goal.is_some() {
+            let Some(fk) = view.kinematics_leaves()? else {
+                return Ok(None);
+            };
+            Some(fk)
+        } else {
+            None
+        };
+        let inputs = surprise_engine::TrackingObsVjpInputs {
+            qpos: &view.next.qpos,
+            xquat: fk_opt.map(|fk| &fk.xquat),
+            ref_bodies_lib: &cmd.library().bodies,
+            frames: cmd.frames_gpu(),
+            d_history,
+            d_goal,
+            nj: self.nj,
+            torso_body_id: self.torso_body_id,
+            torso_tracked: self.torso_tracked,
+        };
+        let Some(out) = surprise_engine::tracking_obs_vjp(&inputs) else {
+            return Ok(None);
+        };
+        Ok(Some(FusedObsVjp {
+            d_qpos: out.d_qpos,
+            d_qvel: out.d_qvel,
+            d_previous: out.d_previous,
+            d_xpos: None,
+            d_xquat: out.d_xquat,
+            d_cvel: None,
+            d_subtree_com: None,
+        }))
+    }
+}
+
+fn try_compile_fused_tracking_obs(
+    ctx: &CompileContext<'_>,
+    cfg: &ObservationManagerCfg,
+) -> LabResult<Option<Arc<dyn FusedObsEvaluator>>> {
+    if cfg.groups.is_empty() || ctx.model.tracked.is_empty() {
+        return Ok(None);
+    }
+    let nj = ctx.model.joints();
+    if nj == 0 || ctx.model.offset.len() != nj {
+        return Ok(None);
+    }
+
+    let mut history_group: Option<String> = None;
+    let mut goal_group: Option<String> = None;
+    let mut critic_group: Option<String> = None;
+    let mut command_name: Option<String> = None;
+    let mut first_cmd_set = false;
+
+    for grp in &cfg.groups {
+        if grp.terms.len() != 1 {
+            return Ok(None);
+        }
+        let term = &grp.terms[0];
+        if term.noise != 0.0 || (term.scale - 1.0).abs() > 1e-6 || term.clip.is_some() {
+            return Ok(None);
+        }
+        let p: MotionObsParams = match term.func.as_str() {
+            FUNC_PROPRIO => {
+                if history_group.is_some() {
+                    return Ok(None);
+                }
+                history_group = Some(grp.name.clone());
+                parse_params(FUNC_PROPRIO, &term.params)?
+            }
+            FUNC_MOTION_GOAL => {
+                if goal_group.is_some() {
+                    return Ok(None);
+                }
+                goal_group = Some(grp.name.clone());
+                parse_params(FUNC_MOTION_GOAL, &term.params)?
+            }
+            FUNC_MOTION_CRITIC => {
+                if critic_group.is_some() {
+                    return Ok(None);
+                }
+                critic_group = Some(grp.name.clone());
+                parse_params(FUNC_MOTION_CRITIC, &term.params)?
+            }
+            _ => return Ok(None),
+        };
+        if !first_cmd_set {
+            command_name = p.command_name;
+            first_cmd_set = true;
+        } else if command_name != p.command_name {
+            return Ok(None);
+        }
+    }
+
+    let cmd = match command_name.as_deref() {
+        Some(name) => ctx.commands.get::<MotionCommand>(name)?,
+        None => match ctx.commands.first_of_type::<MotionCommand>() {
+            Some((_, c)) => c,
+            None => return Ok(None),
+        },
+    };
+    if cmd.has_vel_joints() {
+        return Ok(None);
+    }
+    if ctx.model.tracked.get(cmd.torso_tracked()) != Some(&ctx.model.torso) {
+        return Ok(None);
+    }
+
+    let offset_vals: Vec<f32> = ctx.model.offset.iter().map(|&x| x as f32).collect();
+    let joint_offset = Tensor::from_data(TensorData::new(offset_vals, [nj]), ctx.device);
+
+    Ok(Some(Arc::new(FusedTrackingObs {
+        history_group,
+        goal_group,
+        critic_group,
+        command_name,
+        joint_offset,
+        nj,
+        torso_body_id: ctx.model.torso + 1,
+        torso_tracked: cmd.torso_tracked(),
+    })))
 }

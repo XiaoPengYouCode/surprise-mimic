@@ -5,7 +5,7 @@ use crate::motion::MotionLibrary;
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use surprise_lab::assets::Model;
 use surprise_lab::envs::{CommandTermCfg, EnvState, EnvView, Mode, SensorNoiseCfg};
 use surprise_lab::managers::{
@@ -162,6 +162,7 @@ pub struct MotionCommand {
     num_envs: usize,
     clip_end_table: Tensor<1, Int>,
     goal_offsets: Tensor<2, Int>,
+    cached_static_goal: OnceLock<Tensor<2>>,
     starts: Vec<u32>,
     starts_gpu: Option<Tensor<1, Int>>,
     window_frame_tensors: Vec<Tensor<1, Int>>,
@@ -336,10 +337,7 @@ impl MotionCommand {
             }
             Tensor::from_data(TensorData::new(ends, [total_frames]), device)
         };
-        let goal_offsets = Tensor::from_data(
-            TensorData::new((0i32..10).collect::<Vec<_>>(), [1, 10]),
-            device,
-        );
+        let goal_offsets = Tensor::from_data(TensorData::new(vec![0i32, 3, 6, 9], [1, 4]), device);
         let frames_gpu = Tensor::zeros([1], device);
         let noise_keys = Keys::root(Key::seed(0), device).split(1)?;
 
@@ -349,6 +347,7 @@ impl MotionCommand {
             num_envs: 0,
             clip_end_table,
             goal_offsets,
+            cached_static_goal: OnceLock::new(),
             starts: Vec::new(),
             starts_gpu: None,
             window_frame_tensors: Vec::new(),
@@ -541,6 +540,16 @@ impl MotionCommand {
     }
 
     #[must_use]
+    pub fn frames_gpu(&self) -> &Tensor<1, Int> {
+        &self.frames_gpu
+    }
+
+    #[must_use]
+    pub fn clip_end_table(&self) -> &Tensor<1, Int> {
+        &self.clip_end_table
+    }
+
+    #[must_use]
     pub fn torso_tracked(&self) -> usize {
         self.torso_tracked
     }
@@ -696,33 +705,47 @@ impl MotionCommand {
         Ok(self.base_setpoint_at_tensor(&ids))
     }
 
-    /// Ten future reference goal frames `[N, 10 * goal_channels]`, padded at each clip's end.
+    /// Four knot future reference goal frames (`[0, 3, 6, 9]`, `[N, 4 * goal_channels]`),
+    /// padded at each clip's end.
     pub fn static_actor_goal(&self, _device: &Device) -> LabResult<Tensor<2>> {
-        Ok(self.static_actor_goal_at_tensor(&self.frames_gpu))
+        Ok(self
+            .cached_static_goal
+            .get_or_init(|| self.static_actor_goal_at_tensor(&self.frames_gpu))
+            .clone())
     }
 
-    /// Ten future reference goal frames `[N, 10 * goal_channels]` for device-resident `frames`,
-    /// padded purely on-device at each clip's end.
+    /// Four knot future reference goal frames (`[0, 3, 6, 9]`, `[N, 4 * goal_channels]`)
+    /// for device-resident `frames`, padded purely on-device at each clip's end.
     #[must_use]
     pub fn static_actor_goal_at_tensor(&self, frames: &Tensor<1, Int>) -> Tensor<2> {
+        if let Some(fast) = surprise_engine::gather_goal_window(
+            &self.library.goal,
+            &self.clip_end_table,
+            frames,
+            4,
+            3,
+        ) {
+            return fast;
+        }
         let [n] = frames.dims();
         let ends = self
             .clip_end_table
             .clone()
             .select(0, frames.clone())
             .unsqueeze_dim::<2>(1)
-            .expand([n, 10]);
+            .expand([n, 4]);
         let raw_ids = frames.clone().unsqueeze_dim::<2>(1) + self.goal_offsets.clone();
-        let flat_ids = raw_ids.min_pair(ends).reshape([n * 10]);
+        let flat_ids = raw_ids.min_pair(ends).reshape([n * 4]);
         let goal_channels = self.library.goal.dims()[1];
         self.library
             .goal
             .clone()
             .select(0, flat_ids)
-            .reshape([n, 10 * goal_channels])
+            .reshape([n, 4 * goal_channels])
     }
 
-    /// Ten future reference goal frames `[N, 10 * goal_channels]` for explicit `frames`.
+    /// Four knot future reference goal frames (`[0, 3, 6, 9]`, `[N, 4 * goal_channels]`)
+    /// for explicit `frames`.
     pub fn static_actor_goal_at(&self, frames: &[u32], device: &Device) -> LabResult<Tensor<2>> {
         for &frame in frames {
             self.library.clip_end(frame).map_err(mimic_err)?;
@@ -907,6 +930,7 @@ impl CommandTerm for MotionCommand {
             }
         };
         self.frames_gpu = starts_tensor;
+        self.cached_static_goal = OnceLock::new();
         self.num_envs = num_envs;
         self.noise_keys = Keys::root(key.child(5), device).split(num_envs)?;
         let qpos = self.reference_qpos_at_tensor(&self.frames_gpu);
@@ -969,6 +993,7 @@ impl CommandTerm for MotionCommand {
             .frames_gpu
             .clone()
             .mask_where(mask.clone(), source_tensor.clone());
+        self.cached_static_goal = OnceLock::new();
         let fresh_keys = Keys::root(key.child(5), device).split(n)?;
         self.noise_keys = self.noise_keys.replace(mask.clone(), &fresh_keys);
         let qpos = self.reference_qpos_at_tensor(&source_tensor);
@@ -986,6 +1011,7 @@ impl CommandTerm for MotionCommand {
     ) -> LabResult<()> {
         self.window_frame_tensors.push(self.frames_gpu.clone());
         self.frames_gpu = self.next_frames_tensor();
+        self.cached_static_goal = OnceLock::new();
         self.noise_keys = self.noise_keys.child(0)?;
         Ok(())
     }
@@ -1011,6 +1037,7 @@ impl CommandTerm for MotionCommand {
             num_envs: snap.num_envs,
             clip_end_table: self.clip_end_table.clone(),
             goal_offsets: self.goal_offsets.clone(),
+            cached_static_goal: OnceLock::new(),
             starts: self.starts.clone(),
             starts_gpu: self.starts_gpu.clone(),
             window_frame_tensors: Vec::new(),
@@ -1072,6 +1099,7 @@ impl CommandTerm for MotionCommand {
             .frames_gpu
             .clone()
             .mask_where(mask.clone(), snap.frames_gpu.clone());
+        self.cached_static_goal = OnceLock::new();
         self.noise_keys = self.noise_keys.replace(mask.clone(), &snap.noise_keys);
         Ok(true)
     }

@@ -34,10 +34,46 @@ pub struct RewardOutput {
     pub breakdown: Vec<(String, Tensor<1>)>,
 }
 
+/// Analytical gradients returned by [`FusedRewardEvaluator::vjp`].
+pub struct FusedRewardVjp {
+    pub d_xpos: Tensor<3>,
+    pub d_xquat: Tensor<3>,
+    pub d_cvel: Tensor<3>,
+    pub d_subtree_com: Tensor<3>,
+    pub d_qpos: Tensor<2>,
+    pub d_action: Tensor<2>,
+    pub d_prev_action: Tensor<2>,
+}
+
+/// Optional plugin-provided fused evaluator and analytical VJP backend for [`RewardManager`].
+///
+/// Returning `Ok(None)` signals that the fused path does not apply to the given view/device,
+/// causing [`RewardManager`] and `ManagerBasedRlEnv` to fall back seamlessly to term-by-term
+/// Burn evaluation and autodiff.
+pub trait FusedRewardEvaluator: Send + Sync {
+    /// Evaluates raw total reward `[N]` and optional detached per-term breakdown.
+    fn compute(
+        &self,
+        view: &EnvView<'_>,
+        curriculum_scales: Option<&BTreeMap<String, f64>>,
+        collect_breakdown: bool,
+    ) -> Result<Option<RewardOutput>>;
+
+    /// Computes exact analytical VJP of `sum(sanitize(reward(view)) * d_reward)` with respect to
+    /// `(fk_leaves, next.qpos, action, prev.previous)`.
+    fn vjp(
+        &self,
+        view: &EnvView<'_>,
+        curriculum_scales: Option<&BTreeMap<String, f64>>,
+        d_reward: &Tensor<1>,
+    ) -> Result<Option<FusedRewardVjp>>;
+}
+
 /// Formula-free reward manager executing compiled [`CompiledRewardTerm`] closures.
 #[derive(Clone, Default)]
 pub struct RewardManager {
     terms: Vec<CompiledRewardTerm>,
+    fused: Option<Arc<dyn FusedRewardEvaluator>>,
 }
 
 impl RewardManager {
@@ -48,11 +84,36 @@ impl RewardManager {
     pub fn new(terms: Vec<CompiledRewardTerm>) -> Result<Self> {
         let mut mgr = Self {
             terms: Vec::with_capacity(terms.len()),
+            fused: None,
         };
         for term in terms {
             mgr.add_term(term)?;
         }
         Ok(mgr)
+    }
+
+    /// Attaches an optional plugin-compiled fused evaluator / analytical VJP fast path.
+    pub fn set_fused_evaluator(&mut self, evaluator: Arc<dyn FusedRewardEvaluator>) {
+        self.fused = Some(evaluator);
+    }
+
+    /// Returns `true` when a fused evaluator / analytical VJP backend is attached.
+    #[must_use]
+    pub fn has_fused_evaluator(&self) -> bool {
+        self.fused.is_some()
+    }
+
+    /// Computes exact analytical reward VJP when a fused backend is attached and applicable.
+    pub fn compute_vjp(
+        &self,
+        view: &EnvView<'_>,
+        curriculum_scales: Option<&BTreeMap<String, f64>>,
+        d_reward: &Tensor<1>,
+    ) -> Result<Option<FusedRewardVjp>> {
+        match &self.fused {
+            Some(fused) => fused.vjp(view, curriculum_scales, d_reward),
+            None => Ok(None),
+        }
     }
 
     /// Appends a [`CompiledRewardTerm`], rejecting duplicate names with [`Error::DuplicateName`].
@@ -106,6 +167,17 @@ impl RewardManager {
         curriculum_scales: Option<&BTreeMap<String, f64>>,
         collect_breakdown: bool,
     ) -> Result<RewardOutput> {
+        // Use the fused non-autodiff fast path when attached and inputs are not Burn-tracked.
+        if let Some(fused) = &self.fused
+            && !view.next.qpos.is_tracked()
+            && !view.next.qvel.is_tracked()
+            && !view.action.is_tracked()
+            && !view.prev.previous.is_tracked()
+            && let Some(out) = fused.compute(view, curriculum_scales, collect_breakdown)?
+        {
+            return Ok(out);
+        }
+
         let n = view.num_envs();
         let dev = view.next.qpos.device();
         let mut total: Option<Tensor<1>> = None;

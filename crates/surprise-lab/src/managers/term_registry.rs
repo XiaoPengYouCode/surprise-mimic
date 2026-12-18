@@ -7,11 +7,12 @@
 
 use crate::assets::model::Model;
 use crate::envs::env_view::EnvView;
+use crate::envs::manager_based_rl_env_cfg::{ObservationManagerCfg, RewardTermCfg};
 use crate::error::{Error, Result};
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
-use crate::managers::observation_manager::TerrainSampler;
-use crate::managers::reward_manager::RewardFn;
+use crate::managers::observation_manager::{FusedObsEvaluator, TerrainSampler};
+use crate::managers::reward_manager::{FusedRewardEvaluator, RewardFn};
 use crate::managers::termination_manager::TerminationFn;
 use crate::sensors::sensor_manager::SensorManager;
 use burn::tensor::{Device, Tensor};
@@ -36,6 +37,24 @@ pub type ObsVjpDotCompileFn =
 /// Returns `(func, scale_by_dt)`.
 pub type RewardCompileFn =
     Arc<dyn Fn(&CompileContext<'_>, &serde_json::Value) -> Result<(RewardFn, bool)> + Send + Sync>;
+
+/// Factory closure attempting to compile an entire reward term list into a single fused evaluator.
+pub type FusedRewardCompileFn = Arc<
+    dyn Fn(&CompileContext<'_>, &[RewardTermCfg]) -> Result<Option<Arc<dyn FusedRewardEvaluator>>>
+        + Send
+        + Sync,
+>;
+
+/// Factory closure attempting to compile an entire observation configuration into a single fused
+/// evaluator and analytical VJP backend.
+pub type FusedObsCompileFn = Arc<
+    dyn Fn(
+            &CompileContext<'_>,
+            &ObservationManagerCfg,
+        ) -> Result<Option<Arc<dyn FusedObsEvaluator>>>
+        + Send
+        + Sync,
+>;
 
 /// Factory closure compiling a termination term from JSON parameters.
 pub type TerminationCompileFn =
@@ -157,8 +176,10 @@ struct RegisteredObsFactory {
 #[derive(Default)]
 struct RegistryInner {
     rewards: HashMap<String, RewardFactory>,
+    fused_rewards: Vec<FusedRewardCompileFn>,
     terminations: HashMap<String, TerminationFactory>,
     observations: HashMap<String, RegisteredObsFactory>,
+    fused_observations: Vec<FusedObsCompileFn>,
     commands: HashMap<String, CommandFactory>,
 }
 
@@ -179,6 +200,18 @@ fn ensure_builtins() {
 pub fn register_reward_term(id: &'static str, factory: RewardFactory) {
     let mut guard = registry().write().unwrap_or_else(PoisonError::into_inner);
     guard.rewards.insert(id.to_owned(), factory);
+}
+
+/// Registers an optional plugin fused-reward compiler tried across all configured reward terms.
+pub fn register_fused_reward_compiler(compiler: FusedRewardCompileFn) {
+    let mut guard = registry().write().unwrap_or_else(PoisonError::into_inner);
+    guard.fused_rewards.push(compiler);
+}
+
+/// Registers an optional plugin fused-observation compiler tried across the configured groups.
+pub fn register_fused_obs_compiler(compiler: FusedObsCompileFn) {
+    let mut guard = registry().write().unwrap_or_else(PoisonError::into_inner);
+    guard.fused_observations.push(compiler);
 }
 
 /// Registers a termination term factory under `id`.
@@ -310,6 +343,42 @@ pub fn compile_reward_term(
     (factory.validate)(params)?;
     let (reward_fn, scale_by_dt) = (factory.compile)(ctx, params)?;
     Ok((reward_fn, scale_by_dt, factory.needs_kinematics))
+}
+
+/// Attempts to compile `terms` into a single fused reward evaluator / analytical VJP backend.
+pub fn compile_fused_reward(
+    ctx: &CompileContext<'_>,
+    terms: &[RewardTermCfg],
+) -> Result<Option<Arc<dyn FusedRewardEvaluator>>> {
+    ensure_builtins();
+    let compilers: Vec<FusedRewardCompileFn> = {
+        let guard = registry().read().unwrap_or_else(PoisonError::into_inner);
+        guard.fused_rewards.clone()
+    };
+    for compiler in compilers {
+        if let Some(evaluator) = compiler(ctx, terms)? {
+            return Ok(Some(evaluator));
+        }
+    }
+    Ok(None)
+}
+
+/// Attempts to compile `cfg` into a single fused observation evaluator / analytical VJP backend.
+pub fn compile_fused_obs(
+    ctx: &CompileContext<'_>,
+    cfg: &ObservationManagerCfg,
+) -> Result<Option<Arc<dyn FusedObsEvaluator>>> {
+    ensure_builtins();
+    let compilers: Vec<FusedObsCompileFn> = {
+        let guard = registry().read().unwrap_or_else(PoisonError::into_inner);
+        guard.fused_observations.clone()
+    };
+    for compiler in compilers {
+        if let Some(evaluator) = compiler(ctx, cfg)? {
+            return Ok(Some(evaluator));
+        }
+    }
+    Ok(None)
 }
 
 /// Compiles a registered termination term `func`, returning `(func, needs_kinematics)`.

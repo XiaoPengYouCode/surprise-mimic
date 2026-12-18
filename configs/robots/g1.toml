@@ -6,8 +6,8 @@ com_body = "torso_link"
 expected_dof = 29
 
 [export]
-timestep = 0.004
-substeps = 5
+timestep = 0.005
+substeps = 4
 integrator = 3
 solver = 2
 max_iterations = 5

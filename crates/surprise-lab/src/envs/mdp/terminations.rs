@@ -249,7 +249,15 @@ pub(crate) fn register_terms() {
                 let explicit = p.max_steps;
                 Ok(Arc::new(move |view| {
                     let limit = explicit.unwrap_or(view.max_episode_steps);
-                    Ok(view.next.steps.clone().greater_equal_elem(i64::from(limit)))
+                    if let Ok(limit_i32) = i32::try_from(limit) {
+                        Ok(view
+                            .next
+                            .steps
+                            .clone()
+                            .greater_equal_elem(i64::from(limit_i32)))
+                    } else {
+                        Ok(Tensor::<1>::zeros([view.num_envs()], view.device).greater_elem(0.0))
+                    }
                 }))
             }),
             needs_kinematics: false,
@@ -502,6 +510,16 @@ mod tests {
         assert_eq!(
             truncated.try_into_data()?.try_into_vec_as::<bool>()?,
             vec![false, false, true]
+        );
+
+        let (inf_fn, _) = TermRegistry::compile_termination_term(
+            &ctx,
+            FUNC_TIME_OUT,
+            &serde_json::json!({ "max_steps": u32::MAX }),
+        )?;
+        assert_eq!(
+            inf_fn(&view)?.try_into_data()?.try_into_vec_as::<bool>()?,
+            vec![false, false, false]
         );
         Ok(())
     }
