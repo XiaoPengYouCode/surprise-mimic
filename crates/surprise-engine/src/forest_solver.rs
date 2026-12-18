@@ -117,6 +117,16 @@ pub(crate) struct ForestDims {
     pub mat_stride: usize,
     pub use_shared: bool,
     pub sh_len: usize,
+    pub sh_len_step_pre: usize,
+    pub sh_len_vjp_pre: usize,
+    pub sh_len_vjp_post: usize,
+    pub sh_len_vjp_rnea: usize,
+    pub use_rnea_shared: bool,
+    pub r_cacc: usize,
+    pub r_cfrc: usize,
+    pub r_bar_cfrc: usize,
+    pub r_bar_cacc: usize,
+    pub r_bar_cvel: usize,
     pub model_u32_len: usize,
     pub model_f32_len: usize,
 
@@ -220,42 +230,48 @@ pub(crate) struct ForestDims {
     pub m_row_buf: usize,  // nv (cached active Jacobian row in Shared)
     pub m_scan: usize,     // 32 (32-lane prefix-sum scan buffer)
     pub m_aux: usize,      // 32 scalars (broadcasts: nrow, inv_diag, etc.)
+    pub m_wdir: usize,     // nv (Newton M*(qacc-qacc_sm); aliased as m_bias in k_pre)
+    pub m_bias: usize,     // nv (aliased to m_wdir)
 
     // Offsets into per-world device scratch `work: &mut [f32]`.
-    pub w_xpos: usize,      // nb * 3
-    pub w_xquat: usize,     // nb * 4
-    pub w_xipos: usize,     // nb * 3
-    pub w_ximat: usize,     // nb * 9
-    pub w_cvel: usize,      // nb * 6
-    pub w_cdof: usize,      // nv * 6
-    pub w_cdof_dot: usize,  // nv * 6
-    pub w_cinert: usize,    // nb * 10 ([Ixx, Iyy, Izz, Ixy, Ixz, Iyz, hx, hy, hz, m])
-    pub w_crb: usize,       // nb * 10
-    pub w_cacc: usize,      // nb * 6
-    pub w_cfrc: usize,      // nb * 6
-    pub w_bias: usize,      // nv
-    pub w_dir: usize,       // nv
-    pub w_gpos: usize,      // ngeom * 3
-    pub w_gmat: usize,      // ngeom * 9
-    pub w_con_pos: usize,   // max_con * 3
-    pub w_con_norm: usize,  // max_con * 3
-    pub w_con_t1: usize,    // max_con * 3
-    pub w_con_t2: usize,    // max_con * 3
-    pub w_con_dist: usize,  // max_con
-    pub w_con_meta: usize,  // max_con * 4
-    pub w_row_j: usize,     // max_rows * nv
-    pub w_row_aref: usize,  // max_rows
-    pub w_row_d: usize,     // max_rows
-    pub w_row_bilat: usize, // max_rows (1.0 = bilateral equality, 0.0 = unilateral)
-    pub w_row_meta: usize,  // max_rows * 6
-    pub w_row_aux: usize,   // max_rows * 2
-    pub w_row_act: usize,   // max_rows (previous Newton active-set flags)
-    pub w_floss_act: usize, // nv when has_frictionloss else 1
-    pub w_ec_j: usize,      // max_ec * 3 * nv
-    pub w_ec_meta: usize,   // max_ec * 6 ([aref0, aref1, aref2, d0, mu1, mu2])
-    pub w_ec_aux: usize,    // max_ec * 6 ([rb0..2, dr0..2])
-    pub w_ec_ci: usize,     // max_ec (contact index ci for elliptic contacts)
-    pub w_t_j: usize,       // nv (scratch tendon Jacobian)
+    pub w_xpos: usize,            // nb * 3
+    pub w_xquat: usize,           // nb * 4
+    pub w_xipos: usize,           // nb * 3
+    pub w_ximat: usize,           // nb * 9
+    pub w_cvel: usize,            // nb * 6
+    pub w_cdof: usize,            // nv * 6
+    pub w_cdof_dot: usize,        // nv * 6
+    pub w_cinert: usize,          // nb * 10 ([Ixx, Iyy, Izz, Ixy, Ixz, Iyz, hx, hy, hz, m])
+    pub w_crb: usize,             // nb * 10
+    pub w_cacc: usize,            // nb * 6
+    pub w_cfrc: usize,            // nb * 6
+    pub w_bias: usize,            // nv
+    pub w_dir: usize,             // nv
+    pub w_gpos: usize,            // ngeom * 3
+    pub w_gmat: usize,            // ngeom * 9
+    pub w_con_pos: usize,         // max_con * 3
+    pub w_con_norm: usize,        // max_con * 3
+    pub w_con_t1: usize,          // max_con * 3
+    pub w_con_t2: usize,          // max_con * 3
+    pub w_con_dist: usize,        // max_con
+    pub w_con_meta: usize,        // max_con * 4
+    pub w_row_j: usize,           // max_rows * nv
+    pub w_row_aref: usize,        // max_rows
+    pub w_row_d: usize,           // max_rows
+    pub w_row_bilat: usize,       // max_rows (1.0 = bilateral equality, 0.0 = unilateral)
+    pub w_row_meta: usize,        // max_rows * 6
+    pub w_row_aux: usize,         // max_rows * 2
+    pub w_row_act: usize,         // max_rows (previous Newton active-set flags)
+    pub w_floss_act: usize,       // nv when has_frictionloss else 1
+    pub w_ec_j: usize,            // max_ec * 3 * nv
+    pub w_ec_meta: usize,         // max_ec * 6 ([aref0, aref1, aref2, d0, mu1, mu2])
+    pub w_ec_aux: usize,          // max_ec * 6 ([rb0..2, dr0..2])
+    pub w_ec_ci: usize,           // max_ec (contact index ci for elliptic contacts)
+    pub w_t_j: usize,             // nv (scratch tendon Jacobian)
+    pub w_handoff_mass: usize,    // nnz (M_sp handoff k_pre -> k_post)
+    pub w_handoff_chol: usize,    // nnz when has_noslip else 1
+    pub w_handoff_qacc_sm: usize, // nv (qacc_smooth handoff k_pre -> k_post)
+    pub w_handoff_aux: usize,     // 4 ([nrow, nec, 0, 0])
     // Extra adjoint scratch (allocated only in VJP `work_vjp_stride`):
     pub w_qacc: usize,     // nv
     pub w_lam1: usize,     // nv
@@ -614,12 +630,32 @@ impl PackedForestModel {
                 .map(|g| u32::try_from(g.dataid).unwrap_or(NONE_U32)),
         );
 
+        // Sort collision pairs by normalized `(min(k1, k2), max(k1, k2))` so each 32-lane
+        // narrowphase wave processes homogeneous geometry pairs without SIMD branch divergence.
+        let mut sorted_pair_order: Vec<usize> = (0..model.pairs.len()).collect();
+        sorted_pair_order.sort_by_key(|&idx| {
+            let p = &model.pairs[idx];
+            let k1 = model
+                .geoms
+                .get(p.geom1)
+                .map_or(99u32, |g| geom_kind_tag(g.kind));
+            let k2 = model
+                .geoms
+                .get(p.geom2)
+                .map_or(99u32, |g| geom_kind_tag(g.kind));
+            (k1.min(k2), k1.max(k2), k1, idx)
+        });
+        let sorted_pairs: Vec<&_> = sorted_pair_order
+            .iter()
+            .map(|&idx| &model.pairs[idx])
+            .collect();
+
         let u_pair_g1 = u.len();
-        u.extend(model.pairs.iter().map(|p| p.geom1 as u32));
+        u.extend(sorted_pairs.iter().map(|p| p.geom1 as u32));
         let u_pair_g2 = u.len();
-        u.extend(model.pairs.iter().map(|p| p.geom2 as u32));
+        u.extend(sorted_pairs.iter().map(|p| p.geom2 as u32));
         let u_pair_dim = u.len();
-        u.extend(model.pairs.iter().map(|p| p.dim.max(1) as u32));
+        u.extend(sorted_pairs.iter().map(|p| p.dim.max(1) as u32));
 
         // Pack mesh vertex ranges, hfield descriptors, equalities, tendons, extra actuators.
         let mut mesh_vadr = Vec::with_capacity(model.meshes.len().max(1));
@@ -944,25 +980,25 @@ impl PackedForestModel {
         }
 
         let f_pair_fric = f.len();
-        for p in &model.pairs {
+        for p in &sorted_pairs {
             f.push(p.friction[0] as f32);
             f.push(p.friction[1] as f32);
         }
         let f_pair_solref = f.len();
-        for p in &model.pairs {
+        for p in &sorted_pairs {
             f.push(p.solref[0] as f32);
             f.push(p.solref[1] as f32);
         }
         let f_pair_solimp = f.len();
-        for p in &model.pairs {
+        for p in &sorted_pairs {
             for &s in &p.solimp {
                 f.push(s as f32);
             }
         }
         let f_pair_margin = f.len();
-        f.extend(model.pairs.iter().map(|p| p.margin as f32));
+        f.extend(sorted_pairs.iter().map(|p| p.margin as f32));
         let f_pair_gap = f.len();
-        f.extend(model.pairs.iter().map(|p| p.gap as f32));
+        f.extend(sorted_pairs.iter().map(|p| p.gap as f32));
 
         let f_mesh_verts = f.len();
         f.extend_from_slice(&mesh_verts);
@@ -992,12 +1028,14 @@ impl PackedForestModel {
         f.push(model.options.noslip_tolerance.max(1e-12) as f32);
 
         // Compute hot matrix/vector scratch layout (lives in on-chip Shared<[f32]> when nv <= 64).
-        // Alias disjoint lifetimes to maximize Apple Silicon Metal threadgroup occupancy:
-        // - `m_sp_chol` is disjoint from `m_hess` whenever `!has_noslip` (forward uses `m_sp_chol`
-        //   before Newton and after Newton; VJP uses `m_sp_chol` in Stage 2 before Stage 1 `m_hess`).
-        // - `m_scan` (32 f32) is only used inside `detect_and_build_constraints` before `m_row_buf`
-        //   is touched in Newton/VJP Hessian assembly.
-        // - `m_aux` only uses slots +0, +1, +2 (`nrow`, `nec`, `scan_total`).
+        // Ordered by kernel stage so each kernel allocates only the Shared prefix it touches,
+        // keeping every stage below Apple GPU threadgroup memory occupancy cliffs:
+        //   - For G1 (`nv=35, nnz=341, hess=630, !has_noslip, !has_tendon`):
+        //       `m_q_cur` aliases the unused upper tail of `m_hess` (`m_hess[chol_len..]`),
+        //       `m_qacc_sm` aliases `m_wdir` (`m_bias`), `m_qacc_con` aliases `m_dir` (VJP) or
+        //       `m_wdir` (step_post), and `floss_act` lives in 2 lane registers (`nv <= 64`).
+        //       Result: `sh_len_step_pre = sh_len_vjp_pre = 3,308 B` (8 TG/core on M5) and
+        //       `sh_len = sh_len_vjp_post = 4,600 B <= 4,608 B` (7 TG/core on M5!).
         let mut ms = 0usize;
         let mut alloc_m = |len: usize| -> usize {
             let at = ms;
@@ -1005,27 +1043,79 @@ impl PackedForestModel {
             at
         };
         let m_sp_mass = alloc_m(nnz.max(1));
-        let m_hess = alloc_m(((nv * (nv + 1)) / 2).max(1));
-        let m_sp_chol = if has_noslip {
-            alloc_m(nnz.max(1))
+        let m_v_cur = alloc_m(nv.max(1));
+        let m_rhs = alloc_m(nv.max(32));
+        // `m_scan` (32 f32) is only used inside `detect_and_build_constraints` (after `m_rhs` is
+        // consumed by `sparse_chol_solve_32` in `k_step_pre`, and unused in `k_vjp_pre`).
+        let m_scan = m_rhs;
+        let m_aux = alloc_m(4);
+        let m_wdir = alloc_m(nv.max(1));
+        let m_bias = m_wdir;
+        // `m_qacc_sm` is only written after `m_bias` is consumed in `k_step_pre`, never used in
+        // `k_step_post`, and holds `lam2` in `k_vjp_post` (where `m_wdir` is unused).
+        let m_qacc_sm = m_wdir;
+        let hess_len = ((nv * (nv + 1)) / 2).max(1);
+        let chol_len = nnz.max(1);
+        let m_sp_chol = alloc_m(chol_len);
+        let alias_q_in_hess = !has_tendon && !has_noslip && hess_len >= chol_len + nq.max(1);
+        let m_hess = if has_noslip {
+            alloc_m(hess_len)
         } else {
-            m_hess
+            if hess_len > chol_len {
+                let _ = alloc_m(hess_len - chol_len);
+            }
+            m_sp_chol
         };
         let m_qacc = alloc_m(nv);
-        let m_qacc_sm = alloc_m(nv);
-        let m_qacc_con = alloc_m(nv);
-        let m_rhs = alloc_m(nv);
-        let m_grad = alloc_m(nv);
         let m_dir = alloc_m(nv);
-        let m_q_cur = alloc_m(nq.max(1));
-        let m_v_cur = alloc_m(nv.max(1));
-        let m_row_buf = alloc_m(nv.max(32));
-        let m_scan = m_row_buf;
-        let m_aux = alloc_m(4);
-        // Apple Metal threadgroup memory limit is 32 KB (8192 f32s); aliased layout keeps G1 at
-        // 5.04 KB (6 concurrent threadgroups/core) and fits up to 64+ DoF.
+        // In `k_vjp_post`, `m_dir` is unused so `m_qacc_con` aliases `m_dir`.
+        // In `k_step_post`, `qacc_con` (warm start / post-Newton) uses `m_wdir`.
+        let m_qacc_con = m_dir;
+        // For `nv <= 64 && !has_noslip`, `m_row_buf` and `m_grad` are disjoint from `m_rhs`.
+        let m_row_buf = if nv <= 64 && !has_noslip {
+            m_rhs
+        } else {
+            alloc_m(nv.max(32))
+        };
+        let m_grad = if !has_noslip { m_rhs } else { alloc_m(nv) };
+        let m_q_cur = if alias_q_in_hess {
+            m_sp_chol + chol_len
+        } else {
+            alloc_m(nq.max(1))
+        };
+
+        let sh_step_pre_ms = if alias_q_in_hess {
+            m_q_cur + nq.max(1)
+        } else {
+            ms
+        };
+        let sh_vjp_pre_ms = sh_step_pre_ms;
+        let sh_vjp_post_ms = ms;
+        let r_base = nv.max(32);
+        let nb6 = nb * 6;
+        let r_cacc = r_base;
+        let r_cfrc = r_cacc + nb6;
+        let r_bar_cfrc = r_cfrc + nb6;
+        let r_bar_cacc = r_bar_cfrc + nb6;
+        let r_bar_cvel = r_bar_cacc + nb6;
+        let rnea_sh_total = r_bar_cvel + nb6;
+
         let use_shared = nv <= 64 && ms <= 4096;
+        // Promote all 5 hot body-6 RNEA scratch arrays into Shared when total stays <= 4,096 B
+        // (Apple M5 8 TG/core maximum occupancy bucket: 3,860 B for G1!).
+        let use_rnea_shared = use_shared && !has_tendon && rnea_sh_total <= 1024;
+        let sh_vjp_rnea_ms = if use_rnea_shared {
+            rnea_sh_total
+        } else if has_tendon {
+            ms
+        } else {
+            nv.max(32)
+        };
         let sh_len = if use_shared { ms } else { 32 };
+        let sh_len_step_pre = if use_shared { sh_step_pre_ms } else { 32 };
+        let sh_len_vjp_pre = if use_shared { sh_vjp_pre_ms } else { 32 };
+        let sh_len_vjp_post = if use_shared { sh_vjp_post_ms } else { 32 };
+        let sh_len_vjp_rnea = if use_shared { sh_vjp_rnea_ms } else { 32 };
 
         // Compute per-world device scratch offsets (split forward vs VJP stride so forward
         // never allocates or touches the 12 adjoint-only buffers).
@@ -1069,6 +1159,10 @@ impl PackedForestModel {
         let w_ec_aux = alloc((max_ec * 6).max(1));
         let w_ec_ci = alloc(max_ec.max(1));
         let w_t_j = alloc(if has_tendon { nv } else { 1 });
+        let w_handoff_mass = alloc(nnz.max(1));
+        let w_handoff_chol = alloc(if has_noslip { nnz.max(1) } else { 1 });
+        let w_handoff_qacc_sm = alloc(nv);
+        let w_handoff_aux = alloc(4);
         let work_fwd_stride = alloc(0);
         let w_qacc = alloc(nv);
         let w_lam1 = alloc(nv);
@@ -1146,6 +1240,16 @@ impl PackedForestModel {
             mat_stride: ms,
             use_shared,
             sh_len,
+            sh_len_step_pre,
+            sh_len_vjp_pre,
+            sh_len_vjp_post,
+            sh_len_vjp_rnea,
+            use_rnea_shared,
+            r_cacc,
+            r_cfrc,
+            r_bar_cfrc,
+            r_bar_cacc,
+            r_bar_cvel,
             model_u32_len: u.len(),
             model_f32_len: f.len(),
             u_parent,
@@ -1243,6 +1347,8 @@ impl PackedForestModel {
             m_row_buf,
             m_scan,
             m_aux,
+            m_wdir,
+            m_bias,
             w_xpos,
             w_xquat,
             w_xipos,
@@ -1277,6 +1383,10 @@ impl PackedForestModel {
             w_ec_aux,
             w_ec_ci,
             w_t_j,
+            w_handoff_mass,
+            w_handoff_chol,
+            w_handoff_qacc_sm,
+            w_handoff_aux,
             w_qacc,
             w_lam1,
             w_lam2,
@@ -1734,54 +1844,60 @@ fn hess_add_rank1_regs_32(
     lane: usize,
     #[comptime] nv: usize,
 ) {
+    let bit = 1u32 << (lane as u32);
     if nv <= 32usize {
+        let mut b0 = 0u32;
+        if j0 != 0.0f32 {
+            b0 = bit;
+        }
+        let mut mask0 = plane_sum(b0);
         let row0 = (lane * (lane + 1)) >> 1usize;
         let wj0 = dw * j0;
-        let mut j = 0usize;
-        while j < nv {
-            let jj = plane_shuffle(j0, j as u32);
-            if jj != 0.0f32 && wj0 != 0.0f32 && j <= lane {
+        while mask0 != 0u32 {
+            let j_u32 = mask0.trailing_zeros();
+            let j = j_u32 as usize;
+            let jj = plane_shuffle(j0, j_u32);
+            if wj0 != 0.0f32 && j <= lane {
                 mat[h_at + row0 + j] = mat[h_at + row0 + j] + wj0 * jj;
             }
-            j += 1;
+            mask0 &= mask0 - 1u32;
         }
     } else {
         let lane1 = lane + 32usize;
-        let mut hi_l = 0u32;
+        let mut b0 = 0u32;
         if j0 != 0.0f32 {
-            hi_l = lane as u32;
+            b0 = bit;
         }
+        let mut b1 = 0u32;
         if j1 != 0.0f32 {
-            hi_l = lane1 as u32;
+            b1 = bit;
         }
-        let max_j = plane_max(hi_l) as usize;
+        let mut mask0 = plane_sum(b0);
+        let mut mask1 = plane_sum(b1);
         let row0 = (lane * (lane + 1)) >> 1usize;
         let row1 = (lane1 * (lane1 + 1)) >> 1usize;
         let wj0 = dw * j0;
         let wj1 = dw * j1;
-        let end0 = min(max_j + 1usize, 32usize);
-        let mut j = 0usize;
-        while j < end0 {
-            let jj = plane_shuffle(j0, j as u32);
-            if jj != 0.0f32 {
-                if wj0 != 0.0f32 && j <= lane {
-                    mat[h_at + row0 + j] = mat[h_at + row0 + j] + wj0 * jj;
-                }
-                if wj1 != 0.0f32 {
-                    mat[h_at + row1 + j] = mat[h_at + row1 + j] + wj1 * jj;
-                }
+        while mask0 != 0u32 {
+            let j_u32 = mask0.trailing_zeros();
+            let j = j_u32 as usize;
+            let jj = plane_shuffle(j0, j_u32);
+            if wj0 != 0.0f32 && j <= lane {
+                mat[h_at + row0 + j] = mat[h_at + row0 + j] + wj0 * jj;
             }
-            j += 1;
+            if wj1 != 0.0f32 {
+                mat[h_at + row1 + j] = mat[h_at + row1 + j] + wj1 * jj;
+            }
+            mask0 &= mask0 - 1u32;
         }
-        if max_j >= 32usize {
-            let mut j = 32usize;
-            while j <= max_j {
-                let jj = plane_shuffle(j1, (j - 32usize) as u32);
-                if jj != 0.0f32 && wj1 != 0.0f32 && j <= lane1 {
-                    mat[h_at + row1 + j] = mat[h_at + row1 + j] + wj1 * jj;
-                }
-                j += 1;
+        while mask1 != 0u32 {
+            let off_u32 = mask1.trailing_zeros();
+            let j = 32usize + (off_u32 as usize);
+            let jj = plane_shuffle(j1, off_u32);
+            if wj1 != 0.0f32 && j <= lane1 {
+                mat[h_at + row1 + j] = mat[h_at + row1 + j] + wj1 * jj;
             }
+            mask1 &= mask1 - 1u32;
         }
     }
 }
@@ -1849,8 +1965,7 @@ fn hess_add_rank1_32(
 /// For `nv <= 32`, lane `l` permanently owns row `l` (1 register `c0`), so every `H[row, col]`
 /// read/write is lane-private and cross-lane communication (`inv_d`, `L[k, j]`) uses uniform
 /// `plane_shuffle` — collapsing `~2 * nv` barriers down to 1. For `nv > 32`, the compact
-/// sparse-skipping Shared path is used to preserve Apple Silicon register occupancy across the
-/// monolithic step/VJP kernels.
+/// sparse-skipping Shared path is used to preserve Apple Silicon register occupancy.
 #[cube]
 fn chol_factor_32(
     mat: &mut [f32],
@@ -1888,6 +2003,82 @@ fn chol_factor_32(
                     }
                     k += 1;
                 }
+            }
+            j += 1;
+        }
+        sync_cube();
+    } else if nv <= 64usize {
+        let bit = 1u32 << (lane as u32);
+        let lo_mask = 0xffff_ffffu32 >> (31u32 - (lane as u32));
+        let mut j = 0usize;
+        while j < nv {
+            let diag_idx = ((j * (j + 1)) >> 1usize) + j;
+            let diag = max(mat[h_at + diag_idx], 1e-12f32).sqrt();
+            let inv_d = 1.0f32 / diag;
+            if lane == 0 {
+                mat[h_at + diag_idx] = diag;
+            }
+            let i0 = j + 1 + lane;
+            let mut b0 = 0u32;
+            if i0 < nv {
+                let row_i = (i0 * (i0 + 1)) >> 1usize;
+                let v = mat[h_at + row_i + j] * inv_d;
+                mat[h_at + row_i + j] = v;
+                if v != 0.0f32 {
+                    b0 = bit;
+                }
+            }
+            let i1 = i0 + 32usize;
+            let mut b1 = 0u32;
+            if i1 < nv {
+                let row_i = (i1 * (i1 + 1)) >> 1usize;
+                let v = mat[h_at + row_i + j] * inv_d;
+                mat[h_at + row_i + j] = v;
+                if v != 0.0f32 {
+                    b1 = bit;
+                }
+            }
+            let mask0 = plane_sum(b0);
+            let mask1 = plane_sum(b1);
+            if (mask0 | mask1) != 0u32 {
+                sync_cube();
+                if i0 < nv {
+                    let row_i = (i0 * (i0 + 1)) >> 1usize;
+                    let lij = mat[h_at + row_i + j];
+                    if lij != 0.0f32 {
+                        let mut m = mask0 & lo_mask;
+                        while m != 0u32 {
+                            let k = j + 1 + (m.trailing_zeros() as usize);
+                            let row_k = (k * (k + 1)) >> 1usize;
+                            mat[h_at + row_i + k] =
+                                mat[h_at + row_i + k] - lij * mat[h_at + row_k + j];
+                            m &= m - 1u32;
+                        }
+                    }
+                }
+                if i1 < nv {
+                    let row_i = (i1 * (i1 + 1)) >> 1usize;
+                    let lij = mat[h_at + row_i + j];
+                    if lij != 0.0f32 {
+                        let mut m = mask0;
+                        while m != 0u32 {
+                            let k = j + 1 + (m.trailing_zeros() as usize);
+                            let row_k = (k * (k + 1)) >> 1usize;
+                            mat[h_at + row_i + k] =
+                                mat[h_at + row_i + k] - lij * mat[h_at + row_k + j];
+                            m &= m - 1u32;
+                        }
+                        let mut m1 = mask1 & lo_mask;
+                        while m1 != 0u32 {
+                            let k = j + 33 + (m1.trailing_zeros() as usize);
+                            let row_k = (k * (k + 1)) >> 1usize;
+                            mat[h_at + row_i + k] =
+                                mat[h_at + row_i + k] - lij * mat[h_at + row_k + j];
+                            m1 &= m1 - 1u32;
+                        }
+                    }
+                }
+                sync_cube();
             }
             j += 1;
         }
@@ -3546,7 +3737,7 @@ fn compute_kin_and_dyn(
                 s += work[base + d.w_cdof + i * 6 + m] * work[base + d.w_cfrc + body * 6 + m];
                 m += 1;
             }
-            work[base + d.w_bias + i] = s;
+            mat[mat_base + d.m_bias + i] = s;
             i += 32;
         }
     }
@@ -5371,10 +5562,15 @@ fn detect_and_build_constraints(
     sync_cube();
 }
 
-/// Forward physics substep helper operating in-place on Shared `(m_q_cur, m_v_cur, m_qacc_con)`.
+/// Stage 1 of a forward physics substep: FK, CRBA, RNEA, actuator/passive forces, smooth
+/// unconstrained solve, collision narrowphase, and constraint Jacobian assembly.
+///
+/// Writes handoff state (`M_sp`, `qacc_smooth`, `nrow`, `nec`, plus `L_sp` when `has_noslip`)
+/// into `work` so `k_forest_step_post` runs Primal Newton + integration with much lower register
+/// pressure and higher Apple GPU occupancy.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn run_forest_substep(
+fn run_forest_substep_pre(
     model_u: &[u32],
     model_f: &[f32],
     ctrl: &[f32],
@@ -5385,12 +5581,10 @@ fn run_forest_substep(
     mat: &mut [f32],
     mat_base: usize,
     tape_buf: &mut [f32],
-    contact_forces: &mut [f32],
     w: usize,
     lane: usize,
     substep: u32,
     #[comptime] record: bool,
-    #[comptime] compute_contact_forces: bool,
     #[comptime] d: ForestDims,
 ) {
     let base = w * d.work_fwd_stride;
@@ -5405,7 +5599,6 @@ fn run_forest_substep(
     let motor_strength = dr_params[dr_off + 3];
     let jfric_scale = dr_params[dr_off + 4];
     let restitution = dr_params[dr_off + 5];
-    let dt = model_f[d.f_opts + 3];
     let fric_scale = friction[w];
 
     // Record pre-step qpos/qvel/ctrl into tape before integration overwrites Shared state in-place.
@@ -5440,7 +5633,7 @@ fn run_forest_substep(
     let clampctrl_disabled = (d.disableflags & (1u32 << 7u32)) != 0u32;
     let mut i = lane;
     while i < d.nv {
-        let mut f_tot = -work[base + d.w_bias + i];
+        let mut f_tot = -mat[mat_base + d.m_bias + i];
         if !passive_disabled {
             f_tot -= (model_f[d.f_damping + i] * jfric_scale) * mat[v_off + i];
         }
@@ -5621,53 +5814,154 @@ fn run_forest_substep(
         lane,
         d,
     );
-    let nrow = mat[mat_base + d.m_aux] as usize;
-    let mut nec = 0usize;
-    if d.has_elliptic_cone {
-        nec = mat[mat_base + d.m_aux + 1] as usize;
-    }
-    let impratio = model_f[d.f_opts + 4];
 
-    // Initialize qacc from warm start (in `mat[m_qacc_con]`) if lower primal cost than qacc_smooth.
+    // Spill compact handoff state (`M_sp`, `qacc_smooth`, `nrow`, `nec`) into L2-resident `work`
+    // for `k_forest_step_post`.
+    let mut p = lane;
+    while p < d.nnz {
+        work[base + d.w_handoff_mass + p] = mat[mat_base + d.m_sp_mass + p];
+        if d.has_noslip {
+            work[base + d.w_handoff_chol + p] = mat[mat_base + d.m_sp_chol + p];
+        }
+        p += 32;
+    }
     let mut i = lane;
     while i < d.nv {
-        mat[mat_base + d.m_qacc + i] = mat[mat_base + d.m_qacc_sm + i];
+        work[base + d.w_handoff_qacc_sm + i] = mat[mat_base + d.m_qacc_sm + i];
+        i += 32;
+    }
+    if lane == 0 {
+        work[base + d.w_handoff_aux] = mat[mat_base + d.m_aux];
+        work[base + d.w_handoff_aux + 1] = mat[mat_base + d.m_aux + 1];
+    }
+    sync_cube();
+}
+
+/// Stage 2a of a forward physics substep: warm-start comparison, Primal Newton + Line Search,
+/// and optional noslip post-processing. Leaves `qacc_con` in `mat[mat_base + d.m_qacc]`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_forest_substep_newton(
+    model_u: &[u32],
+    model_f: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat: &mut [f32],
+    mat_base: usize,
+    w: usize,
+    lane: usize,
+    #[comptime] d: ForestDims,
+) {
+    let base = w * d.work_fwd_stride;
+    let v_off = mat_base + d.m_v_cur;
+    let dr_off = w * 6;
+    let jfric_scale = dr_params[dr_off + 4];
+    let dt = model_f[d.f_opts + 3];
+
+    // Load compact handoff state (`M_sp`, `qacc_smooth`, `nrow`, `nec`) from `work` into Shared.
+    // Note: `mat[m_wdir]` holds the warm-start `qacc_con` loaded by the caller, and `mat[m_qacc]`
+    // starts at `qacc_smooth`, eliminating dedicated `m_qacc_sm`/`m_qacc_con` slots in Shared.
+    let mut p = lane;
+    while p < d.nnz {
+        mat[mat_base + d.m_sp_mass + p] = work[base + d.w_handoff_mass + p];
+        if d.has_noslip {
+            mat[mat_base + d.m_sp_chol + p] = work[base + d.w_handoff_chol + p];
+        }
+        p += 32;
+    }
+    let mut i = lane;
+    while i < d.nv {
+        mat[mat_base + d.m_qacc + i] = work[base + d.w_handoff_qacc_sm + i];
         i += 32;
     }
     sync_cube();
+    let nrow = work[base + d.w_handoff_aux] as usize;
+    let mut nec = 0usize;
+    if d.has_elliptic_cone {
+        nec = work[base + d.w_handoff_aux + 1] as usize;
+    }
+    let impratio = model_f[d.f_opts + 4];
     if nrow > 0 || nec > 0 || d.has_frictionloss {
         let mut cost_sm = 0.0f32;
         let mut cost_warm = 0.0f32;
         // Coalesced 32-lane dot products for warm-start vs smooth primal cost,
         // caching `ja_sm` in `w_row_aux[2*r]` and `ja_w` in `w_row_aux[2*r + 1]` for iter 0.
-        let mut r = 0usize;
-        while r < nrow {
-            let j_at = base + d.w_row_j + r * d.nv;
-            let mut sm_p = 0.0f32;
-            let mut w_p = 0.0f32;
-            let mut k = lane;
-            while k < d.nv {
-                let jk = work[j_at + k];
-                sm_p += jk * mat[mat_base + d.m_qacc_sm + k];
-                w_p += jk * mat[mat_base + d.m_qacc_con + k];
-                k += 32;
+        if d.nv <= 64usize {
+            let lane1 = lane + 32usize;
+            let mut sm0 = 0.0f32;
+            let mut w0 = 0.0f32;
+            let mut sm1 = 0.0f32;
+            let mut w1 = 0.0f32;
+            if lane < d.nv {
+                sm0 = mat[mat_base + d.m_qacc + lane];
+                w0 = mat[mat_base + d.m_wdir + lane];
             }
-            let aref = work[base + d.w_row_aref + r];
-            let ja_sm = plane_sum(sm_p) - aref;
-            let ja_w = plane_sum(w_p) - aref;
-            if lane == 0 {
-                work[base + d.w_row_aux + r * 2] = ja_sm;
-                work[base + d.w_row_aux + r * 2 + 1] = ja_w;
+            if lane1 < d.nv {
+                sm1 = mat[mat_base + d.m_qacc + lane1];
+                w1 = mat[mat_base + d.m_wdir + lane1];
             }
-            let dw = work[base + d.w_row_d + r];
-            let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
-            if bilat || ja_sm < 0.0f32 {
-                cost_sm += 0.5f32 * dw * ja_sm * ja_sm;
+            let mut r = 0usize;
+            while r < nrow {
+                let j_at = base + d.w_row_j + r * d.nv;
+                let mut sm_p = 0.0f32;
+                let mut w_p = 0.0f32;
+                if lane < d.nv {
+                    let jk = work[j_at + lane];
+                    sm_p += jk * sm0;
+                    w_p += jk * w0;
+                }
+                if lane1 < d.nv {
+                    let jk = work[j_at + lane1];
+                    sm_p += jk * sm1;
+                    w_p += jk * w1;
+                }
+                let aref = work[base + d.w_row_aref + r];
+                let ja_sm = plane_sum(sm_p) - aref;
+                let ja_w = plane_sum(w_p) - aref;
+                if lane == 0 {
+                    work[base + d.w_row_aux + r * 2] = ja_sm;
+                    work[base + d.w_row_aux + r * 2 + 1] = ja_w;
+                }
+                let dw = work[base + d.w_row_d + r];
+                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                if bilat || ja_sm < 0.0f32 {
+                    cost_sm += 0.5f32 * dw * ja_sm * ja_sm;
+                }
+                if bilat || ja_w < 0.0f32 {
+                    cost_warm += 0.5f32 * dw * ja_w * ja_w;
+                }
+                r += 1;
             }
-            if bilat || ja_w < 0.0f32 {
-                cost_warm += 0.5f32 * dw * ja_w * ja_w;
+        } else {
+            let mut r = 0usize;
+            while r < nrow {
+                let j_at = base + d.w_row_j + r * d.nv;
+                let mut sm_p = 0.0f32;
+                let mut w_p = 0.0f32;
+                let mut k = lane;
+                while k < d.nv {
+                    let jk = work[j_at + k];
+                    sm_p += jk * mat[mat_base + d.m_qacc + k];
+                    w_p += jk * mat[mat_base + d.m_wdir + k];
+                    k += 32;
+                }
+                let aref = work[base + d.w_row_aref + r];
+                let ja_sm = plane_sum(sm_p) - aref;
+                let ja_w = plane_sum(w_p) - aref;
+                if lane == 0 {
+                    work[base + d.w_row_aux + r * 2] = ja_sm;
+                    work[base + d.w_row_aux + r * 2 + 1] = ja_w;
+                }
+                let dw = work[base + d.w_row_d + r];
+                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                if bilat || ja_sm < 0.0f32 {
+                    cost_sm += 0.5f32 * dw * ja_sm * ja_sm;
+                }
+                if bilat || ja_w < 0.0f32 {
+                    cost_warm += 0.5f32 * dw * ja_w * ja_w;
+                }
+                r += 1;
             }
-            r += 1;
         }
         if d.has_elliptic_cone {
             let mut cost_sm_e = 0.0f32;
@@ -5686,8 +5980,8 @@ fn run_forest_substep(
                 let mut rw2 = rs2;
                 let mut k = 0usize;
                 while k < d.nv {
-                    let as_k = mat[mat_base + d.m_qacc_sm + k];
-                    let aw_k = mat[mat_base + d.m_qacc_con + k];
+                    let as_k = mat[mat_base + d.m_qacc + k];
+                    let aw_k = mat[mat_base + d.m_wdir + k];
                     rs0 += work[j0 + k] * as_k;
                     rs1 += work[j1 + k] * as_k;
                     rs2 += work[j2 + k] * as_k;
@@ -5716,7 +6010,7 @@ fn run_forest_substep(
                     let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
                     let dw = model_f[d.f_floss_dw + i];
                     let rf = fl / dw;
-                    let rs = mat[mat_base + d.m_qacc_sm + i] - aref;
+                    let rs = mat[mat_base + d.m_qacc + i] - aref;
                     if rs <= -rf {
                         c_sm_f += fl * (-0.5f32 * rf - rs);
                     } else if rs >= rf {
@@ -5724,7 +6018,7 @@ fn run_forest_substep(
                     } else {
                         c_sm_f += 0.5f32 * dw * rs * rs;
                     }
-                    let rw = mat[mat_base + d.m_qacc_con + i] - aref;
+                    let rw = mat[mat_base + d.m_wdir + i] - aref;
                     if rw <= -rf {
                         c_w_f += fl * (-0.5f32 * rf - rw);
                     } else if rw >= rf {
@@ -5743,7 +6037,7 @@ fn run_forest_substep(
         let mut i = lane;
         while i < d.nv {
             mat[mat_base + d.m_dir + i] =
-                mat[mat_base + d.m_qacc_con + i] - mat[mat_base + d.m_qacc_sm + i];
+                mat[mat_base + d.m_wdir + i] - mat[mat_base + d.m_qacc + i];
             i += 32;
         }
         sync_cube();
@@ -5763,12 +6057,12 @@ fn run_forest_substep(
             i += 32;
         }
         cost_warm += plane_sum(quad_p);
-        // Initialize `work[w_dir]` = `M * (qacc - qacc_sm)` and `w_row_aux[2*r]` = initial residual.
+        // Initialize `mat[m_wdir]` = `M * (qacc - qacc_sm)` and `w_row_aux[2*r]` = initial residual.
         if cost_warm < cost_sm {
             let mut i = lane;
             while i < d.nv {
-                mat[mat_base + d.m_qacc + i] = mat[mat_base + d.m_qacc_con + i];
-                work[base + d.w_dir + i] = mat[mat_base + d.m_grad + i];
+                mat[mat_base + d.m_qacc + i] = mat[mat_base + d.m_wdir + i];
+                mat[mat_base + d.m_wdir + i] = mat[mat_base + d.m_grad + i];
                 i += 32;
             }
             let mut r = lane;
@@ -5779,188 +6073,277 @@ fn run_forest_substep(
         } else {
             let mut i = lane;
             while i < d.nv {
-                work[base + d.w_dir + i] = 0.0f32;
+                mat[mat_base + d.m_wdir + i] = 0.0f32;
                 i += 32;
             }
         }
         sync_cube();
 
         // 32-lane cooperative incremental primal Newton iterations in Shared<[f32]>.
-        // Carries `M*(qacc - qacc_sm)` in `work[w_dir]` and `res = J*qacc - aref` in `w_row_aux[2*r]`,
+        // Carries `M*(qacc - qacc_sm)` in `mat[m_wdir]` and `res = J*qacc - aref` in `w_row_aux[2*r]`,
         // skipping inactive rows completely and reusing factored L when active set is unchanged.
+        let mut floss_act0 = 0u32;
+        let mut floss_act1 = 0u32;
         let mut iter = 0usize;
         while iter < d.iterations {
-            let mut i = lane;
-            while i < d.nv {
-                mat[mat_base + d.m_grad + i] = work[base + d.w_dir + i];
-                i += 32;
-            }
-            let mut diff_p = 0.0f32;
-            let mut r = lane;
-            while r < nrow {
-                let res = work[base + d.w_row_aux + r * 2];
-                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
-                let act_f = if bilat || res < 0.0f32 {
-                    1.0f32
-                } else {
-                    0.0f32
-                };
-                if iter > 0 && !d.has_elliptic_cone && work[base + d.w_row_act + r] != act_f {
-                    diff_p = 1.0f32;
+            if d.nv <= 64usize && !d.has_elliptic_cone {
+                let lane1 = lane + 32usize;
+                let mut g0 = 0.0f32;
+                let mut g1 = 0.0f32;
+                if lane < d.nv {
+                    g0 = mat[mat_base + d.m_wdir + lane];
                 }
-                work[base + d.w_row_act + r] = act_f;
-                r += 32;
-            }
-            if d.has_frictionloss {
-                let mut i = lane;
-                while i < d.nv {
-                    let fl = model_f[d.f_floss + i] * jfric_scale;
-                    let mut act_f = 0.0f32;
-                    if fl > 0.0f32 {
-                        let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
-                        let dw = model_f[d.f_floss_dw + i];
-                        let rf = fl / dw;
-                        let res = mat[mat_base + d.m_qacc + i] - aref;
-                        if res > -rf && res < rf {
-                            act_f = 1.0f32;
-                        }
-                    }
-                    if iter > 0 && !d.has_elliptic_cone && work[base + d.w_floss_act + i] != act_f {
+                if lane1 < d.nv {
+                    g1 = mat[mat_base + d.m_wdir + lane1];
+                }
+                let mut diff_p = 0.0f32;
+                let mut r = lane;
+                while r < nrow {
+                    let res = work[base + d.w_row_aux + r * 2];
+                    let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                    let act_f = if bilat || res < 0.0f32 {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    if iter > 0 && work[base + d.w_row_act + r] != act_f {
                         diff_p = 1.0f32;
                     }
-                    work[base + d.w_floss_act + i] = act_f;
-                    i += 32;
+                    work[base + d.w_row_act + r] = act_f;
+                    r += 32;
                 }
-            }
-            let set_changed = iter == 0 || d.has_elliptic_cone || plane_sum(diff_p) > 0.5f32;
-            sync_cube();
-
-            // Pass 1: gradient over ONLY active rows (zero global reads for inactive rows).
-            let mut r = 0usize;
-            while r < nrow {
-                if work[base + d.w_row_act + r] > 0.5f32 {
-                    let j_at = base + d.w_row_j + r * d.nv;
-                    let wr = work[base + d.w_row_d + r] * work[base + d.w_row_aux + r * 2];
-                    let mut k = lane;
-                    while k < d.nv {
-                        let jk = work[j_at + k];
-                        if jk != 0.0f32 {
-                            mat[mat_base + d.m_grad + k] = mat[mat_base + d.m_grad + k] + wr * jk;
-                        }
-                        k += 32;
-                    }
-                }
-                r += 1;
-            }
-            if d.has_elliptic_cone {
-                let mut e = 0usize;
-                while e < nec {
-                    let j0 = base + d.w_ec_j + e * 3 * d.nv;
-                    let j1 = j0 + d.nv;
-                    let j2 = j1 + d.nv;
-                    let mut p0 = 0.0f32;
-                    let mut p1 = 0.0f32;
-                    let mut p2 = 0.0f32;
-                    let mut k = lane;
-                    while k < d.nv {
-                        let ak = mat[mat_base + d.m_qacc + k];
-                        p0 += work[j0 + k] * ak;
-                        p1 += work[j1 + k] * ak;
-                        p2 += work[j2 + k] * ak;
-                        k += 32;
-                    }
-                    let m_at = base + d.w_ec_meta + e * 6;
-                    let r0 = plane_sum(p0) - work[m_at];
-                    let r1 = plane_sum(p1) - work[m_at + 1];
-                    let r2 = plane_sum(p2) - work[m_at + 2];
-                    let ev = eval_elliptic_gpu(
-                        r0,
-                        r1,
-                        r2,
-                        work[m_at + 3],
-                        work[m_at + 4],
-                        work[m_at + 5],
-                        impratio,
-                    );
-                    if ev.h00 != 0.0f32 || ev.h11 != 0.0f32 || ev.h22 != 0.0f32 {
-                        let mut i = lane;
-                        while i < d.nv {
-                            let ji0 = work[j0 + i];
-                            let ji1 = work[j1 + i];
-                            let ji2 = work[j2 + i];
-                            if ji0 != 0.0f32 || ji1 != 0.0f32 || ji2 != 0.0f32 {
-                                mat[mat_base + d.m_grad + i] = mat[mat_base + d.m_grad + i]
-                                    - (ji0 * ev.f0 + ji1 * ev.f1 + ji2 * ev.f2);
+                if d.has_frictionloss {
+                    if lane < d.nv {
+                        let fl = model_f[d.f_floss + lane] * jfric_scale;
+                        let mut act = 0u32;
+                        if fl > 0.0f32 {
+                            let aref =
+                                -model_f[d.f_floss_b + lane] * mat[mat_base + d.m_v_cur + lane];
+                            let dw = model_f[d.f_floss_dw + lane];
+                            let rf = fl / dw;
+                            let res = mat[mat_base + d.m_qacc + lane] - aref;
+                            if res <= -rf {
+                                g0 -= fl;
+                            } else if res >= rf {
+                                g0 += fl;
+                            } else {
+                                g0 += dw * res;
+                                act = 1u32;
                             }
-                            i += 32;
                         }
-                    }
-                    e += 1;
-                }
-            }
-            if d.has_frictionloss {
-                let mut i = lane;
-                while i < d.nv {
-                    let fl = model_f[d.f_floss + i] * jfric_scale;
-                    if fl > 0.0f32 {
-                        let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
-                        let dw = model_f[d.f_floss_dw + i];
-                        let rf = fl / dw;
-                        let res = mat[mat_base + d.m_qacc + i] - aref;
-                        let mut g_add = dw * res;
-                        if res <= -rf {
-                            g_add = -fl;
-                        } else if res >= rf {
-                            g_add = fl;
+                        if iter > 0 && floss_act0 != act {
+                            diff_p = 1.0f32;
                         }
-                        mat[mat_base + d.m_grad + i] = mat[mat_base + d.m_grad + i] + g_add;
+                        floss_act0 = act;
                     }
-                    i += 32;
+                    if lane1 < d.nv {
+                        let fl = model_f[d.f_floss + lane1] * jfric_scale;
+                        let mut act = 0u32;
+                        if fl > 0.0f32 {
+                            let aref =
+                                -model_f[d.f_floss_b + lane1] * mat[mat_base + d.m_v_cur + lane1];
+                            let dw = model_f[d.f_floss_dw + lane1];
+                            let rf = fl / dw;
+                            let res = mat[mat_base + d.m_qacc + lane1] - aref;
+                            if res <= -rf {
+                                g1 -= fl;
+                            } else if res >= rf {
+                                g1 += fl;
+                            } else {
+                                g1 += dw * res;
+                                act = 1u32;
+                            }
+                        }
+                        if iter > 0 && floss_act1 != act {
+                            diff_p = 1.0f32;
+                        }
+                        floss_act1 = act;
+                    }
                 }
-            }
-            let mut g_sq_p = 0.0f32;
-            let mut i = lane;
-            while i < d.nv {
-                let gi = mat[mat_base + d.m_grad + i];
-                g_sq_p += gi * gi;
-                mat[mat_base + d.m_grad + i] = -gi;
-                i += 32;
-            }
-            let g_sq = plane_sum(g_sq_p);
-            if g_sq < 1e-12f32 {
-                break;
-            }
+                let set_changed = iter == 0 || plane_sum(diff_p) > 0.5f32;
+                if set_changed {
+                    scatter_sparse_to_hess_32(
+                        model_u,
+                        mat,
+                        mat_base + d.m_sp_mass,
+                        mat_base + d.m_hess,
+                        lane,
+                        d,
+                    );
+                } else {
+                    sync_cube();
+                }
 
-            // Pass 2: rebuild & factor H only if active set changed (or elliptic cone).
-            if set_changed {
-                scatter_sparse_to_hess_32(
-                    model_u,
-                    mat,
-                    mat_base + d.m_sp_mass,
-                    mat_base + d.m_hess,
-                    lane,
-                    d,
-                );
+                // Fused Pass 1 + Pass 2: read each active Jacobian row ONCE for both
+                // register-accumulated gradient `(g0, g1)` and rank-1 Hessian update.
                 let mut r = 0usize;
                 while r < nrow {
                     if work[base + d.w_row_act + r] > 0.5f32 {
                         let j_at = base + d.w_row_j + r * d.nv;
                         let dw = work[base + d.w_row_d + r];
-                        hess_add_rank1_32(
-                            work,
-                            j_at,
-                            dw,
-                            mat,
-                            mat_base + d.m_hess,
-                            mat_base + d.m_row_buf,
-                            lane,
-                            d.nv,
-                        );
+                        let wr = dw * work[base + d.w_row_aux + r * 2];
+                        let mut j0 = 0.0f32;
+                        let mut j1 = 0.0f32;
+                        if lane < d.nv {
+                            j0 = work[j_at + lane];
+                            g0 += wr * j0;
+                        }
+                        if lane1 < d.nv {
+                            j1 = work[j_at + lane1];
+                            g1 += wr * j1;
+                        }
+                        if set_changed {
+                            hess_add_rank1_regs_32(
+                                mat,
+                                mat_base + d.m_hess,
+                                dw,
+                                j0,
+                                j1,
+                                lane,
+                                d.nv,
+                            );
+                        }
                     }
                     r += 1;
                 }
-                if d.nv > 32usize && d.nv <= 64usize {
+                let mut g_sq_p = 0.0f32;
+                if lane < d.nv {
+                    g_sq_p += g0 * g0;
+                    mat[mat_base + d.m_grad + lane] = -g0;
+                }
+                if lane1 < d.nv {
+                    g_sq_p += g1 * g1;
+                    mat[mat_base + d.m_grad + lane1] = -g1;
+                }
+                let g_sq = plane_sum(g_sq_p);
+                if g_sq < 1e-12f32 {
+                    break;
+                }
+                if set_changed {
+                    if d.has_frictionloss {
+                        if lane < d.nv && floss_act0 != 0u32 {
+                            let diag_i = ((lane * (lane + 1)) >> 1usize) + lane;
+                            mat[mat_base + d.m_hess + diag_i] =
+                                mat[mat_base + d.m_hess + diag_i] + model_f[d.f_floss_dw + lane];
+                        }
+                        if lane1 < d.nv && floss_act1 != 0u32 {
+                            let diag_i = ((lane1 * (lane1 + 1)) >> 1usize) + lane1;
+                            mat[mat_base + d.m_hess + diag_i] =
+                                mat[mat_base + d.m_hess + diag_i] + model_f[d.f_floss_dw + lane1];
+                        }
+                    }
                     sync_cube();
+                    chol_factor_32(mat, mat_base + d.m_hess, mat_base + d.m_aux, lane, d.nv);
+                } else {
+                    sync_cube();
+                }
+            } else {
+                let mut i = lane;
+                while i < d.nv {
+                    mat[mat_base + d.m_grad + i] = mat[mat_base + d.m_wdir + i];
+                    i += 32;
+                }
+                let mut diff_p = 0.0f32;
+                let mut r = lane;
+                while r < nrow {
+                    let res = work[base + d.w_row_aux + r * 2];
+                    let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
+                    let act_f = if bilat || res < 0.0f32 {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    if iter > 0 && !d.has_elliptic_cone && work[base + d.w_row_act + r] != act_f {
+                        diff_p = 1.0f32;
+                    }
+                    work[base + d.w_row_act + r] = act_f;
+                    r += 32;
+                }
+                if d.has_frictionloss {
+                    if d.nv <= 64usize {
+                        if lane < d.nv {
+                            let fl = model_f[d.f_floss + lane] * jfric_scale;
+                            let mut act = 0u32;
+                            if fl > 0.0f32 {
+                                let aref =
+                                    -model_f[d.f_floss_b + lane] * mat[mat_base + d.m_v_cur + lane];
+                                let dw = model_f[d.f_floss_dw + lane];
+                                let rf = fl / dw;
+                                let res = mat[mat_base + d.m_qacc + lane] - aref;
+                                if res > -rf && res < rf {
+                                    act = 1u32;
+                                }
+                            }
+                            if iter > 0 && !d.has_elliptic_cone && floss_act0 != act {
+                                diff_p = 1.0f32;
+                            }
+                            floss_act0 = act;
+                        }
+                        let lane1 = lane + 32usize;
+                        if lane1 < d.nv {
+                            let fl = model_f[d.f_floss + lane1] * jfric_scale;
+                            let mut act = 0u32;
+                            if fl > 0.0f32 {
+                                let aref = -model_f[d.f_floss_b + lane1]
+                                    * mat[mat_base + d.m_v_cur + lane1];
+                                let dw = model_f[d.f_floss_dw + lane1];
+                                let rf = fl / dw;
+                                let res = mat[mat_base + d.m_qacc + lane1] - aref;
+                                if res > -rf && res < rf {
+                                    act = 1u32;
+                                }
+                            }
+                            if iter > 0 && !d.has_elliptic_cone && floss_act1 != act {
+                                diff_p = 1.0f32;
+                            }
+                            floss_act1 = act;
+                        }
+                    } else {
+                        let mut i = lane;
+                        while i < d.nv {
+                            let fl = model_f[d.f_floss + i] * jfric_scale;
+                            let mut act_f = 0.0f32;
+                            if fl > 0.0f32 {
+                                let aref =
+                                    -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
+                                let dw = model_f[d.f_floss_dw + i];
+                                let rf = fl / dw;
+                                let res = mat[mat_base + d.m_qacc + i] - aref;
+                                if res > -rf && res < rf {
+                                    act_f = 1.0f32;
+                                }
+                            }
+                            if iter > 0
+                                && !d.has_elliptic_cone
+                                && work[base + d.w_floss_act + i] != act_f
+                            {
+                                diff_p = 1.0f32;
+                            }
+                            work[base + d.w_floss_act + i] = act_f;
+                            i += 32;
+                        }
+                    }
+                }
+                let set_changed = iter == 0 || d.has_elliptic_cone || plane_sum(diff_p) > 0.5f32;
+                sync_cube();
+
+                // Pass 1: gradient over ONLY active rows (zero global reads for inactive rows).
+                let mut r = 0usize;
+                while r < nrow {
+                    if work[base + d.w_row_act + r] > 0.5f32 {
+                        let j_at = base + d.w_row_j + r * d.nv;
+                        let wr = work[base + d.w_row_d + r] * work[base + d.w_row_aux + r * 2];
+                        let mut k = lane;
+                        while k < d.nv {
+                            let jk = work[j_at + k];
+                            if jk != 0.0f32 {
+                                mat[mat_base + d.m_grad + k] =
+                                    mat[mat_base + d.m_grad + k] + wr * jk;
+                            }
+                            k += 32;
+                        }
+                    }
+                    r += 1;
                 }
                 if d.has_elliptic_cone {
                     let mut e = 0usize;
@@ -5999,43 +6382,171 @@ fn run_forest_substep(
                                 let ji1 = work[j1 + i];
                                 let ji2 = work[j2 + i];
                                 if ji0 != 0.0f32 || ji1 != 0.0f32 || ji2 != 0.0f32 {
-                                    let row_i = (i * (i + 1)) >> 1usize;
-                                    let h0 = ev.h00 * ji0 + ev.h01 * ji1 + ev.h02 * ji2;
-                                    let h1 = ev.h01 * ji0 + ev.h11 * ji1 + ev.h12 * ji2;
-                                    let h2 = ev.h02 * ji0 + ev.h12 * ji1 + ev.h22 * ji2;
-                                    let mut j = 0usize;
-                                    while j <= i {
-                                        let v = h0 * work[j0 + j]
-                                            + h1 * work[j1 + j]
-                                            + h2 * work[j2 + j];
-                                        if v != 0.0f32 {
-                                            mat[mat_base + d.m_hess + row_i + j] =
-                                                mat[mat_base + d.m_hess + row_i + j] + v;
-                                        }
-                                        j += 1;
-                                    }
+                                    mat[mat_base + d.m_grad + i] = mat[mat_base + d.m_grad + i]
+                                        - (ji0 * ev.f0 + ji1 * ev.f1 + ji2 * ev.f2);
                                 }
                                 i += 32;
                             }
                         }
                         e += 1;
                     }
-                    sync_cube();
                 }
                 if d.has_frictionloss {
                     let mut i = lane;
                     while i < d.nv {
                         let fl = model_f[d.f_floss + i] * jfric_scale;
-                        if fl > 0.0f32 && work[base + d.w_floss_act + i] > 0.5f32 {
-                            let diag_i = ((i * (i + 1)) >> 1usize) + i;
-                            mat[mat_base + d.m_hess + diag_i] =
-                                mat[mat_base + d.m_hess + diag_i] + model_f[d.f_floss_dw + i];
+                        if fl > 0.0f32 {
+                            let aref = -model_f[d.f_floss_b + i] * mat[mat_base + d.m_v_cur + i];
+                            let dw = model_f[d.f_floss_dw + i];
+                            let rf = fl / dw;
+                            let res = mat[mat_base + d.m_qacc + i] - aref;
+                            let mut g_add = dw * res;
+                            if res <= -rf {
+                                g_add = -fl;
+                            } else if res >= rf {
+                                g_add = fl;
+                            }
+                            mat[mat_base + d.m_grad + i] = mat[mat_base + d.m_grad + i] + g_add;
                         }
                         i += 32;
                     }
-                    sync_cube();
                 }
-                chol_factor_32(mat, mat_base + d.m_hess, mat_base + d.m_aux, lane, d.nv);
+                let mut g_sq_p = 0.0f32;
+                let mut i = lane;
+                while i < d.nv {
+                    let gi = mat[mat_base + d.m_grad + i];
+                    g_sq_p += gi * gi;
+                    mat[mat_base + d.m_grad + i] = -gi;
+                    i += 32;
+                }
+                let g_sq = plane_sum(g_sq_p);
+                if g_sq < 1e-12f32 {
+                    break;
+                }
+
+                // Pass 2: rebuild & factor H only if active set changed (or elliptic cone).
+                if set_changed {
+                    scatter_sparse_to_hess_32(
+                        model_u,
+                        mat,
+                        mat_base + d.m_sp_mass,
+                        mat_base + d.m_hess,
+                        lane,
+                        d,
+                    );
+                    let mut r = 0usize;
+                    while r < nrow {
+                        if work[base + d.w_row_act + r] > 0.5f32 {
+                            let j_at = base + d.w_row_j + r * d.nv;
+                            let dw = work[base + d.w_row_d + r];
+                            hess_add_rank1_32(
+                                work,
+                                j_at,
+                                dw,
+                                mat,
+                                mat_base + d.m_hess,
+                                mat_base + d.m_row_buf,
+                                lane,
+                                d.nv,
+                            );
+                        }
+                        r += 1;
+                    }
+                    if d.nv > 32usize && d.nv <= 64usize {
+                        sync_cube();
+                    }
+                    if d.has_elliptic_cone {
+                        let mut e = 0usize;
+                        while e < nec {
+                            let j0 = base + d.w_ec_j + e * 3 * d.nv;
+                            let j1 = j0 + d.nv;
+                            let j2 = j1 + d.nv;
+                            let mut p0 = 0.0f32;
+                            let mut p1 = 0.0f32;
+                            let mut p2 = 0.0f32;
+                            let mut k = lane;
+                            while k < d.nv {
+                                let ak = mat[mat_base + d.m_qacc + k];
+                                p0 += work[j0 + k] * ak;
+                                p1 += work[j1 + k] * ak;
+                                p2 += work[j2 + k] * ak;
+                                k += 32;
+                            }
+                            let m_at = base + d.w_ec_meta + e * 6;
+                            let r0 = plane_sum(p0) - work[m_at];
+                            let r1 = plane_sum(p1) - work[m_at + 1];
+                            let r2 = plane_sum(p2) - work[m_at + 2];
+                            let ev = eval_elliptic_gpu(
+                                r0,
+                                r1,
+                                r2,
+                                work[m_at + 3],
+                                work[m_at + 4],
+                                work[m_at + 5],
+                                impratio,
+                            );
+                            if ev.h00 != 0.0f32 || ev.h11 != 0.0f32 || ev.h22 != 0.0f32 {
+                                let mut i = lane;
+                                while i < d.nv {
+                                    let ji0 = work[j0 + i];
+                                    let ji1 = work[j1 + i];
+                                    let ji2 = work[j2 + i];
+                                    if ji0 != 0.0f32 || ji1 != 0.0f32 || ji2 != 0.0f32 {
+                                        let row_i = (i * (i + 1)) >> 1usize;
+                                        let h0 = ev.h00 * ji0 + ev.h01 * ji1 + ev.h02 * ji2;
+                                        let h1 = ev.h01 * ji0 + ev.h11 * ji1 + ev.h12 * ji2;
+                                        let h2 = ev.h02 * ji0 + ev.h12 * ji1 + ev.h22 * ji2;
+                                        let mut j = 0usize;
+                                        while j <= i {
+                                            let v = h0 * work[j0 + j]
+                                                + h1 * work[j1 + j]
+                                                + h2 * work[j2 + j];
+                                            if v != 0.0f32 {
+                                                mat[mat_base + d.m_hess + row_i + j] =
+                                                    mat[mat_base + d.m_hess + row_i + j] + v;
+                                            }
+                                            j += 1;
+                                        }
+                                    }
+                                    i += 32;
+                                }
+                            }
+                            e += 1;
+                        }
+                        sync_cube();
+                    }
+                    if d.has_frictionloss {
+                        if d.nv <= 64usize {
+                            if lane < d.nv && floss_act0 != 0u32 {
+                                let diag_i = ((lane * (lane + 1)) >> 1usize) + lane;
+                                mat[mat_base + d.m_hess + diag_i] = mat
+                                    [mat_base + d.m_hess + diag_i]
+                                    + model_f[d.f_floss_dw + lane];
+                            }
+                            let lane1 = lane + 32usize;
+                            if lane1 < d.nv && floss_act1 != 0u32 {
+                                let diag_i = ((lane1 * (lane1 + 1)) >> 1usize) + lane1;
+                                mat[mat_base + d.m_hess + diag_i] = mat
+                                    [mat_base + d.m_hess + diag_i]
+                                    + model_f[d.f_floss_dw + lane1];
+                            }
+                        } else {
+                            let mut i = lane;
+                            while i < d.nv {
+                                let fl = model_f[d.f_floss + i] * jfric_scale;
+                                if fl > 0.0f32 && work[base + d.w_floss_act + i] > 0.5f32 {
+                                    let diag_i = ((i * (i + 1)) >> 1usize) + i;
+                                    mat[mat_base + d.m_hess + diag_i] = mat
+                                        [mat_base + d.m_hess + diag_i]
+                                        + model_f[d.f_floss_dw + i];
+                                }
+                                i += 32;
+                            }
+                        }
+                        sync_cube();
+                    }
+                    chol_factor_32(mat, mat_base + d.m_hess, mat_base + d.m_aux, lane, d.nv);
+                }
             }
             chol_solve_32(
                 mat,
@@ -6060,29 +6571,57 @@ fn run_forest_substep(
             let mut h0_p = 0.0f32;
             let mut i = lane;
             while i < d.nv {
-                let md = mat[mat_base + d.m_rhs + i];
-                g0_p += md * (mat[mat_base + d.m_qacc + i] - mat[mat_base + d.m_qacc_sm + i]);
-                h0_p += mat[mat_base + d.m_dir + i] * md;
+                let di = mat[mat_base + d.m_dir + i];
+                g0_p += di * mat[mat_base + d.m_wdir + i];
+                h0_p += di * mat[mat_base + d.m_rhs + i];
                 i += 32;
             }
             let g0 = plane_sum(g0_p);
             let h0 = plane_sum(h0_p);
 
             // Coalesced 32-lane `jd = J_r · dir` (`jb = res` is already stored in `w_row_aux[2*r]`).
-            let mut r = 0usize;
-            while r < nrow {
-                let j_at = base + d.w_row_j + r * d.nv;
-                let mut jd_p = 0.0f32;
-                let mut k = lane;
-                while k < d.nv {
-                    jd_p += work[j_at + k] * mat[mat_base + d.m_dir + k];
-                    k += 32;
+            if d.nv <= 64usize {
+                let lane1 = lane + 32usize;
+                let mut dir0 = 0.0f32;
+                let mut dir1 = 0.0f32;
+                if lane < d.nv {
+                    dir0 = mat[mat_base + d.m_dir + lane];
                 }
-                let jd = plane_sum(jd_p);
-                if lane == 0 {
-                    work[base + d.w_row_aux + r * 2 + 1] = jd;
+                if lane1 < d.nv {
+                    dir1 = mat[mat_base + d.m_dir + lane1];
                 }
-                r += 1;
+                let mut r = 0usize;
+                while r < nrow {
+                    let j_at = base + d.w_row_j + r * d.nv;
+                    let mut jd_p = 0.0f32;
+                    if lane < d.nv {
+                        jd_p += work[j_at + lane] * dir0;
+                    }
+                    if lane1 < d.nv {
+                        jd_p += work[j_at + lane1] * dir1;
+                    }
+                    let jd = plane_sum(jd_p);
+                    if lane == 0 {
+                        work[base + d.w_row_aux + r * 2 + 1] = jd;
+                    }
+                    r += 1;
+                }
+            } else {
+                let mut r = 0usize;
+                while r < nrow {
+                    let j_at = base + d.w_row_j + r * d.nv;
+                    let mut jd_p = 0.0f32;
+                    let mut k = lane;
+                    while k < d.nv {
+                        jd_p += work[j_at + k] * mat[mat_base + d.m_dir + k];
+                        k += 32;
+                    }
+                    let jd = plane_sum(jd_p);
+                    if lane == 0 {
+                        work[base + d.w_row_aux + r * 2 + 1] = jd;
+                    }
+                    r += 1;
+                }
             }
             if d.has_elliptic_cone {
                 let mut e = lane;
@@ -6288,8 +6827,8 @@ fn run_forest_substep(
             while i < d.nv {
                 let delta = alpha * mat[mat_base + d.m_dir + i];
                 mat[mat_base + d.m_qacc + i] = mat[mat_base + d.m_qacc + i] + delta;
-                work[base + d.w_dir + i] =
-                    work[base + d.w_dir + i] + alpha * mat[mat_base + d.m_rhs + i];
+                mat[mat_base + d.m_wdir + i] =
+                    mat[mat_base + d.m_wdir + i] + alpha * mat[mat_base + d.m_rhs + i];
                 step_sq_p += delta * delta;
                 i += 32;
             }
@@ -6461,25 +7000,62 @@ fn run_forest_substep(
             ns_it += 1;
         }
     }
-
-    // Save qacc_con into mat[m_qacc_con] (carries warm start to next substep in Shared).
-    let mut i = lane;
-    while i < d.nv {
-        mat[mat_base + d.m_qacc_con + i] = mat[mat_base + d.m_qacc + i];
-        i += 32;
-    }
     sync_cube();
+}
+
+/// Stage 2b of a forward physics substep: `implicitfast` / `eulerdamp` tree-sparse solve,
+/// Euler velocity update, optional contact force readout, and optional tape tail.
+/// Needs NO `m_hess` in Shared (`3,308 B` for G1 -> max 8 TG/core occupancy).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_forest_substep_integrate(
+    model_u: &[u32],
+    model_f: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat: &mut [f32],
+    mat_base: usize,
+    tape_buf: &mut [f32],
+    contact_forces: &mut [f32],
+    w: usize,
+    lane: usize,
+    substep: u32,
+    #[comptime] record: bool,
+    #[comptime] compute_contact_forces: bool,
+    #[comptime] d: ForestDims,
+) {
+    let base = w * d.work_fwd_stride;
+    let v_off = mat_base + d.m_v_cur;
+    let dr_off = w * 6;
+    let kv_scale = dr_params[dr_off + 2];
+    let jfric_scale = dr_params[dr_off + 4];
+    let dt = model_f[d.f_opts + 3];
+    let impratio = model_f[d.f_opts + 4];
+    let passive_disabled = (d.disableflags & (1u32 << 5u32)) != 0u32;
+
+    let nrow = work[base + d.w_handoff_aux] as usize;
+    let mut nec = 0usize;
+    if d.has_elliptic_cone {
+        nec = work[base + d.w_handoff_aux + 1] as usize;
+    }
 
     // Stage 2: implicitfast / eulerdamp post-solve M_eff * qacc_int = M * qacc_con
     // via tree-sparse Cholesky (M_eff adds only diagonal entries -> exact same sparsity!).
+    // Result `qacc_int` is written into `mat[mat_base + d.m_rhs]` (in-place solve).
     let eulerdamp_disabled = (d.disableflags & (1u32 << 16u32)) != 0u32;
     let implicit_damp = (d.integrator == 3u32) || (d.integrator == 0u32 && !eulerdamp_disabled);
     if implicit_damp {
+        let mut p = lane;
+        while p < d.nnz {
+            mat[mat_base + d.m_sp_mass + p] = work[base + d.w_handoff_mass + p];
+            p += 32;
+        }
+        sync_cube();
         sparse_matvec_32(
             model_u,
             mat,
             mat_base + d.m_sp_mass,
-            mat_base + d.m_qacc_con,
+            mat_base + d.m_wdir,
             mat_base + d.m_rhs,
             lane,
             d,
@@ -6549,62 +7125,37 @@ fn run_forest_substep(
             mat,
             mat_base + d.m_sp_chol,
             mat_base + d.m_rhs,
-            mat_base + d.m_qacc,
+            mat_base + d.m_rhs,
             lane,
             d,
         );
+    } else {
+        let mut i = lane;
+        while i < d.nv {
+            mat[mat_base + d.m_rhs + i] = mat[mat_base + d.m_wdir + i];
+            i += 32;
+        }
+        sync_cube();
     }
 
-    // 32-lane parallel in-place semi-implicit Euler velocity and position integration in Shared.
+    // 32-lane parallel in-place semi-implicit Euler velocity update in Shared
+    // (position integration runs directly into `qpos_out` in `k_forest_step_integrate`).
     let mut i = lane;
     while i < d.nv {
-        mat[v_off + i] = mat[v_off + i] + dt * mat[mat_base + d.m_qacc + i];
+        mat[v_off + i] = mat[v_off + i] + dt * mat[mat_base + d.m_rhs + i];
         i += 32;
     }
     sync_cube();
-    let mut b = 1usize + lane;
-    while b < d.nb {
-        let jt = model_u[d.u_jtype + b];
-        let qa = model_u[d.u_qadr + b] as usize;
-        let da = model_u[d.u_dadr + b] as usize;
-        if jt == JTYPE_FREE {
-            let mut k = 0usize;
-            while k < 3 {
-                mat[q_off + qa + k] = mat[q_off + qa + k] + dt * mat[v_off + da + k];
-                k += 1;
-            }
-            let q = Quat::load_mut(mat, q_off + qa + 3).normalized();
-            let wv = Vec3::load_mut(mat, v_off + da + 3);
-            let w_norm = wv.dot(wv).sqrt();
-            let angle = w_norm * dt;
-            let mut dq = Quat::from_vector(1.0f32, wv.scale(0.5f32 * dt)).normalized();
-            if angle > 1e-7f32 {
-                let half = 0.5f32 * angle;
-                dq = Quat::from_vector(half.cos(), wv.scale(half.sin() / w_norm));
-            }
-            let qn = q.mul(dq).normalized();
-            qn.store(mat, q_off + qa + 3);
-        } else if d.has_ball && jt == JTYPE_BALL {
-            let q = Quat::load_mut(mat, q_off + qa).normalized();
-            let wv = Vec3::load_mut(mat, v_off + da);
-            let w_norm = wv.dot(wv).sqrt();
-            let angle = w_norm * dt;
-            let mut dq = Quat::from_vector(1.0f32, wv.scale(0.5f32 * dt)).normalized();
-            if angle > 1e-7f32 {
-                let half = 0.5f32 * angle;
-                dq = Quat::from_vector(half.cos(), wv.scale(half.sin() / w_norm));
-            }
-            let qn = q.mul(dq).normalized();
-            qn.store(mat, q_off + qa);
-        } else {
-            mat[q_off + qa] = mat[q_off + qa] + dt * mat[v_off + da];
-        }
-        b += 32;
-    }
 
     // Accumulate per-body normal contact force magnitudes (in Newtons) on the final substep
     // only when requested by the caller (`#[comptime] compute_contact_forces`).
     if compute_contact_forces && (substep as usize) + 1 == d.substeps {
+        let mut b_cf = lane;
+        while b_cf < d.nb {
+            contact_forces[w * d.nb + b_cf] = 0.0f32;
+            b_cf += 32;
+        }
+        sync_cube();
         if !d.has_noslip {
             // Pyramidal residuals `dot(J_r, qacc_con) - aref` are already up to date in
             // `work[w_row_aux + r * 2]` from warm-start + Newton line-search updates.
@@ -6639,7 +7190,7 @@ fn run_forest_substep(
                     let mut dot_p = 0.0f32;
                     let mut k = lane;
                     while k < d.nv {
-                        dot_p += work[j_at + k] * mat[mat_base + d.m_qacc_con + k];
+                        dot_p += work[j_at + k] * mat[mat_base + d.m_wdir + k];
                         k += 32;
                     }
                     let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
@@ -6670,7 +7221,7 @@ fn run_forest_substep(
                 let mut p2 = 0.0f32;
                 let mut k = lane;
                 while k < d.nv {
-                    let ak = mat[mat_base + d.m_qacc_con + k];
+                    let ak = mat[mat_base + d.m_wdir + k];
                     p0 += work[j0 + k] * ak;
                     p1 += work[j1 + k] * ak;
                     p2 += work[j2 + k] * ak;
@@ -6715,8 +7266,8 @@ fn run_forest_substep(
         let off_vo = off_ac + d.nv;
         let mut i = lane;
         while i < d.nv {
-            tape_buf[off_a + i] = mat[mat_base + d.m_qacc + i];
-            tape_buf[off_ac + i] = mat[mat_base + d.m_qacc_con + i];
+            tape_buf[off_a + i] = mat[mat_base + d.m_rhs + i];
+            tape_buf[off_ac + i] = mat[mat_base + d.m_wdir + i];
             tape_buf[off_vo + i] = mat[v_off + i];
             i += 32;
         }
@@ -6724,28 +7275,234 @@ fn run_forest_substep(
     sync_cube();
 }
 
-/// Fused multi-substep forward physics kernel (runs all `d.substeps` in a single Metal
-/// launch, holding `(qpos, qvel, warm)` in on-chip Shared memory between substeps).
+/// 32-lane parallel direct semi-implicit Euler `qpos` integration into `qpos_out`
+/// (eliminates staging `qpos` through Shared memory in `k_forest_step_post`).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn integrate_qpos_32(
+    model_u: &[u32],
+    qpos_in: &[f32],
+    qpos_out: &mut [f32],
+    mat: &mut [f32],
+    v_off: usize,
+    q_off: usize,
+    dt: f32,
+    lane: usize,
+    #[comptime] from_out: bool,
+    #[comptime] d: ForestDims,
+) {
+    let mut b = 1usize + lane;
+    while b < d.nb {
+        let jt = model_u[d.u_jtype + b];
+        let qa = model_u[d.u_qadr + b] as usize;
+        let da = model_u[d.u_dadr + b] as usize;
+        if jt == JTYPE_FREE {
+            let mut k = 0usize;
+            while k < 3 {
+                let cur = if from_out {
+                    qpos_out[q_off + qa + k]
+                } else {
+                    qpos_in[q_off + qa + k]
+                };
+                qpos_out[q_off + qa + k] = cur + dt * mat[v_off + da + k];
+                k += 1;
+            }
+            let q = if from_out {
+                Quat::load_mut(qpos_out, q_off + qa + 3).normalized()
+            } else {
+                Quat::load(qpos_in, q_off + qa + 3).normalized()
+            };
+            let wv = Vec3::load_mut(mat, v_off + da + 3);
+            let w_norm = wv.dot(wv).sqrt();
+            let angle = w_norm * dt;
+            let mut dq = Quat::from_vector(1.0f32, wv.scale(0.5f32 * dt)).normalized();
+            if angle > 1e-7f32 {
+                let half = 0.5f32 * angle;
+                dq = Quat::from_vector(half.cos(), wv.scale(half.sin() / w_norm));
+            }
+            let qn = q.mul(dq).normalized();
+            qn.store(qpos_out, q_off + qa + 3);
+        } else if d.has_ball && jt == JTYPE_BALL {
+            let q = if from_out {
+                Quat::load_mut(qpos_out, q_off + qa).normalized()
+            } else {
+                Quat::load(qpos_in, q_off + qa).normalized()
+            };
+            let wv = Vec3::load_mut(mat, v_off + da);
+            let w_norm = wv.dot(wv).sqrt();
+            let angle = w_norm * dt;
+            let mut dq = Quat::from_vector(1.0f32, wv.scale(0.5f32 * dt)).normalized();
+            if angle > 1e-7f32 {
+                let half = 0.5f32 * angle;
+                dq = Quat::from_vector(half.cos(), wv.scale(half.sin() / w_norm));
+            }
+            let qn = q.mul(dq).normalized();
+            qn.store(qpos_out, q_off + qa);
+        } else {
+            let cur = if from_out {
+                qpos_out[q_off + qa]
+            } else {
+                qpos_in[q_off + qa]
+            };
+            qpos_out[q_off + qa] = cur + dt * mat[v_off + da];
+        }
+        b += 32;
+    }
+}
+
+/// Stage 1 forward physics kernel (FK + CRBA + RNEA + narrowphase + constraint Jacobian).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn k_forest_step(
+fn k_forest_step_pre(
     model_u: &[u32],
     model_f: &[f32],
-    qpos_in: &[f32],
-    qvel_in: &[f32],
-    warm_in: &[f32],
+    qpos_src: &[f32],
+    qvel_src: &[f32],
     ctrl: &[f32],
     friction: &[f32],
     com: &[f32],
     dr_params: &[f32],
     work: &mut [f32],
     mat_fb: &mut [f32],
+    tape_buf: &mut [f32],
+    nw: u32,
+    substep: u32,
+    #[comptime] record: bool,
+    #[comptime] d: ForestDims,
+) {
+    let w = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if w >= (nw as usize) {
+        terminate!();
+    }
+    let q_off = w * d.nq;
+    let v_off = w * d.nv;
+    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len_step_pre);
+    let shared = shared_mem.as_mut_slice();
+    if d.use_shared {
+        let mut i = lane;
+        while i < d.nq {
+            shared[d.m_q_cur + i] = qpos_src[q_off + i];
+            i += 32;
+        }
+        let mut i = lane;
+        while i < d.nv {
+            shared[d.m_v_cur + i] = qvel_src[v_off + i];
+            i += 32;
+        }
+        sync_cube();
+        run_forest_substep_pre(
+            model_u, model_f, ctrl, friction, com, dr_params, work, shared, 0usize, tape_buf, w,
+            lane, substep, record, d,
+        );
+    } else {
+        let mat_base = w * d.mat_stride;
+        let mut i = lane;
+        while i < d.nq {
+            mat_fb[mat_base + d.m_q_cur + i] = qpos_src[q_off + i];
+            i += 32;
+        }
+        let mut i = lane;
+        while i < d.nv {
+            mat_fb[mat_base + d.m_v_cur + i] = qvel_src[v_off + i];
+            i += 32;
+        }
+        sync_cube();
+        run_forest_substep_pre(
+            model_u, model_f, ctrl, friction, com, dr_params, work, mat_fb, mat_base, tape_buf, w,
+            lane, substep, record, d,
+        );
+    }
+}
+
+/// Stage 2a forward physics kernel (warm-start + Primal Newton + Line Search + optional noslip).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn k_forest_step_newton(
+    model_u: &[u32],
+    model_f: &[f32],
+    qvel_src: &[f32],
+    warm_in: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat_fb: &mut [f32],
+    warm_out: &mut [f32],
+    nw: u32,
+    #[comptime] from_out: bool,
+    #[comptime] d: ForestDims,
+) {
+    let w = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if w >= (nw as usize) {
+        terminate!();
+    }
+    let v_off = w * d.nv;
+    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len);
+    let shared = shared_mem.as_mut_slice();
+    if d.use_shared {
+        let mut i = lane;
+        while i < d.nv {
+            shared[d.m_v_cur + i] = qvel_src[v_off + i];
+            shared[d.m_wdir + i] = if from_out {
+                warm_out[v_off + i]
+            } else {
+                warm_in[v_off + i]
+            };
+            i += 32;
+        }
+        sync_cube();
+        run_forest_substep_newton(
+            model_u, model_f, dr_params, work, shared, 0usize, w, lane, d,
+        );
+        let mut i = lane;
+        while i < d.nv {
+            warm_out[v_off + i] = shared[d.m_qacc + i];
+            i += 32;
+        }
+    } else {
+        let mat_base = w * d.mat_stride;
+        let mut i = lane;
+        while i < d.nv {
+            mat_fb[mat_base + d.m_v_cur + i] = qvel_src[v_off + i];
+            mat_fb[mat_base + d.m_wdir + i] = if from_out {
+                warm_out[v_off + i]
+            } else {
+                warm_in[v_off + i]
+            };
+            i += 32;
+        }
+        sync_cube();
+        run_forest_substep_newton(
+            model_u, model_f, dr_params, work, mat_fb, mat_base, w, lane, d,
+        );
+        let mut i = lane;
+        while i < d.nv {
+            warm_out[v_off + i] = mat_fb[mat_base + d.m_qacc + i];
+            i += 32;
+        }
+    }
+}
+
+/// Stage 2b forward physics kernel (`implicitfast` + Euler integration + contact forces + tape tail).
+/// Allocates only `sh_len_step_pre` (`3,308 B` for G1 -> max 8 TG/core occupancy).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn k_forest_step_integrate(
+    model_u: &[u32],
+    model_f: &[f32],
+    qpos_in: &[f32],
+    qvel_in: &[f32],
+    warm_out: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat_fb: &mut [f32],
     qpos_out: &mut [f32],
     qvel_out: &mut [f32],
-    warm_out: &mut [f32],
     tape_buf: &mut [f32],
     contact_forces: &mut [f32],
     nw: u32,
+    substep: u32,
+    #[comptime] from_out: bool,
     #[comptime] record: bool,
     #[comptime] compute_contact_forces: bool,
     #[comptime] d: ForestDims,
@@ -6757,110 +7514,171 @@ fn k_forest_step(
     }
     let q_off = w * d.nq;
     let v_off = w * d.nv;
-    if compute_contact_forces {
-        let mut b = lane;
-        while b < d.nb {
-            contact_forces[w * d.nb + b] = 0.0f32;
-            b += 32;
-        }
-    }
-    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len);
+    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len_step_pre);
     let shared = shared_mem.as_mut_slice();
+    let dt = model_f[d.f_opts + 3];
     if d.use_shared {
-        let mut i = lane;
-        while i < d.nq {
-            shared[d.m_q_cur + i] = qpos_in[q_off + i];
-            i += 32;
+        if d.has_tendon {
+            let mut i = lane;
+            while i < d.nq {
+                shared[d.m_q_cur + i] = if from_out {
+                    qpos_out[q_off + i]
+                } else {
+                    qpos_in[q_off + i]
+                };
+                i += 32;
+            }
         }
         let mut i = lane;
         while i < d.nv {
-            shared[d.m_v_cur + i] = qvel_in[v_off + i];
-            shared[d.m_qacc_con + i] = warm_in[v_off + i];
+            shared[d.m_v_cur + i] = if from_out {
+                qvel_out[v_off + i]
+            } else {
+                qvel_in[v_off + i]
+            };
+            shared[d.m_wdir + i] = warm_out[v_off + i];
             i += 32;
         }
         sync_cube();
-        let mut sub = 0usize;
-        while sub < d.substeps {
-            run_forest_substep(
-                model_u,
-                model_f,
-                ctrl,
-                friction,
-                com,
-                dr_params,
-                work,
-                shared,
-                0usize,
-                tape_buf,
-                contact_forces,
-                w,
-                lane,
-                sub as u32,
-                record,
-                compute_contact_forces,
-                d,
-            );
-            sub += 1;
-        }
-        let mut i = lane;
-        while i < d.nq {
-            qpos_out[q_off + i] = shared[d.m_q_cur + i];
-            i += 32;
-        }
+        run_forest_substep_integrate(
+            model_u,
+            model_f,
+            dr_params,
+            work,
+            shared,
+            0usize,
+            tape_buf,
+            contact_forces,
+            w,
+            lane,
+            substep,
+            record,
+            compute_contact_forces,
+            d,
+        );
+        integrate_qpos_32(
+            model_u, qpos_in, qpos_out, shared, d.m_v_cur, q_off, dt, lane, from_out, d,
+        );
         let mut i = lane;
         while i < d.nv {
             qvel_out[v_off + i] = shared[d.m_v_cur + i];
-            warm_out[v_off + i] = shared[d.m_qacc_con + i];
             i += 32;
         }
     } else {
         let mat_base = w * d.mat_stride;
-        let mut i = lane;
-        while i < d.nq {
-            mat_fb[mat_base + d.m_q_cur + i] = qpos_in[q_off + i];
-            i += 32;
+        if d.has_tendon {
+            let mut i = lane;
+            while i < d.nq {
+                mat_fb[mat_base + d.m_q_cur + i] = if from_out {
+                    qpos_out[q_off + i]
+                } else {
+                    qpos_in[q_off + i]
+                };
+                i += 32;
+            }
         }
         let mut i = lane;
         while i < d.nv {
-            mat_fb[mat_base + d.m_v_cur + i] = qvel_in[v_off + i];
-            mat_fb[mat_base + d.m_qacc_con + i] = warm_in[v_off + i];
+            mat_fb[mat_base + d.m_v_cur + i] = if from_out {
+                qvel_out[v_off + i]
+            } else {
+                qvel_in[v_off + i]
+            };
+            mat_fb[mat_base + d.m_wdir + i] = warm_out[v_off + i];
             i += 32;
         }
         sync_cube();
-        let mut sub = 0usize;
-        while sub < d.substeps {
-            run_forest_substep(
-                model_u,
-                model_f,
-                ctrl,
-                friction,
-                com,
-                dr_params,
-                work,
-                mat_fb,
-                mat_base,
-                tape_buf,
-                contact_forces,
-                w,
-                lane,
-                sub as u32,
-                record,
-                compute_contact_forces,
-                d,
-            );
-            sub += 1;
-        }
-        let mut i = lane;
-        while i < d.nq {
-            qpos_out[q_off + i] = mat_fb[mat_base + d.m_q_cur + i];
-            i += 32;
-        }
+        run_forest_substep_integrate(
+            model_u,
+            model_f,
+            dr_params,
+            work,
+            mat_fb,
+            mat_base,
+            tape_buf,
+            contact_forces,
+            w,
+            lane,
+            substep,
+            record,
+            compute_contact_forces,
+            d,
+        );
+        integrate_qpos_32(
+            model_u,
+            qpos_in,
+            qpos_out,
+            mat_fb,
+            mat_base + d.m_v_cur,
+            q_off,
+            dt,
+            lane,
+            from_out,
+            d,
+        );
         let mut i = lane;
         while i < d.nv {
             qvel_out[v_off + i] = mat_fb[mat_base + d.m_v_cur + i];
-            warm_out[v_off + i] = mat_fb[mat_base + d.m_qacc_con + i];
             i += 32;
         }
+    }
+}
+
+#[cube]
+fn r_get(
+    mat: &mut [f32],
+    work: &mut [f32],
+    s_at: usize,
+    w_at: usize,
+    #[comptime] use_sh: bool,
+) -> f32 {
+    if use_sh { mat[s_at] } else { work[w_at] }
+}
+
+#[cube]
+fn r_set(
+    mat: &mut [f32],
+    work: &mut [f32],
+    s_at: usize,
+    w_at: usize,
+    v: f32,
+    #[comptime] use_sh: bool,
+) {
+    if use_sh {
+        mat[s_at] = v;
+    } else {
+        work[w_at] = v;
+    }
+}
+
+#[cube]
+fn r_add(
+    mat: &mut [f32],
+    work: &mut [f32],
+    s_at: usize,
+    w_at: usize,
+    v: f32,
+    #[comptime] use_sh: bool,
+) {
+    if use_sh {
+        mat[s_at] = mat[s_at] + v;
+    } else {
+        work[w_at] = work[w_at] + v;
+    }
+}
+
+#[cube]
+fn r_vec3(
+    mat: &mut [f32],
+    work: &mut [f32],
+    s_at: usize,
+    w_at: usize,
+    #[comptime] use_sh: bool,
+) -> Vec3 {
+    if use_sh {
+        Vec3::load_mut(mat, s_at)
+    } else {
+        Vec3::load_mut(work, w_at)
     }
 }
 
@@ -6887,6 +7705,7 @@ fn accumulate_vjp_rnea(
     #[comptime] use_vel_grav: bool,
     #[comptime] d: ForestDims,
 ) {
+    let sh = d.use_rnea_shared;
     // 1a. 32-lane level-parallel forward RNEA cacc for `(v_eff, a_eff)`.
     let grav_disabled = (d.disableflags & (1u32 << 6u32)) != 0u32;
     if lane < 6 {
@@ -6894,7 +7713,14 @@ fn accumulate_vjp_rnea(
         if use_vel_grav && !grav_disabled && lane >= 3 {
             v = -model_f[d.f_opts + (lane - 3)];
         }
-        work[base + d.w_cacc + lane] = v;
+        r_set(
+            qvel_in,
+            work,
+            d.r_cacc + lane,
+            base + d.w_cacc + lane,
+            v,
+            sh,
+        );
     }
     sync_cube();
 
@@ -6911,7 +7737,13 @@ fn accumulate_vjp_rnea(
             let jt = model_u[d.u_jtype + b];
             let da = model_u[d.u_dadr + b] as usize;
             let width = joint_dof_width(jt, d.has_ball);
-            let mut a_val = work[base + d.w_cacc + p * 6 + m];
+            let mut a_val = r_get(
+                qvel_in,
+                work,
+                d.r_cacc + p * 6 + m,
+                base + d.w_cacc + p * 6 + m,
+                sh,
+            );
             let mut k = 0usize;
             while k < width {
                 a_val += work[base + d.w_cdof + (da + k) * 6 + m] * work[a_at + da + k];
@@ -6920,7 +7752,14 @@ fn accumulate_vjp_rnea(
                 }
                 k += 1;
             }
-            work[base + d.w_cacc + b * 6 + m] = a_val;
+            r_set(
+                qvel_in,
+                work,
+                d.r_cacc + b * 6 + m,
+                base + d.w_cacc + b * 6 + m,
+                a_val,
+                sh,
+            );
             idx += 32;
         }
         sync_cube();
@@ -6931,8 +7770,10 @@ fn accumulate_vjp_rnea(
     let mut b = 1usize + lane;
     while b < d.nb {
         let ci_at = base + d.w_cinert + b * 10;
-        let ca_at = base + d.w_cacc + b * 6;
-        let cf_at = base + d.w_cfrc + b * 6;
+        let ca_s = d.r_cacc + b * 6;
+        let ca_w = base + d.w_cacc + b * 6;
+        let cf_s = d.r_cfrc + b * 6;
+        let cf_w = base + d.w_cfrc + b * 6;
         let ixx = work[ci_at];
         let iyy = work[ci_at + 1];
         let izz = work[ci_at + 2];
@@ -6944,12 +7785,12 @@ fn accumulate_vjp_rnea(
         let hz = work[ci_at + 8];
         let mass = work[ci_at + 9];
 
-        let awx = work[ca_at];
-        let awy = work[ca_at + 1];
-        let awz = work[ca_at + 2];
-        let avx = work[ca_at + 3];
-        let avy = work[ca_at + 4];
-        let avz = work[ca_at + 5];
+        let awx = r_get(qvel_in, work, ca_s, ca_w, sh);
+        let awy = r_get(qvel_in, work, ca_s + 1, ca_w + 1, sh);
+        let awz = r_get(qvel_in, work, ca_s + 2, ca_w + 2, sh);
+        let avx = r_get(qvel_in, work, ca_s + 3, ca_w + 3, sh);
+        let avy = r_get(qvel_in, work, ca_s + 4, ca_w + 4, sh);
+        let avz = r_get(qvel_in, work, ca_s + 5, ca_w + 5, sh);
         let mut f0 = ixx * awx + ixy * awy + ixz * awz + (hy * avz - hz * avy);
         let mut f1 = ixy * awx + iyy * awy + iyz * awz + (hz * avx - hx * avz);
         let mut f2 = ixz * awx + iyz * awy + izz * awz + (hx * avy - hy * avx);
@@ -6984,12 +7825,12 @@ fn accumulate_vjp_rnea(
             f4 += xf_lin.y;
             f5 += xf_lin.z;
         }
-        work[cf_at] = f0;
-        work[cf_at + 1] = f1;
-        work[cf_at + 2] = f2;
-        work[cf_at + 3] = f3;
-        work[cf_at + 4] = f4;
-        work[cf_at + 5] = f5;
+        r_set(qvel_in, work, cf_s, cf_w, f0, sh);
+        r_set(qvel_in, work, cf_s + 1, cf_w + 1, f1, sh);
+        r_set(qvel_in, work, cf_s + 2, cf_w + 2, f2, sh);
+        r_set(qvel_in, work, cf_s + 3, cf_w + 3, f3, sh);
+        r_set(qvel_in, work, cf_s + 4, cf_w + 4, f4, sh);
+        r_set(qvel_in, work, cf_s + 5, cf_w + 5, f5, sh);
         b += 32;
     }
     sync_cube();
@@ -7009,14 +7850,33 @@ fn accumulate_vjp_rnea(
                 let cs = model_u[d.u_child_ptr + p] as usize;
                 let ce = model_u[d.u_child_ptr + p + 1] as usize;
                 if cs < ce {
-                    let mut acc = work[base + d.w_cfrc + p * 6 + m];
+                    let mut acc = r_get(
+                        qvel_in,
+                        work,
+                        d.r_cfrc + p * 6 + m,
+                        base + d.w_cfrc + p * 6 + m,
+                        sh,
+                    );
                     let mut ci = cs;
                     while ci < ce {
                         let child = model_u[d.u_child_ids + ci] as usize;
-                        acc += work[base + d.w_cfrc + child * 6 + m];
+                        acc += r_get(
+                            qvel_in,
+                            work,
+                            d.r_cfrc + child * 6 + m,
+                            base + d.w_cfrc + child * 6 + m,
+                            sh,
+                        );
                         ci += 1;
                     }
-                    work[base + d.w_cfrc + p * 6 + m] = acc;
+                    r_set(
+                        qvel_in,
+                        work,
+                        d.r_cfrc + p * 6 + m,
+                        base + d.w_cfrc + p * 6 + m,
+                        acc,
+                        sh,
+                    );
                 }
                 idx += 32;
             }
@@ -7027,9 +7887,30 @@ fn accumulate_vjp_rnea(
 
     // 2a. 32-lane level-parallel root-to-leaves `bar_cfrc[b]` & `bar_cdof[d]`.
     if lane < 6 {
-        work[base + d.w_bar_cfrc + lane] = 0.0f32;
-        work[base + d.w_bar_cacc + lane] = 0.0f32;
-        work[base + d.w_bar_cvel + lane] = 0.0f32;
+        r_set(
+            qvel_in,
+            work,
+            d.r_bar_cfrc + lane,
+            base + d.w_bar_cfrc + lane,
+            0.0f32,
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            d.r_bar_cacc + lane,
+            base + d.w_bar_cacc + lane,
+            0.0f32,
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            d.r_bar_cvel + lane,
+            base + d.w_bar_cvel + lane,
+            0.0f32,
+            sh,
+        );
     }
     sync_cube();
 
@@ -7046,18 +7927,44 @@ fn accumulate_vjp_rnea(
             let jt = model_u[d.u_jtype + b];
             let da = model_u[d.u_dadr + b] as usize;
             let width = joint_dof_width(jt, d.has_ball);
-            let mut bf = work[base + d.w_bar_cfrc + p * 6 + m];
+            let mut bf = r_get(
+                qvel_in,
+                work,
+                d.r_bar_cfrc + p * 6 + m,
+                base + d.w_bar_cfrc + p * 6 + m,
+                sh,
+            );
+            let cfrc_bm = r_get(
+                qvel_in,
+                work,
+                d.r_cfrc + b * 6 + m,
+                base + d.w_cfrc + b * 6 + m,
+                sh,
+            );
             let mut k = 0usize;
             while k < width {
                 let w_tau = -work[lam_at + da + k];
                 bf += w_tau * work[base + d.w_cdof + (da + k) * 6 + m];
-                work[base + d.w_bar_cdof + (da + k) * 6 + m] = work
-                    [base + d.w_bar_cdof + (da + k) * 6 + m]
-                    + (w_tau * work[base + d.w_cfrc + b * 6 + m]);
+                work[base + d.w_bar_cdof + (da + k) * 6 + m] =
+                    work[base + d.w_bar_cdof + (da + k) * 6 + m] + (w_tau * cfrc_bm);
                 k += 1;
             }
-            work[base + d.w_bar_cfrc + b * 6 + m] = bf;
-            work[base + d.w_bar_cvel + b * 6 + m] = 0.0f32;
+            r_set(
+                qvel_in,
+                work,
+                d.r_bar_cfrc + b * 6 + m,
+                base + d.w_bar_cfrc + b * 6 + m,
+                bf,
+                sh,
+            );
+            r_set(
+                qvel_in,
+                work,
+                d.r_bar_cvel + b * 6 + m,
+                base + d.w_bar_cvel + b * 6 + m,
+                0.0f32,
+                sh,
+            );
             idx += 32;
         }
         sync_cube();
@@ -7068,10 +7975,14 @@ fn accumulate_vjp_rnea(
     let mut b = 1usize + lane;
     while b < d.nb {
         let ci_at = base + d.w_cinert + b * 10;
-        let bf_at = base + d.w_bar_cfrc + b * 6;
-        let ca_at = base + d.w_cacc + b * 6;
-        let bca_at = base + d.w_bar_cacc + b * 6;
-        let bcv_at = base + d.w_bar_cvel + b * 6;
+        let bf_s = d.r_bar_cfrc + b * 6;
+        let bf_w = base + d.w_bar_cfrc + b * 6;
+        let ca_s = d.r_cacc + b * 6;
+        let ca_w = base + d.w_cacc + b * 6;
+        let bca_s = d.r_bar_cacc + b * 6;
+        let bca_w = base + d.w_bar_cacc + b * 6;
+        let bcv_s = d.r_bar_cvel + b * 6;
+        let bcv_w = base + d.w_bar_cvel + b * 6;
 
         let ixx = work[ci_at];
         let iyy = work[ci_at + 1];
@@ -7084,14 +7995,56 @@ fn accumulate_vjp_rnea(
         let hz = work[ci_at + 8];
         let mass = work[ci_at + 9];
 
-        let uw = Vec3::load_mut(work, bf_at);
-        let uv = Vec3::load_mut(work, bf_at + 3);
-        work[bca_at] = ixx * uw.x + ixy * uw.y + ixz * uw.z + (hy * uv.z - hz * uv.y);
-        work[bca_at + 1] = ixy * uw.x + iyy * uw.y + iyz * uw.z + (hz * uv.x - hx * uv.z);
-        work[bca_at + 2] = ixz * uw.x + iyz * uw.y + izz * uw.z + (hx * uv.y - hy * uv.x);
-        work[bca_at + 3] = (uw.y * hz - uw.z * hy) + mass * uv.x;
-        work[bca_at + 4] = (uw.z * hx - uw.x * hz) + mass * uv.y;
-        work[bca_at + 5] = (uw.x * hy - uw.y * hx) + mass * uv.z;
+        let uw = r_vec3(qvel_in, work, bf_s, bf_w, sh);
+        let uv = r_vec3(qvel_in, work, bf_s + 3, bf_w + 3, sh);
+        r_set(
+            qvel_in,
+            work,
+            bca_s,
+            bca_w,
+            ixx * uw.x + ixy * uw.y + ixz * uw.z + (hy * uv.z - hz * uv.y),
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            bca_s + 1,
+            bca_w + 1,
+            ixy * uw.x + iyy * uw.y + iyz * uw.z + (hz * uv.x - hx * uv.z),
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            bca_s + 2,
+            bca_w + 2,
+            ixz * uw.x + iyz * uw.y + izz * uw.z + (hx * uv.y - hy * uv.x),
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            bca_s + 3,
+            bca_w + 3,
+            (uw.y * hz - uw.z * hy) + mass * uv.x,
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            bca_s + 4,
+            bca_w + 4,
+            (uw.z * hx - uw.x * hz) + mass * uv.y,
+            sh,
+        );
+        r_set(
+            qvel_in,
+            work,
+            bca_s + 5,
+            bca_w + 5,
+            (uw.x * hy - uw.y * hx) + mass * uv.z,
+            sh,
+        );
 
         // Differentiate `bf^T I_b(c, R) cacc[b]` w.r.t. `(xipos[b], ximat[b])`.
         let xip = Vec3::load_mut(work, base + d.w_xipos + b * 3);
@@ -7101,8 +8054,8 @@ fn accumulate_vjp_rnea(
         let in1 = model_f[d.f_inert + b * 3 + 1] * mass_scale;
         let in2 = model_f[d.f_inert + b * 3 + 2] * mass_scale;
 
-        let zw = Vec3::load_mut(work, ca_at);
-        let zv = Vec3::load_mut(work, ca_at + 3);
+        let zw = r_vec3(qvel_in, work, ca_s, ca_w, sh);
+        let zv = r_vec3(qvel_in, work, ca_s + 3, ca_w + 3, sh);
         let pu = uv.add(uw.cross(xip));
         let pz = zv.add(zw.cross(xip));
         let mut bar_xip = pz.cross(uw).add(pu.cross(zw)).scale(mass);
@@ -7134,24 +8087,66 @@ fn accumulate_vjp_rnea(
             let bvv = p_lin.cross(uw);
             let bpm_w = uw.cross(vw);
             let bpm_v = uv.cross(vw).add(uw.cross(vv));
-            work[bcv_at] = ixx * bpm_w.x
-                + ixy * bpm_w.y
-                + ixz * bpm_w.z
-                + (hy * bpm_v.z - hz * bpm_v.y)
-                + bvw.x;
-            work[bcv_at + 1] = ixy * bpm_w.x
-                + iyy * bpm_w.y
-                + iyz * bpm_w.z
-                + (hz * bpm_v.x - hx * bpm_v.z)
-                + bvw.y;
-            work[bcv_at + 2] = ixz * bpm_w.x
-                + iyz * bpm_w.y
-                + izz * bpm_w.z
-                + (hx * bpm_v.y - hy * bpm_v.x)
-                + bvw.z;
-            work[bcv_at + 3] = (bpm_w.y * hz - bpm_w.z * hy) + mass * bpm_v.x + bvv.x;
-            work[bcv_at + 4] = (bpm_w.z * hx - bpm_w.x * hz) + mass * bpm_v.y + bvv.y;
-            work[bcv_at + 5] = (bpm_w.x * hy - bpm_w.y * hx) + mass * bpm_v.z + bvv.z;
+            r_set(
+                qvel_in,
+                work,
+                bcv_s,
+                bcv_w,
+                ixx * bpm_w.x
+                    + ixy * bpm_w.y
+                    + ixz * bpm_w.z
+                    + (hy * bpm_v.z - hz * bpm_v.y)
+                    + bvw.x,
+                sh,
+            );
+            r_set(
+                qvel_in,
+                work,
+                bcv_s + 1,
+                bcv_w + 1,
+                ixy * bpm_w.x
+                    + iyy * bpm_w.y
+                    + iyz * bpm_w.z
+                    + (hz * bpm_v.x - hx * bpm_v.z)
+                    + bvw.y,
+                sh,
+            );
+            r_set(
+                qvel_in,
+                work,
+                bcv_s + 2,
+                bcv_w + 2,
+                ixz * bpm_w.x
+                    + iyz * bpm_w.y
+                    + izz * bpm_w.z
+                    + (hx * bpm_v.y - hy * bpm_v.x)
+                    + bvw.z,
+                sh,
+            );
+            r_set(
+                qvel_in,
+                work,
+                bcv_s + 3,
+                bcv_w + 3,
+                (bpm_w.y * hz - bpm_w.z * hy) + mass * bpm_v.x + bvv.x,
+                sh,
+            );
+            r_set(
+                qvel_in,
+                work,
+                bcv_s + 4,
+                bcv_w + 4,
+                (bpm_w.z * hx - bpm_w.x * hz) + mass * bpm_v.y + bvv.y,
+                sh,
+            );
+            r_set(
+                qvel_in,
+                work,
+                bcv_s + 5,
+                bcv_w + 5,
+                (bpm_w.x * hy - bpm_w.y * hx) + mass * bpm_v.z + bvv.z,
+                sh,
+            );
 
             let pu2 = bpm_v.add(bpm_w.cross(xip));
             let pz2 = vv.add(vw.cross(xip));
@@ -7183,9 +8178,6 @@ fn accumulate_vjp_rnea(
             let lv = d.max_depth - step;
             let ls = model_u[d.u_level_ptr + lv] as usize;
             let le = model_u[d.u_level_ptr + lv + 1] as usize;
-            // 3a. All bodies at depth `lv` finalize their own `bar_cdof` and `bar_v` in parallel,
-            //     folding any parent-bound `cdof_dot` VJP (`dm1`) into their own `bar_cvel[body]`
-            //     so step 3b can gather children lock-free.
             let mut idx = ls + lane;
             while idx < le {
                 let body = model_u[d.u_level_bodies + idx] as usize;
@@ -7193,8 +8185,10 @@ fn accumulate_vjp_rnea(
                 let jt = model_u[d.u_jtype + body];
                 let da = model_u[d.u_dadr + body] as usize;
                 let width = joint_dof_width(jt, d.has_ball);
-                let bca_at = base + d.w_bar_cacc + body * 6;
-                let bcv_at = base + d.w_bar_cvel + body * 6;
+                let bca_s = d.r_bar_cacc + body * 6;
+                let bca_w = base + d.w_bar_cacc + body * 6;
+                let bcv_s = d.r_bar_cvel + body * 6;
+                let bcv_w = base + d.w_bar_cvel + body * 6;
 
                 let mut dm1_w_sum = Vec3::zero();
                 let mut dm1_v_sum = Vec3::zero();
@@ -7204,12 +8198,14 @@ fn accumulate_vjp_rnea(
                     let a_val = work[a_at + dof];
                     let mut m = 0usize;
                     while m < 6 {
+                        let bca_m = r_get(qvel_in, work, bca_s + m, bca_w + m, sh);
                         work[base + d.w_bar_cdof + dof * 6 + m] =
-                            work[base + d.w_bar_cdof + dof * 6 + m] + (a_val * work[bca_at + m]);
+                            work[base + d.w_bar_cdof + dof * 6 + m] + (a_val * bca_m);
                         if use_vel_grav {
+                            let bcv_m = r_get(qvel_in, work, bcv_s + m, bcv_w + m, sh);
                             work[base + d.w_bar_cdof + dof * 6 + m] = work
                                 [base + d.w_bar_cdof + dof * 6 + m]
-                                + (qvel_in[v_off + dof] * work[bcv_at + m]);
+                                + (qvel_in[v_off + dof] * bcv_m);
                         }
                         m += 1;
                     }
@@ -7217,15 +8213,17 @@ fn accumulate_vjp_rnea(
                         let mut dv = 0.0f32;
                         let mut m = 0usize;
                         while m < 6 {
-                            dv += work[bca_at + m] * work[base + d.w_cdof_dot + dof * 6 + m]
-                                + work[bcv_at + m] * work[base + d.w_cdof + dof * 6 + m];
+                            let bca_m = r_get(qvel_in, work, bca_s + m, bca_w + m, sh);
+                            let bcv_m = r_get(qvel_in, work, bcv_s + m, bcv_w + m, sh);
+                            dv += bca_m * work[base + d.w_cdof_dot + dof * 6 + m]
+                                + bcv_m * work[base + d.w_cdof + dof * 6 + m];
                             m += 1;
                         }
                         bar_v[bv_off + dof] = bar_v[bv_off + dof] + (dv);
 
                         let qd = qvel_in[v_off + dof];
-                        let bcw = Vec3::load_mut(work, bca_at).scale(qd);
-                        let bcv = Vec3::load_mut(work, bca_at + 3).scale(qd);
+                        let bcw = r_vec3(qvel_in, work, bca_s, bca_w, sh).scale(qd);
+                        let bcv = r_vec3(qvel_in, work, bca_s + 3, bca_w + 3, sh).scale(qd);
                         if jt == JTYPE_FREE {
                             if k >= 3 {
                                 let w_d = Vec3::load_mut(work, base + d.w_cdof + dof * 6);
@@ -7269,12 +8267,12 @@ fn accumulate_vjp_rnea(
                     k += 1;
                 }
                 if use_vel_grav && p > 0 && jt != JTYPE_FREE {
-                    work[bcv_at] = work[bcv_at] + dm1_w_sum.x;
-                    work[bcv_at + 1] = work[bcv_at + 1] + dm1_w_sum.y;
-                    work[bcv_at + 2] = work[bcv_at + 2] + dm1_w_sum.z;
-                    work[bcv_at + 3] = work[bcv_at + 3] + dm1_v_sum.x;
-                    work[bcv_at + 4] = work[bcv_at + 4] + dm1_v_sum.y;
-                    work[bcv_at + 5] = work[bcv_at + 5] + dm1_v_sum.z;
+                    r_add(qvel_in, work, bcv_s, bcv_w, dm1_w_sum.x, sh);
+                    r_add(qvel_in, work, bcv_s + 1, bcv_w + 1, dm1_w_sum.y, sh);
+                    r_add(qvel_in, work, bcv_s + 2, bcv_w + 2, dm1_w_sum.z, sh);
+                    r_add(qvel_in, work, bcv_s + 3, bcv_w + 3, dm1_v_sum.x, sh);
+                    r_add(qvel_in, work, bcv_s + 4, bcv_w + 4, dm1_v_sum.y, sh);
+                    r_add(qvel_in, work, bcv_s + 5, bcv_w + 5, dm1_v_sum.z, sh);
                 }
                 idx += 32;
             }
@@ -7292,20 +8290,58 @@ fn accumulate_vjp_rnea(
                     let cs = model_u[d.u_child_ptr + p] as usize;
                     let ce = model_u[d.u_child_ptr + p + 1] as usize;
                     if cs < ce {
-                        let mut acc_a = work[base + d.w_bar_cacc + p * 6 + m];
-                        let mut acc_v = work[base + d.w_bar_cvel + p * 6 + m];
+                        let mut acc_a = r_get(
+                            qvel_in,
+                            work,
+                            d.r_bar_cacc + p * 6 + m,
+                            base + d.w_bar_cacc + p * 6 + m,
+                            sh,
+                        );
+                        let mut acc_v = r_get(
+                            qvel_in,
+                            work,
+                            d.r_bar_cvel + p * 6 + m,
+                            base + d.w_bar_cvel + p * 6 + m,
+                            sh,
+                        );
                         let mut ci = cs;
                         while ci < ce {
                             let child = model_u[d.u_child_ids + ci] as usize;
-                            acc_a += work[base + d.w_bar_cacc + child * 6 + m];
+                            acc_a += r_get(
+                                qvel_in,
+                                work,
+                                d.r_bar_cacc + child * 6 + m,
+                                base + d.w_bar_cacc + child * 6 + m,
+                                sh,
+                            );
                             if use_vel_grav {
-                                acc_v += work[base + d.w_bar_cvel + child * 6 + m];
+                                acc_v += r_get(
+                                    qvel_in,
+                                    work,
+                                    d.r_bar_cvel + child * 6 + m,
+                                    base + d.w_bar_cvel + child * 6 + m,
+                                    sh,
+                                );
                             }
                             ci += 1;
                         }
-                        work[base + d.w_bar_cacc + p * 6 + m] = acc_a;
+                        r_set(
+                            qvel_in,
+                            work,
+                            d.r_bar_cacc + p * 6 + m,
+                            base + d.w_bar_cacc + p * 6 + m,
+                            acc_a,
+                            sh,
+                        );
                         if use_vel_grav {
-                            work[base + d.w_bar_cvel + p * 6 + m] = acc_v;
+                            r_set(
+                                qvel_in,
+                                work,
+                                d.r_bar_cvel + p * 6 + m,
+                                base + d.w_bar_cvel + p * 6 + m,
+                                acc_v,
+                                sh,
+                            );
                         }
                     }
                     pidx += 32;
@@ -7319,8 +8355,12 @@ fn accumulate_vjp_rnea(
 
 /// Analytical reverse-mode physics substep VJP helper operating in-place on `(bar_qpos_in, bar_qvel_in)`.
 #[cube]
+/// Stage 1 of a reverse-mode VJP substep: reverse semi-implicit Euler integration,
+/// kinematics/CRBA reconstruction (`for_vjp = true`), and narrowphase + constraint Jacobian
+/// reconstruction. Writes compact handoff (`M_sp`, `nrow`, `nec`) into `work` for
+/// `k_forest_vjp_post`.
 #[allow(clippy::too_many_arguments)]
-fn run_forest_substep_vjp(
+fn run_forest_substep_vjp_pre(
     model_u: &[u32],
     model_f: &[f32],
     tape_buf: &[f32],
@@ -7332,7 +8372,6 @@ fn run_forest_substep_vjp(
     mat_base: usize,
     bar_qpos_in: &mut [f32],
     bar_qvel_in: &mut [f32],
-    bar_ctrl_acc: &mut [f32],
     w: usize,
     lane: usize,
     substep: u32,
@@ -7341,14 +8380,9 @@ fn run_forest_substep_vjp(
     let base = w * d.work_vjp_stride;
     let q_off = w * d.nq;
     let v_off = w * d.nv;
-    let u_off = w * d.nu;
     let com_off = w * 3;
     let dr_off = w * 6;
     let mass_scale = dr_params[dr_off];
-    let kp_scale = dr_params[dr_off + 1];
-    let kv_scale = dr_params[dr_off + 2];
-    let motor_strength = dr_params[dr_off + 3];
-    let jfric_scale = dr_params[dr_off + 4];
     let restitution = dr_params[dr_off + 5];
     let dt = model_f[d.f_opts + 3];
     let fric_scale = friction[w];
@@ -7472,12 +8506,6 @@ fn run_forest_substep_vjp(
     let mut i = lane;
     while i < d.nv {
         mat[mat_base + d.m_v_cur + i] = tape_buf[t_qvel + i];
-        mat[mat_base + d.m_rhs + i] = dt * bar_qvel_in[v_off + i];
-        let qa_val = tape_buf[t_qacc + i];
-        let qac_val = tape_buf[t_qacc_con + i];
-        work[base + d.w_qacc + i] = qa_val;
-        work[base + d.w_qacc_con + i] = qac_val;
-        mat[mat_base + d.m_qacc_con + i] = qac_val;
         i += 32;
     }
     sync_cube();
@@ -7498,10 +8526,82 @@ fn run_forest_substep_vjp(
         lane,
         d,
     );
-    let nrow = mat[mat_base + d.m_aux] as usize;
+
+    // Spill compact handoff (`M_sp`, `nrow`, `nec`) into `work` for `k_forest_vjp_post`.
+    let mut p = lane;
+    while p < d.nnz {
+        work[base + d.w_handoff_mass + p] = mat[mat_base + d.m_sp_mass + p];
+        p += 32;
+    }
+    if lane == 0 {
+        work[base + d.w_handoff_aux] = mat[mat_base + d.m_aux];
+        work[base + d.w_handoff_aux + 1] = mat[mat_base + d.m_aux + 1];
+    }
+    sync_cube();
+}
+
+/// Stage 2a of a reverse-mode VJP substep: Stage 2 (`M_eff * lam2`) and Stage 1 (`H * lam1`)
+/// linear solves plus frictionloss velocity cotangent update.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_forest_substep_vjp_solve(
+    model_u: &[u32],
+    model_f: &[f32],
+    tape_buf: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat: &mut [f32],
+    mat_base: usize,
+    bar_qvel_in: &mut [f32],
+    w: usize,
+    lane: usize,
+    substep: u32,
+    #[comptime] d: ForestDims,
+) {
+    let base = w * d.work_vjp_stride;
+    let v_off = w * d.nv;
+    let dr_off = w * 6;
+    let kv_scale = dr_params[dr_off + 2];
+    let jfric_scale = dr_params[dr_off + 4];
+    let dt = model_f[d.f_opts + 3];
+
+    let t_at = (w * d.substeps + (substep as usize)) * d.tape_stride;
+    let t_qpos = t_at;
+    let t_qvel = t_qpos + d.nq;
+    let t_ctrl = t_qvel + d.nv;
+    let t_qacc = t_ctrl + d.nu;
+    let t_qacc_con = t_qacc + d.nv;
+
+    // Load handoff `M_sp` + tape state into Shared.
+    let mut p = lane;
+    while p < d.nnz {
+        mat[mat_base + d.m_sp_mass + p] = work[base + d.w_handoff_mass + p];
+        p += 32;
+    }
+    if d.has_tendon {
+        let mut i = lane;
+        while i < d.nq {
+            mat[mat_base + d.m_q_cur + i] = tape_buf[t_qpos + i];
+            i += 32;
+        }
+    }
+    let mut i = lane;
+    while i < d.nv {
+        mat[mat_base + d.m_v_cur + i] = tape_buf[t_qvel + i];
+        mat[mat_base + d.m_rhs + i] = dt * bar_qvel_in[v_off + i];
+        let qa_val = tape_buf[t_qacc + i];
+        let qac_val = tape_buf[t_qacc_con + i];
+        work[base + d.w_qacc + i] = qa_val;
+        work[base + d.w_qacc_con + i] = qac_val;
+        mat[mat_base + d.m_qacc_con + i] = qac_val;
+        i += 32;
+    }
+    sync_cube();
+
+    let nrow = work[base + d.w_handoff_aux] as usize;
     let mut nec = 0usize;
     if d.has_elliptic_cone {
-        nec = mat[mat_base + d.m_aux + 1] as usize;
+        nec = work[base + d.w_handoff_aux + 1] as usize;
     }
     let impratio = model_f[d.f_opts + 4];
 
@@ -7636,33 +8736,29 @@ fn run_forest_substep_vjp(
             d,
         );
 
-        let mut r = 0usize;
-        while r < nrow {
-            let j_at = base + d.w_row_j + r * d.nv;
-            if d.nv <= 32usize {
+        if d.nv <= 64usize {
+            let lane1 = lane + 32usize;
+            let mut qac0 = 0.0f32;
+            let mut qac1 = 0.0f32;
+            if lane < d.nv {
+                qac0 = mat[mat_base + d.m_qacc_con + lane];
+            }
+            if lane1 < d.nv {
+                qac1 = mat[mat_base + d.m_qacc_con + lane1];
+            }
+            let mut r = 0usize;
+            while r < nrow {
+                let j_at = base + d.w_row_j + r * d.nv;
                 let mut j0 = 0.0f32;
+                let mut j1 = 0.0f32;
                 let mut dot_p = 0.0f32;
                 if lane < d.nv {
                     j0 = work[j_at + lane];
-                    dot_p = j0 * mat[mat_base + d.m_qacc_con + lane];
+                    dot_p += j0 * qac0;
                 }
-                let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
-                let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
-                if lane == 0 {
-                    work[base + d.w_row_aux + r * 2] = res;
-                }
-                if bilat || res < 0.0f32 {
-                    let dw = work[base + d.w_row_d + r];
-                    hess_add_rank1_regs_32(mat, mat_base + d.m_hess, dw, j0, 0.0f32, lane, d.nv);
-                }
-            } else if d.nv <= 64usize {
-                let lane1 = lane + 32usize;
-                let j0 = work[j_at + lane];
-                let mut dot_p = j0 * mat[mat_base + d.m_qacc_con + lane];
-                let mut j1 = 0.0f32;
                 if lane1 < d.nv {
                     j1 = work[j_at + lane1];
-                    dot_p += j1 * mat[mat_base + d.m_qacc_con + lane1];
+                    dot_p += j1 * qac1;
                 }
                 let res = plane_sum(dot_p) - work[base + d.w_row_aref + r];
                 let bilat = work[base + d.w_row_bilat + r] > 0.5f32;
@@ -7673,7 +8769,12 @@ fn run_forest_substep_vjp(
                     let dw = work[base + d.w_row_d + r];
                     hess_add_rank1_regs_32(mat, mat_base + d.m_hess, dw, j0, j1, lane, d.nv);
                 }
-            } else {
+                r += 1;
+            }
+        } else {
+            let mut r = 0usize;
+            while r < nrow {
+                let j_at = base + d.w_row_j + r * d.nv;
                 let mut dot_p = 0.0f32;
                 let mut k = lane;
                 while k < d.nv {
@@ -7710,8 +8811,8 @@ fn run_forest_substep_vjp(
                     }
                     sync_cube();
                 }
+                r += 1;
             }
-            r += 1;
         }
         if d.has_elliptic_cone {
             let mut e = 0usize;
@@ -7822,6 +8923,66 @@ fn run_forest_substep_vjp(
         i += 32;
     }
     sync_cube();
+}
+
+/// Stage 2b of a reverse-mode VJP substep: actuator/passive VJP, dual reverse-RNEA adjoints,
+/// active contact/limit/equality/tendon VJP, and leaves-to-root kinematic propagation.
+/// Requires ZERO Hessian/mass matrices in Shared (`140 B` for G1 -> max 8 TG/core occupancy).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_forest_substep_vjp_rnea(
+    model_u: &[u32],
+    model_f: &[f32],
+    tape_buf: &[f32],
+    friction: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat: &mut [f32],
+    mat_base: usize,
+    v_sh_off: usize,
+    bar_qpos_in: &mut [f32],
+    bar_qvel_in: &mut [f32],
+    bar_ctrl_acc: &mut [f32],
+    w: usize,
+    lane: usize,
+    substep: u32,
+    #[comptime] d: ForestDims,
+) {
+    let base = w * d.work_vjp_stride;
+    let q_off = w * d.nq;
+    let v_off = w * d.nv;
+    let u_off = w * d.nu;
+    let dr_off = w * 6;
+    let mass_scale = dr_params[dr_off];
+    let kp_scale = dr_params[dr_off + 1];
+    let kv_scale = dr_params[dr_off + 2];
+    let motor_strength = dr_params[dr_off + 3];
+    let jfric_scale = dr_params[dr_off + 4];
+    let fric_scale = friction[w];
+
+    let t_at = (w * d.substeps + (substep as usize)) * d.tape_stride;
+    let t_qpos = t_at;
+    let t_qvel = t_qpos + d.nq;
+    let t_ctrl = t_qvel + d.nv;
+
+    if d.has_tendon {
+        let mut i = lane;
+        while i < d.nq {
+            mat[mat_base + d.m_q_cur + i] = tape_buf[t_qpos + i];
+            i += 32;
+        }
+    }
+    let mut i = lane;
+    while i < d.nv {
+        mat[v_sh_off + i] = tape_buf[t_qvel + i];
+        i += 32;
+    }
+    sync_cube();
+
+    let nrow = work[base + d.w_handoff_aux] as usize;
+    let passive_disabled = (d.disableflags & (1u32 << 5u32)) != 0u32;
+    let eulerdamp_disabled = (d.disableflags & (1u32 << 16u32)) != 0u32;
+    let implicit_damp = (d.integrator == 3u32) || (d.integrator == 0u32 && !eulerdamp_disabled);
 
     // 3. 32-lane parallel analytical actuator & passive force VJPs -> bar_ctrl_acc, bar_qpos_in, bar_qvel_in.
     let act_disabled = (d.disableflags & (1u32 << 10u32)) != 0u32;
@@ -8001,12 +9162,12 @@ fn run_forest_substep_vjp(
     }
     sync_cube();
 
-    // 5. 32-lane parallel Reverse-RNEA (reads `qvel` from on-chip Shared `m_v_cur`).
+    // 5. 32-lane parallel Reverse-RNEA (reads `qvel` from on-chip Shared `v_sh_off`).
     accumulate_vjp_rnea(
         model_u,
         model_f,
         mat,
-        mat_base + d.m_v_cur,
+        v_sh_off,
         base + d.w_qacc_con,
         base + d.w_lam1,
         mass_scale,
@@ -8030,7 +9191,7 @@ fn run_forest_substep_vjp(
             model_u,
             model_f,
             mat,
-            mat_base + d.m_v_cur,
+            v_sh_off,
             base + d.w_dir,
             base + d.w_lam2,
             mass_scale,
@@ -8045,23 +9206,46 @@ fn run_forest_substep_vjp(
     }
 
     // 6. 32-lane parallel analytical active contact & joint-limit VJP.
-    //    Reuses dead scratch `w_cacc`, `w_cfrc`, `w_bar_cfrc` to accumulate per-body contact
-    //    wrenches in O(1) per active row, then sweeps leaves-to-root ONCE into `bar_cdof`.
+    //    Reuses dead scratch `cacc`, `cfrc`, `bar_cfrc` (on-chip Shared when `d.use_rnea_shared`)
+    //    to accumulate per-body contact wrenches in O(1) per unique contacting body via
+    //    ballot-by-body `plane_sum`, then sweeps leaves-to-root ONCE into `bar_cdof`.
     if nrow > 0 || d.has_tendon {
+        let sh = d.use_rnea_shared;
         if lane < 6 {
-            work[base + d.w_v_u1 + lane] = 0.0f32;
-            work[base + d.w_v_u2 + lane] = 0.0f32;
+            r_set(
+                mat,
+                work,
+                d.r_bar_cacc + lane,
+                base + d.w_v_u1 + lane,
+                0.0f32,
+                sh,
+            );
+            r_set(
+                mat,
+                work,
+                d.r_bar_cvel + lane,
+                base + d.w_v_u2 + lane,
+                0.0f32,
+                sh,
+            );
         }
         let mut k = lane;
         while k < d.nb * 6 {
-            work[base + d.w_cacc + k] = 0.0f32;
-            work[base + d.w_cfrc + k] = 0.0f32;
-            work[base + d.w_bar_cfrc + k] = 0.0f32;
+            r_set(mat, work, d.r_cacc + k, base + d.w_cacc + k, 0.0f32, sh);
+            r_set(mat, work, d.r_cfrc + k, base + d.w_cfrc + k, 0.0f32, sh);
+            r_set(
+                mat,
+                work,
+                d.r_bar_cfrc + k,
+                base + d.w_bar_cfrc + k,
+                0.0f32,
+                sh,
+            );
             k += 32;
         }
         sync_cube();
 
-        // Precompute spatial motions V_b(qacc_con) in w_v_u1 and V_b(lam1) in w_v_u2 by depth level.
+        // Precompute spatial motions V_b(qacc_con) (`v_u1` / `r_bar_cacc`) and V_b(lam1) (`v_u2` / `r_bar_cvel`).
         let mut lv = 1usize;
         while lv <= d.max_depth {
             let ls = model_u[d.u_level_ptr + lv] as usize;
@@ -8075,8 +9259,20 @@ fn run_forest_substep_vjp(
                 let jt = model_u[d.u_jtype + b];
                 let da = model_u[d.u_dadr + b] as usize;
                 let width = joint_dof_width(jt, d.has_ball);
-                let mut v1 = work[base + d.w_v_u1 + p * 6 + m];
-                let mut v2 = work[base + d.w_v_u2 + p * 6 + m];
+                let mut v1 = r_get(
+                    mat,
+                    work,
+                    d.r_bar_cacc + p * 6 + m,
+                    base + d.w_v_u1 + p * 6 + m,
+                    sh,
+                );
+                let mut v2 = r_get(
+                    mat,
+                    work,
+                    d.r_bar_cvel + p * 6 + m,
+                    base + d.w_v_u2 + p * 6 + m,
+                    sh,
+                );
                 let mut k = 0usize;
                 while k < width {
                     let cd = work[base + d.w_cdof + (da + k) * 6 + m];
@@ -8084,15 +9280,42 @@ fn run_forest_substep_vjp(
                     v2 += cd * work[base + d.w_lam1 + da + k];
                     k += 1;
                 }
-                work[base + d.w_v_u1 + b * 6 + m] = v1;
-                work[base + d.w_v_u2 + b * 6 + m] = v2;
+                r_set(
+                    mat,
+                    work,
+                    d.r_bar_cacc + b * 6 + m,
+                    base + d.w_v_u1 + b * 6 + m,
+                    v1,
+                    sh,
+                );
+                r_set(
+                    mat,
+                    work,
+                    d.r_bar_cvel + b * 6 + m,
+                    base + d.w_v_u2 + b * 6 + m,
+                    v2,
+                    sh,
+                );
                 idx += 32;
             }
             sync_cube();
             lv += 1;
         }
 
+        let mut lam1_0 = 0.0f32;
+        let mut lam1_1 = 0.0f32;
+        let mut bv0 = 0.0f32;
+        let mut bv1 = 0.0f32;
+        if d.nv <= 64usize {
+            if lane < d.nv {
+                lam1_0 = work[base + d.w_lam1 + lane];
+            }
+            if lane + 32usize < d.nv {
+                lam1_1 = work[base + d.w_lam1 + lane + 32usize];
+            }
+        }
         let mut any_contact_row = false;
+        let mut has_parallel_contact = false;
         let mut r = 0usize;
         while r < nrow {
             let res = work[base + d.w_row_aux + r * 2];
@@ -8108,27 +9331,52 @@ fn run_forest_substep_vjp(
                 let pos_pen = work[m_at + 5];
 
                 let mut j_lam_p = 0.0f32;
-                let mut k = lane;
-                while k < d.nv {
-                    let jk = work[j_at + k];
-                    mat[mat_base + d.m_row_buf + k] = jk;
-                    j_lam_p += jk * work[base + d.w_lam1 + k];
-                    k += 32;
-                }
-                let j_lam = plane_sum(j_lam_p);
-
-                // Velocity gradient from aref = -b * (J qvel) - k * imp * pos (32-lane parallel).
-                let v_coeff = -dw * j_lam * b_val;
-                let mut k = lane;
-                while k < d.nv {
-                    let jk = mat[mat_base + d.m_row_buf + k];
-                    if jk != 0.0f32 {
-                        bar_qvel_in[v_off + k] = bar_qvel_in[v_off + k] + (v_coeff * jk);
+                if d.nv <= 64usize {
+                    let lane1 = lane + 32usize;
+                    let mut j0 = 0.0f32;
+                    let mut j1 = 0.0f32;
+                    if lane < d.nv {
+                        j0 = work[j_at + lane];
+                        j_lam_p += j0 * lam1_0;
                     }
-                    k += 32;
+                    if lane1 < d.nv {
+                        j1 = work[j_at + lane1];
+                        j_lam_p += j1 * lam1_1;
+                    }
+                    let j_lam = plane_sum(j_lam_p);
+                    let v_coeff = -dw * j_lam * b_val;
+                    bv0 += v_coeff * j0;
+                    bv1 += v_coeff * j1;
+                    j_lam_p = j_lam;
+                } else {
+                    let mut k = lane;
+                    while k < d.nv {
+                        let jk = work[j_at + k];
+                        mat[mat_base + d.m_row_buf + k] = jk;
+                        j_lam_p += jk * work[base + d.w_lam1 + k];
+                        k += 32;
+                    }
+                    let j_lam = plane_sum(j_lam_p);
+                    let v_coeff = -dw * j_lam * b_val;
+                    let mut k = lane;
+                    while k < d.nv {
+                        let jk = mat[mat_base + d.m_row_buf + k];
+                        if jk != 0.0f32 {
+                            bar_qvel_in[v_off + k] = bar_qvel_in[v_off + k] + (v_coeff * jk);
+                        }
+                        k += 32;
+                    }
+                    j_lam_p = j_lam;
                 }
+                let j_lam = j_lam_p;
 
-                if d.has_equality && tag <= -19999.5f32 {
+                if tag >= 0.0f32 {
+                    any_contact_row = true;
+                    has_parallel_contact = true;
+                    if lane == 0 {
+                        work[base + d.w_row_aux + r * 2 + 1] = j_lam;
+                    }
+                } else if d.has_equality && tag <= -19999.5f32 {
                     any_contact_row = true;
                     if lane == 0 {
                         let ei = (-(tag + 20000.0f32) + 0.5f32) as usize;
@@ -8161,50 +9409,298 @@ fn run_forest_substep_vjp(
                         let tau1 = p1.cross(axis);
                         let tau2 = p2.cross(axis);
                         if b1 > 0 {
-                            let a1 = base + d.w_cacc + b1 * 6;
-                            let f1 = base + d.w_cfrc + b1 * 6;
-                            let g1 = base + d.w_bar_cfrc + b1 * 6;
-                            work[a1] = work[a1] + c1 * tau1.x;
-                            work[a1 + 1] = work[a1 + 1] + c1 * tau1.y;
-                            work[a1 + 2] = work[a1 + 2] + c1 * tau1.z;
-                            work[a1 + 3] = work[a1 + 3] + c1 * axis.x;
-                            work[a1 + 4] = work[a1 + 4] + c1 * axis.y;
-                            work[a1 + 5] = work[a1 + 5] + c1 * axis.z;
-                            work[f1] = work[f1] + c1b * tau1.x;
-                            work[f1 + 1] = work[f1 + 1] + c1b * tau1.y;
-                            work[f1 + 2] = work[f1 + 2] + c1b * tau1.z;
-                            work[f1 + 3] = work[f1 + 3] + c1b * axis.x;
-                            work[f1 + 4] = work[f1 + 4] + c1b * axis.y;
-                            work[f1 + 5] = work[f1 + 5] + c1b * axis.z;
-                            work[g1] = work[g1] + c2 * tau1.x;
-                            work[g1 + 1] = work[g1 + 1] + c2 * tau1.y;
-                            work[g1 + 2] = work[g1 + 2] + c2 * tau1.z;
-                            work[g1 + 3] = work[g1 + 3] + c2 * axis.x;
-                            work[g1 + 4] = work[g1 + 4] + c2 * axis.y;
-                            work[g1 + 5] = work[g1 + 5] + c2 * axis.z;
+                            let s1 = b1 * 6;
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s1,
+                                base + d.w_cacc + s1,
+                                c1 * tau1.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s1 + 1,
+                                base + d.w_cacc + s1 + 1,
+                                c1 * tau1.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s1 + 2,
+                                base + d.w_cacc + s1 + 2,
+                                c1 * tau1.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s1 + 3,
+                                base + d.w_cacc + s1 + 3,
+                                c1 * axis.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s1 + 4,
+                                base + d.w_cacc + s1 + 4,
+                                c1 * axis.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s1 + 5,
+                                base + d.w_cacc + s1 + 5,
+                                c1 * axis.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s1,
+                                base + d.w_cfrc + s1,
+                                c1b * tau1.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s1 + 1,
+                                base + d.w_cfrc + s1 + 1,
+                                c1b * tau1.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s1 + 2,
+                                base + d.w_cfrc + s1 + 2,
+                                c1b * tau1.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s1 + 3,
+                                base + d.w_cfrc + s1 + 3,
+                                c1b * axis.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s1 + 4,
+                                base + d.w_cfrc + s1 + 4,
+                                c1b * axis.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s1 + 5,
+                                base + d.w_cfrc + s1 + 5,
+                                c1b * axis.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s1,
+                                base + d.w_bar_cfrc + s1,
+                                c2 * tau1.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s1 + 1,
+                                base + d.w_bar_cfrc + s1 + 1,
+                                c2 * tau1.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s1 + 2,
+                                base + d.w_bar_cfrc + s1 + 2,
+                                c2 * tau1.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s1 + 3,
+                                base + d.w_bar_cfrc + s1 + 3,
+                                c2 * axis.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s1 + 4,
+                                base + d.w_bar_cfrc + s1 + 4,
+                                c2 * axis.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s1 + 5,
+                                base + d.w_bar_cfrc + s1 + 5,
+                                c2 * axis.z,
+                                sh,
+                            );
                         }
                         if b2 > 0 {
-                            let a2 = base + d.w_cacc + b2 * 6;
-                            let f2 = base + d.w_cfrc + b2 * 6;
-                            let g2 = base + d.w_bar_cfrc + b2 * 6;
-                            work[a2] = work[a2] - c1 * tau2.x;
-                            work[a2 + 1] = work[a2 + 1] - c1 * tau2.y;
-                            work[a2 + 2] = work[a2 + 2] - c1 * tau2.z;
-                            work[a2 + 3] = work[a2 + 3] - c1 * axis.x;
-                            work[a2 + 4] = work[a2 + 4] - c1 * axis.y;
-                            work[a2 + 5] = work[a2 + 5] - c1 * axis.z;
-                            work[f2] = work[f2] - c1b * tau2.x;
-                            work[f2 + 1] = work[f2 + 1] - c1b * tau2.y;
-                            work[f2 + 2] = work[f2 + 2] - c1b * tau2.z;
-                            work[f2 + 3] = work[f2 + 3] - c1b * axis.x;
-                            work[f2 + 4] = work[f2 + 4] - c1b * axis.y;
-                            work[f2 + 5] = work[f2 + 5] - c1b * axis.z;
-                            work[g2] = work[g2] - c2 * tau2.x;
-                            work[g2 + 1] = work[g2 + 1] - c2 * tau2.y;
-                            work[g2 + 2] = work[g2 + 2] - c2 * tau2.z;
-                            work[g2 + 3] = work[g2 + 3] - c2 * axis.x;
-                            work[g2 + 4] = work[g2 + 4] - c2 * axis.y;
-                            work[g2 + 5] = work[g2 + 5] - c2 * axis.z;
+                            let s2 = b2 * 6;
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s2,
+                                base + d.w_cacc + s2,
+                                -c1 * tau2.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s2 + 1,
+                                base + d.w_cacc + s2 + 1,
+                                -c1 * tau2.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s2 + 2,
+                                base + d.w_cacc + s2 + 2,
+                                -c1 * tau2.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s2 + 3,
+                                base + d.w_cacc + s2 + 3,
+                                -c1 * axis.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s2 + 4,
+                                base + d.w_cacc + s2 + 4,
+                                -c1 * axis.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cacc + s2 + 5,
+                                base + d.w_cacc + s2 + 5,
+                                -c1 * axis.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s2,
+                                base + d.w_cfrc + s2,
+                                -c1b * tau2.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s2 + 1,
+                                base + d.w_cfrc + s2 + 1,
+                                -c1b * tau2.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s2 + 2,
+                                base + d.w_cfrc + s2 + 2,
+                                -c1b * tau2.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s2 + 3,
+                                base + d.w_cfrc + s2 + 3,
+                                -c1b * axis.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s2 + 4,
+                                base + d.w_cfrc + s2 + 4,
+                                -c1b * axis.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_cfrc + s2 + 5,
+                                base + d.w_cfrc + s2 + 5,
+                                -c1b * axis.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s2,
+                                base + d.w_bar_cfrc + s2,
+                                -c2 * tau2.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s2 + 1,
+                                base + d.w_bar_cfrc + s2 + 1,
+                                -c2 * tau2.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s2 + 2,
+                                base + d.w_bar_cfrc + s2 + 2,
+                                -c2 * tau2.z,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s2 + 3,
+                                base + d.w_bar_cfrc + s2 + 3,
+                                -c2 * axis.x,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s2 + 4,
+                                base + d.w_bar_cfrc + s2 + 4,
+                                -c2 * axis.y,
+                                sh,
+                            );
+                            r_add(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + s2 + 5,
+                                base + d.w_bar_cfrc + s2 + 5,
+                                -c2 * axis.z,
+                                sh,
+                            );
                         }
 
                         let mut f_err = axis.scale(-dw * j_lam * k_val * imp);
@@ -8223,9 +9719,21 @@ fn run_forest_substep_vjp(
                             f_err = f_err.add(err.scale(bar_pimp / pos_pen));
                         }
                         if b1 > 0 {
-                            let w1_b1 = Vec3::load_mut(work, base + d.w_v_u1 + b1 * 6)
-                                .add(Vec3::load_mut(work, base + d.w_cvel + b1 * 6).scale(b_val));
-                            let w2_b1 = Vec3::load_mut(work, base + d.w_v_u2 + b1 * 6);
+                            let w1_b1 = r_vec3(
+                                mat,
+                                work,
+                                d.r_bar_cacc + b1 * 6,
+                                base + d.w_v_u1 + b1 * 6,
+                                sh,
+                            )
+                            .add(Vec3::load_mut(work, base + d.w_cvel + b1 * 6).scale(b_val));
+                            let w2_b1 = r_vec3(
+                                mat,
+                                work,
+                                d.r_bar_cvel + b1 * 6,
+                                base + d.w_v_u2 + b1 * 6,
+                                sh,
+                            );
                             let bar_p1_j =
                                 axis.cross(w1_b1).scale(c1).add(axis.cross(w2_b1).scale(c2));
                             let f_pt1 = f_err.add(bar_p1_j);
@@ -8237,9 +9745,21 @@ fn run_forest_substep_vjp(
                                 .store(work, base + d.w_bar_trq + b1 * 3);
                         }
                         if b2 > 0 {
-                            let w1_b2 = Vec3::load_mut(work, base + d.w_v_u1 + b2 * 6)
-                                .add(Vec3::load_mut(work, base + d.w_cvel + b2 * 6).scale(b_val));
-                            let w2_b2 = Vec3::load_mut(work, base + d.w_v_u2 + b2 * 6);
+                            let w1_b2 = r_vec3(
+                                mat,
+                                work,
+                                d.r_bar_cacc + b2 * 6,
+                                base + d.w_v_u1 + b2 * 6,
+                                sh,
+                            )
+                            .add(Vec3::load_mut(work, base + d.w_cvel + b2 * 6).scale(b_val));
+                            let w2_b2 = r_vec3(
+                                mat,
+                                work,
+                                d.r_bar_cvel + b2 * 6,
+                                base + d.w_v_u2 + b2 * 6,
+                                sh,
+                            );
                             let bar_p2_j = axis
                                 .cross(w1_b2)
                                 .scale(-c1)
@@ -8253,33 +9773,75 @@ fn run_forest_substep_vjp(
                                 .store(work, base + d.w_bar_trq + b2 * 3);
                         }
                     }
-                } else if tag > -5000.0f32 && tag < 0.0f32 {
-                    if lane == 0 {
-                        let da = (-(tag + 1.0f32) + 0.5f32) as usize;
-                        let sign = work[m_at + 1];
-                        let dimp = eval_dimp_dpos_gpu(
-                            model_f[d.f_jnt_solimp + da * 5],
-                            model_f[d.f_jnt_solimp + da * 5 + 1],
-                            model_f[d.f_jnt_solimp + da * 5 + 2],
-                            model_f[d.f_jnt_solimp + da * 5 + 3],
-                            model_f[d.f_jnt_solimp + da * 5 + 4],
-                            pos_pen,
-                        );
-                        let dd_dimp = dw / max(imp * (1.0f32 - imp), 1e-12f32);
-                        let bar_pos = dw * j_lam * (-k_val * imp - k_val * pos_pen * dimp)
-                            - dd_dimp * dimp * res * j_lam;
-                        let body = model_u[d.u_dof_body + da] as usize;
-                        let qa = model_u[d.u_qadr + body] as usize;
-                        bar_qpos_in[q_off + qa] = bar_qpos_in[q_off + qa] + (bar_pos * sign);
-                    }
-                } else if tag >= 0.0f32 {
-                    any_contact_row = true;
-                    if lane == 0 {
+                } else if tag > -5000.0f32 && tag < 0.0f32 && lane == 0 {
+                    let da = (-(tag + 1.0f32) + 0.5f32) as usize;
+                    let sign = work[m_at + 1];
+                    let dimp = eval_dimp_dpos_gpu(
+                        model_f[d.f_jnt_solimp + da * 5],
+                        model_f[d.f_jnt_solimp + da * 5 + 1],
+                        model_f[d.f_jnt_solimp + da * 5 + 2],
+                        model_f[d.f_jnt_solimp + da * 5 + 3],
+                        model_f[d.f_jnt_solimp + da * 5 + 4],
+                        pos_pen,
+                    );
+                    let dd_dimp = dw / max(imp * (1.0f32 - imp), 1e-12f32);
+                    let bar_pos = dw * j_lam * (-k_val * imp - k_val * pos_pen * dimp)
+                        - dd_dimp * dimp * res * j_lam;
+                    let body = model_u[d.u_dof_body + da] as usize;
+                    let qa = model_u[d.u_qadr + body] as usize;
+                    bar_qpos_in[q_off + qa] = bar_qpos_in[q_off + qa] + (bar_pos * sign);
+                }
+            }
+            r += 1;
+        }
+        if d.nv <= 64usize {
+            if lane < d.nv && bv0 != 0.0f32 {
+                bar_qvel_in[v_off + lane] = bar_qvel_in[v_off + lane] + bv0;
+            }
+            let lane1 = lane + 32usize;
+            if lane1 < d.nv && bv1 != 0.0f32 {
+                bar_qvel_in[v_off + lane1] = bar_qvel_in[v_off + lane1] + bv1;
+            }
+        }
+
+        // 32-lane parallel active contact derivatives + ballot-by-body `plane_sum` reduction.
+        if has_parallel_contact {
+            sync_cube();
+            let lane_bit = 1u32 << (lane as u32);
+            let mut base_r = 0usize;
+            while base_r < nrow {
+                let rr = base_r + lane;
+                let mut b2_u32 = 0u32;
+                let mut b1_u32 = 0u32;
+                let mut c1 = 0.0f32;
+                let mut c1b = 0.0f32;
+                let mut c2 = 0.0f32;
+                let mut f_tau = Vec3::zero();
+                let mut axis = Vec3::zero();
+                let mut f_pt2 = Vec3::zero();
+                let mut t_pt2 = Vec3::zero();
+                let mut f_pt1 = Vec3::zero();
+                let mut t_pt1 = Vec3::zero();
+
+                if rr < nrow {
+                    let res = work[base + d.w_row_aux + rr * 2];
+                    let bilat = work[base + d.w_row_bilat + rr] > 0.5f32;
+                    let m_at = base + d.w_row_meta + rr * 6;
+                    let tag = work[m_at];
+                    if (bilat || res < 0.0f32) && tag >= 0.0f32 {
+                        let j_lam = work[base + d.w_row_aux + rr * 2 + 1];
+                        let dw = work[base + d.w_row_d + rr];
+                        let k_val = work[m_at + 2];
+                        let b_val = work[m_at + 3];
+                        let imp = work[m_at + 4];
+                        let pos_pen = work[m_at + 5];
                         let ci = (tag + 0.5f32) as usize;
                         let fi = (work[m_at + 1] + 0.5f32) as usize;
                         let p = work[base + d.w_con_meta + ci * 4] as usize;
                         let b1 = work[base + d.w_con_meta + ci * 4 + 1] as usize;
                         let b2 = work[base + d.w_con_meta + ci * 4 + 2] as usize;
+                        b1_u32 = b1 as u32;
+                        b2_u32 = b2 as u32;
                         let cpos = Vec3::load_mut(work, base + d.w_con_pos + ci * 3);
                         let cn = Vec3::load_mut(work, base + d.w_con_norm + ci * 3);
                         let ct1 = Vec3::load_mut(work, base + d.w_con_t1 + ci * 3);
@@ -8287,7 +9849,7 @@ fn run_forest_substep_vjp(
                         let dim = model_u[d.u_pair_dim + p];
                         let mu1 = model_f[d.f_pair_fric + p * 2] * fric_scale;
                         let mu2 = model_f[d.f_pair_fric + p * 2 + 1] * fric_scale;
-                        let mut axis = cn;
+                        axis = cn;
                         if dim > 1u32 {
                             if fi == 0 {
                                 axis = cn.add(ct1.scale(mu1));
@@ -8312,82 +9874,53 @@ fn run_forest_substep_vjp(
                         let bar_dist = dw * j_lam * (-k_val * imp - k_val * pos_pen * dimp)
                             - dd_dimp * dimp * res * j_lam;
 
-                        let c1 = -dw * j_lam;
-                        let c1b = c1 * b_val;
-                        let c2 = -dw * res;
-                        let f_tau = cpos.cross(axis);
+                        c1 = -dw * j_lam;
+                        c1b = c1 * b_val;
+                        c2 = -dw * res;
+                        f_tau = cpos.cross(axis);
 
-                        // O(1) body wrench accumulation (swept leaves-to-root once after row loop).
-                        if b2 > 0 {
-                            let a2 = base + d.w_cacc + b2 * 6;
-                            let f2 = base + d.w_cfrc + b2 * 6;
-                            let g2 = base + d.w_bar_cfrc + b2 * 6;
-                            work[a2] = work[a2] + c1 * f_tau.x;
-                            work[a2 + 1] = work[a2 + 1] + c1 * f_tau.y;
-                            work[a2 + 2] = work[a2 + 2] + c1 * f_tau.z;
-                            work[a2 + 3] = work[a2 + 3] + c1 * axis.x;
-                            work[a2 + 4] = work[a2 + 4] + c1 * axis.y;
-                            work[a2 + 5] = work[a2 + 5] + c1 * axis.z;
-
-                            work[f2] = work[f2] + c1b * f_tau.x;
-                            work[f2 + 1] = work[f2 + 1] + c1b * f_tau.y;
-                            work[f2 + 2] = work[f2 + 2] + c1b * f_tau.z;
-                            work[f2 + 3] = work[f2 + 3] + c1b * axis.x;
-                            work[f2 + 4] = work[f2 + 4] + c1b * axis.y;
-                            work[f2 + 5] = work[f2 + 5] + c1b * axis.z;
-
-                            work[g2] = work[g2] + c2 * f_tau.x;
-                            work[g2 + 1] = work[g2 + 1] + c2 * f_tau.y;
-                            work[g2 + 2] = work[g2 + 2] + c2 * f_tau.z;
-                            work[g2 + 3] = work[g2 + 3] + c2 * axis.x;
-                            work[g2 + 4] = work[g2 + 4] + c2 * axis.y;
-                            work[g2 + 5] = work[g2 + 5] + c2 * axis.z;
-                        }
-                        if b1 > 0 {
-                            let a1 = base + d.w_cacc + b1 * 6;
-                            let f1 = base + d.w_cfrc + b1 * 6;
-                            let g1 = base + d.w_bar_cfrc + b1 * 6;
-                            work[a1] = work[a1] - c1 * f_tau.x;
-                            work[a1 + 1] = work[a1 + 1] - c1 * f_tau.y;
-                            work[a1 + 2] = work[a1 + 2] - c1 * f_tau.z;
-                            work[a1 + 3] = work[a1 + 3] - c1 * axis.x;
-                            work[a1 + 4] = work[a1 + 4] - c1 * axis.y;
-                            work[a1 + 5] = work[a1 + 5] - c1 * axis.z;
-
-                            work[f1] = work[f1] - c1b * f_tau.x;
-                            work[f1 + 1] = work[f1 + 1] - c1b * f_tau.y;
-                            work[f1 + 2] = work[f1 + 2] - c1b * f_tau.z;
-                            work[f1 + 3] = work[f1 + 3] - c1b * axis.x;
-                            work[f1 + 4] = work[f1 + 4] - c1b * axis.y;
-                            work[f1 + 5] = work[f1 + 5] - c1b * axis.z;
-
-                            work[g1] = work[g1] - c2 * f_tau.x;
-                            work[g1 + 1] = work[g1 + 1] - c2 * f_tau.y;
-                            work[g1 + 2] = work[g1 + 2] - c2 * f_tau.z;
-                            work[g1 + 3] = work[g1 + 3] - c2 * axis.x;
-                            work[g1 + 4] = work[g1 + 4] - c2 * axis.y;
-                            work[g1 + 5] = work[g1 + 5] - c2 * axis.z;
-                        }
-
-                        // Contact point `cpos` derivative through `J_k · u = axis · (v0 + w × cpos)`.
-                        let w1_diff = Vec3::load_mut(work, base + d.w_v_u1 + b2 * 6)
-                            .sub(Vec3::load_mut(work, base + d.w_v_u1 + b1 * 6))
-                            .add(
-                                Vec3::load_mut(work, base + d.w_cvel + b2 * 6)
-                                    .sub(Vec3::load_mut(work, base + d.w_cvel + b1 * 6))
-                                    .scale(b_val),
-                            );
-                        let w2_diff = Vec3::load_mut(work, base + d.w_v_u2 + b2 * 6)
-                            .sub(Vec3::load_mut(work, base + d.w_v_u2 + b1 * 6));
+                        let w1_diff = r_vec3(
+                            mat,
+                            work,
+                            d.r_bar_cacc + b2 * 6,
+                            base + d.w_v_u1 + b2 * 6,
+                            sh,
+                        )
+                        .sub(r_vec3(
+                            mat,
+                            work,
+                            d.r_bar_cacc + b1 * 6,
+                            base + d.w_v_u1 + b1 * 6,
+                            sh,
+                        ))
+                        .add(
+                            Vec3::load_mut(work, base + d.w_cvel + b2 * 6)
+                                .sub(Vec3::load_mut(work, base + d.w_cvel + b1 * 6))
+                                .scale(b_val),
+                        );
+                        let w2_diff = r_vec3(
+                            mat,
+                            work,
+                            d.r_bar_cvel + b2 * 6,
+                            base + d.w_v_u2 + b2 * 6,
+                            sh,
+                        )
+                        .sub(r_vec3(
+                            mat,
+                            work,
+                            d.r_bar_cvel + b1 * 6,
+                            base + d.w_v_u2 + b1 * 6,
+                            sh,
+                        ));
                         let bar_cpos = axis
                             .cross(w1_diff)
                             .scale(c1)
                             .add(axis.cross(w2_diff).scale(c2));
 
-                        let mut f_pt2 = cn
+                        f_pt2 = cn
                             .scale(bar_dist)
                             .add(bar_cpos.sub(cn.scale(0.5f32 * bar_cpos.dot(cn))));
-                        let mut f_pt1 = cn.scale(-bar_dist).add(bar_cpos.scale(0.5f32));
+                        f_pt1 = cn.scale(-bar_dist).add(bar_cpos.scale(0.5f32));
                         if d.has_sphere_cylinder && b1 > 0 && b2 > 0 {
                             let g1 = model_u[d.u_pair_g1 + p] as usize;
                             let g2 = model_u[d.u_pair_g2 + p] as usize;
@@ -8396,31 +9929,51 @@ fn run_forest_substep_vjp(
                             if (k1 == GEOM_SPHERE && k2 == GEOM_CYLINDER)
                                 || (k1 == GEOM_CYLINDER && k2 == GEOM_SPHERE)
                             {
-                                // Proper partition of cpos derivative between two moving bodies
-                                // plus curved-sphere normal rotation d(cn)/d(p2 - p1) = (I - cn cn^T) / d.
-                                let v1_diff = Vec3::load_mut(work, base + d.w_v_u1 + b2 * 6 + 3)
-                                    .sub(Vec3::load_mut(work, base + d.w_v_u1 + b1 * 6 + 3))
-                                    .add(
-                                        Vec3::load_mut(work, base + d.w_cvel + b2 * 6 + 3)
-                                            .sub(Vec3::load_mut(work, base + d.w_cvel + b1 * 6 + 3))
-                                            .scale(b_val),
-                                    )
-                                    .add(w1_diff.cross(cpos));
-                                let v2_diff = Vec3::load_mut(work, base + d.w_v_u2 + b2 * 6 + 3)
-                                    .sub(Vec3::load_mut(work, base + d.w_v_u2 + b1 * 6 + 3))
-                                    .add(w2_diff.cross(cpos));
+                                let v1_diff = r_vec3(
+                                    mat,
+                                    work,
+                                    d.r_bar_cacc + b2 * 6 + 3,
+                                    base + d.w_v_u1 + b2 * 6 + 3,
+                                    sh,
+                                )
+                                .sub(r_vec3(
+                                    mat,
+                                    work,
+                                    d.r_bar_cacc + b1 * 6 + 3,
+                                    base + d.w_v_u1 + b1 * 6 + 3,
+                                    sh,
+                                ))
+                                .add(
+                                    Vec3::load_mut(work, base + d.w_cvel + b2 * 6 + 3)
+                                        .sub(Vec3::load_mut(work, base + d.w_cvel + b1 * 6 + 3))
+                                        .scale(b_val),
+                                )
+                                .add(w1_diff.cross(cpos));
+                                let v2_diff = r_vec3(
+                                    mat,
+                                    work,
+                                    d.r_bar_cvel + b2 * 6 + 3,
+                                    base + d.w_v_u2 + b2 * 6 + 3,
+                                    sh,
+                                )
+                                .sub(r_vec3(
+                                    mat,
+                                    work,
+                                    d.r_bar_cvel + b1 * 6 + 3,
+                                    base + d.w_v_u2 + b1 * 6 + 3,
+                                    sh,
+                                ))
+                                .add(w2_diff.cross(cpos));
                                 let bar_axis = v1_diff.scale(c1).add(v2_diff.scale(c2));
                                 let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                 let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
                                 let s_r1 = model_f[d.f_geom_size + g1 * 3];
                                 let s_r2 = model_f[d.f_geom_size + g2 * 3];
                                 let r_sum = max(s_r1 + s_r2, 1e-4f32);
-                                // Tangential part of bar_cpos splits as r1/(r1+r2) on b2, r2/(r1+r2) on b1
                                 let bc_n = cn.scale(0.5f32 * bar_cpos.dot(cn));
                                 let bc_t = bar_cpos.sub(cn.scale(bar_cpos.dot(cn)));
                                 let frac2 = s_r1 / r_sum;
                                 let frac1 = s_r2 / r_sum;
-                                // Curvature force from rotating contact normal on sphere surface
                                 let dist_c = max(p2.sub(p1).dot(cn).abs(), s_r1);
                                 let ba_t = bar_axis.sub(cn.scale(bar_axis.dot(cn)));
                                 let f_curv = ba_t.div(max(dist_c, 1e-3f32));
@@ -8438,8 +9991,6 @@ fn run_forest_substep_vjp(
                         }
                         if b2 > 0 {
                             let xb2 = Vec3::load_mut(work, base + d.w_xpos + b2 * 3);
-                            let old_x = Vec3::load_mut(work, base + d.w_bar_xpos + b2 * 3);
-                            let old_t = Vec3::load_mut(work, base + d.w_bar_trq + b2 * 3);
                             let mut lever2 = cpos.sub(xb2);
                             if d.has_plane_cylinder || d.has_sphere_cylinder || d.has_hfield {
                                 let g1 = model_u[d.u_pair_g1 + p] as usize;
@@ -8449,9 +10000,6 @@ fn run_forest_substep_vjp(
                                 if (k1 == GEOM_PLANE || k1 == GEOM_SPHERE || k1 == GEOM_HFIELD)
                                     && k2 == GEOM_CYLINDER
                                 {
-                                    // For a rolling cylinder on a plane, sphere, or heightfield,
-                                    // the radial offset to the contact rim tracks the surface normal
-                                    // rather than spinning rigidly around the cylinder symmetry axis.
                                     let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
                                     let cyl_ax = mat3_col(work, base + d.w_gmat + g2 * 9, 2);
                                     let rel = cpos.sub(p2);
@@ -8462,15 +10010,10 @@ fn run_forest_substep_vjp(
                                     lever2 = p2.sub(xb2);
                                 }
                             }
-                            old_x.add(f_pt2).store(work, base + d.w_bar_xpos + b2 * 3);
-                            old_t
-                                .add(lever2.cross(f_pt2))
-                                .store(work, base + d.w_bar_trq + b2 * 3);
+                            t_pt2 = lever2.cross(f_pt2);
                         }
                         if b1 > 0 {
                             let xb1 = Vec3::load_mut(work, base + d.w_xpos + b1 * 3);
-                            let old_x = Vec3::load_mut(work, base + d.w_bar_xpos + b1 * 3);
-                            let old_t = Vec3::load_mut(work, base + d.w_bar_trq + b1 * 3);
                             let mut lever1 = cpos.sub(xb1);
                             if d.has_sphere_cylinder || d.has_hfield {
                                 let g1 = model_u[d.u_pair_g1 + p] as usize;
@@ -8478,7 +10021,6 @@ fn run_forest_substep_vjp(
                                 let k1 = model_u[d.u_geom_kind + g1];
                                 let k2 = model_u[d.u_geom_kind + g2];
                                 if k1 == GEOM_SPHERE && k2 == GEOM_CYLINDER {
-                                    // Rotating a sphere around its center leaves its surface invariant.
                                     let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                     lever1 = p1.sub(xb1);
                                 } else if k1 == GEOM_CYLINDER
@@ -8491,15 +10033,385 @@ fn run_forest_substep_vjp(
                                     lever1 = p1.add(axial).sub(xb1);
                                 }
                             }
-                            old_x.add(f_pt1).store(work, base + d.w_bar_xpos + b1 * 3);
-                            old_t
-                                .add(lever1.cross(f_pt1))
-                                .store(work, base + d.w_bar_trq + b1 * 3);
+                            t_pt1 = lever1.cross(f_pt1);
                         }
                     }
                 }
+
+                // Ballot-by-body reduction for `b2 > 0` (typically 1-2 unique foot bodies!).
+                let mut pend_b2 = b2_u32 != 0u32;
+                let mut mask_b2 = plane_sum(if pend_b2 { lane_bit } else { 0u32 });
+                while mask_b2 != 0u32 {
+                    let leader = mask_b2.trailing_zeros();
+                    let target_b = plane_shuffle(b2_u32, leader);
+                    let m = if pend_b2 && b2_u32 == target_b {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    let c1_m = c1 * m;
+                    let c1b_m = c1b * m;
+                    let c2_m = c2 * m;
+                    let sa0 = plane_sum(c1_m * f_tau.x);
+                    let sa1 = plane_sum(c1_m * f_tau.y);
+                    let sa2 = plane_sum(c1_m * f_tau.z);
+                    let sa3 = plane_sum(c1_m * axis.x);
+                    let sa4 = plane_sum(c1_m * axis.y);
+                    let sa5 = plane_sum(c1_m * axis.z);
+                    let sf0 = plane_sum(c1b_m * f_tau.x);
+                    let sf1 = plane_sum(c1b_m * f_tau.y);
+                    let sf2 = plane_sum(c1b_m * f_tau.z);
+                    let sf3 = plane_sum(c1b_m * axis.x);
+                    let sf4 = plane_sum(c1b_m * axis.y);
+                    let sf5 = plane_sum(c1b_m * axis.z);
+                    let sg0 = plane_sum(c2_m * f_tau.x);
+                    let sg1 = plane_sum(c2_m * f_tau.y);
+                    let sg2 = plane_sum(c2_m * f_tau.z);
+                    let sg3 = plane_sum(c2_m * axis.x);
+                    let sg4 = plane_sum(c2_m * axis.y);
+                    let sg5 = plane_sum(c2_m * axis.z);
+                    let sfx = plane_sum(f_pt2.x * m);
+                    let sfy = plane_sum(f_pt2.y * m);
+                    let sfz = plane_sum(f_pt2.z * m);
+                    let stx = plane_sum(t_pt2.x * m);
+                    let sty = plane_sum(t_pt2.y * m);
+                    let stz = plane_sum(t_pt2.z * m);
+                    if lane == 0 {
+                        let tb = target_b as usize;
+                        let s6 = tb * 6;
+                        r_add(mat, work, d.r_cacc + s6, base + d.w_cacc + s6, sa0, sh);
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 1,
+                            base + d.w_cacc + s6 + 1,
+                            sa1,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 2,
+                            base + d.w_cacc + s6 + 2,
+                            sa2,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 3,
+                            base + d.w_cacc + s6 + 3,
+                            sa3,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 4,
+                            base + d.w_cacc + s6 + 4,
+                            sa4,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 5,
+                            base + d.w_cacc + s6 + 5,
+                            sa5,
+                            sh,
+                        );
+                        r_add(mat, work, d.r_cfrc + s6, base + d.w_cfrc + s6, sf0, sh);
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 1,
+                            base + d.w_cfrc + s6 + 1,
+                            sf1,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 2,
+                            base + d.w_cfrc + s6 + 2,
+                            sf2,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 3,
+                            base + d.w_cfrc + s6 + 3,
+                            sf3,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 4,
+                            base + d.w_cfrc + s6 + 4,
+                            sf4,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 5,
+                            base + d.w_cfrc + s6 + 5,
+                            sf5,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6,
+                            base + d.w_bar_cfrc + s6,
+                            sg0,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 1,
+                            base + d.w_bar_cfrc + s6 + 1,
+                            sg1,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 2,
+                            base + d.w_bar_cfrc + s6 + 2,
+                            sg2,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 3,
+                            base + d.w_bar_cfrc + s6 + 3,
+                            sg3,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 4,
+                            base + d.w_bar_cfrc + s6 + 4,
+                            sg4,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 5,
+                            base + d.w_bar_cfrc + s6 + 5,
+                            sg5,
+                            sh,
+                        );
+                        let bx_at = base + d.w_bar_xpos + tb * 3;
+                        let bt_at = base + d.w_bar_trq + tb * 3;
+                        work[bx_at] = work[bx_at] + sfx;
+                        work[bx_at + 1] = work[bx_at + 1] + sfy;
+                        work[bx_at + 2] = work[bx_at + 2] + sfz;
+                        work[bt_at] = work[bt_at] + stx;
+                        work[bt_at + 1] = work[bt_at + 1] + sty;
+                        work[bt_at + 2] = work[bt_at + 2] + stz;
+                    }
+                    if pend_b2 && b2_u32 == target_b {
+                        pend_b2 = false;
+                    }
+                    mask_b2 = plane_sum(if pend_b2 { lane_bit } else { 0u32 });
+                }
+
+                // Ballot-by-body reduction for `b1 > 0` (0 iterations for ground contacts!).
+                let mut pend_b1 = b1_u32 != 0u32;
+                let mut mask_b1 = plane_sum(if pend_b1 { lane_bit } else { 0u32 });
+                while mask_b1 != 0u32 {
+                    let leader = mask_b1.trailing_zeros();
+                    let target_b = plane_shuffle(b1_u32, leader);
+                    let m = if pend_b1 && b1_u32 == target_b {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    let c1_m = -c1 * m;
+                    let c1b_m = -c1b * m;
+                    let c2_m = -c2 * m;
+                    let sa0 = plane_sum(c1_m * f_tau.x);
+                    let sa1 = plane_sum(c1_m * f_tau.y);
+                    let sa2 = plane_sum(c1_m * f_tau.z);
+                    let sa3 = plane_sum(c1_m * axis.x);
+                    let sa4 = plane_sum(c1_m * axis.y);
+                    let sa5 = plane_sum(c1_m * axis.z);
+                    let sf0 = plane_sum(c1b_m * f_tau.x);
+                    let sf1 = plane_sum(c1b_m * f_tau.y);
+                    let sf2 = plane_sum(c1b_m * f_tau.z);
+                    let sf3 = plane_sum(c1b_m * axis.x);
+                    let sf4 = plane_sum(c1b_m * axis.y);
+                    let sf5 = plane_sum(c1b_m * axis.z);
+                    let sg0 = plane_sum(c2_m * f_tau.x);
+                    let sg1 = plane_sum(c2_m * f_tau.y);
+                    let sg2 = plane_sum(c2_m * f_tau.z);
+                    let sg3 = plane_sum(c2_m * axis.x);
+                    let sg4 = plane_sum(c2_m * axis.y);
+                    let sg5 = plane_sum(c2_m * axis.z);
+                    let sfx = plane_sum(f_pt1.x * m);
+                    let sfy = plane_sum(f_pt1.y * m);
+                    let sfz = plane_sum(f_pt1.z * m);
+                    let stx = plane_sum(t_pt1.x * m);
+                    let sty = plane_sum(t_pt1.y * m);
+                    let stz = plane_sum(t_pt1.z * m);
+                    if lane == 0 {
+                        let tb = target_b as usize;
+                        let s6 = tb * 6;
+                        r_add(mat, work, d.r_cacc + s6, base + d.w_cacc + s6, sa0, sh);
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 1,
+                            base + d.w_cacc + s6 + 1,
+                            sa1,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 2,
+                            base + d.w_cacc + s6 + 2,
+                            sa2,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 3,
+                            base + d.w_cacc + s6 + 3,
+                            sa3,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 4,
+                            base + d.w_cacc + s6 + 4,
+                            sa4,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cacc + s6 + 5,
+                            base + d.w_cacc + s6 + 5,
+                            sa5,
+                            sh,
+                        );
+                        r_add(mat, work, d.r_cfrc + s6, base + d.w_cfrc + s6, sf0, sh);
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 1,
+                            base + d.w_cfrc + s6 + 1,
+                            sf1,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 2,
+                            base + d.w_cfrc + s6 + 2,
+                            sf2,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 3,
+                            base + d.w_cfrc + s6 + 3,
+                            sf3,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 4,
+                            base + d.w_cfrc + s6 + 4,
+                            sf4,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_cfrc + s6 + 5,
+                            base + d.w_cfrc + s6 + 5,
+                            sf5,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6,
+                            base + d.w_bar_cfrc + s6,
+                            sg0,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 1,
+                            base + d.w_bar_cfrc + s6 + 1,
+                            sg1,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 2,
+                            base + d.w_bar_cfrc + s6 + 2,
+                            sg2,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 3,
+                            base + d.w_bar_cfrc + s6 + 3,
+                            sg3,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 4,
+                            base + d.w_bar_cfrc + s6 + 4,
+                            sg4,
+                            sh,
+                        );
+                        r_add(
+                            mat,
+                            work,
+                            d.r_bar_cfrc + s6 + 5,
+                            base + d.w_bar_cfrc + s6 + 5,
+                            sg5,
+                            sh,
+                        );
+                        let bx_at = base + d.w_bar_xpos + tb * 3;
+                        let bt_at = base + d.w_bar_trq + tb * 3;
+                        work[bx_at] = work[bx_at] + sfx;
+                        work[bx_at + 1] = work[bx_at + 1] + sfy;
+                        work[bx_at + 2] = work[bx_at + 2] + sfz;
+                        work[bt_at] = work[bt_at] + stx;
+                        work[bt_at + 1] = work[bt_at + 1] + sty;
+                        work[bt_at + 2] = work[bt_at + 2] + stz;
+                    }
+                    if pend_b1 && b1_u32 == target_b {
+                        pend_b1 = false;
+                    }
+                    mask_b1 = plane_sum(if pend_b1 { lane_bit } else { 0u32 });
+                }
+
+                base_r += 32;
             }
-            r += 1;
         }
         if d.has_tendon && !act_disabled {
             let mut xa = 0usize;
@@ -8634,7 +10546,7 @@ fn run_forest_substep_vjp(
         }
         sync_cube();
 
-        // Sweep accumulated contact wrenches leaves-to-root ONCE (depth-parallel) -> bar_cdof.
+        // Sweep accumulated contact wrenches leaves-to-root ONCE (depth-parallel, on-chip Shared when `sh`) -> bar_cdof.
         if any_contact_row {
             if d.max_depth > 1 {
                 let mut step = 0usize;
@@ -8650,20 +10562,77 @@ fn run_forest_substep_vjp(
                         let cs = model_u[d.u_child_ptr + p] as usize;
                         let ce = model_u[d.u_child_ptr + p + 1] as usize;
                         if cs < ce {
-                            let mut s1 = work[base + d.w_cacc + p * 6 + m];
-                            let mut s2 = work[base + d.w_cfrc + p * 6 + m];
-                            let mut s3 = work[base + d.w_bar_cfrc + p * 6 + m];
+                            let mut s1 = r_get(
+                                mat,
+                                work,
+                                d.r_cacc + p * 6 + m,
+                                base + d.w_cacc + p * 6 + m,
+                                sh,
+                            );
+                            let mut s2 = r_get(
+                                mat,
+                                work,
+                                d.r_cfrc + p * 6 + m,
+                                base + d.w_cfrc + p * 6 + m,
+                                sh,
+                            );
+                            let mut s3 = r_get(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + p * 6 + m,
+                                base + d.w_bar_cfrc + p * 6 + m,
+                                sh,
+                            );
                             let mut ci = cs;
                             while ci < ce {
                                 let child = model_u[d.u_child_ids + ci] as usize;
-                                s1 += work[base + d.w_cacc + child * 6 + m];
-                                s2 += work[base + d.w_cfrc + child * 6 + m];
-                                s3 += work[base + d.w_bar_cfrc + child * 6 + m];
+                                s1 += r_get(
+                                    mat,
+                                    work,
+                                    d.r_cacc + child * 6 + m,
+                                    base + d.w_cacc + child * 6 + m,
+                                    sh,
+                                );
+                                s2 += r_get(
+                                    mat,
+                                    work,
+                                    d.r_cfrc + child * 6 + m,
+                                    base + d.w_cfrc + child * 6 + m,
+                                    sh,
+                                );
+                                s3 += r_get(
+                                    mat,
+                                    work,
+                                    d.r_bar_cfrc + child * 6 + m,
+                                    base + d.w_bar_cfrc + child * 6 + m,
+                                    sh,
+                                );
                                 ci += 1;
                             }
-                            work[base + d.w_cacc + p * 6 + m] = s1;
-                            work[base + d.w_cfrc + p * 6 + m] = s2;
-                            work[base + d.w_bar_cfrc + p * 6 + m] = s3;
+                            r_set(
+                                mat,
+                                work,
+                                d.r_cacc + p * 6 + m,
+                                base + d.w_cacc + p * 6 + m,
+                                s1,
+                                sh,
+                            );
+                            r_set(
+                                mat,
+                                work,
+                                d.r_cfrc + p * 6 + m,
+                                base + d.w_cfrc + p * 6 + m,
+                                s2,
+                                sh,
+                            );
+                            r_set(
+                                mat,
+                                work,
+                                d.r_bar_cfrc + p * 6 + m,
+                                base + d.w_bar_cfrc + p * 6 + m,
+                                s3,
+                                sh,
+                            );
                         }
                         idx += 32;
                     }
@@ -8678,15 +10647,19 @@ fn run_forest_substep_vjp(
                 let qv = tape_buf[t_qvel + dof];
                 let l1 = work[base + d.w_lam1 + dof];
                 let bc = base + d.w_bar_cdof + dof * 6;
-                let a_at = base + d.w_cacc + body * 6;
-                let f_at = base + d.w_cfrc + body * 6;
-                let g_at = base + d.w_bar_cfrc + body * 6;
+                let b6 = body * 6;
                 let mut m = 0usize;
                 while m < 6 {
-                    work[bc + m] = work[bc + m]
-                        + qa_c * work[a_at + m]
-                        + qv * work[f_at + m]
-                        + l1 * work[g_at + m];
+                    let va = r_get(mat, work, d.r_cacc + b6 + m, base + d.w_cacc + b6 + m, sh);
+                    let vf = r_get(mat, work, d.r_cfrc + b6 + m, base + d.w_cfrc + b6 + m, sh);
+                    let vg = r_get(
+                        mat,
+                        work,
+                        d.r_bar_cfrc + b6 + m,
+                        base + d.w_bar_cfrc + b6 + m,
+                        sh,
+                    );
+                    work[bc + m] = work[bc + m] + qa_c * va + qv * vf + l1 * vg;
                     m += 1;
                 }
                 dof += 32;
@@ -8863,11 +10836,10 @@ fn run_forest_substep_vjp(
     sync_cube();
 }
 
-/// Fused multi-substep reverse-mode VJP kernel (runs all `d.substeps` reverse substeps
-/// in a single Metal launch, zeroing `bar_ctrl_acc` on GPU and eliminating ping-pong buffers).
+/// Stage 1 reverse-mode VJP kernel (reverse Euler + kinematics/CRBA + narrowphase/Jacobians).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn k_forest_vjp(
+fn k_forest_vjp_pre(
     model_u: &[u32],
     model_f: &[f32],
     tape_buf: &[f32],
@@ -8882,6 +10854,8 @@ fn k_forest_vjp(
     bar_qvel_in: &mut [f32],
     bar_ctrl_acc: &mut [f32],
     nw: u32,
+    substep: u32,
+    #[comptime] init_grads: bool,
     #[comptime] d: ForestDims,
 ) {
     let w = CUBE_POS_X as usize;
@@ -8889,71 +10863,190 @@ fn k_forest_vjp(
     if w >= (nw as usize) {
         terminate!();
     }
-    let q_off = w * d.nq;
-    let v_off = w * d.nv;
-    let u_off = w * d.nu;
-    let mut i = lane;
-    while i < d.nq {
-        bar_qpos_in[q_off + i] = bar_qpos_out[q_off + i];
-        i += 32;
-    }
-    let mut i = lane;
-    while i < d.nv {
-        bar_qvel_in[v_off + i] = bar_qvel_out[v_off + i];
-        i += 32;
-    }
-    let mut i = lane;
-    while i < d.nu {
-        bar_ctrl_acc[u_off + i] = 0.0f32;
-        i += 32;
-    }
-    sync_cube();
-
-    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len);
-    let shared = shared_mem.as_mut_slice();
-    let mut step_rev = 0usize;
-    while step_rev < d.substeps {
-        let substep = (d.substeps - 1 - step_rev) as u32;
-        if d.use_shared {
-            run_forest_substep_vjp(
-                model_u,
-                model_f,
-                tape_buf,
-                friction,
-                com,
-                dr_params,
-                work,
-                shared,
-                0usize,
-                bar_qpos_in,
-                bar_qvel_in,
-                bar_ctrl_acc,
-                w,
-                lane,
-                substep,
-                d,
-            );
-        } else {
-            run_forest_substep_vjp(
-                model_u,
-                model_f,
-                tape_buf,
-                friction,
-                com,
-                dr_params,
-                work,
-                mat_fb,
-                w * d.mat_stride,
-                bar_qpos_in,
-                bar_qvel_in,
-                bar_ctrl_acc,
-                w,
-                lane,
-                substep,
-                d,
-            );
+    if init_grads {
+        let q_off = w * d.nq;
+        let v_off = w * d.nv;
+        let u_off = w * d.nu;
+        let mut i = lane;
+        while i < d.nq {
+            bar_qpos_in[q_off + i] = bar_qpos_out[q_off + i];
+            i += 32;
         }
-        step_rev += 1;
+        let mut i = lane;
+        while i < d.nv {
+            bar_qvel_in[v_off + i] = bar_qvel_out[v_off + i];
+            i += 32;
+        }
+        let mut i = lane;
+        while i < d.nu {
+            bar_ctrl_acc[u_off + i] = 0.0f32;
+            i += 32;
+        }
+        sync_cube();
+    }
+
+    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len_vjp_pre);
+    let shared = shared_mem.as_mut_slice();
+    if d.use_shared {
+        run_forest_substep_vjp_pre(
+            model_u,
+            model_f,
+            tape_buf,
+            friction,
+            com,
+            dr_params,
+            work,
+            shared,
+            0usize,
+            bar_qpos_in,
+            bar_qvel_in,
+            w,
+            lane,
+            substep,
+            d,
+        );
+    } else {
+        run_forest_substep_vjp_pre(
+            model_u,
+            model_f,
+            tape_buf,
+            friction,
+            com,
+            dr_params,
+            work,
+            mat_fb,
+            w * d.mat_stride,
+            bar_qpos_in,
+            bar_qvel_in,
+            w,
+            lane,
+            substep,
+            d,
+        );
+    }
+}
+
+/// Stage 2a reverse-mode VJP kernel (Stage 2 `M_eff * lam2` and Stage 1 `H * lam1` solves).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn k_forest_vjp_solve(
+    model_u: &[u32],
+    model_f: &[f32],
+    tape_buf: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat_fb: &mut [f32],
+    bar_qvel_in: &mut [f32],
+    nw: u32,
+    substep: u32,
+    #[comptime] d: ForestDims,
+) {
+    let w = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if w >= (nw as usize) {
+        terminate!();
+    }
+    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len_vjp_post);
+    let shared = shared_mem.as_mut_slice();
+    if d.use_shared {
+        run_forest_substep_vjp_solve(
+            model_u,
+            model_f,
+            tape_buf,
+            dr_params,
+            work,
+            shared,
+            0usize,
+            bar_qvel_in,
+            w,
+            lane,
+            substep,
+            d,
+        );
+    } else {
+        run_forest_substep_vjp_solve(
+            model_u,
+            model_f,
+            tape_buf,
+            dr_params,
+            work,
+            mat_fb,
+            w * d.mat_stride,
+            bar_qvel_in,
+            w,
+            lane,
+            substep,
+            d,
+        );
+    }
+}
+
+/// Stage 2b reverse-mode VJP kernel (dual RNEA adjoints + actuator/contact/limit/leaves-to-root).
+/// Allocates only `sh_len_vjp_rnea` (`140 B` for G1) for maximum Apple GPU occupancy.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn k_forest_vjp_rnea(
+    model_u: &[u32],
+    model_f: &[f32],
+    tape_buf: &[f32],
+    friction: &[f32],
+    dr_params: &[f32],
+    work: &mut [f32],
+    mat_fb: &mut [f32],
+    bar_qpos_in: &mut [f32],
+    bar_qvel_in: &mut [f32],
+    bar_ctrl_acc: &mut [f32],
+    nw: u32,
+    substep: u32,
+    #[comptime] d: ForestDims,
+) {
+    let w = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if w >= (nw as usize) {
+        terminate!();
+    }
+    let mut shared_mem = Shared::<[f32]>::new_slice(d.sh_len_vjp_rnea);
+    let shared = shared_mem.as_mut_slice();
+    if d.use_shared {
+        let v_sh_off = if d.has_tendon { d.m_v_cur } else { 0usize };
+        run_forest_substep_vjp_rnea(
+            model_u,
+            model_f,
+            tape_buf,
+            friction,
+            dr_params,
+            work,
+            shared,
+            0usize,
+            v_sh_off,
+            bar_qpos_in,
+            bar_qvel_in,
+            bar_ctrl_acc,
+            w,
+            lane,
+            substep,
+            d,
+        );
+    } else {
+        let mat_base = w * d.mat_stride;
+        run_forest_substep_vjp_rnea(
+            model_u,
+            model_f,
+            tape_buf,
+            friction,
+            dr_params,
+            work,
+            mat_fb,
+            mat_base,
+            mat_base + d.m_v_cur,
+            bar_qpos_in,
+            bar_qvel_in,
+            bar_ctrl_acc,
+            w,
+            lane,
+            substep,
+            d,
+        );
     }
 }
 
@@ -8997,6 +11090,7 @@ pub(crate) fn launch_step(
 ) -> Result<()> {
     let d = packed.dims;
     let (grid, dim) = grid_warp(nw)?;
+    let nw_u32 = u32::try_from(nw).map_err(|_| Error::Invalid("world batch exceeds u32".into()))?;
     let tape_len = if record {
         nw * d.substeps * d.tape_stride
     } else {
@@ -9004,33 +11098,78 @@ pub(crate) fn launch_step(
     };
     let cf_len = if compute_contact_forces { nw * d.nb } else { 1 };
     let mat_len = if d.use_shared { 1 } else { nw * d.mat_stride };
-    // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
-    unsafe {
-        k_forest_step::launch_unchecked(
-            client,
-            grid,
-            dim,
-            buffer_u32(packed.model_u32.clone(), d.model_u32_len),
-            buffer_f32(packed.model_f32.clone(), d.model_f32_len),
-            buffer_f32(qpos_in.clone(), nw * d.nq),
-            buffer_f32(qvel_in.clone(), nw * d.nv),
-            buffer_f32(warm_in.clone(), nw * d.nv),
-            buffer_f32(ctrl.clone(), (nw * d.nu).max(1)),
-            buffer_f32(friction.clone(), nw),
-            buffer_f32(com.clone(), nw * 3),
-            buffer_f32(dr_params.clone(), nw * 6),
-            buffer_f32(work.clone(), nw * d.work_fwd_stride),
-            buffer_f32(mat_fb.clone(), mat_len),
-            buffer_f32(qpos_out.clone(), nw * d.nq),
-            buffer_f32(qvel_out.clone(), nw * d.nv),
-            buffer_f32(warm_out.clone(), nw * d.nv),
-            buffer_f32(tape_buf.clone(), tape_len),
-            buffer_f32(contact_forces.clone(), cf_len),
-            u32::try_from(nw).map_err(|_| Error::Invalid("world batch exceeds u32".into()))?,
-            record,
-            compute_contact_forces,
-            d,
-        );
+    for sub in 0..d.substeps {
+        let sub_u32 = sub as u32;
+        let q_src = if sub == 0 { qpos_in } else { qpos_out };
+        let v_src = if sub == 0 { qvel_in } else { qvel_out };
+        // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
+        unsafe {
+            k_forest_step_pre::launch_unchecked(
+                client,
+                grid.clone(),
+                dim,
+                buffer_u32(packed.model_u32.clone(), d.model_u32_len),
+                buffer_f32(packed.model_f32.clone(), d.model_f32_len),
+                buffer_f32(q_src.clone(), nw * d.nq),
+                buffer_f32(v_src.clone(), nw * d.nv),
+                buffer_f32(ctrl.clone(), (nw * d.nu).max(1)),
+                buffer_f32(friction.clone(), nw),
+                buffer_f32(com.clone(), nw * 3),
+                buffer_f32(dr_params.clone(), nw * 6),
+                buffer_f32(work.clone(), nw * d.work_fwd_stride),
+                buffer_f32(mat_fb.clone(), mat_len),
+                buffer_f32(tape_buf.clone(), tape_len),
+                nw_u32,
+                sub_u32,
+                record,
+                d,
+            );
+        }
+        // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
+        unsafe {
+            k_forest_step_newton::launch_unchecked(
+                client,
+                grid.clone(),
+                dim,
+                buffer_u32(packed.model_u32.clone(), d.model_u32_len),
+                buffer_f32(packed.model_f32.clone(), d.model_f32_len),
+                buffer_f32(v_src.clone(), nw * d.nv),
+                buffer_f32(warm_in.clone(), nw * d.nv),
+                buffer_f32(dr_params.clone(), nw * 6),
+                buffer_f32(work.clone(), nw * d.work_fwd_stride),
+                buffer_f32(mat_fb.clone(), mat_len),
+                buffer_f32(warm_out.clone(), nw * d.nv),
+                nw_u32,
+                sub > 0,
+                d,
+            );
+        }
+        // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
+        unsafe {
+            k_forest_step_integrate::launch_unchecked(
+                client,
+                grid.clone(),
+                dim,
+                buffer_u32(packed.model_u32.clone(), d.model_u32_len),
+                buffer_f32(packed.model_f32.clone(), d.model_f32_len),
+                buffer_f32(qpos_in.clone(), nw * d.nq),
+                buffer_f32(qvel_in.clone(), nw * d.nv),
+                buffer_f32(warm_out.clone(), nw * d.nv),
+                buffer_f32(dr_params.clone(), nw * 6),
+                buffer_f32(work.clone(), nw * d.work_fwd_stride),
+                buffer_f32(mat_fb.clone(), mat_len),
+                buffer_f32(qpos_out.clone(), nw * d.nq),
+                buffer_f32(qvel_out.clone(), nw * d.nv),
+                buffer_f32(tape_buf.clone(), tape_len),
+                buffer_f32(contact_forces.clone(), cf_len),
+                nw_u32,
+                sub_u32,
+                sub > 0,
+                record,
+                compute_contact_forces,
+                d,
+            );
+        }
     }
     Ok(())
 }
@@ -9054,29 +11193,74 @@ pub(crate) fn launch_vjp(
 ) -> Result<()> {
     let d = packed.dims;
     let (grid, dim) = grid_warp(nw)?;
+    let nw_u32 = u32::try_from(nw).map_err(|_| Error::Invalid("world batch exceeds u32".into()))?;
     let mat_len = if d.use_shared { 1 } else { nw * d.mat_stride };
-    // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
-    unsafe {
-        k_forest_vjp::launch_unchecked(
-            client,
-            grid,
-            dim,
-            buffer_u32(packed.model_u32.clone(), d.model_u32_len),
-            buffer_f32(packed.model_f32.clone(), d.model_f32_len),
-            buffer_f32(tape_buf.clone(), nw * d.substeps * d.tape_stride),
-            buffer_f32(friction.clone(), nw),
-            buffer_f32(com.clone(), nw * 3),
-            buffer_f32(dr_params.clone(), nw * 6),
-            buffer_f32(bar_qpos_out.clone(), nw * d.nq),
-            buffer_f32(bar_qvel_out.clone(), nw * d.nv),
-            buffer_f32(work.clone(), nw * d.work_vjp_stride),
-            buffer_f32(mat_fb.clone(), mat_len),
-            buffer_f32(bar_qpos_in.clone(), nw * d.nq),
-            buffer_f32(bar_qvel_in.clone(), nw * d.nv),
-            buffer_f32(bar_ctrl_acc.clone(), (nw * d.nu).max(1)),
-            u32::try_from(nw).map_err(|_| Error::Invalid("world batch exceeds u32".into()))?,
-            d,
-        );
+    for step_rev in 0..d.substeps {
+        let substep = (d.substeps - 1 - step_rev) as u32;
+        // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
+        unsafe {
+            k_forest_vjp_pre::launch_unchecked(
+                client,
+                grid.clone(),
+                dim,
+                buffer_u32(packed.model_u32.clone(), d.model_u32_len),
+                buffer_f32(packed.model_f32.clone(), d.model_f32_len),
+                buffer_f32(tape_buf.clone(), nw * d.substeps * d.tape_stride),
+                buffer_f32(friction.clone(), nw),
+                buffer_f32(com.clone(), nw * 3),
+                buffer_f32(dr_params.clone(), nw * 6),
+                buffer_f32(bar_qpos_out.clone(), nw * d.nq),
+                buffer_f32(bar_qvel_out.clone(), nw * d.nv),
+                buffer_f32(work.clone(), nw * d.work_vjp_stride),
+                buffer_f32(mat_fb.clone(), mat_len),
+                buffer_f32(bar_qpos_in.clone(), nw * d.nq),
+                buffer_f32(bar_qvel_in.clone(), nw * d.nv),
+                buffer_f32(bar_ctrl_acc.clone(), (nw * d.nu).max(1)),
+                nw_u32,
+                substep,
+                step_rev == 0,
+                d,
+            );
+        }
+        // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
+        unsafe {
+            k_forest_vjp_solve::launch_unchecked(
+                client,
+                grid.clone(),
+                dim,
+                buffer_u32(packed.model_u32.clone(), d.model_u32_len),
+                buffer_f32(packed.model_f32.clone(), d.model_f32_len),
+                buffer_f32(tape_buf.clone(), nw * d.substeps * d.tape_stride),
+                buffer_f32(dr_params.clone(), nw * 6),
+                buffer_f32(work.clone(), nw * d.work_vjp_stride),
+                buffer_f32(mat_fb.clone(), mat_len),
+                buffer_f32(bar_qvel_in.clone(), nw * d.nv),
+                nw_u32,
+                substep,
+                d,
+            );
+        }
+        // SAFETY: Caller allocates all device handles to match `nw` and `packed.dims`.
+        unsafe {
+            k_forest_vjp_rnea::launch_unchecked(
+                client,
+                grid.clone(),
+                dim,
+                buffer_u32(packed.model_u32.clone(), d.model_u32_len),
+                buffer_f32(packed.model_f32.clone(), d.model_f32_len),
+                buffer_f32(tape_buf.clone(), nw * d.substeps * d.tape_stride),
+                buffer_f32(friction.clone(), nw),
+                buffer_f32(dr_params.clone(), nw * 6),
+                buffer_f32(work.clone(), nw * d.work_vjp_stride),
+                buffer_f32(mat_fb.clone(), mat_len),
+                buffer_f32(bar_qpos_in.clone(), nw * d.nq),
+                buffer_f32(bar_qvel_in.clone(), nw * d.nv),
+                buffer_f32(bar_ctrl_acc.clone(), (nw * d.nu).max(1)),
+                nw_u32,
+                substep,
+                d,
+            );
+        }
     }
     Ok(())
 }

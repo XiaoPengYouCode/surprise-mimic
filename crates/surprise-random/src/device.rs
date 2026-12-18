@@ -26,6 +26,12 @@ impl Keys {
         Ok(words.as_chunks::<2>().0.to_vec())
     }
 
+    /// Returns the backing `[N, 2]` `U32` tensor storing per-row Threefry key words on-device.
+    #[must_use]
+    pub fn as_u32_tensor(&self) -> &Tensor<2, Int> {
+        &self.0
+    }
+
     pub fn len(&self) -> usize {
         self.0.dims()[0]
     }

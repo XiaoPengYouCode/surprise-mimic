@@ -18,6 +18,12 @@ impl Key {
         Self([0, seed as u32])
     }
 
+    /// Returns the raw two-word Threefry key state `[k0, k1]`.
+    #[must_use]
+    pub const fn words(self) -> [u32; 2] {
+        self.0
+    }
+
     /// Derives the child at this index.
     pub fn child(self, index: u32) -> Self {
         let [k, l] = self.0;
