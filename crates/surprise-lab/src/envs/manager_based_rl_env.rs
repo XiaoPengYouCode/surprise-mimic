@@ -37,7 +37,7 @@ use crate::managers::term_registry::{self, CompileContext};
 use crate::managers::termination_manager::{CompiledTerminationTerm, TerminationManager};
 use crate::sensors::sensor_manager::{SensorManager, SensorReadings, SensorState};
 use crate::terrains::{GeneratedTerrain, TerrainCfg};
-use crate::utils::geometry::{Kinematics, part};
+use crate::utils::geometry::{Kinematics, cat, part};
 use crate::utils::randomization::{PhysicsDrBatch, Randomization};
 use burn::tensor::{Bool, Device, Gradients, Tensor, TensorData};
 use std::any::Any;
@@ -224,119 +224,124 @@ fn max_episode_steps_from_cfg(cfg: &ManagerBasedRlEnvCfg) -> u32 {
         .unwrap_or(cfg.sim.episode_max_steps)
 }
 
-fn split_history_slices(grad: &Tensor<2>, history_len: usize, frame_dim: usize) -> Vec<Tensor<2>> {
-    if history_len <= 1 {
-        return vec![grad.clone()];
-    }
-    (0..history_len)
-        .map(|slot| {
-            let start = slot * frame_dim;
-            grad.clone().slice_dim(1, start..start + frame_dim)
-        })
-        .collect()
-}
-
-/// Folds a stacked observation gradient (`[N, L * D]`) together with pending gradients from
-/// future steps (`pending`, length `L - 1`, oldest-to-newest) into:
+/// Folds a stacked observation gradient (`[N, L * D]`) together with contiguous pending gradients
+/// from future steps (`pending`: `[N, (L - 1) * D]`, oldest-to-newest) into:
 /// - `d_current_frame`: total sensitivity on the current frame `f_t` (`[N, D]`)
-/// - `next_pending`: updated pending gradients for earlier frames `[f_{t-(L-1)} .. f_{t-1}]`
+/// - `next_pending`: updated contiguous pending gradients `[N, (L - 1) * D]` for frames
+///   `[f_{t-(L-1)} .. f_{t-1}]`
 ///
 /// When `was_reset` is `Some(mask)`, worlds where `mask[i]` is true had all `L` history slots
 /// filled with `f_t` via [`ObsHistory::reset`], so all `L` slices accumulate into `f_t` and
 /// their carried `next_pending` slices are zeroed out.
 fn fold_history_grad(
     stacked_grad: Option<&Tensor<2>>,
-    pending: Vec<Tensor<2>>,
+    pending: Option<Tensor<2>>,
     history_len: usize,
     frame_dim: usize,
     was_reset: Option<&Tensor<1, Bool>>,
     num_envs: usize,
     device: &Device,
-) -> (Option<Tensor<2>>, Vec<Tensor<2>>) {
+) -> (Option<Tensor<2>>, Option<Tensor<2>>) {
     if history_len <= 1 {
-        return (stacked_grad.cloned(), Vec::new());
+        return (stacked_grad.cloned(), None);
     }
     let slots = history_len - 1;
-    let mut pending = if pending.len() == slots {
-        pending
-    } else {
-        Vec::new()
-    };
-    let incoming = stacked_grad.map(|g| split_history_slices(g, history_len, frame_dim));
-    if incoming.is_none() && pending.is_empty() {
-        return (None, Vec::new());
+    let pend_cols = slots * frame_dim;
+    let pending = pending.filter(|p| p.dims() == [num_envs, pend_cols]);
+    if stacked_grad.is_none() && pending.is_none() {
+        return (None, None);
     }
 
-    let zero_frame = || Tensor::zeros([num_envs, frame_dim], device);
-    let newest_pending = pending.pop();
+    if let Some((d_frame, next_pending)) = surprise_engine::fold_history_grad_metal(
+        stacked_grad,
+        pending.as_ref(),
+        was_reset,
+        history_len,
+        frame_dim,
+        num_envs,
+    ) {
+        return (Some(d_frame), Some(next_pending));
+    }
 
-    let (d_current, new_pending) = match incoming {
-        Some(slices) => {
-            // Non-reset worlds: only the newest slice hits f_t directly; slices 0..slots shift back.
-            let mut d_frame = slices[slots].clone();
+    // Generic Burn fallback (CPU / Flex / autodiff-tracked inputs).
+    let zero_frame = || Tensor::zeros([num_envs, frame_dim], device);
+    let newest_pending = pending
+        .as_ref()
+        .map(|p| p.clone().slice_dim(1, (slots - 1) * frame_dim..pend_cols));
+    let older_pending = (slots > 1)
+        .then(|| {
+            pending
+                .as_ref()
+                .map(|p| p.clone().slice_dim(1, 0..(slots - 1) * frame_dim))
+        })
+        .flatten();
+
+    let (d_current, mut next_pending) = match stacked_grad {
+        Some(grad) => {
+            let mut d_frame = grad
+                .clone()
+                .slice_dim(1, slots * frame_dim..history_len * frame_dim);
             if let Some(p) = &newest_pending {
                 d_frame = d_frame + p.clone();
             }
 
-            let mut next_pending = Vec::with_capacity(slots);
-            for (k, slice) in slices.iter().enumerate().take(slots) {
-                let mut g = slice.clone();
-                if k > 0
-                    && let Some(older) = pending.get(k - 1)
-                {
-                    g = g + older.clone();
-                }
-                next_pending.push(g);
+            let mut np = grad.clone().slice_dim(1, 0..pend_cols);
+            if let Some(older) = &older_pending {
+                let first = np.clone().slice_dim(1, 0..frame_dim);
+                let rest = np.slice_dim(1, frame_dim..pend_cols) + older.clone();
+                np = cat(vec![first, rest]);
             }
 
             if let Some(reset_mask) = was_reset {
-                // Reset worlds had [f_t, f_t, ..., f_t] in obs_t and every pending future slot
-                // destined for frames <= t also originated from f_t: fold all of them into f_t,
-                // and zero their shifted pending slots so nothing leaks across the reset.
-                let mut reset_sum = slices[0].clone();
-                for s in slices.iter().skip(1) {
-                    reset_sum = reset_sum + s.clone();
+                let mut reset_sum = grad.clone().slice_dim(1, 0..frame_dim);
+                for slot in 1..history_len {
+                    reset_sum = reset_sum
+                        + grad
+                            .clone()
+                            .slice_dim(1, slot * frame_dim..(slot + 1) * frame_dim);
                 }
-                if let Some(p) = &newest_pending {
-                    reset_sum = reset_sum + p.clone();
-                }
-                for p in &pending {
-                    reset_sum = reset_sum + p.clone();
+                if let Some(p) = &pending {
+                    for slot in 0..slots {
+                        reset_sum = reset_sum
+                            + p.clone()
+                                .slice_dim(1, slot * frame_dim..(slot + 1) * frame_dim);
+                    }
                 }
                 d_frame = splice_tensor_2(reset_mask, &reset_sum, d_frame);
-                for slot in &mut next_pending {
-                    *slot = mask_rows_zero(reset_mask, slot);
-                }
+                np = mask_rows_zero(reset_mask, &np);
             }
 
-            (Some(d_frame), next_pending)
+            (Some(d_frame), np)
         }
         None => {
-            // No new stacked grad at this step, only draining pending gradients from future steps.
             let mut d_frame = newest_pending;
-            let mut next_pending = Vec::with_capacity(slots);
-            next_pending.push(zero_frame());
-            for p in &pending {
-                next_pending.push(p.clone());
-            }
+            let mut np = match older_pending {
+                Some(older) => cat(vec![zero_frame(), older]),
+                None => zero_frame(),
+            };
             if let Some(reset_mask) = was_reset {
                 let mut reset_sum = d_frame.clone().unwrap_or_else(zero_frame);
-                for p in &pending {
-                    reset_sum = reset_sum + p.clone();
+                if let Some(p) = &pending {
+                    for slot in 0..slots.saturating_sub(1) {
+                        reset_sum = reset_sum
+                            + p.clone()
+                                .slice_dim(1, slot * frame_dim..(slot + 1) * frame_dim);
+                    }
                 }
                 d_frame = Some(match d_frame {
                     Some(cur) => splice_tensor_2(reset_mask, &reset_sum, cur),
                     None => reset_sum,
                 });
-                for slot in &mut next_pending {
-                    *slot = mask_rows_zero(reset_mask, slot);
-                }
+                np = mask_rows_zero(reset_mask, &np);
             }
-            (d_frame, next_pending)
+            (d_frame, np)
         }
     };
 
-    (d_current, new_pending)
+    if was_reset.is_none() {
+        let _ = &mut next_pending;
+    }
+    (d_current, Some(next_pending))
 }
 
 fn splice_env_state(
@@ -398,9 +403,9 @@ pub struct ManagerBasedCotangent {
     pub previous: Tensor<2>,
     pub action_delay_grad: Vec<Tensor<2>>,
     pub action_filter_grad: Tensor<2>,
-    /// Pending observation history frame gradients `[oldest .. newest]` of length `L - 1`
-    /// keyed by observation group name (generalized for any group with `history_len > 1`).
-    pub history_grads: BTreeMap<String, Vec<Tensor<2>>>,
+    /// Contiguous pending observation history frame gradients `[N, (L - 1) * D]`
+    /// (oldest-to-newest) keyed by observation group name (for any group with `history_len > 1`).
+    pub history_grads: BTreeMap<String, Tensor<2>>,
     /// Per-IMU world-frame previous linear velocity gradients `[N, 3]` carried from step `t + 1`'s
     /// `obs_vjp` (`ImuLinAcc`) back into step `t`'s `prev_state` kinematics.
     pub imu_prev_vel_grad: BTreeMap<String, Tensor<2>>,
@@ -414,12 +419,6 @@ impl ManagerBasedCotangent {
             previous: leaf(&s.previous),
             ..s.clone()
         }
-    }
-
-    fn contribute_state(&self, s: &EnvState, done: &Tensor<1, Bool>) -> Tensor<1> {
-        dot(s.qpos.clone(), mask_rows_zero(done, &self.qpos))
-            + dot(s.qvel.clone(), mask_rows_zero(done, &self.qvel))
-            + dot(s.previous.clone(), mask_rows_zero(done, &self.previous))
     }
 
     fn contribute_action(&self, act: &ActionState, done: &Tensor<1, Bool>) -> Tensor<1> {
@@ -661,8 +660,14 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         };
         // 7. Observations + custom obs
         let mut obs = ObsManager::compile(&env_cfg.observations, &ctx)?;
+        let has_custom_obs = !options.custom.obs.is_empty();
         for entry in options.custom.obs {
             obs.add_custom_term(&entry.group, entry.name, entry.dim, entry.func)?;
+        }
+        if !has_custom_obs
+            && let Some(fused) = term_registry::compile_fused_obs(&ctx, &env_cfg.observations)?
+        {
+            obs.set_fused_evaluator(fused);
         }
         // 8. Rewards + custom rewards
         let mut compiled_rewards =
@@ -680,6 +685,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             });
         }
         let mut rewards = RewardManager::new(compiled_rewards)?;
+        let has_custom_rewards = !options.custom.rewards.is_empty();
         for entry in options.custom.rewards {
             rewards.add_term(CompiledRewardTerm {
                 name: entry.name,
@@ -687,6 +693,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 scale_by_dt: entry.scale_by_dt,
                 func: entry.func,
             })?;
+        }
+        if !has_custom_rewards
+            && let Some(fused) = term_registry::compile_fused_reward(&ctx, &env_cfg.rewards.terms)?
+        {
+            rewards.set_fused_evaluator(fused);
         }
         // 9. Terminations + custom terminations
         let mut compiled_terms = Vec::with_capacity(
@@ -2496,171 +2507,178 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         grads: &StepGrads,
         next_state_grad: Option<&Self::StateCotangent>,
     ) -> Result<(Tensor<2>, Self::StateCotangent)> {
-        let s = ManagerBasedCotangent::leaves(&tape.prev_state);
-        let a = leaf(&tape.raw_action);
-        let ctrl_leaf = leaf(&tape.ctrl);
-        let q = leaf(&tape.reached.qpos);
-        let v = leaf(&tape.reached.qvel);
-        let next = Self::advance_state(&s, &a, (q.clone(), v.clone(), tape.reached.warm.clone()));
-
-        let prev_imu_vels = if self.sensors.has_differentiable_kinematics() {
-            Some(self.sensors.eval_imu_lin_vels(&s.qpos, &s.qvel))
-        } else {
-            None
-        };
-        let next_sensors = if self.sensors.has_differentiable_kinematics() {
-            self.sensors.recompute_kinematic_readings(
-                &tape.prev_sensor_state,
-                &next.qpos,
-                &next.qvel,
-                &tape.next_sensor_readings,
-                prev_imu_vels.as_ref(),
-                self.mode,
-                tape.step_key.child(0),
-            )?
-        } else {
-            tape.next_sensor_readings.clone()
-        };
-
         let domain = Domain {
             friction: tape.prev_state.friction.clone(),
             com: tape.prev_state.com.clone(),
         };
-        let fk_bundle = if self.needs_kinematics {
+        let fk_raw = if self.needs_kinematics {
             match &tape.reached_fk {
-                Some(fk) => Some(fk_to_diff_leaves(fk)),
-                None => self
-                    .backend
-                    .kinematics(&tape.reached, &domain)?
-                    .as_ref()
-                    .map(fk_to_diff_leaves),
+                Some(fk) => Some(fk.clone()),
+                None => self.backend.kinematics(&tape.reached, &domain)?,
             }
         } else {
             None
         };
-        let fk_ref = fk_bundle.as_ref().map(|(_, leaves)| leaves);
 
         let prev_commands = self.commands.at_snapshot(&tape.prev_command_snap)?;
-        let reward_view = self.make_view(
-            &s,
-            &next,
-            &a,
-            &ctrl_leaf,
-            &prev_commands,
-            Some(&next_sensors),
-            tape.step_key.child(4),
-            fk_ref,
-            true,
+        let raw_next = Self::advance_state(
+            &tape.prev_state,
+            &tape.raw_action,
+            (
+                tape.reached.qpos.clone(),
+                tape.reached.qvel.clone(),
+                tape.reached.warm.clone(),
+            ),
         );
-        let rew_out = self.rewards.compute(
-            &reward_view,
-            Some(self.curriculum.reward_multipliers()),
-            false,
-        )?;
-        let rew = sanitize(rew_out.total);
-        let mut objective = dot(rew, grads.d_reward.clone().inner());
+        let raw_fk_leaves = fk_raw.as_ref().map(fk_to_leaves);
+        let fused_rew_vjp = if self.rewards.has_fused_evaluator() {
+            let raw_reward_view = self.make_view(
+                &tape.prev_state,
+                &raw_next,
+                &tape.raw_action,
+                &tape.ctrl,
+                &prev_commands,
+                Some(&tape.next_sensor_readings),
+                tape.step_key.child(4),
+                raw_fk_leaves.as_ref(),
+                true,
+            );
+            self.rewards.compute_vjp(
+                &raw_reward_view,
+                Some(self.curriculum.reward_multipliers()),
+                &grads.d_reward,
+            )?
+        } else {
+            None
+        };
 
-        // Evaluate ONLY observation groups present in `grads.d_obs` and carry generalized
-        // history gradients for every group with `history_len > 1`.
         let post_commands = if grads.d_obs.is_empty() {
             None
         } else {
             Some(self.commands.at_snapshot(&tape.post_command_snap)?)
         };
-        let post_obs_view = post_commands.as_ref().map(|cmds| {
-            self.make_view(
-                &next,
-                &next,
-                &a,
-                &ctrl_leaf,
-                cmds,
-                Some(&next_sensors),
-                tape.step_key.child(4),
-                fk_ref,
-                false,
-            )
-        });
 
-        let mut carried_history_grads: BTreeMap<String, Vec<Tensor<2>>> = BTreeMap::new();
-        for (idx, group_name) in self.obs.group_names().iter().enumerate() {
-            let Some(grp) = self.obs.group(group_name) else {
-                continue;
-            };
-            let mut carried: Vec<Tensor<2>> = next_state_grad
-                .and_then(|c| c.history_grads.get(group_name))
-                .map(|pending| {
-                    pending
-                        .iter()
-                        .map(|g| mask_rows_zero(&tape.done, g))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if let Some(d_grp) = grads.d_obs.get(group_name)
-                && let Some(obs_view) = &post_obs_view
-            {
-                let slices = split_history_slices(d_grp, grp.history_len, grp.step_dim);
-                let grp_key = tape.step_key.child(4).child(u32::try_from(idx)?);
-                let obs_dot = self.obs.compute_group_vjp_dot(
-                    group_name,
-                    obs_view,
-                    grp_key,
-                    slices[grp.history_len - 1].clone().inner(),
-                )?;
-                objective = objective + obs_dot;
-                if grp.history_len > 1 {
-                    let slots = grp.history_len - 1;
-                    if carried.len() == slots {
-                        for (dst, src) in carried.iter_mut().zip(slices.iter().take(slots)) {
-                            *dst = dst.clone() + src.clone();
-                        }
+        let has_imu_carry = next_state_grad.is_some_and(|c| !c.imu_prev_vel_grad.is_empty());
+        let fused_post_obs = if !grads.d_obs.is_empty()
+            && !has_imu_carry
+            && fused_rew_vjp.is_some()
+            && self.obs.has_fused_evaluator()
+            && !self.sensors.has_differentiable_kinematics()
+            && let Some(cmds) = &post_commands
+        {
+            let mut d_frames: BTreeMap<String, Tensor<2>> = BTreeMap::new();
+            let mut carried_fast: BTreeMap<String, Tensor<2>> = BTreeMap::new();
+            for group_name in self.obs.group_names() {
+                let Some(grp) = self.obs.group(group_name) else {
+                    continue;
+                };
+                let mut carried = next_state_grad
+                    .and_then(|c| c.history_grads.get(group_name))
+                    .map(|p| mask_rows_zero(&tape.done, p));
+                if let Some(d_grp) = grads.d_obs.get(group_name) {
+                    if grp.history_len <= 1 {
+                        d_frames.insert(group_name.clone(), d_grp.clone().inner());
                     } else {
-                        carried = slices.into_iter().take(slots).collect();
+                        let slots = grp.history_len - 1;
+                        let pend_cols = slots * grp.step_dim;
+                        let d_newest = d_grp.clone().slice_dim(1, pend_cols..grp.total_dim).inner();
+                        let d_older = d_grp.clone().slice_dim(1, 0..pend_cols);
+                        d_frames.insert(group_name.clone(), d_newest);
+                        carried = Some(match carried {
+                            Some(prev) => prev + d_older,
+                            None => d_older,
+                        });
                     }
+                }
+                if let Some(c) = carried {
+                    carried_fast.insert(group_name.clone(), c);
+                }
+            }
+            let raw_post_view = self.make_view(
+                &raw_next,
+                &raw_next,
+                &tape.raw_action,
+                &tape.ctrl,
+                cmds,
+                Some(&tape.next_sensor_readings),
+                tape.step_key.child(4),
+                raw_fk_leaves.as_ref(),
+                false,
+            );
+            self.obs
+                .compute_vjp(&raw_post_view, &d_frames)?
+                .map(|v| (v, carried_fast))
+        } else {
+            None
+        };
+
+        let (
+            mut d_qpos,
+            mut d_qvel,
+            mut d_action_direct,
+            d_ctrl_direct,
+            s_qpos_grad,
+            s_qvel_grad,
+            s_prev_grad,
+            carried_history_grads,
+        ) = if !has_imu_carry
+            && (grads.d_obs.is_empty() || fused_post_obs.is_some())
+            && let Some(fused) = fused_rew_vjp
+        {
+            // Pure analytical fast path: zero Burn autodiff graph construction or backward pass.
+            let (fused_obs_opt, carried_history_grads) = match fused_post_obs {
+                Some((obs_vjp, carried)) => (Some(obs_vjp), carried),
+                None => {
+                    let mut carried_history_grads: BTreeMap<String, Tensor<2>> = BTreeMap::new();
+                    if let Some(carry) = next_state_grad {
+                        for group_name in self.obs.group_names() {
+                            if let Some(pending) = carry.history_grads.get(group_name) {
+                                carried_history_grads.insert(
+                                    group_name.clone(),
+                                    mask_rows_zero(&tape.done, pending),
+                                );
+                            }
+                        }
+                    }
+                    (None, carried_history_grads)
+                }
+            };
+
+            let mut d_qpos = fused.d_qpos;
+            let mut d_qvel = tape.reached.qvel.zeros_like();
+            let mut d_action_direct = fused.d_action;
+            let d_ctrl_direct = tape.ctrl.zeros_like();
+
+            let mut xpos_g = fused.d_xpos.inner();
+            let mut xquat_g = fused.d_xquat.inner();
+            let mut cvel_g = fused.d_cvel.inner();
+            let mut sub_g = fused.d_subtree_com.inner();
+
+            if let Some(obs_vjp) = fused_obs_opt {
+                d_qpos = d_qpos + obs_vjp.d_qpos;
+                d_qvel = d_qvel + obs_vjp.d_qvel;
+                d_action_direct = d_action_direct + obs_vjp.d_previous;
+                if let Some(g) = obs_vjp.d_xpos {
+                    xpos_g = xpos_g + g.inner();
+                }
+                if let Some(g) = obs_vjp.d_xquat {
+                    xquat_g = xquat_g + g.inner();
+                }
+                if let Some(g) = obs_vjp.d_cvel {
+                    cvel_g = cvel_g + g.inner();
+                }
+                if let Some(g) = obs_vjp.d_subtree_com {
+                    sub_g = sub_g + g.inner();
                 }
             }
 
-            if !carried.is_empty() {
-                carried_history_grads.insert(group_name.clone(), carried);
-            }
-        }
-
-        // Carry masked state cotangent from step `t + 1`.
-        if let Some(carry) = next_state_grad {
-            objective = objective + carry.contribute_state(&next, &tape.done);
-            // Carry step `t + 1` `obs_vjp` (`ImuLinAcc`) previous-velocity sensitivity back into
-            // step `t`'s `prev_state` IMU linear velocity `v_imu(s.qpos, s.qvel)`.
-            if !carry.imu_prev_vel_grad.is_empty()
-                && let Some(prev_vels) = &prev_imu_vels
-            {
-                for (name, d_prev_vel) in &carry.imu_prev_vel_grad {
-                    if let Some(v_prev) = prev_vels.get(name) {
-                        objective =
-                            objective + dot(v_prev.clone(), mask_rows_zero(&tape.done, d_prev_vel));
-                    }
-                }
-            }
-        }
-
-        let direct = objective.is_tracked().then(|| objective.backward());
-        let mut d_qpos = gradient_opt(&q, direct.as_ref());
-        let mut d_qvel = gradient_opt(&v, direct.as_ref());
-        let d_action_direct = gradient_opt(&a, direct.as_ref());
-        let d_ctrl_direct = gradient_opt(&ctrl_leaf, direct.as_ref());
-
-        if let Some((fk_qpos, leaves)) = fk_bundle {
-            let g_xpos = direct.as_ref().and_then(|g| leaves.xpos.grad(g));
-            let g_xquat = direct.as_ref().and_then(|g| leaves.xquat.grad(g));
-            let g_cvel = direct.as_ref().and_then(|g| leaves.cvel.grad(g));
-            let g_subtree = direct.as_ref().and_then(|g| leaves.subtree_com.grad(g));
-            if g_xpos.is_some() || g_xquat.is_some() || g_cvel.is_some() || g_subtree.is_some() {
+            if let Some(fk) = &fk_raw {
                 let fk_grad = surprise_engine::Kinematics {
-                    qpos: fk_qpos.zeros_like().inner(),
-                    xpos: g_xpos.unwrap_or_else(|| leaves.xpos.zeros_like().inner()),
-                    xquat: g_xquat.unwrap_or_else(|| leaves.xquat.zeros_like().inner()),
-                    cvel: g_cvel.unwrap_or_else(|| leaves.cvel.zeros_like().inner()),
-                    subtree_com: g_subtree
-                        .unwrap_or_else(|| leaves.subtree_com.zeros_like().inner()),
+                    qpos: fk.qpos.zeros_like().inner(),
+                    xpos: xpos_g,
+                    xquat: xquat_g,
+                    cvel: cvel_g,
+                    subtree_com: sub_g,
                 };
                 let (dq_fk, dv_fk) = self
                     .backend
@@ -2671,6 +2689,238 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 d_qpos = d_qpos + dq_fk;
                 d_qvel = d_qvel + dv_fk;
             }
+
+            (
+                d_qpos,
+                d_qvel,
+                d_action_direct,
+                d_ctrl_direct,
+                tape.prev_state.qpos.zeros_like(),
+                tape.prev_state.qvel.zeros_like(),
+                fused.d_prev_action,
+                carried_history_grads,
+            )
+        } else {
+            let s = ManagerBasedCotangent::leaves(&tape.prev_state);
+            let a = leaf(&tape.raw_action);
+            let ctrl_leaf = leaf(&tape.ctrl);
+            let q = leaf(&tape.reached.qpos);
+            let v = leaf(&tape.reached.qvel);
+            let next =
+                Self::advance_state(&s, &a, (q.clone(), v.clone(), tape.reached.warm.clone()));
+
+            let prev_imu_vels = if self.sensors.has_differentiable_kinematics() {
+                Some(self.sensors.eval_imu_lin_vels(&s.qpos, &s.qvel))
+            } else {
+                None
+            };
+            let next_sensors = if self.sensors.has_differentiable_kinematics() {
+                self.sensors.recompute_kinematic_readings(
+                    &tape.prev_sensor_state,
+                    &next.qpos,
+                    &next.qvel,
+                    &tape.next_sensor_readings,
+                    prev_imu_vels.as_ref(),
+                    self.mode,
+                    tape.step_key.child(0),
+                )?
+            } else {
+                tape.next_sensor_readings.clone()
+            };
+
+            let fk_bundle = fk_raw.as_ref().map(fk_to_diff_leaves);
+            let fk_ref = fk_bundle.as_ref().map(|(_, leaves)| leaves);
+
+            let mut objective: Option<Tensor<1>> = if fused_rew_vjp.is_none() {
+                let reward_view = self.make_view(
+                    &s,
+                    &next,
+                    &a,
+                    &ctrl_leaf,
+                    &prev_commands,
+                    Some(&next_sensors),
+                    tape.step_key.child(4),
+                    fk_ref,
+                    true,
+                );
+                let rew_out = self.rewards.compute(
+                    &reward_view,
+                    Some(self.curriculum.reward_multipliers()),
+                    false,
+                )?;
+                let rew = sanitize(rew_out.total);
+                Some(dot(rew, grads.d_reward.clone().inner()))
+            } else {
+                None
+            };
+
+            // Evaluate ONLY observation groups present in `grads.d_obs` and carry generalized
+            // history gradients for every group with `history_len > 1`.
+            let post_obs_view = post_commands.as_ref().map(|cmds| {
+                self.make_view(
+                    &next,
+                    &next,
+                    &a,
+                    &ctrl_leaf,
+                    cmds,
+                    Some(&next_sensors),
+                    tape.step_key.child(4),
+                    fk_ref,
+                    false,
+                )
+            });
+
+            let mut carried_history_grads: BTreeMap<String, Tensor<2>> = BTreeMap::new();
+            for (idx, group_name) in self.obs.group_names().iter().enumerate() {
+                let Some(grp) = self.obs.group(group_name) else {
+                    continue;
+                };
+                let mut carried: Option<Tensor<2>> = next_state_grad
+                    .and_then(|c| c.history_grads.get(group_name))
+                    .map(|pending| mask_rows_zero(&tape.done, pending));
+
+                if let Some(d_grp) = grads.d_obs.get(group_name)
+                    && let Some(obs_view) = &post_obs_view
+                {
+                    let (d_newest, d_older) = if grp.history_len <= 1 {
+                        (d_grp.clone().inner(), None)
+                    } else {
+                        let pend_cols = (grp.history_len - 1) * grp.step_dim;
+                        (
+                            d_grp.clone().slice_dim(1, pend_cols..grp.total_dim).inner(),
+                            Some(d_grp.clone().slice_dim(1, 0..pend_cols)),
+                        )
+                    };
+                    let grp_key = tape.step_key.child(4).child(u32::try_from(idx)?);
+                    let obs_dot = self
+                        .obs
+                        .compute_group_vjp_dot(group_name, obs_view, grp_key, d_newest)?;
+                    objective = Some(match objective {
+                        Some(acc) => acc + obs_dot,
+                        None => obs_dot,
+                    });
+                    if let Some(older) = d_older {
+                        carried = Some(match carried {
+                            Some(prev) => prev + older,
+                            None => older,
+                        });
+                    }
+                }
+
+                if let Some(c) = carried {
+                    carried_history_grads.insert(group_name.clone(), c);
+                }
+            }
+
+            // Carry step `t + 1` `obs_vjp` (`ImuLinAcc`) previous-velocity sensitivity back into
+            // step `t`'s `prev_state` IMU linear velocity `v_imu(s.qpos, s.qvel)`.
+            if let Some(carry) = next_state_grad
+                && !carry.imu_prev_vel_grad.is_empty()
+                && let Some(prev_vels) = &prev_imu_vels
+            {
+                for (name, d_prev_vel) in &carry.imu_prev_vel_grad {
+                    if let Some(v_prev) = prev_vels.get(name) {
+                        let term = dot(v_prev.clone(), mask_rows_zero(&tape.done, d_prev_vel));
+                        objective = Some(match objective {
+                            Some(acc) => acc + term,
+                            None => term,
+                        });
+                    }
+                }
+            }
+
+            let direct = objective.and_then(|o| o.is_tracked().then(|| o.backward()));
+            let mut d_qpos = gradient_opt(&q, direct.as_ref());
+            let mut d_qvel = gradient_opt(&v, direct.as_ref());
+            let mut d_action_direct = gradient_opt(&a, direct.as_ref());
+            let d_ctrl_direct = gradient_opt(&ctrl_leaf, direct.as_ref());
+            let s_qpos_grad = gradient_opt(&s.qpos, direct.as_ref());
+            let s_qvel_grad = gradient_opt(&s.qvel, direct.as_ref());
+            let mut s_prev_grad = gradient_opt(&s.previous, direct.as_ref());
+
+            if let Some((fk_qpos, leaves)) = fk_bundle {
+                let g_xpos = direct.as_ref().and_then(|g| leaves.xpos.grad(g));
+                let g_xquat = direct.as_ref().and_then(|g| leaves.xquat.grad(g));
+                let g_cvel = direct.as_ref().and_then(|g| leaves.cvel.grad(g));
+                let g_subtree = direct.as_ref().and_then(|g| leaves.subtree_com.grad(g));
+                let has_diff_fk = g_xpos.is_some()
+                    || g_xquat.is_some()
+                    || g_cvel.is_some()
+                    || g_subtree.is_some();
+                if has_diff_fk || fused_rew_vjp.is_some() {
+                    let (mut xpos_g, mut xquat_g, mut cvel_g, mut sub_g) =
+                        if let Some(fused) = fused_rew_vjp {
+                            d_qpos = d_qpos + fused.d_qpos;
+                            d_action_direct = d_action_direct + fused.d_action;
+                            s_prev_grad = s_prev_grad + fused.d_prev_action;
+                            (
+                                fused.d_xpos.inner(),
+                                fused.d_xquat.inner(),
+                                fused.d_cvel.inner(),
+                                fused.d_subtree_com.inner(),
+                            )
+                        } else {
+                            (
+                                leaves.xpos.zeros_like().inner(),
+                                leaves.xquat.zeros_like().inner(),
+                                leaves.cvel.zeros_like().inner(),
+                                leaves.subtree_com.zeros_like().inner(),
+                            )
+                        };
+                    if let Some(g) = g_xpos {
+                        xpos_g = xpos_g + g;
+                    }
+                    if let Some(g) = g_xquat {
+                        xquat_g = xquat_g + g;
+                    }
+                    if let Some(g) = g_cvel {
+                        cvel_g = cvel_g + g;
+                    }
+                    if let Some(g) = g_subtree {
+                        sub_g = sub_g + g;
+                    }
+                    let fk_grad = surprise_engine::Kinematics {
+                        qpos: fk_qpos.zeros_like().inner(),
+                        xpos: xpos_g,
+                        xquat: xquat_g,
+                        cvel: cvel_g,
+                        subtree_com: sub_g,
+                    };
+                    let (dq_fk, dv_fk) = self
+                        .backend
+                        .kinematics_vjp(&tape.reached, &domain, &fk_grad)?
+                        .ok_or_else(|| {
+                            Error::Invalid(
+                                "backend returned kinematics without kinematics_vjp".into(),
+                            )
+                        })?;
+                    d_qpos = d_qpos + dq_fk;
+                    d_qvel = d_qvel + dv_fk;
+                }
+            } else if let Some(fused) = fused_rew_vjp {
+                d_qpos = d_qpos + fused.d_qpos;
+                d_action_direct = d_action_direct + fused.d_action;
+                s_prev_grad = s_prev_grad + fused.d_prev_action;
+            }
+
+            (
+                d_qpos,
+                d_qvel,
+                d_action_direct,
+                d_ctrl_direct,
+                s_qpos_grad,
+                s_qvel_grad,
+                s_prev_grad,
+                carried_history_grads,
+            )
+        };
+
+        // Carry masked state cotangent from step `t + 1` analytically (`next.qpos = q`,
+        // `next.qvel = v`, `next.previous = a`).
+        if let Some(carry) = next_state_grad {
+            d_qpos = d_qpos + mask_rows_zero(&tape.done, &carry.qpos);
+            d_qvel = d_qvel + mask_rows_zero(&tape.done, &carry.qvel);
+            d_action_direct = d_action_direct + mask_rows_zero(&tape.done, &carry.previous);
         }
 
         let (dq_in, dv_in, d_ctrl_phys) = self.backend.vjp_with_dr(
@@ -2734,9 +2984,9 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
         };
 
         let state_grad = ManagerBasedCotangent {
-            qpos: gradient_opt(&s.qpos, direct.as_ref()) + dq_in,
-            qvel: gradient_opt(&s.qvel, direct.as_ref()) + dv_in,
-            previous: gradient_opt(&s.previous, direct.as_ref()),
+            qpos: s_qpos_grad + dq_in,
+            qvel: s_qvel_grad + dv_in,
+            previous: s_prev_grad,
             action_delay_grad,
             action_filter_grad,
             history_grads: carried_history_grads,
@@ -2759,11 +3009,8 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 continue;
             };
             let incoming = d_obs.get(group_name);
-            let pending = state_grad
-                .history_grads
-                .remove(group_name)
-                .unwrap_or_default();
-            if incoming.is_none() && pending.is_empty() {
+            let pending = state_grad.history_grads.remove(group_name);
+            if incoming.is_none() && pending.is_none() {
                 continue;
             }
             let (d_frame, next_pending) = fold_history_grad(
@@ -2775,10 +3022,8 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 self.num_envs,
                 &self.device,
             );
-            if !next_pending.is_empty() {
-                state_grad
-                    .history_grads
-                    .insert(group_name.clone(), next_pending);
+            if let Some(np) = next_pending {
+                state_grad.history_grads.insert(group_name.clone(), np);
             }
             if let Some(d_f) = d_frame {
                 active_groups.push((idx, group_name.as_str(), grp.enable_corruption, d_f));
@@ -2787,6 +3032,104 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
 
         if active_groups.is_empty() {
             return Ok(state_grad);
+        }
+
+        let any_obs_needs_kin = active_groups
+            .iter()
+            .any(|(_, name, _, _)| self.obs.group(name).is_some_and(|g| g.needs_kinematics));
+        let prev_phys = Physics {
+            qpos: tape.prev_state.qpos.clone(),
+            qvel: tape.prev_state.qvel.clone(),
+            warm: tape.prev_state.warm.clone(),
+        };
+        let prev_domain = Domain {
+            friction: tape.prev_state.friction.clone(),
+            com: tape.prev_state.com.clone(),
+        };
+        let prev_fk_raw = if any_obs_needs_kin {
+            match &tape.prev_fk {
+                Some(fk) => Some(fk.clone()),
+                None => self.backend.kinematics(&prev_phys, &prev_domain)?,
+            }
+        } else {
+            None
+        };
+        let prev_commands = self.commands.at_snapshot(&tape.prev_command_snap)?;
+        let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
+        let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
+
+        // Pure analytical zero-autodiff obs_vjp fast path when fused evaluator is attached.
+        let any_needs_reset_splice = active_groups.iter().any(|(_, group_name, grp_corr, _)| {
+            let has_clipped_noise = self
+                .obs
+                .group(group_name)
+                .is_some_and(|g| g.terms.iter().any(|t| t.noise > 0.0 && t.clip.is_some()));
+            self.mode == Mode::Train
+                && self.obs.enable_corruption()
+                && *grp_corr
+                && has_clipped_noise
+                && matches!(
+                    (&tape.prev_was_reset, tape.prev_reset_obs_key),
+                    (Some(_), Some(rk)) if rk != tape.prev_obs_key
+                )
+        });
+        if self.obs.has_fused_evaluator()
+            && !self.sensors.has_differentiable_kinematics()
+            && !any_needs_reset_splice
+        {
+            let raw_fk_leaves = prev_fk_raw.as_ref().map(fk_to_leaves);
+            let raw_view = self.make_view(
+                &tape.prev_state,
+                &tape.prev_state,
+                &zero_act,
+                &zero_ctrl,
+                &prev_commands,
+                Some(&tape.prev_sensor_readings),
+                tape.prev_obs_key,
+                raw_fk_leaves.as_ref(),
+                false,
+            );
+            let d_frames: BTreeMap<String, Tensor<2>> = active_groups
+                .iter()
+                .map(|(_, name, _, d_f)| ((*name).to_owned(), d_f.clone().inner()))
+                .collect();
+            if let Some(fused) = self.obs.compute_vjp(&raw_view, &d_frames)? {
+                state_grad.qpos = state_grad.qpos + fused.d_qpos;
+                state_grad.qvel = state_grad.qvel + fused.d_qvel;
+                state_grad.previous = state_grad.previous + fused.d_previous;
+                let has_fk_grad = fused.d_xpos.is_some()
+                    || fused.d_xquat.is_some()
+                    || fused.d_cvel.is_some()
+                    || fused.d_subtree_com.is_some();
+                if has_fk_grad && let Some(fk) = &prev_fk_raw {
+                    let fk_grad = surprise_engine::Kinematics {
+                        qpos: fk.qpos.zeros_like().inner(),
+                        xpos: fused
+                            .d_xpos
+                            .map_or_else(|| fk.xpos.zeros_like().inner(), Tensor::inner),
+                        xquat: fused
+                            .d_xquat
+                            .map_or_else(|| fk.xquat.zeros_like().inner(), Tensor::inner),
+                        cvel: fused
+                            .d_cvel
+                            .map_or_else(|| fk.cvel.zeros_like().inner(), Tensor::inner),
+                        subtree_com: fused
+                            .d_subtree_com
+                            .map_or_else(|| fk.subtree_com.zeros_like().inner(), Tensor::inner),
+                    };
+                    let (dq_fk, dv_fk) = self
+                        .backend
+                        .kinematics_vjp(&prev_phys, &prev_domain, &fk_grad)?
+                        .ok_or_else(|| {
+                            Error::Invalid(
+                                "backend returned kinematics without kinematics_vjp".into(),
+                            )
+                        })?;
+                    state_grad.qpos = state_grad.qpos + dq_fk;
+                    state_grad.qvel = state_grad.qvel + dv_fk;
+                }
+                return Ok(state_grad);
+            }
         }
 
         let s = ManagerBasedCotangent::leaves(&tape.prev_state);
@@ -2834,35 +3177,9 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             tape.prev_sensor_readings.clone()
         };
 
-        let any_obs_needs_kin = active_groups
-            .iter()
-            .any(|(_, name, _, _)| self.obs.group(name).is_some_and(|g| g.needs_kinematics));
-        let prev_phys = Physics {
-            qpos: tape.prev_state.qpos.clone(),
-            qvel: tape.prev_state.qvel.clone(),
-            warm: tape.prev_state.warm.clone(),
-        };
-        let prev_domain = Domain {
-            friction: tape.prev_state.friction.clone(),
-            com: tape.prev_state.com.clone(),
-        };
-        let fk_bundle = if any_obs_needs_kin {
-            match &tape.prev_fk {
-                Some(fk) => Some(fk_to_diff_leaves(fk)),
-                None => self
-                    .backend
-                    .kinematics(&prev_phys, &prev_domain)?
-                    .as_ref()
-                    .map(fk_to_diff_leaves),
-            }
-        } else {
-            None
-        };
+        let fk_bundle = prev_fk_raw.as_ref().map(fk_to_diff_leaves);
         let fk_ref = fk_bundle.as_ref().map(|(_, leaves)| leaves);
 
-        let prev_commands = self.commands.at_snapshot(&tape.prev_command_snap)?;
-        let zero_act = Tensor::zeros([self.num_envs, self.actions.action_dim()], &self.device);
-        let zero_ctrl = Tensor::zeros([self.num_envs, self.actions.num_actuators()], &self.device);
         let view = self.make_view(
             &s,
             &s,
@@ -3494,22 +3811,33 @@ mod tests {
             ),
             &d,
         );
-        let pending = vec![
-            Tensor::from_data(TensorData::new(vec![7.0f32, 8.0, 70.0, 80.0], [2, 2]), &d),
-            Tensor::from_data(TensorData::new(vec![9.0f32, 10.0, 90.0, 100.0], [2, 2]), &d),
-        ];
+        let pending = Tensor::from_data(
+            TensorData::new(
+                vec![7.0f32, 8.0, 9.0, 10.0, 70.0, 80.0, 90.0, 100.0],
+                [2, 4],
+            ),
+            &d,
+        );
         let reset_mask = Tensor::from_data(TensorData::new(vec![true, false], [2]), &d);
 
-        let (d_cur, next_pending) =
-            fold_history_grad(Some(&stacked), pending, 3, 2, Some(&reset_mask), 2, &d);
+        let (d_cur, next_pending) = fold_history_grad(
+            Some(&stacked),
+            Some(pending),
+            3,
+            2,
+            Some(&reset_mask),
+            2,
+            &d,
+        );
         let cur = floats(d_cur.ok_or_else(|| Error::Invalid("missing d_cur".into()))?)?;
         assert_eq!(cur, vec![25.0, 30.0, 140.0, 160.0]);
-        assert_eq!(next_pending.len(), 2);
-        assert_eq!(floats(next_pending[0].clone())?, vec![0.0, 0.0, 10.0, 20.0]);
+        let np = next_pending.ok_or_else(|| Error::Invalid("missing next_pending".into()))?;
+        assert_eq!(np.dims(), [2, 4]);
         assert_eq!(
-            floats(next_pending[1].clone())?,
-            vec![0.0, 0.0, 100.0, 120.0]
+            floats(np.clone().slice_dim(1, 0..2))?,
+            vec![0.0, 0.0, 10.0, 20.0]
         );
+        assert_eq!(floats(np.slice_dim(1, 2..4))?, vec![0.0, 0.0, 100.0, 120.0]);
         Ok(())
     }
 

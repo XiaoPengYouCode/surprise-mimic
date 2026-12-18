@@ -10,9 +10,14 @@ use burn::tensor::{
     activation::{relu, sigmoid},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use surprise_lab::envs::mdp::rewards as lab_rewards;
 use surprise_lab::envs::{EnvView, RewardTermCfg};
-use surprise_lab::managers::{CompileContext, RewardFactory, parse_params, register_reward_term};
+use surprise_lab::managers::{
+    CompileContext, FusedRewardEvaluator, FusedRewardVjp, RewardFactory, RewardOutput,
+    parse_params, register_fused_reward_compiler, register_reward_term,
+};
 use surprise_lab::utils::geometry::part;
 use surprise_lab::{Error as LabError, Result as LabResult};
 
@@ -799,4 +804,355 @@ pub(crate) fn register_terms() {
             needs_kinematics: false,
         },
     );
+
+    register_fused_reward_compiler(Arc::new(try_compile_fused_tracking_reward));
+}
+
+// ---------------------------------------------------------------------------
+// Fused Metal tracking reward evaluator + analytical VJP
+// ---------------------------------------------------------------------------
+
+struct FusedTrackingReward {
+    terms: Vec<(String, usize, f64)>,
+    inv_std2: [f32; 9],
+    fli_params: [f32; 3],
+    tb_params: [f32; 4],
+    foot_sole_offsets: Vec<f32>,
+    soft_lo: Vec<f32>,
+    soft_hi: Vec<f32>,
+    meta_i32: Tensor<1, Int>,
+    num_tracked: usize,
+    num_feet: usize,
+    torso_tracked: usize,
+    pelvis_tracked: Option<usize>,
+    device: Device,
+    meta_f32_cache: Mutex<Option<([u32; surprise_engine::TRACKING_REWARD_SLOTS], Tensor<1>)>>,
+}
+
+impl FusedTrackingReward {
+    fn meta_f32_for_step(
+        &self,
+        dt: f64,
+        curriculum_scales: Option<&BTreeMap<String, f64>>,
+    ) -> LabResult<Tensor<1>> {
+        let mut fac = [0.0f32; surprise_engine::TRACKING_REWARD_SLOTS];
+        for (name, slot, weight) in &self.terms {
+            let scale = curriculum_scales
+                .and_then(|scales| scales.get(name).copied())
+                .unwrap_or(1.0);
+            if !scale.is_finite() {
+                return Err(LabError::InvalidConfig {
+                    field: "rewards.curriculum_scale",
+                    reason: format!("non-finite curriculum scale {scale} for reward term `{name}`"),
+                });
+            }
+            let effective_weight = *weight * scale;
+            if effective_weight == 0.0 {
+                continue;
+            }
+            if *slot == surprise_engine::SLOT_PELVIS_ORI && self.pelvis_tracked.is_none() {
+                continue;
+            }
+            if matches!(
+                *slot,
+                surprise_engine::SLOT_FOOT_POS
+                    | surprise_engine::SLOT_FOOT_ORI
+                    | surprise_engine::SLOT_FOOT_LANDING_IMPACT
+            ) && self.num_feet == 0
+            {
+                continue;
+            }
+            fac[*slot] = (effective_weight * dt) as f32;
+        }
+
+        let key = fac.map(f32::to_bits);
+        {
+            let guard = self
+                .meta_f32_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_key, cached_tensor)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return Ok(cached_tensor.clone());
+            }
+        }
+
+        let total_len = surprise_engine::TRACKING_REWARD_HEADER_LEN
+            + self.foot_sole_offsets.len()
+            + self.soft_lo.len()
+            + self.soft_hi.len();
+        let mut data = Vec::with_capacity(total_len);
+        data.extend_from_slice(&fac);
+        data.extend_from_slice(&self.inv_std2);
+        data.extend_from_slice(&self.fli_params);
+        data.extend_from_slice(&self.tb_params);
+        data.extend_from_slice(&[0.0f32; 3]);
+        debug_assert_eq!(data.len(), surprise_engine::TRACKING_REWARD_HEADER_LEN);
+        data.extend_from_slice(&self.foot_sole_offsets);
+        data.extend_from_slice(&self.soft_lo);
+        data.extend_from_slice(&self.soft_hi);
+
+        let tensor = Tensor::from_data(TensorData::new(data, [total_len]), &self.device);
+        let mut guard = self
+            .meta_f32_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((key, tensor.clone()));
+        Ok(tensor)
+    }
+
+    fn dims(&self, is_post_step: bool) -> surprise_engine::TrackingRewardDims {
+        surprise_engine::TrackingRewardDims {
+            num_tracked: self.num_tracked,
+            num_feet: self.num_feet,
+            torso_tracked: self.torso_tracked,
+            pelvis_tracked: self.pelvis_tracked,
+            is_post_step,
+        }
+    }
+}
+
+impl FusedRewardEvaluator for FusedTrackingReward {
+    fn compute(
+        &self,
+        view: &EnvView<'_>,
+        curriculum_scales: Option<&BTreeMap<String, f64>>,
+        collect_breakdown: bool,
+    ) -> LabResult<Option<RewardOutput>> {
+        let Some(fk) = view.kinematics_leaves()? else {
+            return Ok(None);
+        };
+        let cmd = resolve_motion_cmd(view, "fused_tracking_reward")?;
+        let meta_f32 = self.meta_f32_for_step(view.dt, curriculum_scales)?;
+        let inputs = surprise_engine::TrackingRewardInputs {
+            xpos: &fk.xpos,
+            xquat: &fk.xquat,
+            cvel: &fk.cvel,
+            subtree_com: &fk.subtree_com,
+            qpos: &view.next.qpos,
+            action: view.action,
+            prev_action: &view.prev.previous,
+            ref_bodies_lib: &cmd.library().bodies,
+            ref_qpos_lib: &cmd.library().qpos,
+            frames: cmd.frames_gpu(),
+            clip_end: cmd.clip_end_table(),
+            meta_i32: &self.meta_i32,
+            meta_f32: &meta_f32,
+        };
+        let Some(out) = surprise_engine::tracking_reward_forward(
+            &inputs,
+            &self.dims(view.is_post_step),
+            collect_breakdown,
+        ) else {
+            return Ok(None);
+        };
+
+        let breakdown = if let Some(bd) = out.breakdown {
+            self.terms
+                .iter()
+                .map(|(name, slot, _)| {
+                    let row = bd
+                        .clone()
+                        .slice_dim(0, *slot..*slot + 1)
+                        .squeeze_dim::<1>(0)
+                        .inner();
+                    (name.clone(), row)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(Some(RewardOutput {
+            total: out.total,
+            breakdown,
+        }))
+    }
+
+    fn vjp(
+        &self,
+        view: &EnvView<'_>,
+        curriculum_scales: Option<&BTreeMap<String, f64>>,
+        d_reward: &Tensor<1>,
+    ) -> LabResult<Option<FusedRewardVjp>> {
+        let Some(fk) = view.kinematics_leaves()? else {
+            return Ok(None);
+        };
+        let cmd = resolve_motion_cmd(view, "fused_tracking_reward")?;
+        let meta_f32 = self.meta_f32_for_step(view.dt, curriculum_scales)?;
+        let inputs = surprise_engine::TrackingRewardInputs {
+            xpos: &fk.xpos,
+            xquat: &fk.xquat,
+            cvel: &fk.cvel,
+            subtree_com: &fk.subtree_com,
+            qpos: &view.next.qpos,
+            action: view.action,
+            prev_action: &view.prev.previous,
+            ref_bodies_lib: &cmd.library().bodies,
+            ref_qpos_lib: &cmd.library().qpos,
+            frames: cmd.frames_gpu(),
+            clip_end: cmd.clip_end_table(),
+            meta_i32: &self.meta_i32,
+            meta_f32: &meta_f32,
+        };
+        let Some(out) =
+            surprise_engine::tracking_reward_vjp(&inputs, &self.dims(view.is_post_step), d_reward)
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(FusedRewardVjp {
+            d_xpos: out.d_xpos,
+            d_xquat: out.d_xquat,
+            d_cvel: out.d_cvel,
+            d_subtree_com: out.d_subtree_com,
+            d_qpos: out.d_qpos,
+            d_action: out.d_action,
+            d_prev_action: out.d_prev_action,
+        }))
+    }
+}
+
+fn try_compile_fused_tracking_reward(
+    ctx: &CompileContext<'_>,
+    entries: &[RewardTermCfg],
+) -> LabResult<Option<Arc<dyn FusedRewardEvaluator>>> {
+    if entries.is_empty() || ctx.model.tracked.is_empty() {
+        return Ok(None);
+    }
+    let Some(cmd) = ctx
+        .commands
+        .first_of_type::<MotionCommand>()
+        .map(|(_, c)| c)
+    else {
+        return Ok(None);
+    };
+    let nj = ctx.model.joints();
+    if nj == 0 || ctx.model.soft[0].len() != nj || ctx.model.soft[1].len() != nj {
+        return Ok(None);
+    }
+
+    let mut seen = [false; surprise_engine::TRACKING_REWARD_SLOTS];
+    let mut terms = Vec::with_capacity(entries.len());
+    let mut inv_std2 = [0.0f32; 9];
+    let mut fli_params = [0.0f32; 3];
+    let mut tb_params = [0.0f32; 4];
+
+    for entry in entries {
+        let slot = match entry.func.as_str() {
+            FUNC_BODY_POS => {
+                let p: StdParams = parse_params(FUNC_BODY_POS, &entry.params)?;
+                let pos_std = p.std * ctx.model.height_scale.sqrt().max(0.35);
+                inv_std2[0] = (1.0 / (pos_std * pos_std)) as f32;
+                surprise_engine::SLOT_BODY_POS
+            }
+            FUNC_BODY_ORI => {
+                let p: StdParams = parse_params(FUNC_BODY_ORI, &entry.params)?;
+                inv_std2[1] = (1.0 / (p.std * p.std)) as f32;
+                surprise_engine::SLOT_BODY_ORI
+            }
+            FUNC_BODY_LIN_VEL => {
+                let p: StdParams = parse_params(FUNC_BODY_LIN_VEL, &entry.params)?;
+                let vel_std = p.std * ctx.model.height_scale.sqrt().max(0.45);
+                inv_std2[2] = (1.0 / (vel_std * vel_std)) as f32;
+                surprise_engine::SLOT_BODY_LIN_VEL
+            }
+            FUNC_BODY_ANG_VEL => {
+                let p: StdParams = parse_params(FUNC_BODY_ANG_VEL, &entry.params)?;
+                inv_std2[3] = (1.0 / (p.std * p.std)) as f32;
+                surprise_engine::SLOT_BODY_ANG_VEL
+            }
+            FUNC_ROOT_POS => {
+                let p: StdParams = parse_params(FUNC_ROOT_POS, &entry.params)?;
+                inv_std2[4] = (1.0 / (p.std * p.std)) as f32;
+                surprise_engine::SLOT_ROOT_POS
+            }
+            FUNC_ROOT_ORI => {
+                let p: StdParams = parse_params(FUNC_ROOT_ORI, &entry.params)?;
+                inv_std2[5] = (1.0 / (p.std * p.std)) as f32;
+                surprise_engine::SLOT_ROOT_ORI
+            }
+            FUNC_PELVIS_ORI => {
+                let p: StdParams = parse_params(FUNC_PELVIS_ORI, &entry.params)?;
+                inv_std2[6] = (1.0 / (p.std * p.std)) as f32;
+                surprise_engine::SLOT_PELVIS_ORI
+            }
+            FUNC_FOOT_POS => {
+                let p: StdParams = parse_params(FUNC_FOOT_POS, &entry.params)?;
+                let f_std = p.std * ctx.model.height_scale.sqrt().max(0.35);
+                inv_std2[7] = (1.0 / (f_std * f_std)) as f32;
+                surprise_engine::SLOT_FOOT_POS
+            }
+            FUNC_FOOT_ORI => {
+                let p: StdParams = parse_params(FUNC_FOOT_ORI, &entry.params)?;
+                inv_std2[8] = (1.0 / (p.std * p.std)) as f32;
+                surprise_engine::SLOT_FOOT_ORI
+            }
+            FUNC_FOOT_LANDING_IMPACT => {
+                let p: FootLandingImpactParams =
+                    parse_params(FUNC_FOOT_LANDING_IMPACT, &entry.params)?;
+                fli_params = [
+                    p.height as f32,
+                    (1.0 / p.height_scale) as f32,
+                    p.vel_tol as f32,
+                ];
+                surprise_engine::SLOT_FOOT_LANDING_IMPACT
+            }
+            FUNC_TERM_BARRIER => {
+                let p: TermBarrierParams = parse_params(FUNC_TERM_BARRIER, &entry.params)?;
+                tb_params = [
+                    p.height_margin as f32,
+                    (1.0 / p.height_scale) as f32,
+                    p.tilt_margin as f32,
+                    (1.0 / p.tilt_scale) as f32,
+                ];
+                surprise_engine::SLOT_TERM_BARRIER
+            }
+            lab_rewards::FUNC_ACTION_RATE_SUM_L2 => surprise_engine::SLOT_ACTION_RATE_SUM_L2,
+            lab_rewards::FUNC_JOINT_POS_LIMITS => surprise_engine::SLOT_JOINT_POS_LIMITS,
+            _ => return Ok(None),
+        };
+        if seen[slot] {
+            return Ok(None);
+        }
+        seen[slot] = true;
+        terms.push((entry.name.clone(), slot, entry.weight));
+    }
+
+    let num_tracked = ctx.model.tracked.len();
+    let num_feet = cmd.foot_tracked().len();
+    let mut meta_i32_vals = Vec::with_capacity(num_tracked + num_feet);
+    for &body_id in &ctx.model.tracked {
+        meta_i32_vals.push(i32::try_from(body_id + 1)?);
+    }
+    let mut foot_sole_offsets = Vec::with_capacity(num_feet);
+    for &(ti, sole_offset) in cmd.foot_tracked() {
+        meta_i32_vals.push(i32::try_from(ti)?);
+        foot_sole_offsets.push(sole_offset);
+    }
+    let meta_i32 = Tensor::from_data(
+        TensorData::new(meta_i32_vals, [num_tracked + num_feet]),
+        ctx.device,
+    );
+
+    let soft_lo: Vec<f32> = ctx.model.soft[0].iter().map(|&v| v as f32).collect();
+    let soft_hi: Vec<f32> = ctx.model.soft[1].iter().map(|&v| v as f32).collect();
+
+    Ok(Some(Arc::new(FusedTrackingReward {
+        terms,
+        inv_std2,
+        fli_params,
+        tb_params,
+        foot_sole_offsets,
+        soft_lo,
+        soft_hi,
+        meta_i32,
+        num_tracked,
+        num_feet,
+        torso_tracked: cmd.torso_tracked(),
+        pelvis_tracked: cmd.pelvis_tracked(),
+        device: ctx.device.clone(),
+        meta_f32_cache: Mutex::new(None),
+    })))
 }

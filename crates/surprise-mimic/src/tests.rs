@@ -429,8 +429,8 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
         .dim;
     let act_dim = env.action_spec().dim;
     assert_eq!(hist_dim, 930);
-    assert_eq!(goal_dim, 686);
-    assert_eq!(crit_dim, 825);
+    assert_eq!(goal_dim, 278);
+    assert_eq!(crit_dim, 417);
     assert_eq!(act_dim, 29);
 
     let init_obs = env.current_obs();
@@ -1087,7 +1087,7 @@ fn motion_goal_vjp_dot_matches_full_autodiff() -> TestResult<()> {
         };
         let mut ref_cfg = fast_cfg.clone();
         // Adding a non-binding wide clip forces `ObsManager::compute_group_vjp_dot` to skip
-        // the `vjp_dot` fast path and differentiate the full 686-dim `motion_goal` output.
+        // the `vjp_dot` fast path and differentiate the full 278-dim `motion_goal` output.
         let goal_group = ref_cfg
             .observations
             .groups
@@ -1162,5 +1162,897 @@ fn motion_goal_vjp_dot_matches_full_autodiff() -> TestResult<()> {
             "motion_goal vjp_dot qvel grad mismatch in {mode:?}: max_diff={max_dv_diff}"
         );
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fused_metal_tracking_reward_matches_burn_forward_and_autodiff_vjp() -> TestResult<()> {
+    use crate::mdp::commands::EXTRA_MOTION_LIBRARY;
+    use surprise_lab::envs::{EnvState, EnvView, KinematicsLeaves};
+    use surprise_lab::managers::{
+        ActionManager, CommandManager, CompileContext, CompiledRewardTerm, RewardManager,
+        compile_command_term, compile_fused_reward, compile_reward_term,
+    };
+    use surprise_lab::sensors::SensorManager;
+    use surprise_lab::utils::geometry::Kinematics;
+
+    register_plugin();
+    let d = surprise_engine::ForestEngine::default_device()?;
+    let model = Model::new()?;
+    let cfg = humanoid_mimic_grounded();
+    let lib = Arc::new(fixture(&d)?);
+    let actions = ActionManager::compile(&cfg.actions, &model, &d)?;
+    let sensors = SensorManager::compile(&cfg.sensors, &model, None, cfg.sim.control_dt, &d)?;
+    let kin = Kinematics::new(&model, &d)?;
+
+    let mut extras: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>> = BTreeMap::new();
+    extras.insert(EXTRA_MOTION_LIBRARY.to_owned(), lib);
+    let mut commands = CommandManager::new();
+    {
+        let empty_cmds = CommandManager::new();
+        let ctx_cmd = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            sensors: &sensors,
+            terrain: None,
+            commands: &empty_cmds,
+            dt: cfg.sim.control_dt,
+            extras: &extras,
+        };
+        for entry in &cfg.commands.terms {
+            let term = compile_command_term(&ctx_cmd, &entry.func, &entry.params)?;
+            commands.insert(entry.name.clone(), term);
+        }
+    }
+
+    let n = 8usize;
+    let starts: Vec<u32> = (0..n).map(|i| (i * 2 + 1) as u32).collect();
+    commands
+        .get_mut::<MotionCommand>("motion")?
+        .set_starts(starts)?;
+    let _ = commands.reset_all(n, &model, Mode::Eval, 1.0, Key::seed(7), &d)?;
+
+    let ctx = CompileContext {
+        model: &model,
+        device: &d,
+        active_entity_name: "robot",
+        actions: &actions,
+        sensors: &sensors,
+        terrain: None,
+        commands: &commands,
+        dt: cfg.sim.control_dt,
+        extras: &extras,
+    };
+    let mut compiled = Vec::new();
+    for entry in &cfg.rewards.terms {
+        let (func, scale_by_dt, _) = compile_reward_term(&ctx, &entry.func, &entry.params)?;
+        compiled.push(CompiledRewardTerm {
+            name: entry.name.clone(),
+            weight: entry.weight,
+            scale_by_dt,
+            func,
+        });
+    }
+    let ref_mgr = RewardManager::new(compiled.clone())?;
+    let mut fused_mgr = RewardManager::new(compiled)?;
+    let fused_eval = compile_fused_reward(&ctx, &cfg.rewards.terms)?
+        .ok_or("expected fused tracking reward evaluator for humanoid_mimic_grounded")?;
+    fused_mgr.set_fused_evaluator(fused_eval);
+
+    let nb = model.links.len() + 1;
+    let nq = model.qpos();
+    let nv = model.qvel();
+    let nj = model.joints();
+    let na = actions.action_dim();
+
+    // Synthesize rich non-trivial kinematics spanning all 4 yaw quadrants, near-ground feet with
+    // downward speeds, soft joint limit violations (both lo & hi), and term_barrier margins.
+    let mut xpos_v = vec![0.0f32; n * nb * 3];
+    let mut xquat_v = vec![0.0f32; n * nb * 4];
+    let mut cvel_v = vec![0.0f32; n * nb * 6];
+    let mut sub_v = vec![0.0f32; n * nb * 3];
+    let mut qpos_v = vec![0.0f32; n * nq];
+    let mut act_v = vec![0.0f32; n * na];
+    let mut prev_act_v = vec![0.0f32; n * na];
+
+    for w in 0..n {
+        let wf = w as f32;
+        for b in 0..nb {
+            let bf = b as f32;
+            let p_off = (w * nb + b) * 3;
+            xpos_v[p_off] = 0.25 * (wf * 0.7 + bf * 0.3).sin();
+            xpos_v[p_off + 1] = 0.25 * (wf * 0.5 - bf * 0.4).cos();
+            // Keep some worlds low so foot_landing_impact proximity sigmoid is strongly active.
+            xpos_v[p_off + 2] = if w % 2 == 0 {
+                0.04 + 0.03 * (bf * 0.2).sin().abs()
+            } else {
+                0.45 + 0.15 * (bf * 0.3).cos()
+            };
+
+            sub_v[p_off] = 0.1 * (wf * 0.4 + bf * 0.1).cos();
+            sub_v[p_off + 1] = -0.1 * (wf * 0.6 + bf * 0.2).sin();
+            sub_v[p_off + 2] = 0.65 + 0.05 * (wf * 0.3).sin();
+
+            // Span all 4 yaw quadrants across worlds + arbitrary roll/pitch per body.
+            let yaw_ang = wf * 0.95 + bf * 0.17;
+            let pitch_ang = 0.25 * (wf * 0.8 + bf * 0.31).sin();
+            let roll_ang = 0.20 * (wf * 0.6 - bf * 0.23).cos();
+            let (cy, sy) = ((yaw_ang * 0.5).cos(), (yaw_ang * 0.5).sin());
+            let (cp, sp) = ((pitch_ang * 0.5).cos(), (pitch_ang * 0.5).sin());
+            let (cr, sr) = ((roll_ang * 0.5).cos(), (roll_ang * 0.5).sin());
+            let qw = cr * cp * cy + sr * sp * sy;
+            let qx = sr * cp * cy - cr * sp * sy;
+            let qy = cr * sp * cy + sr * cp * sy;
+            let qz = cr * cp * sy - sr * sp * cy;
+            let norm = (qw * qw + qx * qx + qy * qy + qz * qz).sqrt();
+            let q_off = (w * nb + b) * 4;
+            xquat_v[q_off] = qw / norm;
+            xquat_v[q_off + 1] = qx / norm;
+            xquat_v[q_off + 2] = qy / norm;
+            xquat_v[q_off + 3] = qz / norm;
+
+            let c_off = (w * nb + b) * 6;
+            cvel_v[c_off] = 0.6 * (wf * 0.9 + bf * 0.2).sin();
+            cvel_v[c_off + 1] = -0.5 * (wf * 0.7 - bf * 0.3).cos();
+            cvel_v[c_off + 2] = 0.4 * (wf * 0.3 + bf * 0.5).sin();
+            cvel_v[c_off + 3] = 0.3 * (wf * 0.5 + bf * 0.4).cos();
+            cvel_v[c_off + 4] = -0.2 * (wf * 0.8 - bf * 0.1).sin();
+            // Strong downward vertical velocity on even worlds to trigger foot_landing_impact relu.
+            cvel_v[c_off + 5] = if w % 2 == 0 { -1.4 - 0.1 * wf } else { 0.3 };
+        }
+
+        let qb = w * nq;
+        qpos_v[qb] = 0.1 * wf;
+        qpos_v[qb + 1] = -0.05 * wf;
+        // Alternate above/below ref height to exercise both + and - term_barrier height signs.
+        qpos_v[qb + 2] = match w % 4 {
+            0 => 0.35,
+            1 => 1.25,
+            2 => 0.76,
+            _ => 0.20,
+        };
+        // Alternate tilted / upright root orientations for term_barrier tilt.
+        let tilt = match w % 3 {
+            0 => 0.95f32,
+            1 => -0.85f32,
+            _ => 0.05f32,
+        };
+        let (ct, st) = ((tilt * 0.5).cos(), (tilt * 0.5).sin());
+        qpos_v[qb + 3] = ct;
+        qpos_v[qb + 4] = st * 0.8;
+        qpos_v[qb + 5] = st * 0.6;
+        qpos_v[qb + 6] = 0.0;
+
+        for j in 0..nj {
+            let lo = model.soft[0][j] as f32;
+            let hi = model.soft[1][j] as f32;
+            qpos_v[qb + 7 + j] = match (w + j) % 3 {
+                0 => hi + 0.15,
+                1 => lo - 0.12,
+                _ => 0.5 * (lo + hi),
+            };
+        }
+        for j in 0..na {
+            act_v[w * na + j] = 0.3 * ((wf * 0.7 + j as f32 * 0.2).sin());
+            prev_act_v[w * na + j] = -0.2 * ((wf * 0.5 - j as f32 * 0.3).cos());
+        }
+    }
+
+    let xpos = Tensor::from_data(TensorData::new(xpos_v.clone(), [n, nb, 3]), &d);
+    let xquat = Tensor::from_data(TensorData::new(xquat_v, [n, nb, 4]), &d);
+    let cvel = Tensor::from_data(TensorData::new(cvel_v, [n, nb, 6]), &d);
+    let subtree_com = Tensor::from_data(TensorData::new(sub_v, [n, nb, 3]), &d);
+    let qpos = Tensor::from_data(TensorData::new(qpos_v, [n, nq]), &d);
+    let qvel = Tensor::zeros([n, nv], &d);
+    let action = Tensor::from_data(TensorData::new(act_v, [n, na]), &d);
+    let prev_action = Tensor::from_data(TensorData::new(prev_act_v, [n, na]), &d);
+    let ctrl = Tensor::zeros([n, actions.num_actuators()], &d);
+    let d_reward = Tensor::from_data(
+        TensorData::new(vec![1.3f32, -0.7, 0.5, 2.1, -1.1, 0.0, 0.9, -0.4], [n]),
+        &d,
+    );
+
+    let make_state = |q: Tensor<2>, prev_a: Tensor<2>| EnvState {
+        qpos: q,
+        qvel: qvel.clone(),
+        warm: Tensor::zeros([n, nv], &d),
+        previous: prev_a,
+        friction: Tensor::ones([n], &d),
+        com: Tensor::zeros([n, 3], &d),
+        bias: Tensor::zeros([n, nj], &d),
+        terrain_tiles: vec![0; n],
+        steps: Tensor::zeros([n], &d),
+    };
+
+    let assert_close = |label: &str, got: &[f32], want: &[f32], tol: f32| -> TestResult<()> {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        let mut max_err = 0.0f32;
+        let mut worst = (0usize, 0.0f32, 0.0f32);
+        for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite(),
+                "{label}[{i}] non-finite: got={a}, want={b}"
+            );
+            let err = (a - b).abs();
+            if err > max_err {
+                max_err = err;
+                worst = (i, a, b);
+            }
+        }
+        assert!(
+            max_err <= tol,
+            "{label}: max abs diff {max_err} > {tol} at idx {} (got={}, want={})",
+            worst.0,
+            worst.1,
+            worst.2
+        );
+        Ok(())
+    };
+
+    let mut scales = BTreeMap::new();
+    scales.insert("foot_pos".to_owned(), 2.5);
+    scales.insert("body_ang_vel".to_owned(), 0.0);
+
+    for (is_post_step, cur_scales) in [(true, None), (false, Some(&scales))] {
+        let prev_state = make_state(qpos.clone(), prev_action.clone());
+        let next_state = make_state(qpos.clone(), action.clone());
+        let fk_raw = KinematicsLeaves {
+            xpos: xpos.clone(),
+            xquat: xquat.clone(),
+            cvel: cvel.clone(),
+            subtree_com: subtree_com.clone(),
+        };
+        let raw_view = EnvView::new(
+            &model,
+            &d,
+            Mode::Eval,
+            cfg.sim.control_dt,
+            100,
+            &prev_state,
+            &next_state,
+            &action,
+            &ctrl,
+            &actions,
+            &commands,
+            None,
+            None,
+            Key::seed(1),
+            &[],
+            None,
+            Some(&fk_raw),
+            &kin,
+        )
+        .with_post_step(is_post_step);
+
+        // 1. Forward + breakdown parity
+        let fused_fwd = fused_mgr.compute(&raw_view, cur_scales, true)?;
+        let ref_fwd = ref_mgr.compute(&raw_view, cur_scales, true)?;
+        assert_close(
+            "fwd.total",
+            &floats(fused_fwd.total)?,
+            &floats(ref_fwd.total)?,
+            1e-5,
+        )?;
+        assert_eq!(fused_fwd.breakdown.len(), ref_fwd.breakdown.len());
+        for ((fnm, ft), (rnm, rt)) in fused_fwd.breakdown.iter().zip(ref_fwd.breakdown.iter()) {
+            assert_eq!(fnm, rnm);
+            assert_close(
+                &format!("breakdown.{fnm}"),
+                &floats(ft.clone())?,
+                &floats(rt.clone())?,
+                1e-5,
+            )?;
+        }
+
+        // 2. Analytical VJP vs Burn autodiff parity across ALL 7 gradient tensors
+        let fused_vjp = fused_mgr
+            .compute_vjp(&raw_view, cur_scales, &d_reward)?
+            .ok_or("expected fused Metal VJP")?;
+
+        let leaf_xpos = xpos.clone().inner().autodiff().require_grad();
+        let leaf_xquat = xquat.clone().inner().autodiff().require_grad();
+        let leaf_cvel = cvel.clone().inner().autodiff().require_grad();
+        let leaf_sub = subtree_com.clone().inner().autodiff().require_grad();
+        let leaf_qpos = qpos.clone().inner().autodiff().require_grad();
+        let leaf_act = action.clone().inner().autodiff().require_grad();
+        let leaf_prev = prev_action.clone().inner().autodiff().require_grad();
+
+        let prev_diff = make_state(qpos.clone(), leaf_prev.clone());
+        let next_diff = make_state(leaf_qpos.clone(), leaf_act.clone());
+        let fk_diff = KinematicsLeaves {
+            xpos: leaf_xpos.clone(),
+            xquat: leaf_xquat.clone(),
+            cvel: leaf_cvel.clone(),
+            subtree_com: leaf_sub.clone(),
+        };
+        let diff_view = EnvView::new(
+            &model,
+            &d,
+            Mode::Eval,
+            cfg.sim.control_dt,
+            100,
+            &prev_diff,
+            &next_diff,
+            &leaf_act,
+            &ctrl,
+            &actions,
+            &commands,
+            None,
+            None,
+            Key::seed(1),
+            &[],
+            None,
+            Some(&fk_diff),
+            &kin,
+        )
+        .with_post_step(is_post_step);
+
+        let ref_diff = ref_mgr.compute(&diff_view, cur_scales, false)?;
+        let loss = (ref_diff.total * d_reward.clone().inner()).sum();
+        let grads = loss.backward();
+
+        let ref_d_xpos = leaf_xpos
+            .grad(&grads)
+            .unwrap_or_else(|| xpos.zeros_like().inner());
+        let ref_d_xquat = leaf_xquat
+            .grad(&grads)
+            .unwrap_or_else(|| xquat.zeros_like().inner());
+        let ref_d_cvel = leaf_cvel
+            .grad(&grads)
+            .unwrap_or_else(|| cvel.zeros_like().inner());
+        let ref_d_sub = leaf_sub
+            .grad(&grads)
+            .unwrap_or_else(|| subtree_com.zeros_like().inner());
+        let ref_d_qpos = leaf_qpos
+            .grad(&grads)
+            .unwrap_or_else(|| qpos.zeros_like().inner());
+        let ref_d_act = leaf_act
+            .grad(&grads)
+            .unwrap_or_else(|| action.zeros_like().inner());
+        let ref_d_prev = leaf_prev
+            .grad(&grads)
+            .unwrap_or_else(|| prev_action.zeros_like().inner());
+
+        assert_close(
+            "vjp.d_xpos",
+            &floats(fused_vjp.d_xpos)?,
+            &floats(ref_d_xpos)?,
+            2e-4,
+        )?;
+        assert_close(
+            "vjp.d_xquat",
+            &floats(fused_vjp.d_xquat)?,
+            &floats(ref_d_xquat)?,
+            2e-4,
+        )?;
+        assert_close(
+            "vjp.d_cvel",
+            &floats(fused_vjp.d_cvel)?,
+            &floats(ref_d_cvel)?,
+            2e-4,
+        )?;
+        assert_close(
+            "vjp.d_subtree_com",
+            &floats(fused_vjp.d_subtree_com)?,
+            &floats(ref_d_sub)?,
+            2e-4,
+        )?;
+        assert_close(
+            "vjp.d_qpos",
+            &floats(fused_vjp.d_qpos)?,
+            &floats(ref_d_qpos)?,
+            2e-4,
+        )?;
+        assert_close(
+            "vjp.d_action",
+            &floats(fused_vjp.d_action)?,
+            &floats(ref_d_act)?,
+            2e-4,
+        )?;
+        assert_close(
+            "vjp.d_prev_action",
+            &floats(fused_vjp.d_prev_action)?,
+            &floats(ref_d_prev)?,
+            2e-4,
+        )?;
+    }
+
+    // 3. Non-finite `sanitize` parity: NaN in world 3 zeroes world 3 gradients without affecting others.
+    let mut xpos_nan_v = xpos_v;
+    let torso_id = model.torso + 1;
+    xpos_nan_v[(3 * nb + torso_id) * 3] = f32::NAN;
+    let xpos_nan = Tensor::from_data(TensorData::new(xpos_nan_v, [n, nb, 3]), &d);
+    let prev_state = make_state(qpos.clone(), prev_action.clone());
+    let next_state = make_state(qpos.clone(), action.clone());
+    let fk_nan = KinematicsLeaves {
+        xpos: xpos_nan,
+        xquat: xquat.clone(),
+        cvel: cvel.clone(),
+        subtree_com: subtree_com.clone(),
+    };
+    let nan_view = EnvView::new(
+        &model,
+        &d,
+        Mode::Eval,
+        cfg.sim.control_dt,
+        100,
+        &prev_state,
+        &next_state,
+        &action,
+        &ctrl,
+        &actions,
+        &commands,
+        None,
+        None,
+        Key::seed(1),
+        &[],
+        None,
+        Some(&fk_nan),
+        &kin,
+    )
+    .with_post_step(true);
+    let nan_vjp = fused_mgr
+        .compute_vjp(&nan_view, None, &d_reward)?
+        .ok_or("expected fused VJP for NaN sanitize check")?;
+    let w3_xpos = floats(nan_vjp.d_xpos.slice_dim(0, 3..4))?;
+    let w3_act = floats(nan_vjp.d_action.clone().slice_dim(0, 3..4))?;
+    assert!(
+        w3_xpos.iter().all(|&v| v == 0.0),
+        "expected world 3 d_xpos to be zeroed on NaN total"
+    );
+    assert!(
+        w3_act.iter().all(|&v| v == 0.0),
+        "expected world 3 d_action to be zeroed on NaN total"
+    );
+    let w0_act = floats(nan_vjp.d_action.slice_dim(0, 0..1))?;
+    assert!(
+        w0_act.iter().any(|&v| v.abs() > 1e-4),
+        "expected world 0 gradients to remain non-zero"
+    );
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fused_metal_tracking_obs_matches_burn_forward_and_autodiff_vjp() -> TestResult<()> {
+    use crate::mdp::commands::EXTRA_MOTION_LIBRARY;
+    use burn::tensor::Bool;
+    use surprise_lab::envs::{EnvState, EnvView, KinematicsLeaves};
+    use surprise_lab::managers::{
+        ActionManager, CommandManager, CompileContext, ObsHistory, ObsManager,
+        compile_command_term, compile_fused_obs,
+    };
+    use surprise_lab::sensors::SensorManager;
+    use surprise_lab::utils::geometry::Kinematics;
+
+    register_plugin();
+    let d = surprise_engine::ForestEngine::default_device()?;
+    let model = Model::new()?;
+    let cfg = humanoid_mimic_grounded();
+    let lib = Arc::new(fixture(&d)?);
+    let actions = ActionManager::compile(&cfg.actions, &model, &d)?;
+    let sensors = SensorManager::compile(&cfg.sensors, &model, None, cfg.sim.control_dt, &d)?;
+    let kin = Kinematics::new(&model, &d)?;
+
+    let mut extras: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>> = BTreeMap::new();
+    extras.insert(EXTRA_MOTION_LIBRARY.to_owned(), lib);
+    let mut commands = CommandManager::new();
+    {
+        let empty_cmds = CommandManager::new();
+        let ctx_cmd = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            sensors: &sensors,
+            terrain: None,
+            commands: &empty_cmds,
+            dt: cfg.sim.control_dt,
+            extras: &extras,
+        };
+        for entry in &cfg.commands.terms {
+            let term = compile_command_term(&ctx_cmd, &entry.func, &entry.params)?;
+            commands.insert(entry.name.clone(), term);
+        }
+    }
+
+    let n = 8usize;
+    let starts: Vec<u32> = (0..n).map(|i| (i * 2 + 1) as u32).collect();
+    commands
+        .get_mut::<MotionCommand>("motion")?
+        .set_starts(starts)?;
+    let _ = commands.reset_all(n, &model, Mode::Train, 1.0, Key::seed(19), &d)?;
+
+    let ctx = CompileContext {
+        model: &model,
+        device: &d,
+        active_entity_name: "robot",
+        actions: &actions,
+        sensors: &sensors,
+        terrain: None,
+        commands: &commands,
+        dt: cfg.sim.control_dt,
+        extras: &extras,
+    };
+    let ref_mgr = ObsManager::compile(&cfg.observations, &ctx)?;
+    let mut fused_mgr = ObsManager::compile(&cfg.observations, &ctx)?;
+    let fused_eval = compile_fused_obs(&ctx, &cfg.observations)?
+        .ok_or("expected fused tracking obs evaluator for humanoid_mimic_grounded")?;
+    fused_mgr.set_fused_evaluator(fused_eval);
+
+    let nb = model.links.len() + 1;
+    let nq = model.qpos();
+    let nv = model.qvel();
+    let nj = model.joints();
+    let na = actions.action_dim();
+
+    let mut xpos_v = vec![0.0f32; n * nb * 3];
+    let mut xquat_v = vec![0.0f32; n * nb * 4];
+    let mut qpos_v = vec![0.0f32; n * nq];
+    let mut qvel_v = vec![0.0f32; n * nv];
+    let mut prev_v = vec![0.0f32; n * na];
+    let mut bias_v = vec![0.0f32; n * nj];
+    let mut com_v = vec![0.0f32; n * 3];
+    let mut fric_v = vec![0.0f32; n];
+
+    for w in 0..n {
+        let wf = w as f32;
+        fric_v[w] = 0.45 + 0.1 * wf;
+        for c in 0..3 {
+            com_v[w * 3 + c] = 0.02 * ((wf * 0.7 + c as f32).sin());
+        }
+        for b in 0..nb {
+            let bf = b as f32;
+            let p_off = (w * nb + b) * 3;
+            xpos_v[p_off] = 0.2 * (wf * 0.6 + bf * 0.2).sin();
+            xpos_v[p_off + 1] = -0.15 * (wf * 0.4 - bf * 0.3).cos();
+            xpos_v[p_off + 2] = 0.55 + 0.1 * (wf * 0.5 + bf * 0.1).sin();
+
+            let yaw_ang = wf * 1.05 + bf * 0.19;
+            let pitch_ang = 0.22 * (wf * 0.7 + bf * 0.27).sin();
+            let roll_ang = 0.18 * (wf * 0.5 - bf * 0.21).cos();
+            let (cy, sy) = ((yaw_ang * 0.5).cos(), (yaw_ang * 0.5).sin());
+            let (cp, sp) = ((pitch_ang * 0.5).cos(), (pitch_ang * 0.5).sin());
+            let (cr, sr) = ((roll_ang * 0.5).cos(), (roll_ang * 0.5).sin());
+            let qw = cr * cp * cy + sr * sp * sy;
+            let qx = sr * cp * cy - cr * sp * sy;
+            let qy = cr * sp * cy + sr * cp * sy;
+            let qz = cr * cp * sy - sr * sp * cy;
+            let norm = (qw * qw + qx * qx + qy * qy + qz * qz).sqrt();
+            let q_off = (w * nb + b) * 4;
+            xquat_v[q_off] = qw / norm;
+            xquat_v[q_off + 1] = qx / norm;
+            xquat_v[q_off + 2] = qy / norm;
+            xquat_v[q_off + 3] = qz / norm;
+        }
+        let qb = w * nq;
+        qpos_v[qb] = 0.12 * wf;
+        qpos_v[qb + 1] = -0.08 * wf;
+        qpos_v[qb + 2] = 0.74 + 0.03 * wf.sin();
+        let yaw_r = wf * 1.1 - 1.7;
+        let tilt_r = 0.35 * (wf * 0.8).cos();
+        let (cy, sy) = ((yaw_r * 0.5).cos(), (yaw_r * 0.5).sin());
+        let (ct, st) = ((tilt_r * 0.5).cos(), (tilt_r * 0.5).sin());
+        let qw = ct * cy;
+        let qx = st * 0.6 * cy;
+        let qy = st * 0.8 * cy;
+        let qz = ct * sy;
+        let rn = (qw * qw + qx * qx + qy * qy + qz * qz).sqrt();
+        qpos_v[qb + 3] = qw / rn;
+        qpos_v[qb + 4] = qx / rn;
+        qpos_v[qb + 5] = qy / rn;
+        qpos_v[qb + 6] = qz / rn;
+        for j in 0..nj {
+            qpos_v[qb + 7 + j] = 0.25 * ((wf * 0.4 + j as f32 * 0.3).sin());
+            bias_v[w * nj + j] = 0.005 * ((wf * 0.9 - j as f32 * 0.2).cos());
+        }
+        for v in 0..nv {
+            qvel_v[w * nv + v] = 0.8 * ((wf * 0.5 + v as f32 * 0.25).cos());
+        }
+        for j in 0..na {
+            prev_v[w * na + j] = -0.3 * ((wf * 0.6 + j as f32 * 0.17).sin());
+        }
+    }
+
+    let xpos = Tensor::from_data(TensorData::new(xpos_v, [n, nb, 3]), &d);
+    let xquat = Tensor::from_data(TensorData::new(xquat_v, [n, nb, 4]), &d);
+    let cvel = Tensor::zeros([n, nb, 6], &d);
+    let subtree_com = Tensor::zeros([n, nb, 3], &d);
+    let qpos = Tensor::from_data(TensorData::new(qpos_v, [n, nq]), &d);
+    let qvel = Tensor::from_data(TensorData::new(qvel_v, [n, nv]), &d);
+    let prev = Tensor::from_data(TensorData::new(prev_v, [n, na]), &d);
+    let bias = Tensor::from_data(TensorData::new(bias_v, [n, nj]), &d);
+    let com = Tensor::from_data(TensorData::new(com_v, [n, 3]), &d);
+    let friction = Tensor::from_data(TensorData::new(fric_v, [n]), &d);
+    let zero_act = Tensor::zeros([n, na], &d);
+    let zero_ctrl = Tensor::zeros([n, actions.num_actuators()], &d);
+
+    let make_state = |q: Tensor<2>, v: Tensor<2>, p: Tensor<2>| EnvState {
+        qpos: q,
+        qvel: v,
+        warm: Tensor::zeros([n, nv], &d),
+        previous: p,
+        friction: friction.clone(),
+        com: com.clone(),
+        bias: bias.clone(),
+        terrain_tiles: vec![0; n],
+        steps: Tensor::zeros([n], &d),
+    };
+
+    let raw_state = make_state(qpos.clone(), qvel.clone(), prev.clone());
+    let raw_fk = KinematicsLeaves {
+        xpos: xpos.clone(),
+        xquat: xquat.clone(),
+        cvel: cvel.clone(),
+        subtree_com: subtree_com.clone(),
+    };
+
+    // 1. Forward parity in both Mode::Eval and Mode::Train (including exact Threefry noise) + skip_critic.
+    let obs_key = Key::seed(777);
+    for (mode, skip_group) in [
+        (Mode::Eval, None),
+        (Mode::Train, None),
+        (Mode::Train, Some("critic")),
+    ] {
+        let view = EnvView::new(
+            &model,
+            &d,
+            mode,
+            cfg.sim.control_dt,
+            100,
+            &raw_state,
+            &raw_state,
+            &zero_act,
+            &zero_ctrl,
+            &actions,
+            &commands,
+            None,
+            None,
+            obs_key,
+            &[],
+            None,
+            Some(&raw_fk),
+            &kin,
+        );
+        let ref_out = ref_mgr.compute_filtered(&view, obs_key, skip_group)?;
+        let fused_out = fused_mgr.compute_filtered(&view, obs_key, skip_group)?;
+        assert_eq!(ref_out.len(), fused_out.len());
+        for (name, ref_t) in &ref_out {
+            let fused_t = fused_out
+                .get(name)
+                .ok_or_else(|| format!("missing fused group `{name}`"))?;
+            assert_eq!(ref_t.dims(), fused_t.dims());
+            let rv = floats(ref_t.clone())?;
+            let fv = floats(fused_t.clone())?;
+            let max_diff = rv
+                .iter()
+                .zip(fv.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "fused obs forward mismatch for `{name}` ({mode:?}, skip={skip_group:?}): max_diff={max_diff}"
+            );
+        }
+    }
+
+    // 2. Analytical VJP parity for ("history", "goal") vs full Burn autodiff.
+    let hist_dim = ref_mgr.group("history").map_or(0, |g| g.step_dim);
+    let goal_dim = ref_mgr.group("goal").map_or(0, |g| g.step_dim);
+    let d_hist_v: Vec<f32> = (0..n * hist_dim)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.7)
+        .collect();
+    let d_goal_v: Vec<f32> = (0..n * goal_dim)
+        .map(|i| ((i as f32) * 0.17).cos() * 0.5)
+        .collect();
+    let d_hist = Tensor::from_data(TensorData::new(d_hist_v, [n, hist_dim]), &d);
+    let d_goal = Tensor::from_data(TensorData::new(d_goal_v, [n, goal_dim]), &d);
+
+    let mut d_frames = BTreeMap::new();
+    d_frames.insert("history".to_owned(), d_hist.clone());
+    d_frames.insert("goal".to_owned(), d_goal.clone());
+
+    let raw_view = EnvView::new(
+        &model,
+        &d,
+        Mode::Train,
+        cfg.sim.control_dt,
+        100,
+        &raw_state,
+        &raw_state,
+        &zero_act,
+        &zero_ctrl,
+        &actions,
+        &commands,
+        None,
+        None,
+        obs_key,
+        &[],
+        None,
+        Some(&raw_fk),
+        &kin,
+    );
+    let fused_vjp = fused_mgr
+        .compute_vjp(&raw_view, &d_frames)?
+        .ok_or("expected fused obs VJP")?;
+
+    let q_leaf = qpos.clone().inner().autodiff().require_grad();
+    let v_leaf = qvel.clone().inner().autodiff().require_grad();
+    let p_leaf = prev.clone().inner().autodiff().require_grad();
+    let xq_leaf = xquat.clone().inner().autodiff().require_grad();
+    let diff_state = make_state(q_leaf.clone(), v_leaf.clone(), p_leaf.clone());
+    let diff_fk = KinematicsLeaves {
+        xpos: xpos.clone().inner().autodiff().require_grad(),
+        xquat: xq_leaf.clone(),
+        cvel: cvel.clone().inner().autodiff().require_grad(),
+        subtree_com: subtree_com.clone().inner().autodiff().require_grad(),
+    };
+    let diff_view = EnvView::new(
+        &model,
+        &d,
+        Mode::Train,
+        cfg.sim.control_dt,
+        100,
+        &diff_state,
+        &diff_state,
+        &zero_act,
+        &zero_ctrl,
+        &actions,
+        &commands,
+        None,
+        None,
+        obs_key,
+        &[],
+        None,
+        Some(&diff_fk),
+        &kin,
+    );
+    let dot_hist =
+        ref_mgr.compute_group_vjp_dot("history", &diff_view, obs_key.child(0), d_hist.inner())?;
+    let dot_goal =
+        ref_mgr.compute_group_vjp_dot("goal", &diff_view, obs_key.child(1), d_goal.inner())?;
+    let grads = (dot_hist + dot_goal).backward();
+
+    let check_close = |label: &str, got: Tensor<2>, exp: Tensor<2>| -> TestResult<()> {
+        let gv = floats(got)?;
+        let ev = floats(exp)?;
+        let max_diff = gv
+            .iter()
+            .zip(ev.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "fused obs VJP `{label}` mismatch: max_diff={max_diff}"
+        );
+        Ok(())
+    };
+    check_close(
+        "d_qpos",
+        fused_vjp.d_qpos,
+        q_leaf.grad(&grads).ok_or("missing ref d_qpos")?,
+    )?;
+    check_close(
+        "d_qvel",
+        fused_vjp.d_qvel,
+        v_leaf.grad(&grads).ok_or("missing ref d_qvel")?,
+    )?;
+    check_close(
+        "d_previous",
+        fused_vjp.d_previous,
+        p_leaf.grad(&grads).ok_or("missing ref d_previous")?,
+    )?;
+    let got_dxq = floats(
+        fused_vjp
+            .d_xquat
+            .ok_or("expected d_xquat when d_goal is present")?
+            .reshape([n * nb, 4]),
+    )?;
+    let exp_dxq = floats(
+        xq_leaf
+            .grad(&grads)
+            .ok_or("missing ref d_xquat")?
+            .reshape([n * nb, 4]),
+    )?;
+    let dxq_diff = got_dxq
+        .iter()
+        .zip(exp_dxq.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        dxq_diff < 1e-4,
+        "fused obs VJP `d_xquat` mismatch: max_diff={dxq_diff}"
+    );
+
+    // 3. Fused ObsHistory push & fold_history_grad_metal parity (mixed reset & non-reset worlds).
+    let l = 10usize;
+    let fd = 12usize;
+    let f0 = Tensor::from_data(
+        TensorData::new((0..n * fd).map(|i| (i as f32) * 0.1).collect(), [n, fd]),
+        &d,
+    );
+    let mut h = ObsHistory::reset(f0, l)?;
+    let f1 = Tensor::from_data(
+        TensorData::new(
+            (0..n * fd).map(|i| (i as f32) * -0.05 + 1.0).collect(),
+            [n, fd],
+        ),
+        &d,
+    );
+    h = h.push(f1.clone());
+    let flat = floats(h.flatten())?;
+    let f1_v = floats(f1)?;
+    for w in 0..n {
+        for c in 0..fd {
+            let got = flat[w * l * fd + (l - 1) * fd + c];
+            let exp = f1_v[w * fd + c];
+            assert!((got - exp).abs() < 1e-6, "ObsHistory::push tail mismatch");
+        }
+    }
+
+    let inc_v: Vec<f32> = (0..n * l * fd).map(|i| ((i as f32) * 0.23).sin()).collect();
+    let pend_v: Vec<f32> = (0..n * (l - 1) * fd)
+        .map(|i| ((i as f32) * 0.31).cos())
+        .collect();
+    let reset_b: Vec<bool> = (0..n).map(|w| w % 3 == 0).collect();
+    let inc = Tensor::from_data(TensorData::new(inc_v.clone(), [n, l * fd]), &d);
+    let pend = Tensor::from_data(TensorData::new(pend_v.clone(), [n, (l - 1) * fd]), &d);
+    let was_reset = Tensor::<1, Bool>::from_bool(TensorData::new(reset_b.clone(), [n]), &d);
+
+    let (df_t, np_t) = surprise_engine::fold_history_grad_metal(
+        Some(&inc),
+        Some(&pend),
+        Some(&was_reset),
+        l,
+        fd,
+        n,
+    )
+    .ok_or("expected Metal fold_history_grad")?;
+    let df_got = floats(df_t)?;
+    let np_got = floats(np_t)?;
+    for w in 0..n {
+        for c in 0..fd {
+            if reset_b[w] {
+                let mut exp = 0.0f32;
+                for k in 0..l {
+                    exp += inc_v[w * l * fd + k * fd + c];
+                }
+                for k in 0..(l - 1) {
+                    exp += pend_v[w * (l - 1) * fd + k * fd + c];
+                }
+                assert!(
+                    (df_got[w * fd + c] - exp).abs() < 1e-5,
+                    "fold_history_grad reset d_frame mismatch"
+                );
+                for k in 0..(l - 1) {
+                    assert_eq!(np_got[w * (l - 1) * fd + k * fd + c], 0.0);
+                }
+            } else {
+                let exp_df = inc_v[w * l * fd + (l - 1) * fd + c]
+                    + pend_v[w * (l - 1) * fd + (l - 2) * fd + c];
+                assert!(
+                    (df_got[w * fd + c] - exp_df).abs() < 1e-5,
+                    "fold_history_grad non-reset d_frame mismatch"
+                );
+                for k in 0..(l - 1) {
+                    let exp_np = inc_v[w * l * fd + k * fd + c]
+                        + if k > 0 {
+                            pend_v[w * (l - 1) * fd + (k - 1) * fd + c]
+                        } else {
+                            0.0
+                        };
+                    assert!(
+                        (np_got[w * (l - 1) * fd + k * fd + c] - exp_np).abs() < 1e-5,
+                        "fold_history_grad non-reset pending mismatch"
+                    );
+                }
+            }
+        }
+    }
+
     Ok(())
 }

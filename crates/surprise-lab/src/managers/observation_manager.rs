@@ -17,6 +17,7 @@ use crate::terrains::GeneratedTerrain;
 use crate::utils::geometry::{cat, part};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use surprise_random::{Key, Keys};
 
 /// On-device differentiable heightfield sampler (`[N, P]` world `(x, y)` -> `[N, P]` surface Z).
@@ -224,10 +225,13 @@ impl JointSelection {
     }
 }
 
-/// Fixed-length ring buffer of observation frames `[N, frame_dim]` ordered oldest-to-newest.
+/// Fixed-length ring buffer of observation frames `[N, frame_dim]` stored contiguously as
+/// `[N, history_len * frame_dim]` ordered oldest-to-newest.
 #[derive(Clone)]
 pub struct ObsHistory {
-    frames: Vec<Tensor<2>>,
+    stacked: Tensor<2>,
+    history_len: usize,
+    frame_dim: usize,
 }
 
 impl ObsHistory {
@@ -239,8 +243,16 @@ impl ObsHistory {
                 reason: "ObsHistory history_len must be >= 1".into(),
             });
         }
+        let [_, frame_dim] = initial_frame.dims();
+        let stacked = if history_len == 1 {
+            initial_frame
+        } else {
+            initial_frame.repeat_dim(1, history_len)
+        };
         Ok(Self {
-            frames: vec![initial_frame; history_len],
+            stacked,
+            history_len,
+            frame_dim,
         })
     }
 
@@ -248,55 +260,73 @@ impl ObsHistory {
     /// preserving the Burn autodiff graph through `frame` and retained frames.
     #[must_use]
     pub fn push(&self, frame: Tensor<2>) -> Self {
-        let mut frames: Vec<Tensor<2>> = self.frames.iter().skip(1).cloned().collect();
-        frames.push(frame);
-        Self { frames }
+        if self.history_len == 1 {
+            return Self {
+                stacked: frame,
+                history_len: 1,
+                frame_dim: self.frame_dim,
+            };
+        }
+        let stacked =
+            if let Some(fast) = surprise_engine::obs_history_shift_push(&self.stacked, &frame) {
+                fast
+            } else {
+                let total_dim = self.history_len * self.frame_dim;
+                let kept = self.stacked.clone().slice_dim(1, self.frame_dim..total_dim);
+                cat(vec![kept, frame])
+            };
+        Self {
+            stacked,
+            history_len: self.history_len,
+            frame_dim: self.frame_dim,
+        }
     }
 
     /// Replaces only the newest frame slot while preserving all older history frames.
     #[must_use]
     pub fn replace_latest(&self, frame: Tensor<2>) -> Self {
-        let mut frames = self.frames.clone();
-        if let Some(last) = frames.last_mut() {
-            *last = frame;
+        if self.history_len == 1 {
+            return Self {
+                stacked: frame,
+                history_len: 1,
+                frame_dim: self.frame_dim,
+            };
         }
-        Self { frames }
+        let prefix_dim = (self.history_len - 1) * self.frame_dim;
+        let prefix = self.stacked.clone().slice_dim(1, 0..prefix_dim);
+        Self {
+            stacked: cat(vec![prefix, frame]),
+            history_len: self.history_len,
+            frame_dim: self.frame_dim,
+        }
     }
 
     /// Splices every history slot per world using `done` (`true` selects `reset`, `false` keeps `self`).
     #[must_use]
     pub fn splice(&self, done: &Tensor<1, Bool>, reset: &ObsHistory) -> Self {
-        let mask_2d = done.clone().unsqueeze_dim::<2>(1);
-        let frames = self
-            .frames
-            .iter()
-            .zip(reset.frames.iter())
-            .map(|(cur, rst)| {
-                cur.clone()
-                    .mask_where(mask_2d.clone().expand(cur.dims()), rst.clone())
-            })
-            .collect();
-        Self { frames }
+        let mask_2d = done
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(self.stacked.dims());
+        Self {
+            stacked: self
+                .stacked
+                .clone()
+                .mask_where(mask_2d, reset.stacked.clone()),
+            history_len: self.history_len,
+            frame_dim: self.frame_dim,
+        }
     }
 
-    /// Concatenates all stacked frames along feature dim 1 into `[N, history_len * frame_dim]`.
+    /// Returns all stacked frames concatenated along feature dim 1 (`[N, history_len * frame_dim]`).
     #[must_use]
     pub fn flatten(&self) -> Tensor<2> {
-        if self.frames.len() == 1 {
-            self.frames[0].clone()
-        } else {
-            cat(self.frames.clone())
-        }
+        self.stacked.clone()
     }
 
     #[must_use]
     pub fn history_len(&self) -> usize {
-        self.frames.len()
-    }
-
-    #[must_use]
-    pub fn frames(&self) -> &[Tensor<2>] {
-        &self.frames
+        self.history_len
     }
 }
 
@@ -340,6 +370,41 @@ pub struct CompiledObsGroup {
     pub needs_kinematics: bool,
 }
 
+/// Analytical gradients returned by [`FusedObsEvaluator::vjp`].
+pub struct FusedObsVjp {
+    pub d_qpos: Tensor<2>,
+    pub d_qvel: Tensor<2>,
+    pub d_previous: Tensor<2>,
+    pub d_xpos: Option<Tensor<3>>,
+    pub d_xquat: Option<Tensor<3>>,
+    pub d_cvel: Option<Tensor<3>>,
+    pub d_subtree_com: Option<Tensor<3>>,
+}
+
+/// Optional plugin-provided fused evaluator and analytical VJP backend for [`ObsManager`].
+///
+/// Returning `Ok(None)` signals that the fused path does not apply to the given view/device/groups,
+/// causing [`ObsManager`] and `ManagerBasedRlEnv` to fall back seamlessly to term-by-term Burn
+/// evaluation and autodiff.
+pub trait FusedObsEvaluator: Send + Sync {
+    /// Evaluates single-frame observations `[N, step_dim]` for every compiled group except
+    /// an optional `skip_group`.
+    fn compute_filtered(
+        &self,
+        view: &EnvView<'_>,
+        key: Key,
+        skip_group: Option<&str>,
+    ) -> Result<Option<BTreeMap<String, Tensor<2>>>>;
+
+    /// Computes exact analytical VJP of `sum_{g in d_frames} <obs_g(view), d_frames[g]>`
+    /// with respect to `(next.qpos, next.qvel, next.previous, fk_leaves)`.
+    fn vjp(
+        &self,
+        view: &EnvView<'_>,
+        d_frames: &BTreeMap<String, Tensor<2>>,
+    ) -> Result<Option<FusedObsVjp>>;
+}
+
 /// Formula-free multi-group observation manager driven by [`ObservationManagerCfg`] and
 /// [`TermRegistry`].
 #[derive(Clone)]
@@ -349,6 +414,7 @@ pub struct ObsManager {
     enable_corruption: bool,
     spec: ObsGroupsSpec,
     needs_kinematics: bool,
+    fused: Option<Arc<dyn FusedObsEvaluator>>,
 }
 
 fn compile_term(
@@ -492,6 +558,7 @@ impl ObsManager {
             enable_corruption,
             spec: ObsGroupsSpec::default(),
             needs_kinematics: false,
+            fused: None,
         }
     }
 
@@ -531,7 +598,31 @@ impl ObsManager {
                 groups: spec_groups,
             },
             needs_kinematics,
+            fused: None,
         })
+    }
+
+    /// Attaches an optional plugin-compiled fused observation evaluator / analytical VJP backend.
+    pub fn set_fused_evaluator(&mut self, evaluator: Arc<dyn FusedObsEvaluator>) {
+        self.fused = Some(evaluator);
+    }
+
+    /// Returns `true` when a fused observation evaluator / analytical VJP backend is attached.
+    #[must_use]
+    pub fn has_fused_evaluator(&self) -> bool {
+        self.fused.is_some()
+    }
+
+    /// Computes exact analytical observation VJP when a fused backend is attached and applicable.
+    pub fn compute_vjp(
+        &self,
+        view: &EnvView<'_>,
+        d_frames: &BTreeMap<String, Tensor<2>>,
+    ) -> Result<Option<FusedObsVjp>> {
+        match &self.fused {
+            Some(fused) => fused.vjp(view, d_frames),
+            None => Ok(None),
+        }
     }
 
     /// Appends a custom compiled observation closure to an existing named `group`, updating
@@ -596,6 +687,7 @@ impl ObsManager {
         if let Some(spec_entry) = self.spec.groups.iter_mut().find(|g| g.name == group) {
             spec_entry.dim = new_total_dim;
         }
+        self.fused = None;
         Ok(())
     }
 
@@ -807,6 +899,11 @@ impl ObsManager {
         key: Key,
         skip_group: Option<&str>,
     ) -> Result<BTreeMap<String, Tensor<2>>> {
+        if let Some(fused) = &self.fused
+            && let Some(batch) = fused.compute_filtered(view, key, skip_group)?
+        {
+            return Ok(batch);
+        }
         let mut batch = BTreeMap::new();
         for (idx, name) in self.group_order.iter().enumerate() {
             if skip_group == Some(name.as_str()) {

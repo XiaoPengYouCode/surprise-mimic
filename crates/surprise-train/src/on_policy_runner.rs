@@ -362,7 +362,7 @@ pub struct BpttRollout {
 }
 
 struct DualStreamStepObs {
-    history: Tensor<2>,
+    history_frames: Tensor<2>,
     dynamic_goal: Tensor<2>,
     latent: Tensor<2>,
 }
@@ -601,20 +601,18 @@ impl BpttRolloutCollector {
 
             let (action, next_hidden, actor_obs) = match arch {
                 PolicyArch::MimicDualStream => {
-                    let history = required_obs(obs, "history")?.clone();
-                    let goal = required_obs(obs, "goal")?.clone();
-                    let (action, latent) = learner.act_with_latent(&history, &goal)?;
-                    let goal_dim = goal.dims()[1];
-                    let dynamic_goal = goal.clone().slice_dim(1, static_dim..goal_dim);
-                    history_seq.push(history.clone().cast(storage));
-                    goal_seq.push(goal.cast(storage));
+                    let history = required_obs(obs, "history")?;
+                    let goal = required_obs(obs, "goal")?;
+                    let step_out = learner.act_with_latent_compact(history, goal)?;
+                    history_seq.push(step_out.history_frames.clone().cast(storage));
+                    goal_seq.push(step_out.goal_compact.cast(storage));
                     (
-                        action.inner(),
+                        step_out.action.inner(),
                         None,
                         StepActorObs::DualStream(Box::new(DualStreamStepObs {
-                            history,
-                            dynamic_goal,
-                            latent: latent.inner(),
+                            history_frames: step_out.history_frames,
+                            dynamic_goal: step_out.dynamic_goal,
+                            latent: step_out.latent.inner(),
                         })),
                     )
                 }
@@ -705,6 +703,7 @@ impl BpttRolloutCollector {
         let mut carry: Option<E::StateCotangent> = None;
         let mut d_hidden: Option<Tensor<2>> = None;
         let d_static_zeros = is_dual_stream.then(|| Tensor::<2>::zeros([n, static_dim], &d));
+        let hist_gap_zeros = is_dual_stream.then(|| learner.history_gap_zeros(n, &d));
         let trunc_t: Tensor<2, Bool> =
             Tensor::stack(steps.iter().map(|s| s.truncated.clone()).collect(), 0);
         let any_trunc_per_step: Vec<bool> = trunc_t
@@ -737,11 +736,17 @@ impl BpttRolloutCollector {
                 let clipped_ga = clip_cotangents_grouped(&ga, learner.action_layout())?;
                 match (arch, &step.actor_obs) {
                     (PolicyArch::MimicDualStream, StepActorObs::DualStream(dual)) => {
-                        let (d_hist, d_dyn_goal) = learner.actor_vjp_from_latent(
-                            &dual.history,
+                        let gap_zeros = hist_gap_zeros.as_ref().ok_or_else(|| {
+                            Error::Invalid(
+                                "missing history gap zero buffer in BPTT backward".into(),
+                            )
+                        })?;
+                        let (d_hist, d_dyn_goal) = learner.actor_vjp_from_latent_compact(
+                            &dual.history_frames,
                             &dual.latent,
                             &dual.dynamic_goal,
                             &clipped_ga,
+                            gap_zeros,
                         )?;
                         let d_static = d_static_zeros.as_ref().ok_or_else(|| {
                             Error::Invalid(
