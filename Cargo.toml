@@ -39,6 +39,7 @@ surprise-model = { path = "crates/surprise-model" }
 surprise-po = { path = "crates/surprise-po", default-features = false }
 surprise-random = { path = "crates/surprise-random" }
 surprise-train = { path = "crates/surprise-train", default-features = false }
+swanlab-sdk = { git = "https://github.com/XiaoPengYouCode/swanlab-sdk-rs.git", branch = "main" }
 tempfile = "3"
 thiserror = "2"
 toml = "0.8"

@@ -6,10 +6,11 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["half-width", "linear-frames"]
+default = ["half-width", "linear-frames", "swanlab"]
 half-width = ["surprise-train/half-width"]
 linear-frames = ["surprise-train/linear-frames"]
 mujoco = ["surprise-train/mujoco"]
+swanlab = ["surprise-train/swanlab"]
 
 [dependencies]
 surprise-train.workspace = true

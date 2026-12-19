@@ -8,6 +8,7 @@ use surprise_mimic::motion::Clip;
 use surprise_random::{Key, Keys};
 
 const BIN: usize = 50;
+pub const PROBE_TILE: u32 = 300;
 pub const PROBE_STEPS: usize = 750;
 
 pub struct Sampler {
@@ -193,11 +194,30 @@ impl Sampler {
         if probes.len() != steps.len() || steps.len() != fell.len() {
             return Err(Error::Invalid("invalid probe report".into()));
         }
+        self.record_probe_iter(probes.iter().copied(), steps, fell)
+    }
+
+    pub fn record_probe_starts(
+        &mut self,
+        probes: &[ProbeStart],
+        steps: &[u32],
+        fell: &[bool],
+    ) -> Result<()> {
+        if probes.len() != steps.len() || steps.len() != fell.len() {
+            return Err(Error::Invalid("invalid probe report".into()));
+        }
+        self.record_probe_iter(probes.iter().map(|p| (p.start, p.clip_start)), steps, fell)
+    }
+
+    fn record_probe_iter<I>(&mut self, probes: I, steps: &[u32], fell: &[bool]) -> Result<()>
+    where
+        I: IntoIterator<Item = (u32, u32)>,
+    {
         self.failures.resize(self.stat.len(), 0.);
         for weight in &mut self.failures {
             *weight *= 0.7;
         }
-        for ((&(start, first), &alive), &fall) in probes.iter().zip(steps).zip(fell) {
+        for (((start, first), &alive), &fall) in probes.into_iter().zip(steps).zip(fell) {
             if !fall {
                 continue;
             }
@@ -256,8 +276,23 @@ fn cumulative_sum(values: &mut [f32]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeTile {
+    tile: u32,
+    clip_start: u32,
+    clip_end: u32,
+}
+
+/// Drawn probe rollout start frame, clip start bound, and per-tile maximum step horizon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeStart {
+    pub start: u32,
+    pub clip_start: u32,
+    pub stop_steps: u32,
+}
+
 pub struct ProbeSchedule {
-    tiles: Vec<(u32, u32)>,
+    tiles: Vec<ProbeTile>,
     rng: ProbeRandom,
 }
 
@@ -270,7 +305,15 @@ impl ProbeSchedule {
                 .checked_add(c.frames)
                 .and_then(|end| end.checked_sub(1))
                 .ok_or_else(|| Error::Invalid("invalid clip extent".into()))?;
-            tiles.extend((c.start..last).step_by(300).map(|f| (f, c.start)));
+            tiles.extend(
+                (c.start..last)
+                    .step_by(PROBE_TILE as usize)
+                    .map(|f| ProbeTile {
+                        tile: f,
+                        clip_start: c.start,
+                        clip_end: last,
+                    }),
+            );
         }
         if tiles.is_empty() {
             return Err(Error::Invalid("no probe tiles".into()));
@@ -283,14 +326,36 @@ impl ProbeSchedule {
         Ok(Self { tiles, rng })
     }
 
+    #[must_use]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
     pub fn draw(&mut self, n: usize) -> Vec<(u32, u32)> {
+        self.draw_with_stops(n)
+            .into_iter()
+            .map(|p| (p.start, p.clip_start))
+            .collect()
+    }
+
+    pub fn draw_with_stops(&mut self, n: usize) -> Vec<ProbeStart> {
         let mut tiles = self.tiles.clone();
         self.rng.shuffle(&mut tiles);
+        let max_steps = u32::try_from(PROBE_STEPS).unwrap_or(u32::MAX);
         tiles
             .iter()
             .cycle()
             .take(n)
-            .map(|&(tile, first)| (tile.saturating_sub(self.rng.lead()).max(first), first))
+            .map(|t| {
+                let start = t.tile.saturating_sub(self.rng.lead()).max(t.clip_start);
+                let stop = t.tile.saturating_add(PROBE_TILE).min(t.clip_end);
+                let stop_steps = stop.saturating_sub(start).clamp(1, max_steps);
+                ProbeStart {
+                    start,
+                    clip_start: t.clip_start,
+                    stop_steps,
+                }
+            })
             .collect()
     }
 }
@@ -336,6 +401,50 @@ mod tests {
         assert_eq!(resumed.stat, sampler.stat);
         assert_eq!(resumed.past, sampler.past);
         assert!(resumed.failures.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn probe_schedule_tile_count_and_dynamic_stop_steps() -> Result<()> {
+        let clips = vec![
+            Clip {
+                name: "short".into(),
+                start: 0,
+                frames: 120,
+            },
+            Clip {
+                name: "long".into(),
+                start: 120,
+                frames: 950,
+            },
+        ];
+        let mut sched = ProbeSchedule::new(&clips, 0)?;
+        // short: 1 tile (0); long: 4 tiles (120, 420, 720, 1020)
+        assert_eq!(sched.tile_count(), 5);
+
+        let drawn = sched.draw_with_stops(sched.tile_count());
+        assert_eq!(drawn.len(), 5);
+        for p in &drawn {
+            assert!(p.stop_steps >= 1);
+            assert!(p.stop_steps as usize <= PROBE_STEPS);
+            if p.clip_start == 0 {
+                assert_eq!(p.start, 0);
+                assert_eq!(p.stop_steps, 119);
+            } else {
+                assert!(p.start >= 120);
+                assert!(p.start + p.stop_steps <= 120 + 949);
+            }
+        }
+
+        let valid = vec![true; 120 + 950];
+        let mut s_legacy = Sampler::new(&valid)?;
+        let mut s_struct = Sampler::new(&valid)?;
+        let legacy_pairs: Vec<(u32, u32)> = drawn.iter().map(|p| (p.start, p.clip_start)).collect();
+        let steps = vec![10, 20, 30, 40, 50];
+        let fell = vec![true, false, true, false, true];
+        s_legacy.record_probes(&legacy_pairs, &steps, &fell)?;
+        s_struct.record_probe_starts(&drawn, &steps, &fell)?;
+        assert_eq!(s_legacy.failures, s_struct.failures);
         Ok(())
     }
 }
