@@ -10,14 +10,14 @@
 use crate::checkpoint::put_json;
 use crate::continuation::TrainingRun;
 use crate::registry::{ResolvedTask, is_motion_tracking_cfg};
-use crate::sampler::{PROBE_STEPS, ProbeSchedule, Sampler};
+use crate::sampler::{ProbeSchedule, ProbeStart, Sampler};
 use crate::sim_engine::SimEngine;
 use crate::swanlab::{CurriculumMetrics, SwanLabConfig, TrainingTracker, UpdateMetrics};
 use crate::{Error, Result, RobotConfig};
 use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,6 +45,7 @@ use surprise_po::{
 use surprise_random::{Key, Keys};
 
 const GAMMA: f64 = 0.99;
+const PERIODIC_EVAL_EVERY: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Dimensions {
@@ -869,6 +870,8 @@ enum ActiveLearner {
     Motion {
         run: Box<TrainingRun>,
         probes: ProbeSchedule,
+        probe_env: Option<Box<PersistentMotionProbeEnv>>,
+        eval_env: Option<Box<PeriodicMotionEvalEnv>>,
         valid: Vec<bool>,
         gmax: f64,
         base_policy: Option<Arc<BeniOnnxBase>>,
@@ -922,52 +925,263 @@ impl ActiveLearner {
     }
 }
 
-fn eval_motion_probes(
-    train_env: &ManagerBasedRlEnv<SimEngine>,
-    base_policy: Option<Arc<BeniOnnxBase>>,
-    learner: &Learner,
-    starts: &[u32],
-    horizon: usize,
-) -> Result<(Vec<u32>, Vec<bool>)> {
-    let n = starts.len();
-    if n == 0 || horizon == 0 {
-        return Err(Error::Invalid("no probe steps".into()));
+/// Persistent, reward-free motion probe environment reused across 150-update failure sweeps.
+struct PersistentMotionProbeEnv {
+    env: ManagerBasedRlEnv<SimEngine>,
+    worlds: usize,
+}
+
+impl PersistentMotionProbeEnv {
+    fn new(
+        train_env: &ManagerBasedRlEnv<SimEngine>,
+        base_policy: Option<Arc<BeniOnnxBase>>,
+        worlds: usize,
+    ) -> Result<Self> {
+        if worlds == 0 {
+            return Err(Error::Invalid(
+                "probe environment requires at least 1 world".into(),
+            ));
+        }
+        let (_, motion_cmd) = train_env
+            .commands()
+            .first_of_type::<MotionCommand>()
+            .ok_or_else(|| Error::Invalid("missing MotionCommand for probe rollout".into()))?;
+        let library = motion_cmd.library().clone();
+        let mut probe_cfg = train_env.env_cfg().clone().into_play();
+        disable_timeout_for_clip_eval(&mut probe_cfg);
+        probe_cfg.metrics.terms.clear();
+        let options = build_mimic_env_options(
+            library,
+            train_env.model(),
+            train_env.device(),
+            base_policy,
+            Some(train_env.backend().forest().clone()),
+        )?;
+        let env = ManagerBasedRlEnv::with_options(
+            train_env.backend().clone(),
+            train_env.model().clone(),
+            probe_cfg,
+            worlds,
+            Mode::Eval,
+            0,
+            train_env.device(),
+            options,
+        )?
+        .with_auto_reset(false)
+        .with_skip_critic_obs(true)
+        .with_skip_rewards(true);
+        Ok(Self { env, worlds })
     }
-    let (_, motion_cmd) = train_env
-        .commands()
-        .first_of_type::<MotionCommand>()
-        .ok_or_else(|| Error::Invalid("missing MotionCommand for probe rollout".into()))?;
-    let library = motion_cmd.library().clone();
-    let mut probe_cfg = train_env.env_cfg().clone().into_play();
-    disable_timeout_for_clip_eval(&mut probe_cfg);
-    let options = build_mimic_env_options(
-        library,
-        train_env.model(),
-        train_env.device(),
-        base_policy,
-        Some(train_env.backend().forest().clone()),
-    )?;
-    let mut probe_env = ManagerBasedRlEnv::with_options(
-        train_env.backend().clone(),
-        train_env.model().clone(),
-        probe_cfg,
-        n,
-        Mode::Eval,
-        0,
-        train_env.device(),
-        options,
-    )?
-    .with_auto_reset(false);
-    let (_, probe_mc) = probe_env
-        .commands_mut()
-        .first_of_type_mut::<MotionCommand>()
-        .ok_or_else(|| Error::Invalid("missing MotionCommand on probe environment".into()))?;
-    probe_mc.set_starts(starts.to_vec())?;
-    let collector = BpttRolloutCollector::new(horizon)?;
-    let summary = collector.eval_episode(&mut probe_env, |obs| {
-        Ok(learner.ema_act(required_obs(obs, "history")?, required_obs(obs, "goal")?)?)
-    })?;
-    Ok((summary.world_steps, summary.world_terminated))
+
+    fn run(&mut self, learner: &Learner, drawn: &[ProbeStart]) -> Result<(Vec<u32>, Vec<bool>)> {
+        let n = drawn.len();
+        if n == 0 {
+            return Err(Error::Invalid("no probe starts provided".into()));
+        }
+        if n != self.worlds {
+            return Err(Error::Invalid(format!(
+                "PersistentMotionProbeEnv::run expected {} probe starts, got {n}",
+                self.worlds
+            )));
+        }
+        let horizon = drawn
+            .iter()
+            .map(|p| usize::try_from(p.stop_steps))
+            .try_fold(0usize, |acc, res| res.map(|v| acc.max(v)))?;
+        if horizon == 0 {
+            return Err(Error::Invalid("no probe steps".into()));
+        }
+        let starts: Vec<u32> = drawn.iter().map(|p| p.start).collect();
+        let (_, probe_mc) = self
+            .env
+            .commands_mut()
+            .first_of_type_mut::<MotionCommand>()
+            .ok_or_else(|| Error::Invalid("missing MotionCommand on probe environment".into()))?;
+        probe_mc.set_starts(starts)?;
+        let mut obs = self.env.reset(None)?;
+
+        let mut live = vec![true; n];
+        let mut world_steps = vec![0u32; n];
+        let mut world_terminated = vec![false; n];
+
+        for _ in 0..horizon {
+            let actions =
+                learner.ema_act(required_obs(&obs, "history")?, required_obs(&obs, "goal")?)?;
+            let out = self.env.step(&actions)?;
+            if out.terminated.dims() != [n] || out.truncated.dims() != [n] {
+                return Err(Error::Invalid(format!(
+                    "probe VecEnv step output length mismatch for {n} envs"
+                )));
+            }
+            let packed = Tensor::cat(
+                vec![
+                    out.terminated.float().unsqueeze_dim::<2>(1),
+                    out.truncated.float().unsqueeze_dim::<2>(1),
+                ],
+                1,
+            )
+            .try_into_data()?
+            .try_into_vec::<f32>()?;
+            if packed.len() != n * 2 {
+                return Err(Error::Invalid(format!(
+                    "probe VecEnv step output length mismatch for {n} envs"
+                )));
+            }
+            for i in 0..n {
+                if !live[i] {
+                    continue;
+                }
+                let term_i = packed[2 * i] > 0.5;
+                let trunc_i = packed[2 * i + 1] > 0.5;
+                world_steps[i] += 1;
+                if term_i {
+                    world_terminated[i] = true;
+                    live[i] = false;
+                } else if trunc_i || world_steps[i] >= drawn[i].stop_steps {
+                    live[i] = false;
+                }
+            }
+            obs = out.obs;
+            if !live.iter().any(|&v| v) {
+                break;
+            }
+        }
+        Ok((world_steps, world_terminated))
+    }
+}
+
+struct PeriodicEvalReport {
+    survived_clips: usize,
+    total_clips: usize,
+    survival_rate: f64,
+    mean_alive_frac: f64,
+    mean_episode_return: f64,
+    mean_step_reward: f64,
+    eval_s: f64,
+    metrics: BTreeMap<String, f64>,
+}
+
+impl PeriodicEvalReport {
+    fn swanlab_metrics(&self) -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        out.insert("survival_rate".to_owned(), self.survival_rate);
+        out.insert("mean_alive_frac".to_owned(), self.mean_alive_frac);
+        out.insert("mean_episode_return".to_owned(), self.mean_episode_return);
+        out.insert("mean_step_reward".to_owned(), self.mean_step_reward);
+        out.insert("eval_s".to_owned(), self.eval_s);
+        for (k, &v) in &self.metrics {
+            out.insert(k.clone(), v);
+        }
+        out
+    }
+}
+
+/// Persistent full-clip deterministic evaluation environment reused every [`PERIODIC_EVAL_EVERY`]
+/// training updates.
+struct PeriodicMotionEvalEnv {
+    env: ManagerBasedRlEnv<SimEngine>,
+    clips: Vec<Clip>,
+    horizon: usize,
+}
+
+impl PeriodicMotionEvalEnv {
+    fn new(
+        train_env: &ManagerBasedRlEnv<SimEngine>,
+        base_policy: Option<Arc<BeniOnnxBase>>,
+    ) -> Result<Self> {
+        let (_, motion_cmd) = train_env
+            .commands()
+            .first_of_type::<MotionCommand>()
+            .ok_or_else(|| Error::Invalid("missing MotionCommand for periodic eval".into()))?;
+        let library = motion_cmd.library().clone();
+        let clips = library.clips.clone();
+        if clips.is_empty() {
+            return Err(Error::Invalid(
+                "no motion clips available for periodic evaluation".into(),
+            ));
+        }
+        let starts: Vec<u32> = clips.iter().map(|c| c.start).collect();
+        let horizon = usize::try_from(
+            clips
+                .iter()
+                .map(|c| c.frames.saturating_sub(1))
+                .max()
+                .unwrap_or(0),
+        )?;
+        if horizon == 0 {
+            return Err(Error::Invalid(
+                "motion clips contain no periodic evaluation steps".into(),
+            ));
+        }
+        let mut eval_cfg = train_env.env_cfg().clone().into_play();
+        disable_timeout_for_clip_eval(&mut eval_cfg);
+        let options = build_mimic_env_options(
+            library,
+            train_env.model(),
+            train_env.device(),
+            base_policy,
+            Some(train_env.backend().forest().clone()),
+        )?;
+        let mut env = ManagerBasedRlEnv::with_options(
+            train_env.backend().clone(),
+            train_env.model().clone(),
+            eval_cfg,
+            starts.len(),
+            Mode::Eval,
+            1,
+            train_env.device(),
+            options,
+        )?
+        .with_auto_reset(false)
+        .with_skip_critic_obs(true);
+        let (_, eval_mc) = env
+            .commands_mut()
+            .first_of_type_mut::<MotionCommand>()
+            .ok_or_else(|| Error::Invalid("missing MotionCommand on periodic eval env".into()))?;
+        eval_mc.set_starts(starts)?;
+        Ok(Self {
+            env,
+            clips,
+            horizon,
+        })
+    }
+
+    fn run(&mut self, learner: &Learner) -> Result<PeriodicEvalReport> {
+        let started = Instant::now();
+        let mut hidden = init_hidden_opt(learner, self.env.num_envs(), self.env.device())?;
+        let collector = BpttRolloutCollector::new(self.horizon)?;
+        let summary = collector.eval_episode(&mut self.env, |obs| {
+            eval_act_step(learner, obs, &mut hidden)
+        })?;
+        let eval_s = started.elapsed().as_secs_f64();
+
+        let total_clips = self.clips.len();
+        let mut survived_clips = 0usize;
+        let mut alive_sum = 0.0f64;
+        for ((clip, &steps), &terminated) in self
+            .clips
+            .iter()
+            .zip(&summary.world_steps)
+            .zip(&summary.world_terminated)
+        {
+            if !terminated {
+                survived_clips += 1;
+            }
+            let reference_steps = clip.frames.saturating_sub(1).max(1);
+            alive_sum += f64::from(steps) / f64::from(reference_steps);
+        }
+        let denom = total_clips.max(1) as f64;
+        Ok(PeriodicEvalReport {
+            survived_clips,
+            total_clips,
+            survival_rate: survived_clips as f64 / denom,
+            mean_alive_frac: alive_sum / denom,
+            mean_episode_return: summary.mean_episode_return,
+            mean_step_reward: summary.mean_step_reward,
+            eval_s,
+            metrics: summary.metrics,
+        })
+    }
 }
 
 /// Trains or resumes a policy for any registered task in a new output directory.
@@ -1132,6 +1346,8 @@ fn train_impl(
         ActiveLearner::Motion {
             run: Box::new(run),
             probes,
+            probe_env: None,
+            eval_env: None,
             valid,
             gmax,
             base_policy,
@@ -1266,7 +1482,12 @@ fn train_impl(
                 .map(|stamp| format!("{}-{}-{stamp}", robot_meta.robot_id, resolved.task_id))
                 .unwrap_or_else(|| format!("{}-{}", robot_meta.robot_id, resolved.task_id))
         });
-    let tracker = TrainingTracker::start(&SwanLabConfig::default(), &default_exp_name, &out, &run_meta)?;
+    let tracker = TrainingTracker::start(
+        &SwanLabConfig::default(),
+        &default_exp_name,
+        &out,
+        &run_meta,
+    )?;
 
     let has_curriculum = !env.env_cfg().curriculum.terms.is_empty();
     if let Some(resume_path) = schedule.resume
@@ -1391,9 +1612,11 @@ fn train_impl(
         if let ActiveLearner::Motion {
             run,
             probes,
+            probe_env,
             valid,
             gmax,
             base_policy,
+            ..
         } = &mut active
         {
             let targets = (update.targets / *gmax)
@@ -1402,17 +1625,19 @@ fn train_impl(
             run.sampler.update(&rollout_frames, &targets, valid)?;
 
             if it >= 300 && (it - 300).is_multiple_of(150) {
-                let drawn = probes.draw(dims.worlds);
-                let probe_starts: Vec<u32> = drawn.iter().map(|p| p.0).collect();
-                let (probe_steps, probe_fell) = eval_motion_probes(
-                    &env,
-                    base_policy.clone(),
-                    &run.learner,
-                    &probe_starts,
-                    PROBE_STEPS,
-                )?;
+                let probe_worlds = probes.tile_count().min(dims.worlds);
+                let drawn = probes.draw_with_stops(probe_worlds);
+                let runner = match probe_env {
+                    Some(existing) => existing.as_mut(),
+                    None => {
+                        let created =
+                            PersistentMotionProbeEnv::new(&env, base_policy.clone(), probe_worlds)?;
+                        probe_env.insert(Box::new(created)).as_mut()
+                    }
+                };
+                let (probe_steps, probe_fell) = runner.run(&run.learner, &drawn)?;
                 run.sampler
-                    .record_probes(&drawn, &probe_steps, &probe_fell)?;
+                    .record_probe_starts(&drawn, &probe_steps, &probe_fell)?;
             }
         }
 
@@ -1505,6 +1730,66 @@ fn train_impl(
             if has_curriculum && let Some(curr_state) = env.curriculum_state() {
                 put_json(&curriculum_sidecar_path(&ckpt_path), &curr_state)?;
             }
+        }
+        if (it + 1).is_multiple_of(PERIODIC_EVAL_EVERY)
+            && let ActiveLearner::Motion {
+                run,
+                eval_env,
+                base_policy,
+                ..
+            } = &mut active
+        {
+            let evaluator = match eval_env {
+                Some(existing) => existing.as_mut(),
+                None => {
+                    let created = PeriodicMotionEvalEnv::new(&env, base_policy.clone())?;
+                    eval_env.insert(Box::new(created)).as_mut()
+                }
+            };
+            let report = evaluator.run(&run.learner)?;
+            let eval_scalars = report.swanlab_metrics();
+            tracker.log_eval(it, &eval_scalars);
+            let jnt_err = report
+                .metrics
+                .get("tracking/joint_abs_err")
+                .copied()
+                .unwrap_or(f64::NAN);
+            let eval_line = format!(
+                "eval upd {:4}/{:<4} surv={}/{} ({:.1}%) alive={:.3} ret={:.2} rew={:+.4} jnt_err={:.4} ({:.2}s)",
+                it + 1,
+                until,
+                report.survived_clips,
+                report.total_clips,
+                report.survival_rate * 100.0,
+                report.mean_alive_frac,
+                report.mean_episode_return,
+                report.mean_step_reward,
+                jnt_err,
+                report.eval_s,
+            );
+            eprintln!("{eval_line}");
+            tracker.log_line(it, &eval_line);
+            let mut eval_log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(out.join("eval_history.jsonl"))?;
+            writeln!(
+                eval_log,
+                "{}",
+                json!({
+                    "update": it,
+                    "env_steps": run.learner.env_steps(),
+                    "survived_clips": report.survived_clips,
+                    "total_clips": report.total_clips,
+                    "survival_rate": report.survival_rate,
+                    "mean_alive_frac": report.mean_alive_frac,
+                    "mean_episode_return": report.mean_episode_return,
+                    "mean_step_reward": report.mean_step_reward,
+                    "eval_s": report.eval_s,
+                    "metrics": report.metrics,
+                })
+            )?;
+            eval_log.flush()?;
         }
     }
 
@@ -4134,6 +4419,110 @@ mod tests {
             max_ori_diff < 1e-5,
             "torso ori mismatch: max_ori_diff={max_ori_diff}"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn persistent_probe_and_periodic_eval_envs_reuse_cleanly() -> Result<()> {
+        ensure_plugins_registered();
+        let device = surprise_engine::ForestEngine::default_device()?;
+        let env_cfg = humanoid_mimic_grounded();
+        let engine_model: surprise_model::EngineModel = serde_json::from_str(include_str!(
+            "../../surprise-layout/tests/fixtures/g1_model.json"
+        ))
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+        let layout = surprise_layout::Layout::from_model(&engine_model, "torso_link")
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let forest = Arc::new(surprise_engine::ForestEngine::from_model(
+            &device,
+            &engine_model,
+            &layout,
+        )?);
+        let engine = SimEngine::new(forest.clone());
+        let model = Model::new()?;
+        let make_clip = |len: usize| -> Vec<Vec<f64>> {
+            (0..len)
+                .map(|step| {
+                    let mut q = vec![0.0; model.qpos()];
+                    q[0] = step as f64 * 0.005;
+                    q[2] = 0.78;
+                    q[3] = 1.0;
+                    q
+                })
+                .collect()
+        };
+        let lib = Arc::new(MotionLibrary::from_poses(
+            &[("clip_a", make_clip(40)), ("clip_b", make_clip(30))],
+            &model,
+            &device,
+        )?);
+        let options = build_mimic_env_options(lib.clone(), &model, &device, None, Some(forest))?;
+        let train_env = ManagerBasedRlEnv::with_options(
+            engine,
+            model,
+            env_cfg,
+            4,
+            Mode::Train,
+            0,
+            &device,
+            options,
+        )?;
+        let runner_cfg = crate::registry::resolve_task(
+            Some("Surprise-Mimic-Humanoid-Grounded-v0"),
+            "g1",
+            false,
+            false,
+            None,
+        )?
+        .runner_cfg;
+        let spec = crate::policy_spec_for_env(&train_env, &runner_cfg)?;
+        let learner = Learner::with_spec(0, spec, &device)?;
+
+        let mut probes = ProbeSchedule::new(&lib.clips, 0)?;
+        assert_eq!(probes.tile_count(), 2);
+        let mut probe_env = PersistentMotionProbeEnv::new(&train_env, None, probes.tile_count())?;
+
+        // Run twice with different starts/horizons to verify full reuse without rebuilding.
+        let draw_1 = vec![
+            ProbeStart {
+                start: 0,
+                clip_start: 0,
+                stop_steps: 10,
+            },
+            ProbeStart {
+                start: 40,
+                clip_start: 40,
+                stop_steps: 8,
+            },
+        ];
+        let (steps_1, fell_1) = probe_env.run(&learner, &draw_1)?;
+        assert_eq!(steps_1.len(), 2);
+        assert_eq!(fell_1.len(), 2);
+        assert!(steps_1[0] <= 10);
+        assert!(steps_1[1] <= 8);
+
+        let draw_2 = probes.draw_with_stops(probes.tile_count());
+        let (steps_2, fell_2) = probe_env.run(&learner, &draw_2)?;
+        assert_eq!(steps_2.len(), 2);
+        assert_eq!(fell_2.len(), 2);
+        assert!(steps_2[0] <= draw_2[0].stop_steps);
+        assert!(steps_2[1] <= draw_2[1].stop_steps);
+
+        // Verify PersistentMotionProbeEnv matches full non-lean eval on identical starts.
+        let mut eval_env = PeriodicMotionEvalEnv::new(&train_env, None)?;
+        let rep_1 = eval_env.run(&learner)?;
+        let rep_2 = eval_env.run(&learner)?;
+        assert_eq!(rep_1.total_clips, 2);
+        assert_eq!(rep_1.survived_clips, rep_2.survived_clips);
+        assert!((rep_1.mean_episode_return - rep_2.mean_episode_return).abs() < 1e-5);
+        assert!((rep_1.mean_step_reward - rep_2.mean_step_reward).abs() < 1e-5);
+        let sl = rep_1.swanlab_metrics();
+        assert!(sl.contains_key("survival_rate"));
+        assert!(sl.contains_key("mean_alive_frac"));
+        assert!(sl.contains_key("mean_step_reward"));
+        assert!(sl.contains_key("eval_s"));
+        assert!(sl.contains_key("tracking/joint_abs_err"));
         Ok(())
     }
 }

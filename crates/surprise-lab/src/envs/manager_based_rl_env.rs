@@ -477,6 +477,7 @@ pub struct ManagerBasedRlEnv<B: PhysicsBackend> {
     step_count: u64,
     auto_reset: bool,
     skip_critic_obs: bool,
+    skip_rewards: bool,
     nominal_z: f64,
     nominal_qpos: Tensor<2>,
     soft_lo: Tensor<2>,
@@ -770,6 +771,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             step_count: 0,
             auto_reset: true,
             skip_critic_obs: false,
+            skip_rewards: false,
             nominal_z,
             nominal_qpos,
             soft_lo,
@@ -1026,6 +1028,20 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     #[must_use]
     pub fn with_skip_critic_obs(mut self, skip: bool) -> Self {
         self.set_skip_critic_obs(skip);
+        self
+    }
+
+    /// Configures whether reward evaluation is skipped during forward steps (returning zero
+    /// rewards while still evaluating observations and terminations). Useful for lean failure
+    /// probes that only inspect survival and termination frames.
+    pub fn set_skip_rewards(&mut self, skip: bool) {
+        self.skip_rewards = skip;
+    }
+
+    /// Builder-style configuration for [`Self::set_skip_rewards`].
+    #[must_use]
+    pub fn with_skip_rewards(mut self, skip: bool) -> Self {
+        self.set_skip_rewards(skip);
         self
     }
 
@@ -2136,20 +2152,19 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 pre_fk_leaves.as_ref(),
                 true,
             );
-            let rew_out = self.rewards.compute(
-                &pre_view,
-                Some(self.curriculum.reward_multipliers()),
-                self.metrics.tracks_reward_breakdown(),
-            )?;
+            let (reward, reward_terms) = if self.skip_rewards {
+                (Tensor::zeros([self.num_envs], &self.device), Vec::new())
+            } else {
+                let rew_out = self.rewards.compute(
+                    &pre_view,
+                    Some(self.curriculum.reward_multipliers()),
+                    self.metrics.tracks_reward_breakdown(),
+                )?;
+                (sanitize(rew_out.total), rew_out.breakdown)
+            };
             let (term, trunc) = self.terminations.compute(&pre_view)?;
             let pre_fk = pre_view.take_kinematics_leaves();
-            (
-                sanitize(rew_out.total),
-                rew_out.breakdown,
-                term,
-                trunc,
-                pre_fk,
-            )
+            (reward, reward_terms, term, trunc, pre_fk)
         };
         let done = terminated.clone().bool_or(truncated.clone());
 
@@ -5066,6 +5081,61 @@ mod tests {
         assert_eq!(fk_vjp_calls.load(Ordering::SeqCst), 2);
         assert_eq!(obs_post_step_seen.load(Ordering::SeqCst), 0);
         assert_eq!(rew_post_step_seen.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn skip_rewards_returns_zero_rewards_with_identical_terminations() -> Result<()> {
+        let d = Device::flex();
+        let cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let mut full_env = ManagerBasedRlEnv::new(
+            MockPhysicsBackend {
+                dt: 0.02,
+                vel_decay: 0.95,
+            },
+            Model::new()?,
+            cfg.clone(),
+            2,
+            Mode::Eval,
+            7,
+            &d,
+        )?
+        .with_auto_reset(false);
+        let mut lean_env = ManagerBasedRlEnv::new(
+            MockPhysicsBackend {
+                dt: 0.02,
+                vel_decay: 0.95,
+            },
+            Model::new()?,
+            cfg,
+            2,
+            Mode::Eval,
+            7,
+            &d,
+        )?
+        .with_auto_reset(false)
+        .with_skip_critic_obs(true)
+        .with_skip_rewards(true);
+
+        let _ = full_env.reset(None)?;
+        let lean_obs0 = lean_env.reset(None)?;
+        assert!(!lean_obs0.contains_key("critic"));
+
+        let act = Tensor::zeros([2, full_env.action_spec().dim], &d);
+        let full_out = full_env.step(&act)?;
+        let lean_out = lean_env.step(&act)?;
+
+        assert_eq!(floats(lean_out.reward)?, vec![0.0, 0.0]);
+        assert!(floats(full_out.reward)?.iter().any(|&v| v.abs() > 1e-6));
+        assert_eq!(
+            floats(full_out.terminated.float())?,
+            floats(lean_out.terminated.float())?
+        );
+        assert_eq!(
+            floats(full_out.truncated.float())?,
+            floats(lean_out.truncated.float())?
+        );
+        assert!(!lean_out.obs.contains_key("critic"));
         Ok(())
     }
 }

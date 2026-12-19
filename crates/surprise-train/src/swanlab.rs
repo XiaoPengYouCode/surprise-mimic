@@ -86,7 +86,10 @@ fn parse_dotenv_str(content: &str) -> BTreeMap<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
@@ -181,9 +184,9 @@ impl TrainingTracker {
         run_meta: &Value,
     ) -> Result<Self> {
         let dotenv = load_dotenv();
-        let mode = cfg.mode.or_else(|| {
-            env_or_dotenv("SWANLAB_MODE", &dotenv).and_then(|raw| parse_mode(&raw))
-        });
+        let mode = cfg
+            .mode
+            .or_else(|| env_or_dotenv("SWANLAB_MODE", &dotenv).and_then(|raw| parse_mode(&raw)));
         if mode == Some(SwanLabMode::Disabled) {
             return Ok(Self { run: None });
         }
@@ -324,10 +327,7 @@ impl TrainingTracker {
             points.push(("perf/backward_s", m.backward_s));
             points.push(("perf/optimizer_s", m.optimizer_s));
             if m.step_s > 0.0 && m.window_env_steps > 0 {
-                points.push((
-                    "perf/env_steps_per_s",
-                    m.window_env_steps as f64 / m.step_s,
-                ));
+                points.push(("perf/env_steps_per_s", m.window_env_steps as f64 / m.step_s));
             }
             if let Some(curr) = m.curriculum {
                 points.push(("curriculum/mean_terrain_level", curr.mean_terrain_level));
@@ -348,6 +348,39 @@ impl TrainingTracker {
         #[cfg(not(feature = "swanlab"))]
         {
             let _ = m;
+        }
+    }
+
+    /// Logs periodic deterministic evaluation metrics under the `eval/` section (non-blocking).
+    pub fn log_eval(&self, update: usize, metrics: &BTreeMap<String, f64>) {
+        #[cfg(feature = "swanlab")]
+        {
+            let Some(run) = &self.run else {
+                return;
+            };
+            if metrics.is_empty() {
+                return;
+            }
+            let step = i64::try_from(update).unwrap_or(i64::MAX);
+            let owned: Vec<(String, f64)> = metrics
+                .iter()
+                .map(|(k, &v)| {
+                    let key = if k.starts_with("eval/") {
+                        k.clone()
+                    } else {
+                        format!("eval/{k}")
+                    };
+                    (key, v)
+                })
+                .collect();
+            let points: Vec<(&str, f64)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            if let Err(err) = run.log(step, points) {
+                eprintln!("SwanLab warning: failed queuing eval metrics at update {update}: {err}");
+            }
+        }
+        #[cfg(not(feature = "swanlab"))]
+        {
+            let _ = (update, metrics);
         }
     }
 
@@ -396,9 +429,18 @@ mod tests {
         let parsed = parse_dotenv_str(
             "\n# comment\nSWANLAB_API_KEY=abc123\nexport SWANLAB_PROJECT=\"my-proj\"\nSWANLAB_MODE='offline' # trailing\n",
         );
-        assert_eq!(parsed.get("SWANLAB_API_KEY").map(String::as_str), Some("abc123"));
-        assert_eq!(parsed.get("SWANLAB_PROJECT").map(String::as_str), Some("my-proj"));
-        assert_eq!(parsed.get("SWANLAB_MODE").map(String::as_str), Some("offline"));
+        assert_eq!(
+            parsed.get("SWANLAB_API_KEY").map(String::as_str),
+            Some("abc123")
+        );
+        assert_eq!(
+            parsed.get("SWANLAB_PROJECT").map(String::as_str),
+            Some("my-proj")
+        );
+        assert_eq!(
+            parsed.get("SWANLAB_MODE").map(String::as_str),
+            Some("offline")
+        );
     }
 
     #[cfg(feature = "swanlab")]
@@ -409,7 +451,8 @@ mod tests {
             mode: Some(SwanLabMode::Offline),
             ..SwanLabConfig::default()
         };
-        let meta = serde_json::json!({ "task_id": "Surprise-Mimic-Humanoid-Flat-v0", "worlds": 2048 });
+        let meta =
+            serde_json::json!({ "task_id": "Surprise-Mimic-Humanoid-Flat-v0", "worlds": 2048 });
         let tracker = TrainingTracker::start(&cfg, "g1_mimic_unitree43", dir.path(), &meta)
             .expect("start offline tracker");
 
@@ -435,10 +478,15 @@ mod tests {
             curriculum: None,
         });
         tracker.log_line(42, "upd 42/1000 rew=+0.0950");
+        let mut eval_metrics = BTreeMap::new();
+        eval_metrics.insert("survival_rate".into(), 1.0);
+        eval_metrics.insert("tracking/joint_abs_err".into(), 0.081);
+        tracker.log_eval(42, &eval_metrics);
         tracker.finish();
 
         let saved: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("swanlab_run.json")).expect("read swanlab_run.json"),
+            &std::fs::read_to_string(dir.path().join("swanlab_run.json"))
+                .expect("read swanlab_run.json"),
         )
         .expect("parse swanlab_run.json");
         assert_eq!(saved["project"], DEFAULT_SWANLAB_PROJECT);
