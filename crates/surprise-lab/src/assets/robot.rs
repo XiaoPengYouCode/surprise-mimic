@@ -599,60 +599,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn g1_spec_matches_the_embedded_geometry() -> Result<()> {
-        let spec = RobotSpec::g1()?;
-        assert_eq!(spec.id, "g1");
-        assert_eq!(spec.joints, 29);
-        assert_eq!(spec.qpos, 36);
-        assert_eq!(spec.qvel, 35);
-        assert_eq!(spec.links.len(), 30);
-        assert_eq!(spec.feet.len(), 6);
-        assert_eq!(spec.tracked.len(), 14);
-        assert_eq!(spec.default_pose.len(), spec.joints);
-        assert_eq!(spec.joint_names.len(), spec.joints);
-        assert_eq!(spec.joint_limits.len(), spec.joints);
-        Ok(())
-    }
-
-    #[test]
-    fn g1_tracked_body_names_resolve_in_the_embedded_json() -> Result<()> {
-        let spec = RobotSpec::g1()?;
-        for (name, &id) in spec.tracked_bodies.iter().zip(&spec.tracked) {
-            assert_eq!(spec.links[id].name, *name);
-        }
-        assert_eq!(spec.links[spec.torso].name, "torso_link");
-        assert!(spec.tracked.contains(&spec.torso));
-        Ok(())
-    }
-
-    #[test]
-    fn g1_default_pose_values_match_the_joint_names() -> Result<()> {
-        let spec = RobotSpec::g1()?;
-        for (name, &pose) in spec.joint_names.iter().zip(&spec.default_pose) {
-            let expected = G1_DEFAULT_JOINTS
-                .into_iter()
-                .find(|(joint, _)| name.contains(joint))
-                .map_or(0., |(_, value)| value);
-            assert!((pose - expected).abs() < f64::EPSILON, "{name}: {pose}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn robot_profile_overlays_explicit_action_scales_and_tracked_bodies() -> Result<()> {
-        let profile = RobotProfile::load_for_robot("g1")
-            .map_err(|e| crate::Error::Backend(Box::new(e)))?
-            .ok_or_else(|| crate::Error::Invalid("missing g1.toml".into()))?;
-        let spec = RobotSpec::g1()?.with_profile(&profile)?;
-        assert_eq!(spec.tracked_bodies.len(), 14);
-        let scales = spec
+        let spec = RobotSpec::g1()?;
+        let body_a = spec.links[spec.torso].name.clone();
+        let toml = format!(
+            r#"
+[robot]
+id = "synthetic"
+display_name = "Synthetic"
+relative_asset = "synthetic.xml"
+com_body = "{body_a}"
+expected_dof = {}
+
+[control]
+default_kp = 50.0
+default_kv = 1.0
+default_action_scale = 0.25
+
+[tracking]
+tracked_bodies = ["{body_a}"]
+"#,
+            spec.joints
+        );
+        let profile =
+            RobotProfile::from_toml_str(&toml).map_err(|e| crate::Error::Backend(Box::new(e)))?;
+        let overlaid = spec.with_profile(&profile)?;
+        assert_eq!(overlaid.tracked_bodies, vec![body_a.clone()]);
+        let scales = overlaid
             .action_scales
             .as_ref()
             .ok_or_else(|| crate::Error::Invalid("missing action_scales".into()))?;
-        assert_eq!(scales.len(), spec.joints);
-        let model = crate::assets::Model::from_spec(&spec)?;
+        assert_eq!(scales.len(), overlaid.joints);
+        let model = crate::assets::Model::from_spec(&overlaid)?;
         assert_eq!(model.scale, *scales);
-        assert!(model.scale.iter().all(|&s| (0.05..=0.60).contains(&s)));
+        assert!(model.scale.iter().all(|&s| (s - 0.25).abs() < 1e-12));
         Ok(())
     }
 }

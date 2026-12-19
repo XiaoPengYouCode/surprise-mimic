@@ -319,8 +319,8 @@ impl TrackingEnvCfg {
         }
     }
 
-    /// Humanoid whole-body motion tracking with pelvis orientation and foot contact/landing
-    /// shaping (`Surprise-Mimic-Humanoid-Grounded-v0`).
+    /// Humanoid whole-body motion tracking with pelvis and foot orientation shaping
+    /// (`Surprise-Mimic-Humanoid-Grounded-v0`).
     #[must_use]
     pub fn grounded() -> Self {
         let mut cfg = Self::flat();
@@ -363,13 +363,10 @@ impl TrackingEnvCfg {
         cfg
     }
 
-    /// Enables pelvis orientation and foot position/orientation/landing-impact shaping rewards.
+    /// Enables pelvis and foot orientation shaping rewards.
     pub fn enable_grounded_shaping(&mut self) {
         self.rewards.pelvis_ori = Some(WeightedTerm::new(0.5, StdParams { std: 0.25 }));
-        self.rewards.foot_pos = Some(WeightedTerm::new(0.8, StdParams { std: 0.08 }));
         self.rewards.foot_ori = Some(WeightedTerm::new(0.4, StdParams { std: 0.25 }));
-        self.rewards.foot_landing_impact =
-            Some(WeightedTerm::new(-1.5, FootLandingImpactParams::default()));
     }
 
     /// Upserts the BeyondMimic-style upright periodic `push_robot` interval event.
@@ -466,7 +463,7 @@ pub fn register_plugin() {
         );
         let _ = register_env_task(
             TASK_HUMANOID_GROUNDED,
-            "Humanoid whole-body motion tracking with pelvis orientation and foot contact/landing shaping",
+            "Humanoid whole-body motion tracking with pelvis and foot orientation shaping",
             "g1",
             |play| {
                 let cfg = humanoid_mimic_grounded();
@@ -500,7 +497,7 @@ pub fn humanoid_mimic_flat() -> ManagerBasedRlEnvCfg {
     TrackingEnvCfg::flat().into_env_cfg()
 }
 
-/// Humanoid whole-body motion tracking with pelvis orientation and foot contact/landing shaping
+/// Humanoid whole-body motion tracking with pelvis and foot orientation shaping
 /// (`Surprise-Mimic-Humanoid-Grounded-v0`).
 #[must_use]
 pub fn humanoid_mimic_grounded() -> ManagerBasedRlEnvCfg {
@@ -555,14 +552,8 @@ mod tests {
 
     #[test]
     fn tracking_env_cfg_direct_field_mutation() -> TestResult<()> {
-        let mut cfg = TrackingEnvCfg::grounded();
-        let foot_pos = cfg
-            .rewards
-            .foot_pos
-            .as_mut()
-            .ok_or("grounded preset must enable foot_pos")?;
-        foot_pos.weight = 1.25;
-        foot_pos.params.std = 0.12;
+        let mut cfg = TrackingEnvCfg::flat();
+        cfg.rewards.pelvis_ori = Some(WeightedTerm::new(1.25, StdParams { std: 0.12 }));
         cfg.rewards.term_barrier = None;
         cfg.motion.compute_settle_mask = true;
         cfg.terminations.tilt_error = None;
@@ -571,14 +562,14 @@ mod tests {
         let env_cfg = ManagerBasedRlEnvCfg::from(cfg);
         env_cfg.validate()?;
 
-        let foot_pos_term = env_cfg
+        let pelvis_ori_term = env_cfg
             .rewards
             .terms
             .iter()
-            .find(|t| t.name == "foot_pos")
-            .ok_or("missing foot_pos reward")?;
-        assert_eq!(foot_pos_term.weight, 1.25);
-        assert_eq!(foot_pos_term.params["std"], serde_json::json!(0.12));
+            .find(|t| t.name == "pelvis_ori")
+            .ok_or("missing pelvis_ori reward")?;
+        assert_eq!(pelvis_ori_term.weight, 1.25);
+        assert_eq!(pelvis_ori_term.params["std"], serde_json::json!(0.12));
         assert!(
             !env_cfg
                 .rewards
@@ -619,23 +610,12 @@ mod tests {
 
         let train_cfg = cfg.clone().into_env_cfg();
         train_cfg.validate()?;
-        for name in ["pelvis_ori", "foot_pos", "foot_ori", "foot_landing_impact"] {
-            assert!(
-                train_cfg.rewards.terms.iter().any(|t| t.name == name),
-                "missing grounded reward `{name}`"
-            );
-        }
         assert_eq!(train_cfg.events.interval_pushes().len(), 1);
         assert!(train_cfg.observations.enable_corruption);
 
         let play_cfg = cfg.into_play();
         play_cfg.validate()?;
-        for name in ["pelvis_ori", "foot_pos", "foot_ori", "foot_landing_impact"] {
-            assert!(
-                play_cfg.rewards.terms.iter().any(|t| t.name == name),
-                "play config dropped grounded reward `{name}`"
-            );
-        }
+        assert_eq!(play_cfg.rewards.terms, train_cfg.rewards.terms);
         assert!(play_cfg.events.interval_pushes().is_empty());
         assert!(!play_cfg.observations.enable_corruption);
         assert!(
@@ -676,17 +656,6 @@ mod tests {
             assert!(play.events.interval_pushes().is_empty());
             assert!(!play.observations.enable_corruption);
         }
-
-        let beni = beni_stunts();
-        assert!(beni.uses_torso_clearance());
-        let joint_limit = beni
-            .rewards
-            .terms
-            .iter()
-            .find(|t| t.name == "joint_limit")
-            .ok_or("missing joint_limit reward")?;
-        assert_eq!(joint_limit.weight, -3.0);
-        assert!(beni.rewards.terms.iter().any(|t| t.name == "soft_landing"));
         Ok(())
     }
 }

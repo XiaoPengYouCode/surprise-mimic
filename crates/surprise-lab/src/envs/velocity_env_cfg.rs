@@ -872,25 +872,26 @@ mod tests {
     -> Result<()> {
         let mut cfg = LocomotionVelocityEnvCfg::velocity_flat();
 
-        // Direct weight and param mutation on weighted reward terms.
-        let track_lin = cfg
-            .rewards
-            .track_lin_vel_xy
-            .as_mut()
-            .expect("velocity_flat defines track_lin_vel_xy");
-        track_lin.weight = 3.25;
-        track_lin.params.std = 0.25;
+        // Direct weight and param assignment on weighted reward terms.
+        cfg.rewards.track_lin_vel_xy = Some(WeightedTerm::new(
+            3.25,
+            TrackVelParams {
+                std: 0.25,
+                command_name: None,
+            },
+        ));
 
         // Disabling a reward term via `None`.
         cfg.rewards.alive = None;
 
-        // Direct command bound mutation.
-        let base_vel = cfg
-            .commands
-            .base_velocity
-            .as_mut()
-            .expect("velocity_flat defines base_velocity");
-        base_vel.lin_vel_x = [-0.25, 2.0];
+        // Direct command bound assignment.
+        cfg.commands.base_velocity = Some(VelocityCommandParams {
+            lin_vel_x: [-0.25, 2.0],
+            lin_vel_y: [0.0, 0.0],
+            ang_vel_z: [-1.0, 1.0],
+            resample_prob: 0.005,
+            standing_prob: 0.1,
+        });
 
         // Direct termination threshold mutation.
         cfg.terminations.base_height_below_ratio = Some(0.35);
@@ -934,10 +935,8 @@ mod tests {
 
     #[test]
     fn empty_commands_emit_null_command_and_into_play_cleans_eval_config() -> Result<()> {
-        let cfg = LocomotionVelocityEnvCfg::standup_serialleg();
-        assert!(cfg.commands.base_velocity.is_none());
-        assert!(cfg.commands.jump.is_none());
-        assert!(cfg.commands.extra.is_empty());
+        let mut cfg = LocomotionVelocityEnvCfg::standup_serialleg();
+        cfg.commands = LocomotionCommandsCfg::default();
 
         let env_cfg = cfg.clone().into_env_cfg();
         assert_eq!(env_cfg.commands.terms.len(), 1);

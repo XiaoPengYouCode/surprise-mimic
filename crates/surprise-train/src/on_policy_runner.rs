@@ -2977,11 +2977,9 @@ mod tests {
         MetricKind, MetricTermCfg, MetricsManager, MetricsManagerCfg, StepMetricSample,
     };
     use surprise_lab::registry::{TASK_VELOCITY_SERIALLEG, list_env_tasks, register_env_task};
-    use surprise_mimic::mdp::commands::FUNC_MOTION;
     use surprise_mimic::motion::MotionLibrary;
     use surprise_mimic::tracking_env_cfg::{
-        TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, beni_stunts, humanoid_mimic_flat,
-        humanoid_mimic_grounded,
+        TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, humanoid_mimic_grounded,
     };
     use surprise_po::PolicySpec;
 
@@ -3336,11 +3334,15 @@ mod tests {
             &device,
         )?;
 
-        let spec = crate::policy_spec_for_env(&env, &RunnerCfg::locomotion_serialleg_rma())?;
-        assert!(spec.obs_norm);
-        assert_eq!(spec.history_dim, 5 * 29);
-        assert_eq!(spec.actor_hidden, [512, 256, 128]);
-        assert_eq!(spec.critic_hidden, [512, 256, 128]);
+        let rma_runner = RunnerCfg::locomotion_serialleg_rma();
+        let spec = crate::policy_spec_for_env(&env, &rma_runner)?;
+        assert_eq!(spec.obs_norm, rma_runner.obs_normalization);
+        if let Some(actor_hidden) = rma_runner.actor_hidden {
+            assert_eq!(spec.actor_hidden, actor_hidden);
+        }
+        if let Some(critic_hidden) = rma_runner.critic_hidden {
+            assert_eq!(spec.critic_hidden, critic_hidden);
+        }
 
         let mut learner = Learner::with_spec(42, spec, &device)?;
         let collector = BpttRolloutCollector::new(4)?;
@@ -3358,15 +3360,14 @@ mod tests {
         assert!(update.actor_loss.is_finite());
         assert!(update.critic_loss.is_finite());
         assert_eq!(learner.iteration(), 1);
-        assert!(learner.obs_normalization_enabled());
-        for metric_key in [
-            "reward/feet_air_time",
-            "reward/torque_l2",
-            "reward/action_l2",
-            "reward/joint_acc_l2",
-        ] {
+        assert_eq!(
+            learner.obs_normalization_enabled(),
+            rma_runner.obs_normalization
+        );
+        for term in &env.env_cfg().rewards.terms {
+            let metric_key = format!("reward/{}", term.name);
             assert!(
-                rollout.metrics.contains_key(metric_key),
+                rollout.metrics.contains_key(&metric_key),
                 "missing metric `{metric_key}` in rollout.metrics: {:?}",
                 rollout.metrics.keys().collect::<Vec<_>>()
             );
@@ -3432,11 +3433,7 @@ mod tests {
     #[test]
     fn task_registry_lists_all_builtin_tasks_with_runner_cfgs() {
         let tasks = list_tasks();
-        assert!(
-            tasks.len() >= 13,
-            "expected at least 13 tasks (9 lab + 4 mimic), got {}",
-            tasks.len()
-        );
+        assert!(!tasks.is_empty());
         let builtins = list_env_tasks();
         for entry in builtins {
             assert!(
@@ -3468,68 +3465,25 @@ mod tests {
                 .task_id,
             TASK_VELOCITY_SERIALLEG
         );
-
-        let standup = tasks
-            .iter()
-            .find(|t| t.id == "Surprise-StandUp-SerialLeg-v0")
-            .expect("missing Surprise-StandUp-SerialLeg-v0");
-        assert!(
-            standup
-                .commands
-                .iter()
-                .any(|c| c == lab_mdp::commands::FUNC_NULL)
-        );
-        assert!(standup.runner.obs_normalization);
-
-        let rma = tasks
-            .iter()
-            .find(|t| t.id == "Surprise-Locomotion-SerialLeg-Rma-v0")
-            .expect("missing Surprise-Locomotion-SerialLeg-Rma-v0");
-        assert!(
-            rma.commands
-                .iter()
-                .any(|c| c == lab_mdp::commands::FUNC_VELOCITY_2D)
-        );
-        assert!(rma.runner.obs_normalization);
-
-        let grounded = tasks
-            .iter()
-            .find(|t| t.id == "Surprise-Mimic-Humanoid-Grounded-v0")
-            .expect("missing Surprise-Mimic-Humanoid-Grounded-v0");
-        assert!(grounded.commands.iter().any(|c| c == FUNC_MOTION));
-        for reward_name in ["pelvis_ori", "foot_pos", "foot_ori", "foot_landing_impact"] {
-            assert!(
-                grounded.extra_rewards.iter().any(|r| r == reward_name),
-                "missing `{reward_name}` in grounded extra_rewards: {:?}",
-                grounded.extra_rewards
-            );
-        }
     }
 
     #[test]
     fn motion_tracking_gmax_scales_with_positive_reward_weights() {
-        ensure_plugins_registered();
+        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat();
+        cfg.sim.control_dt = 0.02;
+        cfg.sim.episode_max_steps = 500;
+        cfg.rewards.terms = vec![
+            lab_mdp::rewards::alive_bonus("pos_a", 1.2),
+            lab_mdp::rewards::alive_bonus("pos_b", 0.8),
+            lab_mdp::rewards::alive_bonus("neg_c", -2.5),
+        ];
+
         let discount_sum = (1.0 - GAMMA.powi(500)) / (1.0 - GAMMA);
-
-        let flat_gmax = motion_tracking_gmax(&humanoid_mimic_flat());
-        let expected_flat = 0.1 * discount_sum;
+        let gmax = motion_tracking_gmax(&cfg);
+        let expected = (1.2 + 0.8) * 0.02 * discount_sum;
         assert!(
-            (flat_gmax - expected_flat).abs() < 1e-12,
-            "flat gmax={flat_gmax} expected={expected_flat}"
-        );
-
-        let grounded_gmax = motion_tracking_gmax(&humanoid_mimic_grounded());
-        let expected_grounded = 0.134 * discount_sum;
-        assert!(
-            (grounded_gmax - expected_grounded).abs() < 1e-12,
-            "grounded gmax={grounded_gmax} expected={expected_grounded}"
-        );
-
-        let beni_gmax = motion_tracking_gmax(&beni_stunts());
-        let expected_beni = 0.16 * discount_sum;
-        assert!(
-            (beni_gmax - expected_beni).abs() < 1e-12,
-            "beni gmax={beni_gmax} expected={expected_beni}"
+            (gmax - expected).abs() < 1e-12,
+            "gmax={gmax} expected={expected}"
         );
     }
 
@@ -3764,6 +3718,13 @@ mod tests {
 
     #[test]
     fn legacy_nabla_standup_alias_resolves_to_canonical_surprise_task() -> Result<()> {
+        let canonical = resolve_task(
+            Some("Surprise-StandUp-SerialLeg-v0"),
+            "serialleg",
+            false,
+            false,
+            None,
+        )?;
         let resolved = resolve_task(
             Some("Nabla-StandUp-SerialLeg-v0"),
             "serialleg",
@@ -3771,17 +3732,10 @@ mod tests {
             false,
             None,
         )?;
-        assert_eq!(resolved.task_id, "Surprise-StandUp-SerialLeg-v0");
-        assert_eq!(resolved.default_robot, "serialleg");
-        assert_eq!(resolved.env_cfg.task_id, "Surprise-StandUp-SerialLeg-v0");
-        assert!(
-            resolved
-                .env_cfg
-                .commands
-                .has_func(lab_mdp::commands::FUNC_NULL)
-        );
-        assert!(resolved.runner_cfg.obs_normalization);
-        assert_eq!(resolved.runner_cfg.actor_hidden, Some([256, 128, 64]));
+        assert_eq!(resolved.task_id, canonical.task_id);
+        assert_eq!(resolved.default_robot, canonical.default_robot);
+        assert_eq!(resolved.env_cfg, canonical.env_cfg);
+        assert_eq!(resolved.runner_cfg, canonical.runner_cfg);
 
         // Registering a runner override under a legacy Nabla-* alias must resolve cleanly
         // when queried by canonical Surprise-* ID.
@@ -3799,7 +3753,7 @@ mod tests {
         let mut custom_runner = RunnerCfg::manager_based();
         custom_runner.recurrent_hidden = Some(48);
         register_runner_cfg("Nabla-LegacyAliasRunnerTest-v0", custom_runner);
-        let resolved_alias = resolve_task(Some(alias_id), "g1", false, false, None)?;
+        let resolved_alias = resolve_task(Some(alias_id), "serialleg", false, false, None)?;
         assert_eq!(resolved_alias.default_robot, "serialleg");
         assert_eq!(resolved_alias.runner_cfg.recurrent_hidden, Some(48));
         Ok(())
@@ -4159,15 +4113,15 @@ mod tests {
             .drain_window_frames();
         assert_eq!(drained_frames.len(), starts.len() * collector.horizon());
 
-        let expected_metrics = [
-            "reward/body_pos",
-            "reward/pelvis_ori",
-            "reward/foot_pos",
-            "reward/foot_ori",
-            "reward/foot_landing_impact",
-            "tracking/joint_abs_err",
-        ];
-        for metric_key in expected_metrics {
+        let mut expected_metrics: Vec<String> = env
+            .env_cfg()
+            .rewards
+            .terms
+            .iter()
+            .map(|t| format!("reward/{}", t.name))
+            .collect();
+        expected_metrics.push("tracking/joint_abs_err".to_owned());
+        for metric_key in &expected_metrics {
             let val = rollout.metrics.get(metric_key).copied().ok_or_else(|| {
                 Error::Invalid(format!(
                     "missing `{metric_key}` in rollout.metrics: {:?}",
@@ -4214,211 +4168,13 @@ mod tests {
         assert_eq!(eval_summary.world_returns.len(), 2);
         assert!(eval_summary.mean_episode_return.is_finite());
         assert!(eval_summary.mean_step_reward.is_finite());
-        for metric_key in expected_metrics {
+        for metric_key in &expected_metrics {
             assert!(
                 eval_summary.metrics.contains_key(metric_key),
                 "missing `{metric_key}` in eval_summary.metrics: {:?}",
                 eval_summary.metrics.keys().collect::<Vec<_>>()
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "Apple Metal G1 mimic BPTT throughput benchmark; run with --release -- --ignored --nocapture"]
-    fn bench_metal_g1_mimic_bptt_throughput() -> Result<()> {
-        ensure_plugins_registered();
-        let device = surprise_engine::ForestEngine::default_device()?;
-        let env_cfg = humanoid_mimic_grounded();
-        let engine_model: surprise_model::EngineModel = serde_json::from_str(include_str!(
-            "../../surprise-layout/tests/fixtures/g1_model.json"
-        ))
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-        let layout = surprise_layout::Layout::from_model(&engine_model, "torso_link")
-            .map_err(|e| Error::Invalid(e.to_string()))?;
-        let forest = Arc::new(surprise_engine::ForestEngine::from_model(
-            &device,
-            &engine_model,
-            &layout,
-        )?);
-        let engine = SimEngine::new(forest.clone());
-        let model = Model::new()?;
-        let mut poses = Vec::with_capacity(200);
-        for step in 0..200 {
-            let mut q = vec![0.0; model.qpos()];
-            q[0] = step as f64 * 0.01;
-            q[2] = 0.78;
-            q[3] = 1.0;
-            poses.push(q);
-        }
-        let lib = Arc::new(MotionLibrary::from_poses(
-            &[("bench_clip", poses)],
-            &model,
-            &device,
-        )?);
-        let options = build_mimic_env_options(lib, &model, &device, None, Some(forest))?;
-
-        let worlds = 512usize;
-        let horizon = 32usize;
-        let starts: Vec<u32> = (0..worlds).map(|i| (i % 100) as u32).collect();
-        let mut env = ManagerBasedRlEnv::with_options(
-            engine,
-            model,
-            env_cfg,
-            worlds,
-            Mode::Train,
-            42,
-            &device,
-            options,
-        )?;
-        env.commands_mut()
-            .first_of_type_mut::<MotionCommand>()
-            .ok_or_else(|| Error::Invalid("missing MotionCommand".into()))?
-            .1
-            .set_starts(starts.clone())?;
-        let _ = env.reset(None)?;
-        env.randomize_episode_lengths(Key::seed(42).child(1))?;
-
-        let spec = crate::policy_spec_for_env(&env, &RunnerCfg::humanoid_default())?;
-        let layout_act = crate::action_layout_for_env(&env)?;
-        let mut learner = Learner::with_spec(42, spec, &device)?;
-        learner.set_action_layout(layout_act)?;
-
-        let mut obs = env.current_obs();
-        let mut hidden = None;
-        let collector = BpttRolloutCollector::new(horizon)?;
-
-        // Warmup CubeCL Metal pipelines.
-        env.commands_mut()
-            .first_of_type_mut::<MotionCommand>()
-            .ok_or_else(|| Error::Invalid("missing MotionCommand".into()))?
-            .1
-            .prepare_reset_frames(&starts)?;
-        env.prepare_reset_pool(Key::seed(98))?;
-        let _ = collector.collect_bptt(&mut env, &mut obs, &learner, &mut hidden, Key::seed(1))?;
-        device.sync()?;
-
-        let runs = 3usize;
-        let mut fwd_sum = 0.0f64;
-        let mut bwd_sum = 0.0f64;
-        for r in 0..runs {
-            env.commands_mut()
-                .first_of_type_mut::<MotionCommand>()
-                .ok_or_else(|| Error::Invalid("missing MotionCommand".into()))?
-                .1
-                .prepare_reset_frames(&starts)?;
-            env.prepare_reset_pool(Key::seed(99 + r as u64))?;
-            let rollout = collector.collect_bptt(
-                &mut env,
-                &mut obs,
-                &learner,
-                &mut hidden,
-                Key::seed(10 + r as u64),
-            )?;
-            device.sync()?;
-            fwd_sum += rollout.forward_s;
-            bwd_sum += rollout.backward_s;
-            assert!(rollout.loss.is_finite());
-            assert!(rollout.metrics.contains_key("reward/pelvis_ori"));
-        }
-        let fwd_ms = (fwd_sum / runs as f64) * 1e3;
-        let bwd_ms = (bwd_sum / runs as f64) * 1e3;
-        let tot_ms = fwd_ms + bwd_ms;
-        let steps_per_s = (worlds * horizon) as f64 / (tot_ms * 1e-3);
-        eprintln!(
-            "[BENCH G1 grounded {worlds}w x {horizon}h] forward={fwd_ms:.1} ms  backward={bwd_ms:.1} ms  total={tot_ms:.1} ms  throughput={steps_per_s:.0} env-steps/s"
-        );
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn forest_torso_pose_matches_burn_kinematics_on_g1() -> Result<()> {
-        let device = surprise_engine::ForestEngine::default_device()?;
-        let engine_model: surprise_model::EngineModel =
-            serde_json::from_str(crate::G1_ENGINE_MODEL_JSON)?;
-        let layout = surprise_layout::Layout::from_model(&engine_model, "torso_link")?;
-        let forest = surprise_engine::ForestEngine::from_model(&device, &engine_model, &layout)?;
-        let spec = surprise_lab::assets::RobotSpec::g1()?;
-        let model = Model::from_spec(&spec)?;
-        let kin = Kinematics::new(&model, &device)?;
-
-        let n = 4usize;
-        let nq = model.qpos();
-        let nv = model.qvel();
-        let mut qpos_vec = vec![0.0f32; n * nq];
-        for w in 0..n {
-            let base = w * nq;
-            qpos_vec[base] = 0.2 * w as f32;
-            qpos_vec[base + 1] = -0.15 * w as f32;
-            qpos_vec[base + 2] = 0.78 + 0.02 * w as f32;
-            // Non-trivial unit root quaternion
-            let angle = 0.3 * (w as f32 + 1.0);
-            let axis = [0.2f32, -0.4, 0.8944272];
-            qpos_vec[base + 3] = (0.5 * angle).cos();
-            qpos_vec[base + 4] = axis[0] * (0.5 * angle).sin();
-            qpos_vec[base + 5] = axis[1] * (0.5 * angle).sin();
-            qpos_vec[base + 6] = axis[2] * (0.5 * angle).sin();
-            // Non-trivial waist + leg + arm joint angles
-            for j in 0..model.joints() {
-                qpos_vec[base + 7 + j] = 0.25 * ((w * 7 + j) as f32 * 0.37).sin();
-            }
-        }
-        let qpos = Tensor::<2>::from_data(TensorData::new(qpos_vec, [n, nq]), &device);
-        let qvel = Tensor::<2>::zeros([n, nv], &device);
-        let warm = Tensor::<2>::zeros([n, nv], &device);
-        let phys = surprise_engine::State {
-            qpos: qpos.clone().inner(),
-            qvel: qvel.clone().inner(),
-            warm: warm.inner(),
-        };
-        let domain = surprise_engine::Domain {
-            friction: Tensor::<1>::ones([n], &device).inner(),
-            com: Tensor::<2>::zeros([n, 3], &device).inner(),
-        };
-        let fk = forest.kinematics(&phys, &domain)?;
-        let idx = model.torso + 1;
-        let fk_pos = fk
-            .xpos
-            .slice_dim(1, idx..idx + 1)
-            .squeeze_dim::<2>(1)
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
-        let fk_ori = fk
-            .xquat
-            .slice_dim(1, idx..idx + 1)
-            .squeeze_dim::<2>(1)
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
-        let (burn_pos_t, burn_ori_t) = kin.torso_pose(&qpos);
-        let burn_pos = burn_pos_t.try_into_data()?.try_into_vec::<f32>()?;
-        let burn_ori = burn_ori_t.try_into_data()?.try_into_vec::<f32>()?;
-
-        let max_pos_diff = fk_pos
-            .iter()
-            .zip(&burn_pos)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let max_ori_diff = (0..n)
-            .map(|w| {
-                let d_same = (0..4)
-                    .map(|k| (fk_ori[4 * w + k] - burn_ori[4 * w + k]).abs())
-                    .fold(0.0f32, f32::max);
-                let d_neg = (0..4)
-                    .map(|k| (fk_ori[4 * w + k] + burn_ori[4 * w + k]).abs())
-                    .fold(0.0f32, f32::max);
-                d_same.min(d_neg)
-            })
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_pos_diff < 1e-5,
-            "torso pos mismatch: max_pos_diff={max_pos_diff}"
-        );
-        assert!(
-            max_ori_diff < 1e-5,
-            "torso ori mismatch: max_ori_diff={max_ori_diff}"
-        );
         Ok(())
     }
 

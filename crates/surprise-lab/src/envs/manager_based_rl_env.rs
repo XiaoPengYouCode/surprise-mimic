@@ -4634,7 +4634,8 @@ mod tests {
             drained_nan.values().all(|v| v.is_finite()),
             "non-finite drained metrics after NaN dead world: {drained_nan:?}"
         );
-        assert!(drained_nan.contains_key("reward/track_lin_vel_xy"));
+        let first_reward = format!("reward/{}", env.env_cfg().rewards.terms[0].name);
+        assert!(drained_nan.contains_key(&first_reward));
         assert!(drained_nan.contains_key("vel/lin_err"));
         assert!(drained_nan.contains_key("vel/ang_err"));
         assert!(drained_nan.contains_key("energy/action_rate_sq"));
@@ -4656,7 +4657,7 @@ mod tests {
         // Step 4: both worlds inactive; GPU-derived metrics must be skipped cleanly.
         let _ = env.step(&zero_act)?;
         let all_dead = env.drain_metrics();
-        assert!(!all_dead.contains_key("reward/track_lin_vel_xy"));
+        assert!(!all_dead.contains_key(&first_reward));
         assert!(!all_dead.contains_key("vel/lin_err"));
         assert!(!all_dead.contains_key("jump/root_height_mean"));
         assert!(!all_dead.contains_key("jump/root_height_max"));

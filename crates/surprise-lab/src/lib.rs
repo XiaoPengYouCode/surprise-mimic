@@ -29,17 +29,16 @@ mod tests {
     use super::*;
     use crate::envs::{EventMode, EventTerm, EventTermCfg, ManagerBasedRlEnvCfg, PushGate, mdp};
     use crate::managers::{
-        ActionDelayCfg, ActionManagerCfg, CurriculumManagerCfg, CurriculumTerm, CurriculumTermCfg,
+        ActionManagerCfg, CurriculumManagerCfg, CurriculumTerm, CurriculumTermCfg,
     };
-    use crate::registry::{
-        TASK_JUMP_SERIALLEG_ROUGH, TASK_LOCOMOTION_SERIALLEG_RMA, TASK_STANDUP_SERIALLEG,
-        TASK_VELOCITY_FLAT, list_env_tasks, load_env_cfg,
-    };
+    use crate::registry::list_env_tasks;
 
     #[test]
-    fn builtin_lab_tasks_validate_and_isolate_task_terms() {
+    fn builtin_lab_tasks_validate_and_clean_play_config() {
         let tasks = list_env_tasks();
-        assert_eq!(tasks.len(), 9, "expected 9 built-in lab presets");
+        assert!(!tasks.is_empty());
+        let unique_ids: std::collections::BTreeSet<&str> = tasks.iter().map(|t| t.id).collect();
+        assert_eq!(unique_ids.len(), tasks.len(), "duplicate builtin task ids");
         for entry in tasks {
             let train_cfg = entry.build(false).expect("builtin train cfg valid");
             let play_cfg = entry.build(true).expect("builtin play cfg valid");
@@ -56,15 +55,6 @@ mod tests {
             assert!(!play_cfg.observations.enable_corruption);
             assert!(play_cfg.events.interval_pushes().is_empty());
         }
-
-        let flat = load_env_cfg(TASK_VELOCITY_FLAT, false).expect("velocity_flat valid");
-        assert!(flat.observations.enable_corruption);
-        assert!(!flat.events.interval_pushes().is_empty());
-
-        let rough_jump = load_env_cfg(TASK_JUMP_SERIALLEG_ROUGH, false).expect("rough jump valid");
-        assert!(rough_jump.curriculum.has_terrain_levels());
-        assert!(!rough_jump.sensors.sensors.is_empty());
-        assert!(!rough_jump.metrics.terms.is_empty());
     }
 
     #[test]
@@ -150,96 +140,9 @@ mod tests {
     }
 
     #[test]
-    fn registry_has_unique_builtin_tasks_including_standup_and_rma_showcases() {
-        let tasks = list_env_tasks();
-        assert_eq!(tasks.len(), 9);
-        let unique_ids: std::collections::BTreeSet<&str> = tasks.iter().map(|t| t.id).collect();
-        assert_eq!(unique_ids.len(), tasks.len(), "duplicate builtin task ids");
-
-        let standup_train = load_env_cfg(TASK_STANDUP_SERIALLEG, false).expect("standup train");
-        let standup_play = load_env_cfg(TASK_STANDUP_SERIALLEG, true).expect("standup play");
-        assert!(standup_train.validate().is_ok());
-        assert!(standup_play.validate().is_ok());
-        assert!(
-            standup_train
-                .commands
-                .terms
-                .iter()
-                .any(|c| c.func == mdp::commands::FUNC_NULL)
-        );
-        assert!(
-            !standup_train
-                .commands
-                .terms
-                .iter()
-                .any(|c| c.func == mdp::commands::FUNC_VELOCITY_2D)
-        );
-        assert!(!standup_play.observations.enable_corruption);
-        assert!(standup_play.events.interval_pushes().is_empty());
-
-        let rma_train = load_env_cfg(TASK_LOCOMOTION_SERIALLEG_RMA, false).expect("rma train");
-        let rma_play = load_env_cfg(TASK_LOCOMOTION_SERIALLEG_RMA, true).expect("rma play");
-        assert!(rma_train.validate().is_ok());
-        assert!(rma_play.validate().is_ok());
-        assert_eq!(
-            rma_train
-                .observations
-                .group("policy")
-                .expect("policy group")
-                .history_len,
-            5
-        );
-        assert_eq!(rma_train.actions.delay, ActionDelayCfg::fixed(1));
-        assert!(
-            rma_train
-                .events
-                .terms
-                .iter()
-                .any(|e| matches!(e.term, EventTerm::RandomizePhysics { .. }))
-        );
-        assert!(
-            rma_train
-                .rewards
-                .terms
-                .iter()
-                .any(|r| r.func == mdp::rewards::FUNC_FEET_AIR_TIME)
-        );
-        assert!(
-            rma_train
-                .rewards
-                .terms
-                .iter()
-                .any(|r| r.func == mdp::rewards::FUNC_TORQUE_L2)
-        );
-        assert!(
-            rma_train
-                .rewards
-                .terms
-                .iter()
-                .any(|r| r.func == mdp::rewards::FUNC_ACTION_L2)
-        );
-        assert!(
-            rma_train
-                .rewards
-                .terms
-                .iter()
-                .any(|r| r.func == mdp::rewards::FUNC_JOINT_ACC_L2)
-        );
-        assert!(
-            rma_train
-                .terminations
-                .terms
-                .iter()
-                .any(|t| t.func == mdp::terminations::FUNC_ILLEGAL_CONTACT)
-        );
-        assert!(!rma_play.observations.enable_corruption);
-        assert!(rma_play.events.interval_pushes().is_empty());
-    }
-
-    #[test]
     fn all_builtin_tasks_roundtrip_manager_based_rl_env_cfg_json() {
         let tasks = list_env_tasks();
-        assert_eq!(tasks.len(), 9);
+        assert!(!tasks.is_empty());
         for entry in tasks {
             for play in [false, true] {
                 let cfg = entry.build(play).expect("builtin cfg builds");

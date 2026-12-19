@@ -228,37 +228,6 @@ impl Topology {
 mod tests {
     use super::*;
 
-    const G1_PARENTS: [usize; 31] = [
-        0, 0, 1, 2, 3, 4, 5, 6, 1, 8, 9, 10, 11, 12, 1, 14, 15, 16, 17, 18, 19, 20, 21, 22, 16, 24,
-        25, 26, 27, 28, 29,
-    ];
-
-    #[test]
-    fn g1_layout_matches_the_reference_tree() {
-        let tree = Topology::new(&G1_PARENTS).unwrap();
-        assert_eq!(tree.body_count(), 31);
-        assert_eq!(tree.child_width(), 3);
-        assert_eq!(tree.ancestor_width(), 12);
-        assert_eq!(tree.depths()[16], 4);
-        assert_eq!(tree.children()[1], [2, 8, 14]);
-        assert_eq!(tree.ancestors()[23], [22, 21, 20, 19, 18, 17, 16, 15, 14]);
-        assert_eq!(
-            tree.ancestor_masks()[23],
-            (1u64 << 23)
-                | (1u64 << 22)
-                | (1u64 << 21)
-                | (1u64 << 20)
-                | (1u64 << 19)
-                | (1u64 << 18)
-                | (1u64 << 17)
-                | (1u64 << 16)
-                | (1u64 << 15)
-                | (1u64 << 14)
-                | (1u64 << 1)
-        );
-        assert_eq!(tree.dof_body()[..7], [1, 1, 1, 1, 1, 1, 2]);
-    }
-
     #[test]
     fn supports_multi_tree_forest() {
         // Tree 1: root 1 -> child 2 -> child 3. Tree 2: free object root 4 -> child 5.

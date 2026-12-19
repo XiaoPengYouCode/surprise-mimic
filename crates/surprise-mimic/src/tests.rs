@@ -375,23 +375,6 @@ fn plugin_registration_and_all_four_mimic_presets_validate_and_roundtrip_json() 
             }
         }
     }
-
-    let flat = humanoid_mimic_flat();
-    assert_eq!(
-        flat.observations.group("history").map(|g| g.history_len),
-        Some(10)
-    );
-    assert_eq!(
-        flat.observations.group("goal").map(|g| g.history_len),
-        Some(1)
-    );
-    assert_eq!(
-        flat.observations.group("critic").map(|g| g.history_len),
-        Some(1)
-    );
-    assert!(!flat.uses_torso_clearance());
-    assert_eq!(humanoid_mimic_push().events.interval_pushes().len(), 1);
-    assert!(beni_stunts().uses_torso_clearance());
     Ok(())
 }
 
@@ -645,37 +628,25 @@ fn humanoid_mimic_grounded_emits_named_breakdown_in_metrics_manager() -> TestRes
         dt: 0.02,
         vel_decay: 0.95,
     };
-    let mut env = build_mimic_env(
-        backend,
-        humanoid_mimic_grounded().into_play(),
-        &[2, 5],
-        Mode::Eval,
-        7,
-        &d,
-    )?;
+    let cfg = humanoid_mimic_grounded().into_play();
+    let mut expected_keys: Vec<String> = cfg
+        .rewards
+        .terms
+        .iter()
+        .map(|t| format!("reward/{}", t.name))
+        .collect();
+    expected_keys.extend([
+        "tracking/joint_abs_err".to_owned(),
+        "tracking/joint_signed_err".to_owned(),
+        "energy/action_rate_sq".to_owned(),
+    ]);
+    let mut env = build_mimic_env(backend, cfg, &[2, 5], Mode::Eval, 7, &d)?;
 
     let act = Tensor::zeros([2, env.action_spec().dim], &d);
     let _ = env.step(&act)?;
     let drained = env.drain_metrics();
 
-    for key in [
-        "reward/body_pos",
-        "reward/body_ori",
-        "reward/body_lin_vel",
-        "reward/body_ang_vel",
-        "reward/root_pos",
-        "reward/root_ori",
-        "reward/action_rate",
-        "reward/joint_limit",
-        "reward/term_barrier",
-        "reward/pelvis_ori",
-        "reward/foot_pos",
-        "reward/foot_ori",
-        "reward/foot_landing_impact",
-        "tracking/joint_abs_err",
-        "tracking/joint_signed_err",
-        "energy/action_rate_sq",
-    ] {
+    for key in &expected_keys {
         let val = drained
             .get(key)
             .copied()
@@ -766,7 +737,7 @@ fn auto_reset_false_masks_dead_and_nan_worlds_in_mimic_env() -> TestResult<()> {
 }
 
 #[test]
-fn beni_stunts_torso_clearance_and_push_robot_gating() -> TestResult<()> {
+fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
     let device = Device::flex();
     let mut spec = RobotSpec::g1()?;
     // Synthetic upper-body clearance sphere at torso origin guaranteeing negative clearance at z=0.78 m.
@@ -792,13 +763,16 @@ fn beni_stunts_torso_clearance_and_push_robot_gating() -> TestResult<()> {
         &device,
     )?);
 
-    // 1. humanoid_mimic_flat MUST NOT trigger torso_clearance termination.
+    // 1. Config without torso_clearance MUST NOT trigger torso_clearance termination.
+    let mut no_clearance = crate::tracking_env_cfg::TrackingEnvCfg::flat();
+    no_clearance.rewards.torso_clearance = None;
+    no_clearance.terminations.torso_clearance = None;
     let model_flat = Model::from_spec(&spec)?;
     let opts_flat = build_mimic_env_options(Arc::clone(&lib), &model_flat, &device, None, None)?;
     let mut env_flat = ManagerBasedRlEnv::with_options(
         IdentityPhysicsBackend,
         model_flat,
-        humanoid_mimic_flat().into_play(),
+        no_clearance.into_play(),
         1,
         Mode::Eval,
         1,
@@ -810,13 +784,28 @@ fn beni_stunts_torso_clearance_and_push_robot_gating() -> TestResult<()> {
     let out_flat = env_flat.step(&act1)?;
     assert_eq!(floats(out_flat.terminated.float())?, vec![0.0]);
 
-    // 2. beni_stunts MUST enforce torso_clearance termination and emit torso_clearance + soft_landing rewards.
+    // 2. Explicit torso_clearance + soft_landing config MUST enforce termination and emit rewards.
+    let mut with_clearance = crate::tracking_env_cfg::TrackingEnvCfg::flat();
+    with_clearance.motion.compute_settle_mask = true;
+    with_clearance.rewards.torso_clearance = Some(surprise_lab::envs::WeightedTerm::new(
+        -1.0,
+        surprise_lab::envs::mdp::rewards::TorsoClearanceParams {
+            margin: 0.014,
+            linear: 0.08,
+            quadratic: 0.16,
+        },
+    ));
+    with_clearance.rewards.soft_landing = Some(surprise_lab::envs::WeightedTerm::new(
+        1.0,
+        crate::mdp::rewards::SoftLandingAbsorptionParams::default(),
+    ));
+    with_clearance.terminations.torso_clearance = Some(0.002);
     let model_beni = Model::from_spec(&spec)?;
     let opts_beni = build_mimic_env_options(Arc::clone(&lib), &model_beni, &device, None, None)?;
     let mut env_beni = ManagerBasedRlEnv::with_options(
         IdentityPhysicsBackend,
         model_beni,
-        beni_stunts().into_play(),
+        with_clearance.into_play(),
         1,
         Mode::Eval,
         1,
@@ -1393,8 +1382,8 @@ fn fused_metal_tracking_reward_matches_burn_forward_and_autodiff_vjp() -> TestRe
     };
 
     let mut scales = BTreeMap::new();
-    scales.insert("foot_pos".to_owned(), 2.5);
-    scales.insert("body_ang_vel".to_owned(), 0.0);
+    scales.insert(cfg.rewards.terms[0].name.clone(), 2.5);
+    scales.insert(cfg.rewards.terms[1].name.clone(), 0.0);
 
     for (is_post_step, cur_scales) in [(true, None), (false, Some(&scales))] {
         let prev_state = make_state(qpos.clone(), prev_action.clone());

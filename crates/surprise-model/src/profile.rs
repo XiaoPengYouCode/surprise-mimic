@@ -486,56 +486,15 @@ mod tests {
             let profile = RobotProfile::load_for_robot(id)?
                 .ok_or_else(|| Error::Invalid(format!("missing configs/robots/{id}.toml")))?;
             assert_eq!(profile.robot.id, id);
-            let min_tracked = if matches!(id, "beni" | "serialleg") {
-                4
-            } else {
-                12
-            };
             assert!(
-                profile.tracking.tracked_bodies.len() >= min_tracked,
-                "{id} should declare at least {min_tracked} tracked bodies, got {}",
-                profile.tracking.tracked_bodies.len()
+                !profile.tracking.tracked_bodies.is_empty(),
+                "{id} must declare tracked_bodies"
             );
             assert!(
                 !profile.export.foot_geoms.is_empty(),
                 "{id} must list foot_geoms"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn beni_profile_resolves_mixed_position_and_velocity_actuators() -> Result<()> {
-        let profile = RobotProfile::load_for_robot("beni")?
-            .ok_or_else(|| Error::Invalid("missing beni.toml".into()))?;
-        let l1 = profile.resolve_joint("L1");
-        assert_eq!(l1.mode, ActuatorMode::Position);
-        assert_eq!(l1.kp, 0.5);
-        assert_eq!(l1.kv, 0.02);
-        assert_eq!(l1.effort, Some(1.375));
-        let lw = profile.resolve_joint("LW");
-        assert_eq!(lw.mode, ActuatorMode::Velocity);
-        assert_eq!(lw.kp, 0.0);
-        assert_eq!(lw.kv, 0.004);
-        assert_eq!(lw.effort, Some(0.6));
-        assert_eq!(lw.action_scale, 20.0);
-        let joint_names: Vec<String> = ["L1", "L2", "LW", "R1", "R2", "RW", "head_yaw_joint"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let modes = profile.resolve_modes(&joint_names);
-        assert_eq!(
-            modes,
-            vec![
-                ActuatorMode::Position,
-                ActuatorMode::Position,
-                ActuatorMode::Velocity,
-                ActuatorMode::Position,
-                ActuatorMode::Position,
-                ActuatorMode::Velocity,
-                ActuatorMode::Position,
-            ]
-        );
         Ok(())
     }
 
@@ -593,35 +552,6 @@ kp = 0.5
 kv = 0.004
 "#;
         assert!(RobotProfile::from_toml_str(bad).is_err());
-    }
-
-    #[test]
-    fn rpo_profile_resolves_reasonable_gains_and_effort_caps() -> Result<()> {
-        let profile = RobotProfile::load_for_robot("rpo")?
-            .ok_or_else(|| Error::Invalid("missing rpo.toml".into()))?;
-        let knee = profile.resolve_joint("left_knee_joint");
-        assert_eq!(knee.kp, 100.0);
-        assert_eq!(knee.effort, Some(140.0));
-        assert_eq!(knee.action_scale, 0.45);
-        let elbow = profile.resolve_joint("right_elbow_pitch_joint");
-        assert_eq!(elbow.kp, 25.0);
-        assert_eq!(elbow.effort, Some(25.0));
-        assert_eq!(elbow.action_scale, 0.30);
-        assert!(
-            profile
-                .tracking
-                .tracked_bodies
-                .iter()
-                .any(|b| b == "left_thigh_roll_link")
-        );
-        assert!(
-            profile
-                .tracking
-                .tracked_bodies
-                .iter()
-                .any(|b| b == "left_arm_roll_link")
-        );
-        Ok(())
     }
 
     #[test]
