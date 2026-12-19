@@ -6,10 +6,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["half-width", "linear-frames"]
+default = ["half-width", "linear-frames", "swanlab"]
 half-width = ["surprise-po/half-width"]
 linear-frames = ["surprise-po/linear-frames"]
 mujoco = ["surprise-model/mujoco"]
+swanlab = ["dep:swanlab-sdk"]
 
 [dependencies]
 chrono.workspace = true
@@ -24,6 +25,7 @@ surprise-model.workspace = true
 surprise-po.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+swanlab-sdk = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror.workspace = true
 

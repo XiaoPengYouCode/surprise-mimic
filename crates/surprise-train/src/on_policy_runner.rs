@@ -12,6 +12,7 @@ use crate::continuation::TrainingRun;
 use crate::registry::{ResolvedTask, is_motion_tracking_cfg};
 use crate::sampler::{PROBE_STEPS, ProbeSchedule, Sampler};
 use crate::sim_engine::SimEngine;
+use crate::swanlab::{CurriculumMetrics, SwanLabConfig, TrainingTracker, UpdateMetrics};
 use crate::{Error, Result, RobotConfig};
 use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
 use serde_json::json;
@@ -1220,41 +1221,52 @@ fn train_impl(
         fs::write(out.join("config.resolved.toml"), config)?;
     }
     put_json(&out.join("env_cfg.resolved.json"), &resolved.env_cfg)?;
-    put_json(
-        &out.join("run.json"),
-        &json!({
-            "seed": seed,
-            "task_id": resolved.task_id,
-            "commands": cmds,
-            "policy_arch": policy_arch,
-            "obs_normalization": policy_spec.obs_norm,
-            "actor_hidden": policy_spec.actor_hidden,
-            "critic_hidden": policy_spec.critic_hidden,
-            "recurrent_hidden": policy_spec.recurrent_hidden,
-            "policy_history_len": policy_history_len,
-            "robot_id": robot_meta.robot_id,
-            "model_hash": robot_meta.model_hash,
-            "layout_hash": robot_meta.layout_hash,
-            "substeps": robot_meta.substeps,
-            "joints": policy_spec.joints,
-            "history_dim": policy_spec.history_dim,
-            "goal_dim": policy_spec.goal_dim,
-            "critic_dim": policy_spec.critic_dim,
-            "nominal_z": nominal_z,
-            "training_physics": backend_label,
-            "learner": "Burn",
-            "updates": until,
-            "worlds": dims.worlds,
-            "horizon": dims.horizon,
-            "regression_rows": dims.regression_rows,
-            "chunk_rows": chunk_rows,
-            "resume_at_update": start_update,
-            "linear_frames": cfg!(feature = "linear-frames"),
-            "init_policy": schedule.init_policy,
-            "lr_schedule": resolved.runner_cfg.lr_schedule,
-            "action_groups": groups_json,
-        }),
-    )?;
+    let run_meta = json!({
+        "seed": seed,
+        "task_id": resolved.task_id,
+        "commands": cmds,
+        "policy_arch": policy_arch,
+        "obs_normalization": policy_spec.obs_norm,
+        "actor_hidden": policy_spec.actor_hidden,
+        "critic_hidden": policy_spec.critic_hidden,
+        "recurrent_hidden": policy_spec.recurrent_hidden,
+        "policy_history_len": policy_history_len,
+        "robot_id": robot_meta.robot_id,
+        "model_hash": robot_meta.model_hash,
+        "layout_hash": robot_meta.layout_hash,
+        "substeps": robot_meta.substeps,
+        "joints": policy_spec.joints,
+        "history_dim": policy_spec.history_dim,
+        "goal_dim": policy_spec.goal_dim,
+        "critic_dim": policy_spec.critic_dim,
+        "nominal_z": nominal_z,
+        "training_physics": backend_label,
+        "learner": "Burn",
+        "updates": until,
+        "worlds": dims.worlds,
+        "horizon": dims.horizon,
+        "regression_rows": dims.regression_rows,
+        "chunk_rows": chunk_rows,
+        "resume_at_update": start_update,
+        "linear_frames": cfg!(feature = "linear-frames"),
+        "init_policy": schedule.init_policy,
+        "lr_schedule": resolved.runner_cfg.lr_schedule,
+        "action_groups": groups_json,
+    });
+    put_json(&out.join("run.json"), &run_meta)?;
+
+    let default_exp_name = output_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|name| !name.is_empty() && *name != "logs" && *name != ".")
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            out.file_name()
+                .and_then(|s| s.to_str())
+                .map(|stamp| format!("{}-{}-{stamp}", robot_meta.robot_id, resolved.task_id))
+                .unwrap_or_else(|| format!("{}-{}", robot_meta.robot_id, resolved.task_id))
+        });
+    let tracker = TrainingTracker::start(&SwanLabConfig::default(), &default_exp_name, &out, &run_meta)?;
 
     let has_curriculum = !env.env_cfg().curriculum.terms.is_empty();
     if let Some(resume_path) = schedule.resume
@@ -1449,8 +1461,31 @@ fn train_impl(
         writeln!(log, "{record}")?;
         log.flush()?;
 
+        tracker.log_update(&UpdateMetrics {
+            update: it,
+            reward: f64::from(reward),
+            loss: f64::from(rollout.loss),
+            actor_loss: f64::from(update.actor_loss),
+            critic_loss: f64::from(update.critic_loss),
+            done_frac: f64::from(rollout.done_frac),
+            env_steps: active.learner().env_steps(),
+            step_s,
+            elapsed_s,
+            forward_s: rollout.forward_s,
+            backward_s: rollout.backward_s,
+            optimizer_s,
+            window_env_steps: dims.worlds * dims.horizon,
+            rollout_metrics: &rollout.metrics,
+            curriculum: curr_snap.map(|snap| CurriculumMetrics {
+                mean_terrain_level: snap.mean_terrain_level,
+                max_terrain_level: snap.max_terrain_level as f64,
+                command_vel_scale: snap.command_vel_scale,
+                dr_scale: snap.dr_scale,
+            }),
+        });
+
         if it == start_update || (it + 1).is_multiple_of(10) || it + 1 == until {
-            eprintln!(
+            let summary_line = format!(
                 "upd {:4}/{:<4} rew={:+.4} loss={:+.4} done={:.3} act_l={:.4} crit_l={:.4} ({:.2}s)",
                 it + 1,
                 until,
@@ -1461,6 +1496,8 @@ fn train_impl(
                 update.critic_loss,
                 step_s,
             );
+            eprintln!("{summary_line}");
+            tracker.log_line(it, &summary_line);
         }
         if it == 0 || (it + 1).is_multiple_of(500) || it + 1 == until {
             let ckpt_path = out.join(format!("model_{it}.bpk"));
@@ -1477,6 +1514,7 @@ fn train_impl(
             &json!({"updates": active.learner().iteration(), "training_s": active.seconds()}),
         )?;
     }
+    tracker.finish();
     Ok(())
 }
 

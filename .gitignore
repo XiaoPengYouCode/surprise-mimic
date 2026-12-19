@@ -16,3 +16,5 @@
 *.pt
 *.pth
 *.mp4
+.env
+.env.*

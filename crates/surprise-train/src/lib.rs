@@ -9,8 +9,10 @@ mod probe_random;
 pub mod registry;
 pub mod sampler;
 pub mod sim_engine;
+pub mod swanlab;
 
 pub use error::{Error, Result};
+pub use swanlab::{SwanLabConfig, SwanLabMode};
 
 use crate::registry::{RunnerCfg, RunnerOverrides};
 use crate::sim_engine::SimEngine;
