@@ -1440,6 +1440,13 @@ impl ManagerBasedRlEnvCfg {
             group.enable_corruption = false;
         }
         self.events.strip_interval_events();
+        for term in &mut self.commands.terms {
+            if let Some(obj) = term.params.as_object_mut()
+                && obj.contains_key("mirror_prob")
+            {
+                obj.insert("mirror_prob".into(), serde_json::json!(0.0));
+            }
+        }
         self
     }
 

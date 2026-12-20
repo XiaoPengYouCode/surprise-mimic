@@ -10,7 +10,7 @@
 use crate::checkpoint::put_json;
 use crate::continuation::TrainingRun;
 use crate::registry::{ResolvedTask, is_motion_tracking_cfg};
-use crate::sampler::{ProbeSchedule, ProbeStart, Sampler};
+use crate::sampler::{ProbeSchedule, ProbeStart, SAMPLER_BIN_FRAMES, Sampler};
 use crate::sim_engine::SimEngine;
 use crate::swanlab::{CurriculumMetrics, SwanLabConfig, TrainingTracker, UpdateMetrics};
 use crate::{Error, Result, RobotConfig};
@@ -148,6 +148,19 @@ fn disable_timeout_for_clip_eval(env_cfg: &mut ManagerBasedRlEnvCfg) {
     for entry in &mut env_cfg.terminations.terms {
         if entry.func == surprise_lab::envs::mdp::terminations::FUNC_TIME_OUT {
             entry.params = json!({ "max_steps": u32::MAX });
+        }
+    }
+}
+
+fn disable_mirror_for_eval(env_cfg: &mut ManagerBasedRlEnvCfg) {
+    for entry in &mut env_cfg.commands.terms {
+        if entry.func == surprise_mimic::mdp::commands::FUNC_MOTION {
+            let mut params: surprise_mimic::mdp::commands::MotionCommandParams =
+                serde_json::from_value(entry.params.clone()).unwrap_or_default();
+            params.mirror_prob = 0.0;
+            if let Ok(raw) = serde_json::to_value(&params) {
+                entry.params = raw;
+            }
         }
     }
 }
@@ -854,6 +867,7 @@ impl BpttRolloutCollector {
                 )));
             }
         };
+        let metrics = env.drain_metrics();
         d.sync()?;
         Ok(BpttRollout {
             loss,
@@ -861,7 +875,7 @@ impl BpttRolloutCollector {
             backward_s: timer.elapsed().as_secs_f64(),
             batch,
             done_frac,
-            metrics: env.drain_metrics(),
+            metrics,
         })
     }
 }
@@ -992,12 +1006,13 @@ impl PersistentMotionProbeEnv {
             return Err(Error::Invalid("no probe steps".into()));
         }
         let starts: Vec<u32> = drawn.iter().map(|p| p.start).collect();
+        let mirrored: Vec<bool> = drawn.iter().map(|p| p.mirrored).collect();
         let (_, probe_mc) = self
             .env
             .commands_mut()
             .first_of_type_mut::<MotionCommand>()
             .ok_or_else(|| Error::Invalid("missing MotionCommand on probe environment".into()))?;
-        probe_mc.set_starts(starts)?;
+        probe_mc.set_starts_with_mirror(starts, mirrored)?;
         let mut obs = self.env.reset(None)?;
 
         let mut live = vec![true; n];
@@ -1115,6 +1130,7 @@ impl PeriodicMotionEvalEnv {
         }
         let mut eval_cfg = train_env.env_cfg().clone().into_play();
         disable_timeout_for_clip_eval(&mut eval_cfg);
+        disable_mirror_for_eval(&mut eval_cfg);
         let options = build_mimic_env_options(
             library,
             train_env.model(),
@@ -1184,8 +1200,14 @@ impl PeriodicMotionEvalEnv {
     }
 }
 
-/// Trains or resumes a policy for any registered task in a new output directory.
-pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<()> {
+/// Trains or resumes a policy for any registered task, filling omitted `data` and
+/// `output_root` from the task's [`RunnerCfg`] defaults (`default_data` and
+/// `logs/<experiment_name>`).
+pub fn train_task(
+    data: Option<&Path>,
+    output_root: Option<&Path>,
+    schedule: Schedule<'_>,
+) -> Result<()> {
     let resolved = crate::registry::resolve_task(
         schedule.robot.task,
         schedule.robot.robot_name(),
@@ -1194,6 +1216,10 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         schedule.until_update,
     )?;
     let default_robot = resolved.default_robot.clone();
+    let resolved_data = resolved.runner_cfg.resolve_data_dir(data);
+    let resolved_output = output_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolved.runner_cfg.default_output_root(&resolved.task_id));
     let schedule = Schedule {
         robot: RobotConfig {
             robot: schedule.robot.robot.or(Some(default_robot.as_str())),
@@ -1202,12 +1228,17 @@ pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<
         ..schedule
     };
     train_impl(
-        Some(data),
-        output_root,
+        Some(&resolved_data),
+        &resolved_output,
         schedule,
         resolved,
         CustomTerms::default(),
     )
+}
+
+/// Trains or resumes a policy for any registered task in a new output directory.
+pub fn train(data: &Path, output_root: &Path, schedule: Schedule<'_>) -> Result<()> {
+    train_task(Some(data), Some(output_root), schedule)
 }
 
 /// Trains any non-mocap task on Metal from an already-resolved [`ResolvedTask`] using
@@ -1252,6 +1283,10 @@ fn train_impl(
             .runner_overrides
             .apply(&mut resolved.runner_cfg);
     }
+    schedule
+        .robot
+        .runner_overrides
+        .apply_env(&mut resolved.env_cfg)?;
 
     let chunk_rows = schedule
         .chunk_rows
@@ -1311,9 +1346,11 @@ fn train_impl(
 
     let mut active = if let Some((_, mc)) = env.commands().first_of_type::<MotionCommand>() {
         let library = mc.library().clone();
+        let mirror_enabled = mc.mirror_enabled();
+        let bin_prior = mc.resolve_bin_prior(SAMPLER_BIN_FRAMES)?;
         let valid = library.valid_frames();
         let mut run = if let Some(path) = schedule.resume {
-            let run =
+            let mut run =
                 TrainingRun::restore_for_robot(path, policy_spec, Some(&robot_meta), &device)?;
             if schedule.dimensions(run.dimensions)? != run.dimensions {
                 return Err(Error::InvalidSchedule {
@@ -1321,6 +1358,10 @@ fn train_impl(
                     reason: "requires the checkpoint window and actor regression dimensions".into(),
                 });
             }
+            if mirror_enabled {
+                run.sampler.expand_for_mirror(&valid)?;
+            }
+            run.sampler.set_prior(bin_prior.as_deref(), &valid)?;
             run
         } else {
             let mut learner = Learner::with_spec(schedule.seed, policy_spec, &device)?
@@ -1332,7 +1373,7 @@ fn train_impl(
             }
             TrainingRun {
                 learner,
-                sampler: Sampler::new(&valid)?,
+                sampler: Sampler::with_options(&valid, mirror_enabled, bin_prior.as_deref())?,
                 dimensions: dims,
                 seconds: 0.0,
             }
@@ -1341,7 +1382,7 @@ fn train_impl(
         run.learner
             .set_lr_schedule(resolved.runner_cfg.lr_schedule)?;
         let seed = run.learner.seed();
-        let probes = ProbeSchedule::new(&library.clips, seed)?;
+        let probes = ProbeSchedule::new_mirrored(&library.clips, seed, mirror_enabled)?;
         let gmax = motion_tracking_gmax(env.env_cfg());
         ActiveLearner::Motion {
             run: Box::new(run),
@@ -1476,6 +1517,7 @@ fn train_impl(
         .and_then(|s| s.to_str())
         .filter(|name| !name.is_empty() && *name != "logs" && *name != ".")
         .map(ToOwned::to_owned)
+        .or_else(|| resolved.runner_cfg.experiment_name.clone())
         .unwrap_or_else(|| {
             out.file_name()
                 .and_then(|s| s.to_str())
@@ -1515,17 +1557,17 @@ fn train_impl(
 
     let kr_init = Key::seed(seed).child(0).child(0).child(1);
     if let ActiveLearner::Motion { run, valid, .. } = &active {
-        let starts = run
-            .sampler
-            .draw(valid, dims.worlds, kr_init.child(0), &device)?;
+        let (starts, starts_mirrored) =
+            run.sampler
+                .draw_with_mirror(valid, dims.worlds, kr_init.child(0), &device)?;
         let (_, mc) = env
             .commands_mut()
             .first_of_type_mut::<MotionCommand>()
             .ok_or_else(|| Error::Invalid("missing MotionCommand in motion-tracking env".into()))?;
-        mc.set_starts(starts)?;
+        mc.set_starts_with_mirror(starts, starts_mirrored)?;
         let _ = env.reset(None)?;
         if let Some((_, mc)) = env.commands_mut().first_of_type_mut::<MotionCommand>() {
-            let _ = mc.drain_window_frames();
+            let _ = mc.drain_window_samples();
         }
     }
     env.randomize_episode_lengths(kr_init.child(1))?;
@@ -1540,14 +1582,16 @@ fn train_impl(
         let key = active.learner().actor_step_key();
         if let ActiveLearner::Motion { run, valid, .. } = &active {
             let kr = key.child(0);
-            let frames = run.sampler.draw(valid, dims.worlds, kr.child(0), &device)?;
+            let (frames, mirrored) =
+                run.sampler
+                    .draw_with_mirror(valid, dims.worlds, kr.child(0), &device)?;
             let (_, mc) = env
                 .commands_mut()
                 .first_of_type_mut::<MotionCommand>()
                 .ok_or_else(|| {
                     Error::Invalid("missing MotionCommand in motion-tracking env".into())
                 })?;
-            mc.prepare_reset_frames(&frames)?;
+            mc.prepare_reset_samples(&frames, &mirrored)?;
             env.prepare_reset_pool(kr.child(1))?;
         } else {
             env.prepare_reset_pool(key.child(0))?;
@@ -1560,16 +1604,16 @@ fn train_impl(
             &mut hidden,
             key.child(1),
         )?;
-        let rollout_frames = if matches!(active, ActiveLearner::Motion { .. }) {
+        let (rollout_frames, rollout_mirrored) = if matches!(active, ActiveLearner::Motion { .. }) {
             let (_, mc) = env
                 .commands_mut()
                 .first_of_type_mut::<MotionCommand>()
                 .ok_or_else(|| {
                     Error::Invalid("missing MotionCommand in motion-tracking env".into())
                 })?;
-            mc.drain_window_frames()
+            mc.drain_window_samples()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let opt_start = Instant::now();
@@ -1622,7 +1666,8 @@ fn train_impl(
             let targets = (update.targets / *gmax)
                 .try_into_data()?
                 .try_into_vec::<f32>()?;
-            run.sampler.update(&rollout_frames, &targets, valid)?;
+            run.sampler
+                .update_with_mirror(&rollout_frames, &rollout_mirrored, &targets, valid)?;
 
             if it >= 300 && (it - 300).is_multiple_of(150) {
                 let probe_worlds = probes.tile_count().min(dims.worlds);
@@ -1636,8 +1681,12 @@ fn train_impl(
                     }
                 };
                 let (probe_steps, probe_fell) = runner.run(&run.learner, &drawn)?;
-                run.sampler
-                    .record_probe_starts(&drawn, &probe_steps, &probe_fell)?;
+                run.sampler.record_probe_starts_with_mirror(
+                    &drawn,
+                    &probe_steps,
+                    &probe_fell,
+                    valid,
+                )?;
             }
         }
 
@@ -1844,9 +1893,10 @@ pub fn evaluate(data: &Path, checkpoint: &Path, output: &Path) -> Result<()> {
     evaluate_with_robot(data, checkpoint, output, RobotConfig::default())
 }
 
-/// Evaluates a saved policy for a specific robot and task across any registered task.
-pub fn evaluate_with_robot(
-    data: &Path,
+/// Evaluates a saved policy for any registered task, filling omitted `data` from the task's
+/// [`RunnerCfg::default_data`] when applicable.
+pub fn evaluate_task(
+    data: Option<&Path>,
     checkpoint: &Path,
     output: &Path,
     robot: RobotConfig<'_>,
@@ -1854,18 +1904,29 @@ pub fn evaluate_with_robot(
     let resolved =
         crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
     let default_robot = resolved.default_robot.clone();
+    let resolved_data = resolved.runner_cfg.resolve_data_dir(data);
     let robot = RobotConfig {
         robot: robot.robot.or(Some(default_robot.as_str())),
         ..robot
     };
     evaluate_impl(
-        Some(data),
+        Some(&resolved_data),
         checkpoint,
         output,
         robot,
         resolved,
         CustomTerms::default(),
     )
+}
+
+/// Evaluates a saved policy for a specific robot and task across any registered task.
+pub fn evaluate_with_robot(
+    data: &Path,
+    checkpoint: &Path,
+    output: &Path,
+    robot: RobotConfig<'_>,
+) -> Result<()> {
+    evaluate_task(Some(data), checkpoint, output, robot)
 }
 
 /// Evaluates a saved non-mocap policy on a deterministic command grid from an already-resolved
@@ -1899,6 +1960,7 @@ fn evaluate_impl(
     custom: CustomTerms,
 ) -> Result<()> {
     let is_motion = is_motion_tracking_cfg(&resolved.env_cfg);
+    robot.runner_overrides.apply_env(&mut resolved.env_cfg)?;
     if is_motion {
         if !robot.runner_overrides.is_empty() {
             return Err(Error::UnsupportedRunnerOverride {
@@ -1969,7 +2031,13 @@ fn evaluate_impl(
             .ok_or_else(|| {
                 Error::Invalid("missing MotionCommand in motion-tracking eval env".into())
             })?;
-        mc.set_starts(starts)?;
+        let eval_mirrored = mc.mirror_prob() >= 1.0;
+        if eval_mirrored {
+            let n = starts.len();
+            mc.set_starts_with_mirror(starts, vec![true; n])?;
+        } else {
+            mc.set_starts(starts)?;
+        }
 
         let spec = crate::policy_spec_for_env(&env, &resolved.runner_cfg)?;
         let meta = env.backend().robot_metadata();
@@ -2008,6 +2076,7 @@ fn evaluate_impl(
                 "backend": backend_label,
                 "device": "metal",
                 "task_id": env.env_cfg().task_id,
+                "mirrored": eval_mirrored,
                 "commands": command_funcs(env.env_cfg()),
                 "policy_arch": policy_arch_label(learner.spec().arch()),
                 "robot_id": meta.robot_id,
@@ -2378,6 +2447,36 @@ pub fn record(
     )
 }
 
+/// Records reference and policy poses for selected clips, filling omitted `data` from the task's
+/// [`RunnerCfg::default_data`] when applicable.
+pub fn record_task(
+    data: Option<&Path>,
+    checkpoint: &Path,
+    names: &str,
+    output: &Path,
+    follow: bool,
+    robot: RobotConfig<'_>,
+) -> Result<()> {
+    let resolved =
+        crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
+    let default_robot = resolved.default_robot.clone();
+    let resolved_data = resolved.runner_cfg.resolve_data_dir(data);
+    let robot = RobotConfig {
+        robot: robot.robot.or(Some(default_robot.as_str())),
+        ..robot
+    };
+    record_impl(
+        Some(&resolved_data),
+        checkpoint,
+        names,
+        output,
+        follow,
+        robot,
+        resolved,
+        CustomTerms::default(),
+    )
+}
+
 /// Records reference and policy poses for selected clips for a specific robot and task.
 ///
 /// With `follow`, recording continues after the first termination so the post-fall behavior
@@ -2390,23 +2489,7 @@ pub fn record_with_robot(
     follow: bool,
     robot: RobotConfig<'_>,
 ) -> Result<()> {
-    let resolved =
-        crate::registry::resolve_task(robot.task, robot.robot_name(), true, false, None)?;
-    let default_robot = resolved.default_robot.clone();
-    let robot = RobotConfig {
-        robot: robot.robot.or(Some(default_robot.as_str())),
-        ..robot
-    };
-    record_impl(
-        Some(data),
-        checkpoint,
-        names,
-        output,
-        follow,
-        robot,
-        resolved,
-        CustomTerms::default(),
-    )
+    record_task(Some(data), checkpoint, names, output, follow, robot)
 }
 
 /// Records live-physics trajectories for any non-mocap policy from an already-resolved
@@ -2458,6 +2541,7 @@ fn record_impl(
     custom: CustomTerms,
 ) -> Result<()> {
     let is_motion = is_motion_tracking_cfg(&resolved.env_cfg);
+    robot.runner_overrides.apply_env(&mut resolved.env_cfg)?;
     if is_motion {
         if !robot.runner_overrides.is_empty() {
             return Err(Error::UnsupportedRunnerOverride {
@@ -2544,13 +2628,25 @@ fn record_impl(
         let task_id = env.env_cfg().task_id.clone();
         fs::create_dir_all(output)?;
 
-        let (_, mc) = env
-            .commands_mut()
-            .first_of_type_mut::<MotionCommand>()
-            .ok_or_else(|| {
-                Error::Invalid("missing MotionCommand in motion-tracking record env".into())
-            })?;
-        mc.set_starts(starts)?;
+        let (record_mirrored, mirror_tables) = {
+            let (_, mc) = env
+                .commands_mut()
+                .first_of_type_mut::<MotionCommand>()
+                .ok_or_else(|| {
+                    Error::Invalid("missing MotionCommand in motion-tracking record env".into())
+                })?;
+            let mirrored = mc.mirror_prob() >= 1.0;
+            if mirrored {
+                let n = starts.len();
+                mc.set_starts_with_mirror(starts, vec![true; n])?;
+            } else {
+                mc.set_starts(starts)?;
+            }
+            (
+                mirrored,
+                mirrored.then(|| mc.mirror_tables().cloned()).flatten(),
+            )
+        };
         let mut obs = env.reset(None)?;
         let _ = env.drain_metrics();
         let mut hidden = init_hidden_opt(&learner, num_clips, &device)?;
@@ -2654,12 +2750,12 @@ fn record_impl(
             }
             let start = usize::try_from(clip.start)?;
             let ref_len = actual[i].len().min(clip_len);
-            let reference = library
-                .qpos
-                .clone()
-                .slice_dim(0, start..start + ref_len)
-                .try_into_data()?
-                .try_into_vec::<f32>()?;
+            let mut ref_tensor = library.qpos.clone().slice_dim(0, start..start + ref_len);
+            if let Some(tables) = &mirror_tables {
+                let all_mir: Tensor<1, burn::tensor::Int> = Tensor::ones([ref_len], &device);
+                ref_tensor = tables.apply_qpos(ref_tensor, &all_mir);
+            }
+            let reference = ref_tensor.try_into_data()?.try_into_vec::<f32>()?;
             let reference: Vec<&[f32]> = reference.chunks_exact(nq).collect();
             let actual_slices: Vec<&[f32]> = actual[i].iter().map(Vec::as_slice).collect();
             let alive_frac = f64::from(steps[i]) / f64::from(reference_steps.max(1));
@@ -2669,8 +2765,10 @@ fn record_impl(
                     "hz": hz,
                     "task_id": task_id,
                     "robot_id": meta.robot_id,
+                    "mirrored": record_mirrored,
                     "summary": {
                         "clip": clip.name,
+                        "mirrored": record_mirrored,
                         "steps": steps[i],
                         "reference_steps": reference_steps,
                         "alive_frac": alive_frac,
@@ -3310,6 +3408,7 @@ mod tests {
             ]),
             position_step_delta: None,
             velocity_step_delta: None,
+            ctrl_limit_scale_margin: None,
             clearance_boxes: Vec::new(),
             actuated_joint_indices: vec![0, 2, 3, 5, 7, 8],
             actuator_slots: vec![0, 1, 2, 3, 4, 5],
@@ -3551,6 +3650,7 @@ mod tests {
             obs_normalization: Some(true),
             actor_hidden: Some([128, 64, 0]),
             critic_hidden: Some([256, 128, 0]),
+            mirror_prob: None,
         };
         overrides.apply(&mut resolved.runner_cfg);
         assert_eq!(resolved.runner_cfg.recurrent_hidden, Some(96));
@@ -3567,6 +3667,7 @@ mod tests {
             obs_normalization: Some(false),
             actor_hidden: None,
             critic_hidden: None,
+            mirror_prob: None,
         };
         disable_rec.apply(&mut resolved.runner_cfg);
         assert_eq!(resolved.runner_cfg.recurrent_hidden, None);
@@ -3686,6 +3787,7 @@ mod tests {
             obs_normalization: Some(true),
             actor_hidden: Some([64, 32, 0]),
             critic_hidden: Some([64, 32, 0]),
+            mirror_prob: None,
         }
         .apply(&mut runner_cfg);
         let spec = crate::policy_spec_for_env(&env, &runner_cfg)?;
@@ -3945,9 +4047,14 @@ mod tests {
         assert!(train_cfg.observations.enable_corruption);
         assert!(!train_cfg.events.interval_pushes().is_empty());
 
+        let fixture_model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../surprise-layout/tests/fixtures/g1_model.json");
         let (_device, env) = crate::build_env_runtime(
             None,
-            RobotConfig::default(),
+            RobotConfig {
+                model_json: Some(&fixture_model),
+                ..RobotConfig::default()
+            },
             train_cfg,
             2,
             Mode::Eval,
@@ -4245,11 +4352,13 @@ mod tests {
                 start: 0,
                 clip_start: 0,
                 stop_steps: 10,
+                mirrored: false,
             },
             ProbeStart {
                 start: 40,
                 clip_start: 40,
                 stop_steps: 8,
+                mirrored: false,
             },
         ];
         let (steps_1, fell_1) = probe_env.run(&learner, &draw_1)?;

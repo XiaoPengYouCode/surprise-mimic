@@ -3,6 +3,7 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use surprise_lab::envs::{EventMode, ManagerBasedRlEnvCfg};
 use surprise_lab::registry::{
@@ -14,7 +15,7 @@ use surprise_lab::registry::{
 use surprise_mimic::mdp::commands::FUNC_MOTION;
 use surprise_mimic::tracking_env_cfg::{
     TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_GROUNDED, TASK_HUMANOID_PUSH,
-    register_plugin,
+    TASK_RP1_GROUNDED, register_plugin,
 };
 use surprise_po::{HORIZON, LrScheduleCfg, PolicySpec, UPDATES, WORLDS};
 
@@ -61,6 +62,8 @@ fn default_task_id_for_robot(robot_id: &str) -> &'static str {
         || robot_id.eq_ignore_ascii_case("se3-rl")
     {
         TASK_VELOCITY_SERIALLEG
+    } else if robot_id.eq_ignore_ascii_case("rp1") {
+        TASK_RP1_GROUNDED
     } else {
         TASK_HUMANOID_FLAT
     }
@@ -88,6 +91,13 @@ pub struct RunnerCfg {
     /// Optional GRU hidden width; when `Some(h)` with `h > 0`, selects `PolicyArch::Recurrent`.
     #[serde(default)]
     pub recurrent_hidden: Option<usize>,
+    /// Default experiment directory / tracker run name under `logs/` (mirrors Isaac Lab's
+    /// `RslRlOnPolicyRunnerCfg.experiment_name`).
+    #[serde(default)]
+    pub experiment_name: Option<String>,
+    /// Optional default motion dataset directory for motion-tracking tasks when `--data` is omitted.
+    #[serde(default)]
+    pub default_data: Option<String>,
 }
 
 impl RunnerCfg {
@@ -104,6 +114,17 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            experiment_name: Some("g1_mimic".into()),
+            default_data: Some("datasets/retargeted/unitree_g1".into()),
+        }
+    }
+
+    #[must_use]
+    pub fn rp1_default() -> Self {
+        Self {
+            experiment_name: Some("rp1_mimic_grounded".into()),
+            default_data: Some("datasets/retargeted/roboparty_rp1".into()),
+            ..Self::humanoid_default()
         }
     }
 
@@ -120,6 +141,8 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            experiment_name: Some("beni_stunts".into()),
+            default_data: None,
         }
     }
 
@@ -136,6 +159,8 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            experiment_name: Some("g1_velocity_flat".into()),
+            default_data: None,
         }
     }
 
@@ -152,6 +177,8 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            experiment_name: Some("velocity_wheel_legged".into()),
+            default_data: None,
         }
     }
 
@@ -168,6 +195,8 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            experiment_name: Some("serialleg_jump".into()),
+            default_data: None,
         }
     }
 
@@ -184,6 +213,8 @@ impl RunnerCfg {
             actor_hidden: Some([256, 128, 64]),
             critic_hidden: Some([256, 128, 0]),
             recurrent_hidden: None,
+            experiment_name: Some("serialleg_standup".into()),
+            default_data: None,
         }
     }
 
@@ -200,6 +231,8 @@ impl RunnerCfg {
             actor_hidden: Some([512, 256, 128]),
             critic_hidden: Some([512, 256, 128]),
             recurrent_hidden: None,
+            experiment_name: Some("serialleg_rma".into()),
+            default_data: None,
         }
     }
 
@@ -217,7 +250,42 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            experiment_name: None,
+            default_data: None,
         }
+    }
+
+    /// Resolves the motion dataset directory for a task: explicit `--data` always wins;
+    /// otherwise uses `self.default_data` when present on disk (falling back to `"data"` when
+    /// `"data"` exists).
+    #[must_use]
+    pub fn resolve_data_dir(&self, explicit: Option<&Path>) -> PathBuf {
+        if let Some(dir) = explicit {
+            return dir.to_path_buf();
+        }
+        if let Some(default) = self.default_data.as_deref() {
+            let path = PathBuf::from(default);
+            if path.exists() {
+                return path;
+            }
+            let fallback = PathBuf::from("data");
+            if fallback.exists() {
+                return fallback;
+            }
+            return path;
+        }
+        PathBuf::from("data")
+    }
+
+    /// Resolves the default output root directory under `logs/` when `--output` is omitted.
+    #[must_use]
+    pub fn default_output_root(&self, task_id: &str) -> PathBuf {
+        let name = self
+            .experiment_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(task_id);
+        Path::new("logs").join(name)
     }
 
     /// Builds the [`PolicySpec`] for single-stream (`FeedForward` / `Recurrent`) tasks
@@ -238,8 +306,8 @@ impl RunnerCfg {
     }
 }
 
-/// CLI or programmatic overrides applied onto a resolved task's [`RunnerCfg`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// CLI or programmatic overrides applied onto a resolved task's [`RunnerCfg`] and [`ManagerBasedRlEnvCfg`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RunnerOverrides {
     /// Override GRU hidden size (`Some(0)` disables recurrence; `Some(h)` enables `PolicyArch::Recurrent`).
     pub recurrent_hidden: Option<usize>,
@@ -249,6 +317,9 @@ pub struct RunnerOverrides {
     pub actor_hidden: Option<[usize; 3]>,
     /// Override critic MLP hidden layer widths.
     pub critic_hidden: Option<[usize; 3]>,
+    /// Override runtime sagittal-plane trajectory mirroring probability in `[0.0, 1.0]` on
+    /// `"mimic::motion"` command terms (`0.5` for training, `1.0` for mirrored eval/record).
+    pub mirror_prob: Option<f32>,
 }
 
 impl RunnerOverrides {
@@ -275,6 +346,36 @@ impl RunnerOverrides {
         if let Some(widths) = self.critic_hidden {
             cfg.critic_hidden = Some(widths);
         }
+    }
+
+    /// Applies environment-level overrides (such as `--mirror` / `--mirror-prob`) onto `env_cfg`.
+    pub fn apply_env(&self, env_cfg: &mut ManagerBasedRlEnvCfg) -> Result<()> {
+        let Some(prob) = self.mirror_prob else {
+            return Ok(());
+        };
+        if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
+            return Err(crate::Error::Invalid(format!(
+                "mirror_prob must be finite and within [0.0, 1.0], got {prob}"
+            )));
+        }
+        let mut applied = false;
+        for term in &mut env_cfg.commands.terms {
+            if term.func == FUNC_MOTION {
+                let mut params: surprise_mimic::mdp::commands::MotionCommandParams =
+                    serde_json::from_value(term.params.clone()).unwrap_or_default();
+                params.mirror_prob = prob;
+                term.params = serde_json::to_value(&params)
+                    .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+                applied = true;
+            }
+        }
+        if !applied {
+            return Err(crate::Error::Invalid(
+                "--mirror / --mirror-prob requires a motion-tracking task with a `mimic::motion` command term"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -336,30 +437,61 @@ fn runner_for_task(task_id: &str) -> RunnerCfg {
 }
 
 fn default_runner_for_task(task_id: &str) -> RunnerCfg {
-    if task_id.eq_ignore_ascii_case(TASK_HUMANOID_FLAT)
-        || task_id.eq_ignore_ascii_case(TASK_HUMANOID_GROUNDED)
-        || task_id.eq_ignore_ascii_case(TASK_HUMANOID_PUSH)
-    {
-        RunnerCfg::humanoid_default()
+    if task_id.eq_ignore_ascii_case(TASK_HUMANOID_FLAT) {
+        RunnerCfg {
+            experiment_name: Some("g1_mimic_flat".into()),
+            ..RunnerCfg::humanoid_default()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_HUMANOID_GROUNDED) {
+        RunnerCfg {
+            experiment_name: Some("g1_mimic_grounded".into()),
+            ..RunnerCfg::humanoid_default()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_HUMANOID_PUSH) {
+        RunnerCfg {
+            experiment_name: Some("g1_mimic_push".into()),
+            ..RunnerCfg::humanoid_default()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_RP1_GROUNDED) {
+        RunnerCfg::rp1_default()
     } else if task_id.eq_ignore_ascii_case(TASK_BENI_STUNTS) {
         RunnerCfg::beni_default()
     } else if task_id.eq_ignore_ascii_case(TASK_STANDUP_SERIALLEG) {
         RunnerCfg::standup_serialleg()
     } else if task_id.eq_ignore_ascii_case(TASK_LOCOMOTION_SERIALLEG_RMA) {
         RunnerCfg::locomotion_serialleg_rma()
-    } else if task_id.eq_ignore_ascii_case(TASK_JUMP_SERIALLEG)
-        || task_id.eq_ignore_ascii_case(TASK_JUMP_SERIALLEG_ROUGH)
-    {
-        RunnerCfg::jump_serialleg()
-    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_WHEEL_LEGGED)
-        || task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG)
-        || task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG_ROUGH)
-    {
-        RunnerCfg::velocity_wheel_legged()
-    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_FLAT)
-        || task_id.eq_ignore_ascii_case(TASK_VELOCITY_ROUGH)
-    {
+    } else if task_id.eq_ignore_ascii_case(TASK_JUMP_SERIALLEG) {
+        RunnerCfg {
+            experiment_name: Some("serialleg_jump_flat".into()),
+            ..RunnerCfg::jump_serialleg()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_JUMP_SERIALLEG_ROUGH) {
+        RunnerCfg {
+            experiment_name: Some("serialleg_jump_rough".into()),
+            ..RunnerCfg::jump_serialleg()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_WHEEL_LEGGED) {
+        RunnerCfg {
+            experiment_name: Some("beni_velocity".into()),
+            ..RunnerCfg::velocity_wheel_legged()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG) {
+        RunnerCfg {
+            experiment_name: Some("serialleg_velocity_flat".into()),
+            ..RunnerCfg::velocity_wheel_legged()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_SERIALLEG_ROUGH) {
+        RunnerCfg {
+            experiment_name: Some("serialleg_velocity_rough".into()),
+            ..RunnerCfg::velocity_wheel_legged()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_FLAT) {
         RunnerCfg::velocity_flat()
+    } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_ROUGH) {
+        RunnerCfg {
+            experiment_name: Some("g1_velocity_rough".into()),
+            ..RunnerCfg::velocity_flat()
+        }
     } else {
         RunnerCfg::manager_based()
     }

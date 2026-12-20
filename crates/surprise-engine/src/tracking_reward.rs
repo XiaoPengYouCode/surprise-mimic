@@ -79,7 +79,9 @@ pub struct TrackingRewardInputs<'a> {
     pub ref_qpos_lib: &'a Tensor<2>,
     pub frames: &'a Tensor<1, Int>,
     pub clip_end: &'a Tensor<1, Int>,
-    /// Packed `[tracked_ids(B), foot_tracked(K)]` (`I32`).
+    /// Optional per-world sagittal mirror flags (`[N]` `I32`, `0` or `1`).
+    pub mirrored: Option<&'a Tensor<1, Int>>,
+    /// Packed `[tracked_ids(B), foot_tracked(K)]` (or `[..., mirror_body_perm(B)]` when mirrored) (`I32`).
     pub meta_i32: &'a Tensor<1, Int>,
     /// Packed `[header(32), foot_sole_offsets(K), soft_lo(nj), soft_hi(nj)]` (`F32`).
     pub meta_f32: &'a Tensor<1>,
@@ -363,6 +365,41 @@ mod metal {
         f as usize
     }
 
+    #[cube]
+    fn mirror_v3(v: V3, mir: bool) -> V3 {
+        V3::new(v.x, select(mir, 0.0f32 - v.y, v.y), v.z)
+    }
+
+    #[cube]
+    fn mirror_av(v: V3, mir: bool) -> V3 {
+        V3::new(
+            select(mir, 0.0f32 - v.x, v.x),
+            v.y,
+            select(mir, 0.0f32 - v.z, v.z),
+        )
+    }
+
+    #[cube]
+    fn mirror_q4(q: Q4, mir: bool) -> Q4 {
+        Q4::new(
+            q.w,
+            V3::new(
+                select(mir, 0.0f32 - q.v.x, q.v.x),
+                q.v.y,
+                select(mir, 0.0f32 - q.v.z, q.v.z),
+            ),
+        )
+    }
+
+    #[cube]
+    fn resolve_ref_body(b: usize, b_u: usize, k_u: usize, meta_i32: &[i32], mir: bool) -> usize {
+        if mir {
+            meta_i32[b_u + k_u + b] as usize
+        } else {
+            b
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Fused Forward Kernel (1 thread per world)
     // ---------------------------------------------------------------------------
@@ -381,6 +418,7 @@ mod metal {
         ref_qpos_lib: &[f32],
         frames: &[i32],
         clip_end: &[i32],
+        mirrored: &[i32],
         meta_i32: &[i32],
         meta_f32: &[f32],
         out_total: &mut [f32],
@@ -395,6 +433,7 @@ mod metal {
         pelvis_pi: u32,
         is_post_step: u32,
         write_breakdown: u32,
+        use_mirror: u32,
     ) {
         let w = ABSOLUTE_POS;
         if w >= n as usize {
@@ -409,6 +448,7 @@ mod metal {
         let k_u = num_feet as usize;
         let ti_u = torso_ti as usize;
         let nj_u = nq_u - 7;
+        let mir = use_mirror != 0u32 && mirrored[w] != 0i32;
 
         let f = resolve_target_frame(frames, clip_end, w, is_post_step);
         let ref_body_base = f * b_u * 13;
@@ -423,8 +463,12 @@ mod metal {
         let torso_id = meta_i32[ti_u] as usize;
         let pa = V3::load(xpos, xpos_base + torso_id * 3);
         let qa = Q4::load(xquat, xquat_base + torso_id * 4);
-        let pr = V3::load(ref_bodies_lib, ref_body_base + ti_u * 13);
-        let qr = Q4::load(ref_bodies_lib, ref_body_base + ti_u * 13 + 3);
+        let src_ti = resolve_ref_body(ti_u, b_u, k_u, meta_i32, mir);
+        let pr = mirror_v3(V3::load(ref_bodies_lib, ref_body_base + src_ti * 13), mir);
+        let qr = mirror_q4(
+            Q4::load(ref_bodies_lib, ref_body_base + src_ti * 13 + 3),
+            mir,
+        );
         let delta = yaw_from_quat(qa.mul_conj(qr));
         let origin = V3::new(pa.x, pa.y, pr.z);
 
@@ -442,11 +486,12 @@ mod metal {
             let cv = V3::load(cvel, cvel_base + id * 6 + 3);
             let av = cv.sub(ap.sub(root_com).cross(aw));
 
-            let rb_off = ref_body_base + b * 13;
-            let rp = V3::load(ref_bodies_lib, rb_off);
-            let rq = Q4::load(ref_bodies_lib, rb_off + 3);
-            let rv = V3::load(ref_bodies_lib, rb_off + 7);
-            let rw = V3::load(ref_bodies_lib, rb_off + 10);
+            let src_b = resolve_ref_body(b, b_u, k_u, meta_i32, mir);
+            let rb_off = ref_body_base + src_b * 13;
+            let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
+            let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
+            let rv = mirror_v3(V3::load(ref_bodies_lib, rb_off + 7), mir);
+            let rw = mirror_av(V3::load(ref_bodies_lib, rb_off + 10), mir);
 
             let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
             let rot_b = mul_yaw_quat(delta, rq);
@@ -546,9 +591,10 @@ mod metal {
                 let id = meta_i32[fb] as usize;
                 let ap = V3::load(xpos, xpos_base + id * 3);
                 let aq = Q4::load(xquat, xquat_base + id * 4);
-                let rb_off = ref_body_base + fb * 13;
-                let rp = V3::load(ref_bodies_lib, rb_off);
-                let rq = Q4::load(ref_bodies_lib, rb_off + 3);
+                let src_fb = resolve_ref_body(fb, b_u, k_u, meta_i32, mir);
+                let rb_off = ref_body_base + src_fb * 13;
+                let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
+                let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
 
                 if fac7 != 0.0 {
                     let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
@@ -675,6 +721,7 @@ mod metal {
         ref_qpos_lib: &[f32],
         frames: &[i32],
         clip_end: &[i32],
+        mirrored: &[i32],
         meta_i32: &[i32],
         meta_f32: &[f32],
         d_reward: &[f32],
@@ -694,6 +741,7 @@ mod metal {
         torso_ti: u32,
         pelvis_pi: u32,
         is_post_step: u32,
+        use_mirror: u32,
     ) {
         let w = ABSOLUTE_POS;
         if w >= n as usize {
@@ -707,6 +755,7 @@ mod metal {
         let k_u = num_feet as usize;
         let ti_u = torso_ti as usize;
         let nj_u = nq_u - 7;
+        let mir = use_mirror != 0u32 && mirrored[w] != 0i32;
 
         let xpos_base = w * nb_u * 3;
         let xquat_base = w * nb_u * 4;
@@ -742,8 +791,12 @@ mod metal {
         let torso_id = meta_i32[ti_u] as usize;
         let pa = V3::load(xpos, xpos_base + torso_id * 3);
         let qa = Q4::load(xquat, xquat_base + torso_id * 4);
-        let pr = V3::load(ref_bodies_lib, ref_body_base + ti_u * 13);
-        let qr = Q4::load(ref_bodies_lib, ref_body_base + ti_u * 13 + 3);
+        let src_ti = resolve_ref_body(ti_u, b_u, k_u, meta_i32, mir);
+        let pr = mirror_v3(V3::load(ref_bodies_lib, ref_body_base + src_ti * 13), mir);
+        let qr = mirror_q4(
+            Q4::load(ref_bodies_lib, ref_body_base + src_ti * 13 + 3),
+            mir,
+        );
         let q_rel = qa.mul_conj(qr);
         let delta = yaw_from_quat(q_rel);
         let origin = V3::new(pa.x, pa.y, pr.z);
@@ -762,11 +815,12 @@ mod metal {
             let cv = V3::load(cvel, cvel_base + id * 6 + 3);
             let av = cv.sub(ap.sub(root_com).cross(aw));
 
-            let rb_off = ref_body_base + b * 13;
-            let rp = V3::load(ref_bodies_lib, rb_off);
-            let rq = Q4::load(ref_bodies_lib, rb_off + 3);
-            let rv = V3::load(ref_bodies_lib, rb_off + 7);
-            let rw = V3::load(ref_bodies_lib, rb_off + 10);
+            let src_b = resolve_ref_body(b, b_u, k_u, meta_i32, mir);
+            let rb_off = ref_body_base + src_b * 13;
+            let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
+            let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
+            let rv = mirror_v3(V3::load(ref_bodies_lib, rb_off + 7), mir);
+            let rw = mirror_av(V3::load(ref_bodies_lib, rb_off + 10), mir);
 
             let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
             let rot_b = mul_yaw_quat(delta, rq);
@@ -849,9 +903,10 @@ mod metal {
                 let id = meta_i32[fb] as usize;
                 let ap = V3::load(xpos, xpos_base + id * 3);
                 let aq = Q4::load(xquat, xquat_base + id * 4);
-                let rb_off = ref_body_base + fb * 13;
-                let rp = V3::load(ref_bodies_lib, rb_off);
-                let rq = Q4::load(ref_bodies_lib, rb_off + 3);
+                let src_fb = resolve_ref_body(fb, b_u, k_u, meta_i32, mir);
+                let rb_off = ref_body_base + src_fb * 13;
+                let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
+                let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
 
                 if fac7 != 0.0 {
                     let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
@@ -976,11 +1031,12 @@ mod metal {
             let rel_com = ap.sub(root_com);
             let av = cv.sub(rel_com.cross(aw));
 
-            let rb_off = ref_body_base + b * 13;
-            let rp = V3::load(ref_bodies_lib, rb_off);
-            let rq = Q4::load(ref_bodies_lib, rb_off + 3);
-            let rv = V3::load(ref_bodies_lib, rb_off + 7);
-            let rw = V3::load(ref_bodies_lib, rb_off + 10);
+            let src_b = resolve_ref_body(b, b_u, k_u, meta_i32, mir);
+            let rb_off = ref_body_base + src_b * 13;
+            let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
+            let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
+            let rv = mirror_v3(V3::load(ref_bodies_lib, rb_off + 7), mir);
+            let rw = mirror_av(V3::load(ref_bodies_lib, rb_off + 10), mir);
 
             let mut s_pos_b = s_body_pos;
             let mut s_ori_b = s_body_ori + select(b as u32 == pelvis_pi, s_pel, 0.0f32);
@@ -1176,7 +1232,11 @@ mod metal {
         ref_qpos_lib: CubeTensor,
         frames: CubeTensor,
         clip_end: CubeTensor,
+        mirrored_handle: cubecl::server::Handle,
+        mirrored_len: usize,
+        use_mirror: u32,
         meta_i32: CubeTensor,
+        meta_i32_len: usize,
         meta_f32: CubeTensor,
     }
 
@@ -1206,6 +1266,12 @@ mod metal {
             return None;
         }
         let nj = nq - 7;
+        let meta_i32_len = inputs.meta_i32.dims()[0];
+        let valid_meta_i32 = if inputs.mirrored.is_some() {
+            meta_i32_len == 2 * b + k
+        } else {
+            meta_i32_len == b + k || meta_i32_len == 2 * b + k
+        };
         if inputs.xquat.dims() != [n, nb, 4]
             || inputs.cvel.dims() != [n, nb, 6]
             || inputs.subtree_com.dims() != [n, nb, 3]
@@ -1213,7 +1279,7 @@ mod metal {
             || inputs.ref_qpos_lib.dims() != [f, nq]
             || inputs.frames.dims() != [n]
             || inputs.clip_end.dims() != [f]
-            || inputs.meta_i32.dims() != [b + k]
+            || !valid_meta_i32
             || inputs.meta_f32.dims() != [TRACKING_REWARD_HEADER_LEN + k + 2 * nj]
         {
             return None;
@@ -1285,6 +1351,18 @@ mod metal {
 
         let xpos = to_f32(inputs.xpos)?;
         let client = xpos.client.clone();
+        let (use_mirror, mirrored_handle, mirrored_len) = if let Some(mir) = inputs.mirrored {
+            if mir.dims() != [n]
+                || mir.dtype() != DType::I32
+                || mir.device().without_autodiff() != device
+            {
+                return None;
+            }
+            let mir_c = to_i32_1(mir)?;
+            (1u32, mir_c.handle, n)
+        } else {
+            (0u32, client.empty(4), 1usize)
+        };
         Some(ValidatedBuffers {
             client,
             cube_device: cube_device.clone(),
@@ -1306,7 +1384,11 @@ mod metal {
             ref_qpos_lib: to_f32_2(inputs.ref_qpos_lib)?,
             frames: to_i32_1(inputs.frames)?,
             clip_end: to_i32_1(inputs.clip_end)?,
+            mirrored_handle,
+            mirrored_len,
+            use_mirror,
             meta_i32: to_i32_1(inputs.meta_i32)?,
+            meta_i32_len,
             meta_f32: to_f32_1(inputs.meta_f32)?,
         })
     }
@@ -1378,7 +1460,8 @@ mod metal {
                 BufferArg::from_raw_parts(buf.ref_qpos_lib.handle, buf.f * buf.nq),
                 BufferArg::from_raw_parts(buf.frames.handle, buf.n),
                 BufferArg::from_raw_parts(buf.clip_end.handle, buf.f),
-                BufferArg::from_raw_parts(buf.meta_i32.handle, buf.b + buf.k),
+                BufferArg::from_raw_parts(buf.mirrored_handle, buf.mirrored_len),
+                BufferArg::from_raw_parts(buf.meta_i32.handle, buf.meta_i32_len),
                 BufferArg::from_raw_parts(
                     buf.meta_f32.handle,
                     TRACKING_REWARD_HEADER_LEN + buf.k + 2 * nj,
@@ -1395,6 +1478,7 @@ mod metal {
                 pi_u32,
                 u32::from(dims.is_post_step),
                 u32::from(collect_breakdown),
+                buf.use_mirror,
             );
         }
 
@@ -1485,7 +1569,8 @@ mod metal {
                 BufferArg::from_raw_parts(buf.ref_qpos_lib.handle, buf.f * buf.nq),
                 BufferArg::from_raw_parts(buf.frames.handle, buf.n),
                 BufferArg::from_raw_parts(buf.clip_end.handle, buf.f),
-                BufferArg::from_raw_parts(buf.meta_i32.handle, buf.b + buf.k),
+                BufferArg::from_raw_parts(buf.mirrored_handle, buf.mirrored_len),
+                BufferArg::from_raw_parts(buf.meta_i32.handle, buf.meta_i32_len),
                 BufferArg::from_raw_parts(
                     buf.meta_f32.handle,
                     TRACKING_REWARD_HEADER_LEN + buf.k + 2 * nj,
@@ -1507,6 +1592,7 @@ mod metal {
                 ti_u32,
                 pi_u32,
                 u32::from(dims.is_post_step),
+                buf.use_mirror,
             );
         }
 

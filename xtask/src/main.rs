@@ -7,12 +7,11 @@ use std::{
     str::FromStr,
 };
 use surprise_train::RobotConfig;
-use surprise_train::on_policy_runner::{Schedule, evaluate_with_robot, record_with_robot, train};
+use surprise_train::on_policy_runner::{Schedule, evaluate_task, record_task, train_task};
 use surprise_train::registry::list_tasks;
 
-const HELP: &str = "Usage: cargo x <tasks|prepare|export|codegen|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <tasks|export|codegen|train|evaluate|record>
   tasks     List registered Surprise Lab RL tasks and manager presets
-  prepare   Download missing G1 motion files
   export    Export known robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|beni|serialleg|all)
   codegen   Emit a standalone per-model CubeCL solver module (.rs)
   train     Train or resume a policy on any registered task
@@ -24,7 +23,6 @@ Use -h, --help for task options or -V, --version for the version.";
 fn usage(task: &str) -> Option<&'static str> {
     Some(match task {
         "tasks" => "Usage: cargo x tasks",
-        "prepare" => "Usage: cargo x prepare [--data DIR]",
         "export" => {
             "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
         }
@@ -33,15 +31,19 @@ fn usage(task: &str) -> Option<&'static str> {
         }
         "evaluate" => {
             "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
+  [--mirror | --mirror-prob P]
   [--recurrent-hidden N] [--obs-norm | --no-obs-norm]
   [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
 
---data is optional/unused for zero-mocap tasks."
+--data is optional/unused for zero-mocap tasks. --mirror evaluates 100% sagittal-mirrored clips."
         }
         "record" => {
             "Usage: cargo x record --checkpoint FILE --clips NAME[,NAME...] --output DIR [--data DIR] [--follow] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
+  [--mirror | --mirror-prob P]
   [--recurrent-hidden N] [--obs-norm | --no-obs-norm]
-  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]"
+  [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
+
+--mirror records 100% sagittal-mirrored reference and actual trajectories."
         }
         "train" => {
             "Usage: cargo x train [--task ID] [--output DIR] [--data DIR]
@@ -49,12 +51,13 @@ fn usage(task: &str) -> Option<&'static str> {
   [--seed N] [--chunk-rows N] [--resume FILE | --init-policy FILE]
   [--until-update N]
   [--worlds N] [--horizon N] [--regression-rows N]
+  [--mirror | --mirror-prob P]
   [--recurrent-hidden N] [--obs-norm | --no-obs-norm]
   [--actor-hidden H1[,H2[,H3]]] [--critic-hidden H1[,H2[,H3]]]
 
-Defaults: task auto (Beni->Surprise-Mimic-Beni-Stunts-v0, SerialLeg->Surprise-Velocity-SerialLeg-v0, others->Surprise-Mimic-Humanoid-Flat-v0),
-data directory data (unused for zero-mocap tasks), output root logs, robot g1, seed 0, chunk rows from task runner config (default 1024).
-Use `cargo x tasks` to inspect registered Surprise Lab tasks and their default runner settings.
+Defaults: robot, data directory, output root (logs/<experiment_name>), updates, and batch dims all come from the task's RunnerCfg; CLI flags override them.
+--mirror enables 50% on-the-fly sagittal-plane trajectory mirroring (1x MotionLibrary VRAM, robot-agnostic); --mirror-prob sets an explicit probability in [0, 1].
+Use `cargo x tasks` to inspect registered Surprise Lab tasks and their baked-in defaults.
 --until-update is an absolute update number."
         }
         _ => return None,
@@ -103,9 +106,6 @@ enum Task<'a> {
     Help(&'static str),
     Version,
     ListTasks,
-    Prepare {
-        data: &'a Path,
-    },
     Export {
         robot: &'a str,
         assets: &'a Path,
@@ -116,18 +116,18 @@ enum Task<'a> {
         output: &'a Path,
     },
     Train {
-        data: &'a Path,
-        output: &'a Path,
+        data: Option<&'a Path>,
+        output: Option<&'a Path>,
         schedule: Schedule<'a>,
     },
     Evaluate {
-        data: &'a Path,
+        data: Option<&'a Path>,
         checkpoint: &'a Path,
         output: &'a Path,
         robot: RobotConfig<'a>,
     },
     Record {
-        data: &'a Path,
+        data: Option<&'a Path>,
         checkpoint: &'a Path,
         clips: &'a str,
         output: &'a Path,
@@ -172,7 +172,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         _ => {}
     }
     let help = usage(command).ok_or_else(|| format!("unknown task {command}\n{HELP}"))?;
-    let mut data = Path::new("data");
+    let mut data: Option<&Path> = None;
     let mut assets = Path::new("assets/robots");
     let mut output = None;
     let mut checkpoint = None;
@@ -205,6 +205,26 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
                 return Err("--follow takes no value".into());
             }
             follow = true;
+            continue;
+        }
+        if key == "--mirror" {
+            if !matches!(command, "train" | "evaluate" | "record") {
+                return Err(format!("unexpected {key} for {command}"));
+            }
+            if inline.is_some() {
+                return Err(
+                    "--mirror takes no value; use --mirror-prob P for an explicit probability"
+                        .into(),
+                );
+            }
+            if !seen.insert(key) {
+                return Err("repeated --mirror".into());
+            }
+            if robot.runner_overrides.mirror_prob.is_some() {
+                return Err("--mirror conflicts with --mirror-prob".into());
+            }
+            let prob = if command == "train" { 0.5 } else { 1.0 };
+            robot.runner_overrides.mirror_prob = Some(prob);
             continue;
         }
         if matches!(key, "--obs-norm" | "--no-obs-norm") {
@@ -240,7 +260,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             return Err(format!("repeated {key}"));
         }
         match (command, key) {
-            (_, "--data") => data = Path::new(value),
+            (_, "--data") => data = Some(Path::new(value)),
             ("export", "--assets") => assets = Path::new(value),
             ("export" | "codegen" | "train" | "evaluate" | "record", "--output") => {
                 output = Some(Path::new(value))
@@ -259,6 +279,18 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             }
             ("train" | "evaluate" | "record", "--base-policy") => {
                 robot.base_policy = Some(Path::new(value));
+            }
+            ("train" | "evaluate" | "record", "--mirror-prob") => {
+                if robot.runner_overrides.mirror_prob.is_some() {
+                    return Err("--mirror-prob conflicts with --mirror".into());
+                }
+                let p: f32 = number(key, value)?;
+                if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                    return Err(format!(
+                        "invalid value for {key}: expected finite probability in [0.0, 1.0], got {p}"
+                    ));
+                }
+                robot.runner_overrides.mirror_prob = Some(p);
             }
             ("train" | "evaluate" | "record", "--recurrent-hidden") => {
                 robot.runner_overrides.recurrent_hidden = Some(number(key, value)?);
@@ -287,7 +319,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
     schedule.robot = robot;
     match command {
         "tasks" => Ok(Task::ListTasks),
-        "prepare" => Ok(Task::Prepare { data }),
         "export" => Ok(Task::Export {
             robot: robot.robot.unwrap_or("all"),
             assets,
@@ -317,7 +348,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             }
             Ok(Task::Train {
                 data,
-                output: output.unwrap_or(Path::new("logs")),
+                output,
                 schedule,
             })
         }
@@ -351,10 +382,18 @@ impl Task<'_> {
                         Some(h) if h > 0 => h.to_string(),
                         _ => "none".to_owned(),
                     };
+                    let exp_name = t.runner.experiment_name.as_deref().unwrap_or(t.id.as_str());
+                    let data_suffix = t
+                        .runner
+                        .default_data
+                        .as_deref()
+                        .map(|d| format!(" | data={d}"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  [commands: {commands}]\n  robot: {} | worlds={} horizon={} reg_rows={} obs_norm={} recurrent_hidden={recurrent_hidden}\n  obs: {} | events(interval): {} | rewards: {}\n  {}\n",
+                        "{}  [commands: {commands}]\n  robot: {} | updates={} worlds={} horizon={} reg_rows={} obs_norm={} recurrent_hidden={recurrent_hidden} | exp={exp_name}{data_suffix}\n  obs: {} | events(interval): {} | rewards: {}\n  {}\n",
                         t.id,
                         t.default_robot,
+                        t.runner.updates,
                         t.runner.worlds,
                         t.runner.horizon,
                         t.runner.regression_rows,
@@ -365,10 +404,6 @@ impl Task<'_> {
                         t.description,
                     );
                 }
-            }
-            Self::Prepare { data } => {
-                surprise_train::assets::prepare(data, true)?;
-                println!("All 40 G1 LAFAN1 motion files are present");
             }
             Self::Export {
                 robot,
@@ -388,13 +423,13 @@ impl Task<'_> {
                 data,
                 output,
                 schedule,
-            } => train(data, output, schedule)?,
+            } => train_task(data, output, schedule)?,
             Self::Evaluate {
                 data,
                 checkpoint,
                 output,
                 robot,
-            } => evaluate_with_robot(data, checkpoint, output, robot)?,
+            } => evaluate_task(data, checkpoint, output, robot)?,
             Self::Record {
                 data,
                 checkpoint,
@@ -402,7 +437,7 @@ impl Task<'_> {
                 output,
                 follow,
                 robot,
-            } => record_with_robot(data, checkpoint, clips, output, follow, robot)?,
+            } => record_task(data, checkpoint, clips, output, follow, robot)?,
         }
         Ok(())
     }
@@ -604,5 +639,59 @@ mod tests {
             parse_chunk_rows(&["train", "--chunk-rows=2048"]).expect("inline chunk-rows"),
             Some(2048)
         );
+    }
+
+    #[test]
+    fn mirror_flags_parse_and_validate() {
+        let parse_mirror = |args: &[&str]| {
+            let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse(&owned).map(|t| match t {
+                Task::Train { schedule, .. } => schedule.robot.runner_overrides.mirror_prob,
+                Task::Evaluate { robot, .. } | Task::Record { robot, .. } => {
+                    robot.runner_overrides.mirror_prob
+                }
+                _ => panic!("expected train/evaluate/record task"),
+            })
+        };
+
+        assert_eq!(parse_mirror(&["train"]).expect("default"), None);
+        assert_eq!(
+            parse_mirror(&["train", "--mirror"]).expect("train mirror"),
+            Some(0.5)
+        );
+        assert_eq!(
+            parse_mirror(&["train", "--mirror-prob", "0.25"]).expect("train mirror prob"),
+            Some(0.25)
+        );
+        assert_eq!(
+            parse_mirror(&[
+                "evaluate",
+                "--checkpoint",
+                "m.bpk",
+                "--output",
+                "e.json",
+                "--mirror"
+            ])
+            .expect("eval mirror"),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_mirror(&[
+                "record",
+                "--checkpoint",
+                "m.bpk",
+                "--clips",
+                "walk1",
+                "--output",
+                "out",
+                "--mirror"
+            ])
+            .expect("record mirror"),
+            Some(1.0)
+        );
+        assert!(parse_mirror(&["train", "--mirror", "--mirror-prob", "0.5"]).is_err());
+        assert!(parse_mirror(&["train", "--mirror=true"]).is_err());
+        assert!(parse_mirror(&["train", "--mirror-prob", "-0.1"]).is_err());
+        assert!(parse_mirror(&["train", "--mirror-prob", "1.5"]).is_err());
     }
 }

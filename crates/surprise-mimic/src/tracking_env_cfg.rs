@@ -11,7 +11,8 @@ use crate::base_policy::{BeniOnnxBase, BeniOnnxBaseController};
 use crate::error::Result;
 use crate::mdp;
 use crate::mdp::commands::{
-    EXTRA_MOTION_LIBRARY, MotionCommandParams, MotionReferenceBaseController,
+    EXTRA_MOTION_LIBRARY, IntraGroupBalance, MotionCommandParams, MotionReferenceBaseController,
+    MotionSamplingCfg, MotionSamplingGroup,
 };
 use crate::mdp::rewards::{
     FootLandingImpactParams, SoftLandingAbsorptionParams, StdParams, TermBarrierParams,
@@ -41,8 +42,19 @@ pub const TASK_HUMANOID_FLAT: &str = "Surprise-Mimic-Humanoid-Flat-v0";
 pub const TASK_HUMANOID_GROUNDED: &str = "Surprise-Mimic-Humanoid-Grounded-v0";
 /// Humanoid whole-body motion tracking with BeyondMimic-style upright periodic push recovery.
 pub const TASK_HUMANOID_PUSH: &str = "Surprise-Mimic-Humanoid-Push-v0";
+/// RoboParty RP1 whole-body motion tracking (grounded shaping, 50% mirroring, 70:30 LAFAN1:OmniXtreme).
+pub const TASK_RP1_GROUNDED: &str = "Surprise-Mimic-RP1-Grounded-v0";
 /// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing absorption.
 pub const TASK_BENI_STUNTS: &str = "Surprise-Mimic-Beni-Stunts-v0";
+
+fn humanoid_default_sampling() -> MotionSamplingCfg {
+    MotionSamplingCfg::weighted_groups([
+        MotionSamplingGroup::new("lafan1", ["lafan1/*"], 0.70),
+        MotionSamplingGroup::new("omnixtreme", ["omnixtreme/*"], 0.30)
+            .with_intra_group(IntraGroupBalance::UniformClips),
+    ])
+    .with_unmatched_weight(1.0)
+}
 
 static PLUGIN_INIT: Once = Once::new();
 
@@ -283,7 +295,11 @@ impl TrackingEnvCfg {
             terrain: TerrainCfg::Plane,
             actions: ActionManagerCfg::model_default(),
             sensors: SensorManagerCfg::default(),
-            motion: MotionCommandParams::default(),
+            motion: MotionCommandParams {
+                mirror_prob: 0.5,
+                sampling: humanoid_default_sampling(),
+                ..MotionCommandParams::default()
+            },
             history_len: 10,
             enable_corruption: true,
             events: EventManagerCfg::standard_reset_dr(),
@@ -339,12 +355,24 @@ impl TrackingEnvCfg {
         cfg
     }
 
+    /// RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping,
+    /// 50% on-the-fly sagittal mirroring, and 70:30 LAFAN1:OmniXtreme group sampling
+    /// (`Surprise-Mimic-RP1-Grounded-v0`).
+    #[must_use]
+    pub fn rp1_grounded() -> Self {
+        let mut cfg = Self::grounded();
+        cfg.task_id = TASK_RP1_GROUNDED.into();
+        cfg
+    }
+
     /// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing bonuses
     /// (`Surprise-Mimic-Beni-Stunts-v0`).
     #[must_use]
     pub fn beni_stunts() -> Self {
         let mut cfg = Self::flat();
         cfg.task_id = TASK_BENI_STUNTS.into();
+        cfg.motion.mirror_prob = 0.0;
+        cfg.motion.sampling = MotionSamplingCfg::default();
         cfg.motion.compute_settle_mask = true;
         cfg.rewards.joint_limit = Some(-3.0);
         cfg.rewards.torso_clearance = Some(WeightedTerm::new(
@@ -386,6 +414,33 @@ impl TrackingEnvCfg {
                 },
             },
         ));
+    }
+
+    /// Enables 50% on-the-fly sagittal-plane trajectory mirroring (1× `MotionLibrary` VRAM,
+    /// robot-agnostic) during training resets. Stripped automatically by [`Self::into_play`].
+    pub fn enable_motion_mirroring(&mut self) {
+        self.motion.mirror_prob = 0.5;
+    }
+
+    /// Sets an explicit sagittal-plane trajectory mirroring probability in `[0.0, 1.0]`.
+    /// Stripped automatically by [`Self::into_play`].
+    pub fn set_motion_mirror_prob(&mut self, prob: f32) {
+        self.motion.mirror_prob = prob;
+    }
+
+    /// Configures the motion sampling prior strategy (`UniformBins`, `UniformClips`, or
+    /// `WeightedGroups`) on `self.motion.sampling`.
+    pub fn set_motion_sampling(&mut self, sampling: MotionSamplingCfg) {
+        self.motion.sampling = sampling;
+    }
+
+    /// Configures named weighted sampling groups across heterogeneous datasets (e.g. LAFAN1,
+    /// OmniXtreme, stand-balance) directly in the task definition.
+    pub fn set_motion_sampling_groups(
+        &mut self,
+        groups: impl IntoIterator<Item = MotionSamplingGroup>,
+    ) {
+        self.motion.sampling = MotionSamplingCfg::weighted_groups(groups);
     }
 
     /// Lowers this typed tracking configuration into a unified [`ManagerBasedRlEnvCfg`].
@@ -434,9 +489,11 @@ impl TrackingEnvCfg {
     }
 
     /// Lowers this typed tracking configuration into a clean evaluation/play
-    /// [`ManagerBasedRlEnvCfg`] with observation noise and interval pushes stripped.
+    /// [`ManagerBasedRlEnvCfg`] with observation noise, interval pushes, and training-only
+    /// random trajectory mirroring stripped.
     #[must_use]
-    pub fn into_play(self) -> ManagerBasedRlEnvCfg {
+    pub fn into_play(mut self) -> ManagerBasedRlEnvCfg {
+        self.motion.mirror_prob = 0.0;
         self.into_env_cfg().into_play()
     }
 }
@@ -447,36 +504,45 @@ impl From<TrackingEnvCfg> for ManagerBasedRlEnvCfg {
     }
 }
 
-/// Registers all `"mimic::*"` MDP term factories and all four `Surprise-Mimic-*` task presets
+/// Registers all `"mimic::*"` MDP term factories and built-in `Surprise-Mimic-*` task presets
 /// into `surprise_lab`. Idempotent and thread-safe.
 pub fn register_plugin() {
     PLUGIN_INIT.call_once(|| {
         mdp::register_terms();
         let _ = register_env_task(
             TASK_HUMANOID_FLAT,
-            "Humanoid whole-body motion tracking on flat ground (clean tracking rewards, no torso-clearance kill)",
+            "Humanoid whole-body motion tracking on flat ground (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
             "g1",
             |play| {
-                let cfg = humanoid_mimic_flat();
-                Ok(if play { cfg.into_play() } else { cfg })
+                let cfg = TrackingEnvCfg::flat();
+                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
             },
         );
         let _ = register_env_task(
             TASK_HUMANOID_GROUNDED,
-            "Humanoid whole-body motion tracking with pelvis and foot orientation shaping",
+            "Humanoid whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
             "g1",
             |play| {
-                let cfg = humanoid_mimic_grounded();
-                Ok(if play { cfg.into_play() } else { cfg })
+                let cfg = TrackingEnvCfg::grounded();
+                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
             },
         );
         let _ = register_env_task(
             TASK_HUMANOID_PUSH,
-            "Humanoid whole-body tracking with BeyondMimic-style upright periodic push_robot recovery",
+            "Humanoid whole-body tracking with BeyondMimic-style upright periodic push_robot recovery (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
             "g1",
             |play| {
-                let cfg = humanoid_mimic_push();
-                Ok(if play { cfg.into_play() } else { cfg })
+                let cfg = TrackingEnvCfg::push();
+                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
+            },
+        );
+        let _ = register_env_task(
+            TASK_RP1_GROUNDED,
+            "RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
+            "rp1",
+            |play| {
+                let cfg = TrackingEnvCfg::rp1_grounded();
+                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
             },
         );
         let _ = register_env_task(
@@ -484,8 +550,8 @@ pub fn register_plugin() {
             "Wheeled-legged Beni stunt tracking with upper-body floor clearance guard and soft-landing absorption",
             "beni",
             |play| {
-                let cfg = beni_stunts();
-                Ok(if play { cfg.into_play() } else { cfg })
+                let cfg = TrackingEnvCfg::beni_stunts();
+                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
             },
         );
     });
@@ -509,6 +575,13 @@ pub fn humanoid_mimic_grounded() -> ManagerBasedRlEnvCfg {
 #[must_use]
 pub fn humanoid_mimic_push() -> ManagerBasedRlEnvCfg {
     TrackingEnvCfg::push().into_env_cfg()
+}
+
+/// RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping,
+/// 50% on-the-fly mirroring, and 70:30 LAFAN1:OmniXtreme sampling (`Surprise-Mimic-RP1-Grounded-v0`).
+#[must_use]
+pub fn rp1_mimic_grounded() -> ManagerBasedRlEnvCfg {
+    TrackingEnvCfg::rp1_grounded().into_env_cfg()
 }
 
 /// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing bonuses
@@ -634,6 +707,7 @@ mod tests {
             (TrackingEnvCfg::flat(), humanoid_mimic_flat()),
             (TrackingEnvCfg::grounded(), humanoid_mimic_grounded()),
             (TrackingEnvCfg::push(), humanoid_mimic_push()),
+            (TrackingEnvCfg::rp1_grounded(), rp1_mimic_grounded()),
             (TrackingEnvCfg::beni_stunts(), beni_stunts()),
         ];
 
@@ -656,6 +730,55 @@ mod tests {
             assert!(play.events.interval_pushes().is_empty());
             assert!(!play.observations.enable_corruption);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tracking_env_cfg_mirroring_and_sampling_groups_roundtrip_and_into_play() -> TestResult<()> {
+        use crate::mdp::commands::{IntraGroupBalance, MotionSamplingPrior};
+
+        let mut cfg = TrackingEnvCfg::flat();
+        cfg.task_id = "Surprise-Mimic-RP1-All-v0".into();
+        cfg.enable_motion_mirroring();
+        cfg.set_motion_sampling_groups([
+            MotionSamplingGroup::new("lafan1", ["lafan1/*"], 0.70),
+            MotionSamplingGroup::new("omnixtreme", ["omnixtreme/*"], 0.20)
+                .with_intra_group(IntraGroupBalance::UniformClips),
+            MotionSamplingGroup::new("stand_balance", ["stand_balance/*"], 0.10),
+        ]);
+        assert_eq!(cfg.motion.mirror_prob, 0.5);
+        assert!(matches!(
+            cfg.motion.sampling.prior,
+            MotionSamplingPrior::WeightedGroups { .. }
+        ));
+
+        let json = serde_json::to_string(&cfg)?;
+        let roundtripped: TrackingEnvCfg = serde_json::from_str(&json)?;
+        assert_eq!(roundtripped, cfg);
+
+        let train_cfg = cfg.clone().into_env_cfg();
+        train_cfg.validate()?;
+        let train_motion = train_cfg
+            .commands
+            .terms
+            .iter()
+            .find(|t| t.name == "motion")
+            .ok_or("missing motion command")?;
+        assert_eq!(train_motion.params["mirror_prob"], serde_json::json!(0.5));
+        assert_eq!(
+            train_motion.params["sampling"]["prior"]["kind"],
+            serde_json::json!("weighted_groups")
+        );
+
+        let play_cfg = cfg.into_play();
+        play_cfg.validate()?;
+        let play_motion = play_cfg
+            .commands
+            .terms
+            .iter()
+            .find(|t| t.name == "motion")
+            .ok_or("missing motion command")?;
+        assert_eq!(play_motion.params["mirror_prob"], serde_json::json!(0.0));
         Ok(())
     }
 }

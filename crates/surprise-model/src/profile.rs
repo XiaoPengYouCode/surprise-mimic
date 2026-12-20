@@ -101,6 +101,11 @@ pub struct ControlProfile {
     /// Optional per-update target step size (rad/s) for velocity-controlled actuators in SurprisePO.
     /// Defaults to `0.08 * rms(velocity_action_scales)` when omitted.
     pub velocity_step_delta: Option<f64>,
+    /// Optional position-control target limit margin expressed as a multiple of each joint's
+    /// `action_scale`: `[limit_lo - margin * scale, limit_hi + margin * scale]`.
+    /// When omitted, position targets are unclamped (`±1e6`) and torque limits govern actuation.
+    #[serde(default)]
+    pub ctrl_limit_scale_margin: Option<f64>,
 }
 
 const fn default_kp() -> f64 {
@@ -125,6 +130,7 @@ impl Default for ControlProfile {
             max_frictionloss: None,
             position_step_delta: None,
             velocity_step_delta: None,
+            ctrl_limit_scale_margin: None,
         }
     }
 }
@@ -278,6 +284,9 @@ impl RobotProfile {
         }
         if let Some(delta) = self.control.velocity_step_delta {
             validate_positive("control.velocity_step_delta", delta)?;
+        }
+        if let Some(margin) = self.control.ctrl_limit_scale_margin {
+            validate_non_negative("control.ctrl_limit_scale_margin", margin)?;
         }
         for (idx, rule) in self.joints.iter().enumerate() {
             if rule.pattern.trim().is_empty() {

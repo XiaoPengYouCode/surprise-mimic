@@ -97,13 +97,20 @@ impl Model {
                 spec.id
             )));
         }
+        if let Some(margin) = spec.ctrl_limit_scale_margin
+            && (!margin.is_finite() || margin < 0.0)
+        {
+            return Err(crate::Error::Invalid(format!(
+                "invalid ctrl_limit_scale_margin for robot `{}`: expected finite non-negative value, got {margin}",
+                spec.id
+            )));
+        }
         let mut offset = vec![0.; nj];
         let mut scale = vec![0.; nj];
         let mut ctrl_lo = vec![0.; nj];
         let mut ctrl_hi = vec![0.; nj];
         let mut soft_lo = vec![0.; nj];
         let mut soft_hi = vec![0.; nj];
-        let is_g1 = spec.id == "g1";
         for (i, j) in spec.links[1..].iter().enumerate() {
             let is_vel = spec.velocity_joints.get(i).copied().unwrap_or(false);
             offset[i] = if is_vel { 0.0 } else { spec.default_pose[i] };
@@ -122,9 +129,9 @@ impl Model {
                 soft_lo[i] = -1.0e6;
                 soft_hi[i] = 1.0e6;
             } else {
-                if is_g1 {
-                    ctrl_lo[i] = j.limit[0] - 4. * scale[i];
-                    ctrl_hi[i] = j.limit[1] + 4. * scale[i];
+                if let Some(margin_scales) = spec.ctrl_limit_scale_margin {
+                    ctrl_lo[i] = j.limit[0] - margin_scales * scale[i];
+                    ctrl_hi[i] = j.limit[1] + margin_scales * scale[i];
                 } else {
                     ctrl_lo[i] = -1.0e6;
                     ctrl_hi[i] = 1.0e6;

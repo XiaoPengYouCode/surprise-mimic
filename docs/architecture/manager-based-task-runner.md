@@ -9,15 +9,15 @@ Inspired by **NVIDIA Isaac Lab 3.0 / 4.0**, **BeyondMimic**, and **`mjlab`** (wi
 | **Robot Body** | `configs/robots/<id>.toml` + `surprise-model` / `surprise-layout` | Physical URDF/MJCF, actuators, default pose, tracked links, action scales — **never** task rewards or terminations. |
 | **Core Environment & Managers** | `crates/surprise-lab` (`envs`, `managers`, `scene`, `sensors`, `terrains`, `assets`, `utils`, `registry`) | One single unified environment `ManagerBasedRlEnv` implementing `VecEnv` + `DiffVecEnv` and holding all 9 peer runtime managers: `CommandManager`, `ActionManager`, `ObservationManager` (`ObsManager`), `SensorManager`, `EventManager`, `RewardManager`, `TerminationManager`, `CurriculumManager`, and `MetricsManager`. Formula-free `RewardManager`, `TerminationManager`, and `ObservationManager` execute independent MDP functions via `TermRegistry` using declarative `{ func, params }` JSON configs. Includes `InteractiveSceneCfg`, `TerrainGeneratorCfg`, and global task registration (`surprise_lab::registry::register_env_task`). Crate root exports only `Error` / `Result` and subpackages — no flat root re-exports (matching upstream `isaaclab/__init__.py`). |
 | **Task Plugin (`surprise-mimic`)** | `crates/surprise-mimic` (`tracking_env_cfg`, `mdp::*`, `base_policy`, `motion`) | Pure task plugin crate — no separate environment class. Mirrors BeyondMimic's `tasks/tracking/tracking_env_cfg.py` + `mdp/` layout: registers all `"mimic::*"` command, observation, reward, and termination MDP functions into `surprise_lab::managers::TermRegistry` and registers the 4 `Surprise-Mimic-*` presets into `surprise-lab`, all executed directly by `surprise_lab::envs::ManagerBasedRlEnv`. Crate root exports only `Error` / `Result` and subpackages (no flat root re-exports). |
-| **Algorithm & Runner** | `crates/surprise-po` (`PolicyArch`, `PolicySpec`, `LrScheduleCfg`, `Learner`) + `crates/surprise-train` (`registry`, `on_policy_runner`, `sim_engine`, `assets`, `checkpoint`, `sampler`) | Dual-stream (`MimicDualStream`), single-stream (`FeedForward`), and GRU (`Recurrent`) actor + asymmetric critic, Muon/Adam + TD(λ), grouped Position/Velocity action targets, `LrScheduleCfg` (`from_scratch` vs `finetune(N)`), and a single-path `surprise_train::on_policy_runner` with unified `MetricsManager` diagnostics across all 13 built-in tasks (`cargo x tasks`, `--task`). |
+| **Algorithm & Runner** | `crates/surprise-po` (`PolicyArch`, `PolicySpec`, `LrScheduleCfg`, `Learner`) + `crates/surprise-train` (`registry`, `on_policy_runner`, `sim_engine`, `checkpoint`, `sampler`) | Dual-stream (`MimicDualStream`), single-stream (`FeedForward`), and GRU (`Recurrent`) actor + asymmetric critic, Muon/Adam + TD(λ), grouped Position/Velocity action targets, `LrScheduleCfg` (`from_scratch` vs `finetune(N)`), and a single-path `surprise_train::on_policy_runner` with unified `MetricsManager` diagnostics across all 13 built-in tasks (`cargo x tasks`, `--task`). |
 
 ## Module Layout (Isaac Lab & BeyondMimic Alignment)
 
 `crates/surprise-lab`, `crates/surprise-mimic`, and `crates/surprise-train` mirror the upstream NVIDIA Isaac Lab and BeyondMimic package hierarchy directly with **no flat crate-root re-exports** (matching `isaaclab/__init__.py`). Crate roots export only `Error` / `Result` and their subpackages, and callers import from canonical subpackage paths:
 
 - `surprise_lab::envs::*`, `surprise_lab::managers::*`, `surprise_lab::scene::*`, `surprise_lab::sensors::*`, `surprise_lab::terrains::*`, `surprise_lab::assets::*`, `surprise_lab::utils::*`, `surprise_lab::registry::*`
-- `surprise_mimic::tracking_env_cfg::*`, `surprise_mimic::mdp::*`, `surprise_mimic::motion::*`, `surprise_mimic::base_policy::*`
-- `surprise_train::on_policy_runner::*`, `surprise_train::registry::*`, `surprise_train::sim_engine::*`, `surprise_train::assets::*`, `surprise_train::checkpoint::*`, `surprise_train::sampler::*`
+- `surprise_mimic::tracking_env_cfg::*`, `surprise_mimic::mdp::*`, `surprise_mimic::mirror::*`, `surprise_mimic::motion::*`, `surprise_mimic::npz::*`, `surprise_mimic::base_policy::*`
+- `surprise_train::on_policy_runner::*`, `surprise_train::registry::*`, `surprise_train::sim_engine::*`, `surprise_train::checkpoint::*`, `surprise_train::sampler::*`
 
 ```text
 crates/surprise-lab/src/                 # Mirrors upstream isaaclab
@@ -52,7 +52,9 @@ crates/surprise-mimic/src/               # Mirrors upstream BeyondMimic
 │   ├── rewards.rs                       # body/root/foot tracking, term_barrier, soft_landing_absorption
 │   └── terminations.rs                  # height_error, tilt_error, clip_end
 ├── base_policy.rs                       # BeniOnnxBase, BeniOnnxBaseController
-├── motion.rs                            # MotionLibrary, Clip, LAFAN1_G1_MANIFEST
+├── mirror.rs                            # Robot-agnostic sagittal MirrorMap & GPU tables
+├── motion.rs                            # MotionLibrary (50 Hz wxyz .npz loader), Clip
+├── npz.rs                               # Zero-dependency pure-Rust ZIP + NumPy .npy reader
 └── error.rs                             # Typed Error / Result
 ```
 
@@ -134,19 +136,32 @@ cargo x evaluate \
 
 To mirror Isaac Lab's `@configclass` inheritance pattern in Rust, Surprise Lab provides strongly-typed per-task configuration structs on top of `ManagerBasedRlEnvCfg`:
 
-- **`surprise_mimic::tracking_env_cfg::TrackingEnvCfg`** (1:1 mirror of BeyondMimic's `tracking_env_cfg.py`) — owns typed `TrackingRewardsCfg`, `TrackingTerminationsCfg`, `MotionCommandParams`, `history_len`, and `enable_corruption`, plus composable helpers (`enable_grounded_shaping`, `enable_upright_push`).
+- **`surprise_mimic::tracking_env_cfg::TrackingEnvCfg`** (1:1 mirror of BeyondMimic's `tracking_env_cfg.py`) — owns typed `TrackingRewardsCfg`, `TrackingTerminationsCfg`, `MotionCommandParams` (including `mirror_prob` and `MotionSamplingCfg`), `history_len`, and `enable_corruption`, plus composable helpers (`enable_grounded_shaping`, `enable_upright_push`, `enable_motion_mirroring`, `set_motion_sampling`, `set_motion_sampling_groups`).
 - **`surprise_lab::envs::LocomotionVelocityEnvCfg`** (mirror of Isaac Lab's `velocity_env_cfg.py`) — owns typed velocity command, observation, reward, and termination sub-configs for zero-mocap locomotion presets.
 
-Every parameterized reward term is modeled as `Option<WeightedTerm<P>>` (from `surprise_lab::envs::WeightedTerm`), and parameter-free terms as `Option<f64>` or `bool`. Instead of string-keyed patching or ad-hoc CLI `--set` overrides, task authors mutate fields directly, disable any term with `= None` (or `false`), compose presets in plain Rust with compile-time checking, and lower into `ManagerBasedRlEnvCfg` via `into_env_cfg()` / `From<...> for ManagerBasedRlEnvCfg` (or `.into_play()` for clean evaluation):
+Every parameterized reward term is modeled as `Option<WeightedTerm<P>>` (from `surprise_lab::envs::WeightedTerm`), and parameter-free terms as `Option<f64>` or `bool`. Instead of string-keyed patching or ad-hoc CLI `--set` overrides, task authors mutate fields directly, disable any term with `= None` (or `false`), compose presets in plain Rust with compile-time checking, and lower into `ManagerBasedRlEnvCfg` via `into_env_cfg()` / `From<...> for ManagerBasedRlEnvCfg` (or `.into_play()` for clean evaluation, which also strips training-only random trajectory mirroring):
 
 ```rust
 use surprise_lab::envs::ManagerBasedRlEnvCfg;
+use surprise_mimic::mdp::commands::{IntraGroupBalance, MotionSamplingGroup};
 use surprise_mimic::tracking_env_cfg::TrackingEnvCfg;
 
 let mut cfg = TrackingEnvCfg::flat();
-cfg.task_id = "Surprise-Mimic-Humanoid-GroundedPush-v0".into();
+cfg.task_id = "Surprise-Mimic-RP1-All-v0".into();
 cfg.enable_grounded_shaping();
 cfg.enable_upright_push();
+
+// Robot-agnostic 50% on-the-fly sagittal mirroring (1x MotionLibrary VRAM)
+cfg.enable_motion_mirroring();
+
+// Heterogeneous dataset mixture sampling (matches flat names or subdirs like lafan1/, omnixtreme/)
+cfg.set_motion_sampling_groups([
+    MotionSamplingGroup::new("lafan1", ["lafan1/*"], 0.70),
+    MotionSamplingGroup::new("omnixtreme", ["omnixtreme/*"], 0.20)
+        .with_intra_group(IntraGroupBalance::UniformClips),
+    MotionSamplingGroup::new("stand_balance", ["stand_balance/*"], 0.10),
+]);
+
 if let Some(foot_pos) = cfg.rewards.foot_pos.as_mut() {
     foot_pos.weight = 1.2;
     foot_pos.params.std = 0.10;
@@ -154,7 +169,7 @@ if let Some(foot_pos) = cfg.rewards.foot_pos.as_mut() {
 cfg.rewards.term_barrier = None; // disable term cleanly without string keys
 
 let train_cfg: ManagerBasedRlEnvCfg = cfg.clone().into();
-let play_cfg: ManagerBasedRlEnvCfg = cfg.into_play();
+let play_cfg: ManagerBasedRlEnvCfg = cfg.into_play(); // strips noise, pushes, and random mirroring
 ```
 
 ## Authoring Custom Tasks (`EnvCfgBuilder` & `register_env_task`)

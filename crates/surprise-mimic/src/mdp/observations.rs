@@ -324,6 +324,9 @@ impl FusedObsEvaluator for FusedTrackingObs {
             .is_some_and(|name| skip_group != Some(name));
 
         let sn = cmd.sensor_noise();
+        let mirror_tables = cmd.mirror_tables();
+        let torso_mirror_tracked =
+            mirror_tables.map_or(self.torso_tracked, |t| t.torso_mirror_tracked());
         let inputs = surprise_engine::TrackingObsInputs {
             qpos: &view.next.qpos,
             qvel: &view.next.qvel,
@@ -340,11 +343,16 @@ impl FusedObsEvaluator for FusedTrackingObs {
             frames: cmd.frames_gpu(),
             clip_end: cmd.clip_end_table(),
             noise_keys: Some(cmd.noise_keys().as_u32_tensor()),
+            mirrored: cmd.mirrored_gpu(),
+            mirror_goal_perm: mirror_tables.map(|t| t.goal_perm()),
+            mirror_goal_sign: mirror_tables.map(|t| t.goal_sign()),
+            mirror_goal_bias: mirror_tables.map(|t| t.goal_bias()),
         };
         let cfg = surprise_engine::TrackingObsConfig {
             nj: self.nj,
             torso_body_id: self.torso_body_id,
             torso_tracked: self.torso_tracked,
+            torso_mirror_tracked,
             goal_knots: 4,
             goal_stride: 3,
             obs_key: view.obs_key.words(),
@@ -407,16 +415,21 @@ impl FusedObsEvaluator for FusedTrackingObs {
         } else {
             None
         };
+        let torso_mirror_tracked = cmd
+            .mirror_tables()
+            .map_or(self.torso_tracked, |t| t.torso_mirror_tracked());
         let inputs = surprise_engine::TrackingObsVjpInputs {
             qpos: &view.next.qpos,
             xquat: fk_opt.map(|fk| &fk.xquat),
             ref_bodies_lib: &cmd.library().bodies,
             frames: cmd.frames_gpu(),
+            mirrored: cmd.mirrored_gpu(),
             d_history,
             d_goal,
             nj: self.nj,
             torso_body_id: self.torso_body_id,
             torso_tracked: self.torso_tracked,
+            torso_mirror_tracked,
         };
         let Some(out) = surprise_engine::tracking_obs_vjp(&inputs) else {
             return Ok(None);

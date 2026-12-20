@@ -21,13 +21,6 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    #[error("CSV row {row}: {source}")]
-    CsvNumber {
-        row: usize,
-        #[source]
-        source: std::num::ParseFloatError,
-    },
-
     #[error("tensor execution: {0}")]
     Execution(#[from] burn::backend::ExecutionError),
 

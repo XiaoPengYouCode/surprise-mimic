@@ -937,6 +937,7 @@ impl FusedRewardEvaluator for FusedTrackingReward {
             ref_qpos_lib: &cmd.library().qpos,
             frames: cmd.frames_gpu(),
             clip_end: cmd.clip_end_table(),
+            mirrored: cmd.mirrored_gpu(),
             meta_i32: &self.meta_i32,
             meta_f32: &meta_f32,
         };
@@ -993,6 +994,7 @@ impl FusedRewardEvaluator for FusedTrackingReward {
             ref_qpos_lib: &cmd.library().qpos,
             frames: cmd.frames_gpu(),
             clip_end: cmd.clip_end_table(),
+            mirrored: cmd.mirrored_gpu(),
             meta_i32: &self.meta_i32,
             meta_f32: &meta_f32,
         };
@@ -1122,7 +1124,7 @@ fn try_compile_fused_tracking_reward(
 
     let num_tracked = ctx.model.tracked.len();
     let num_feet = cmd.foot_tracked().len();
-    let mut meta_i32_vals = Vec::with_capacity(num_tracked + num_feet);
+    let mut meta_i32_vals = Vec::with_capacity(2 * num_tracked + num_feet);
     for &body_id in &ctx.model.tracked {
         meta_i32_vals.push(i32::try_from(body_id + 1)?);
     }
@@ -1131,10 +1133,17 @@ fn try_compile_fused_tracking_reward(
         meta_i32_vals.push(i32::try_from(ti)?);
         foot_sole_offsets.push(sole_offset);
     }
-    let meta_i32 = Tensor::from_data(
-        TensorData::new(meta_i32_vals, [num_tracked + num_feet]),
-        ctx.device,
-    );
+    if let Some(tables) = cmd.mirror_tables() {
+        for &mb in tables.body_perm_host() {
+            meta_i32_vals.push(i32::try_from(mb)?);
+        }
+    } else {
+        for b in 0..num_tracked {
+            meta_i32_vals.push(i32::try_from(b)?);
+        }
+    }
+    let meta_i32_len = meta_i32_vals.len();
+    let meta_i32 = Tensor::from_data(TensorData::new(meta_i32_vals, [meta_i32_len]), ctx.device);
 
     let soft_lo: Vec<f32> = ctx.model.soft[0].iter().map(|&v| v as f32).collect();
     let soft_hi: Vec<f32> = ctx.model.soft[1].iter().map(|&v| v as f32).collect();

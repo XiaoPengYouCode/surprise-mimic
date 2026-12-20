@@ -9,7 +9,9 @@
 pub mod base_policy;
 pub mod error;
 pub mod mdp;
+pub mod mirror;
 pub mod motion;
+pub mod npz;
 pub mod tracking_env_cfg;
 
 pub use error::{Error, Result};

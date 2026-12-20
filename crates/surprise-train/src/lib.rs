@@ -1,6 +1,5 @@
-//! Data preparation, training, evaluation, and recording on the unified Surprise Lab runtime.
+//! Training, evaluation, and recording on the unified Surprise Lab runtime.
 
-pub mod assets;
 pub mod checkpoint;
 mod continuation;
 pub mod error;
@@ -17,7 +16,11 @@ pub use swanlab::{SwanLabConfig, SwanLabMode};
 use crate::registry::{RunnerCfg, RunnerOverrides};
 use crate::sim_engine::SimEngine;
 use burn::tensor::Device;
-use std::{fs, path::Path, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use surprise_engine::ForestEngine;
 use surprise_lab::assets::{Model, RobotSpec};
 use surprise_lab::envs::{
@@ -31,9 +34,6 @@ use surprise_mimic::motion::MotionLibrary;
 use surprise_mimic::tracking_env_cfg::build_mimic_env_options;
 use surprise_model::{EngineModel, GeomType, HFieldData, RobotProfile};
 use surprise_po::{ActionKind, ActionLayout, PolicySpec};
-
-const G1_ENGINE_MODEL_JSON: &str =
-    include_str!("../../surprise-layout/tests/fixtures/g1_model.json");
 
 /// Robot and task selection for training, evaluation, and recording.
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,6 +154,16 @@ fn normalize_control_substeps(model: &mut EngineModel, control_dt: f64) -> Resul
     Ok(())
 }
 
+fn find_workspace_path(rel: &Path) -> Option<PathBuf> {
+    if rel.exists() {
+        return Some(rel.to_path_buf());
+    }
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
+    ws.exists().then_some(ws)
+}
+
 fn load_engine_model_raw(robot: RobotConfig<'_>) -> Result<EngineModel> {
     let model: EngineModel = if let Some(path) = robot.model_json {
         let text = fs::read_to_string(path)
@@ -166,15 +176,15 @@ fn load_engine_model_raw(robot: RobotConfig<'_>) -> Result<EngineModel> {
     } else {
         let name = robot.robot_name();
         let canonical = surprise_model::preset(name).map_or(name, |p| p.id);
-        let cached = Path::new("runs/models").join(format!("{canonical}.json"));
-        if canonical == "g1" {
-            serde_json::from_str(G1_ENGINE_MODEL_JSON)?
-        } else if cached.is_file() {
+        let rel_cached = Path::new("runs/models").join(format!("{canonical}.json"));
+        if let Some(cached) = find_workspace_path(&rel_cached).filter(|p| p.is_file()) {
             let text = fs::read_to_string(&cached)
                 .map_err(|source| Error::file("reading cached robot model", &cached, source))?;
             serde_json::from_str(&text)?
-        } else if cfg!(feature = "mujoco") && Path::new("assets/robots").exists() {
-            surprise_model::export_known_robot(canonical, Path::new("assets/robots"))?
+        } else if cfg!(feature = "mujoco")
+            && let Some(assets_root) = find_workspace_path(Path::new("assets/robots"))
+        {
+            surprise_model::export_known_robot(canonical, &assets_root)?
         } else {
             return Err(Error::Invalid(format!(
                 "robot {name:?} requires --model PATH or a cached runs/models/{canonical}.json (generate via `cargo x export --robot {canonical}` with --features mujoco)"
@@ -306,7 +316,6 @@ struct SharedRuntime {
     env_cfg: ManagerBasedRlEnvCfg,
     forest: Arc<ForestEngine>,
     model: Model,
-    is_g1: bool,
 }
 
 fn build_shared_runtime(
@@ -322,7 +331,10 @@ fn build_shared_runtime(
     let device = ForestEngine::default_device()?;
     let mut engine_model = load_engine_model_raw(robot)?;
     let profile = load_robot_profile(robot, &engine_model)?;
-    let env_cfg = if play { env_cfg.into_play() } else { env_cfg };
+    let mut env_cfg = if play { env_cfg.into_play() } else { env_cfg };
+    // Re-apply explicit CLI/programmatic env overrides (e.g. `--mirror` on evaluate/record)
+    // after `into_play()` strips training-only defaults.
+    robot.runner_overrides.apply_env(&mut env_cfg)?;
     normalize_control_substeps(&mut engine_model, env_cfg.sim.control_dt)?;
     if let Some(terrain) = env_cfg.terrain.generate()? {
         inject_hfield_terrain(&mut engine_model, &terrain)?;
@@ -334,17 +346,11 @@ fn build_shared_runtime(
     };
     let layout = Layout::from_model(&engine_model, com_body)?;
     let forest = Arc::new(ForestEngine::from_model(&device, &engine_model, &layout)?);
-    let is_g1 =
-        engine_model.robot == "g1" && robot.model_json.is_none() && robot.robot_config.is_none();
-    let spec = if is_g1 {
-        RobotSpec::g1()?
+    let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
+    let spec = if let Some(p) = &profile {
+        base.with_profile(p)?
     } else {
-        let base = RobotSpec::from_engine_model(&engine_model, &layout, &[])?;
-        if let Some(p) = &profile {
-            base.with_profile(p)?
-        } else {
-            base
-        }
+        base
     };
     let model = Model::from_spec(&spec)?;
     Ok(SharedRuntime {
@@ -353,7 +359,6 @@ fn build_shared_runtime(
         env_cfg,
         forest,
         model,
-        is_g1,
     })
 }
 
@@ -383,11 +388,7 @@ pub(crate) fn build_env_runtime_with_base(
                 shared.env_cfg.task_id
             ))
         })?;
-        let library = if shared.is_g1 {
-            MotionLibrary::load(data_dir, &shared.device)?
-        } else {
-            MotionLibrary::load_for_model(data_dir, &shared.model, &shared.device)?
-        };
+        let library = MotionLibrary::load_for_model(data_dir, &shared.model, &shared.device)?;
         let base_policy = if let Some(onnx_path) = robot.base_policy {
             Some(Arc::new(BeniOnnxBase::load(
                 onnx_path,

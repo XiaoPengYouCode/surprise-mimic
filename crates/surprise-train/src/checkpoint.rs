@@ -29,6 +29,7 @@ pub fn put_json<T: serde::Serialize + ?Sized>(path: &Path, object: &T) -> Result
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(tmp.as_file_mut(), object)?;
     writeln!(tmp)?;

@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Commands
-- **CLI (always use `cargo x`)**: `cargo x <tasks|prepare|export|codegen|train|evaluate|record>`
+- **CLI (always use `cargo x`)**: `cargo x <tasks|export|codegen|train|evaluate|record>`
   - `.cargo/config.toml` aliases `cargo x` to `cargo run --release --package xtask --`. Always use `cargo x` instead of running `./target/release/xtask` directly so code and config edits are rebuilt.
   - Model export requires MuJoCo: `MUJOCO_DYNAMIC_LINK_DIR=/path/to/mujoco/lib cargo run --release --features mujoco -p xtask -- export --robot all --assets assets/robots --output runs/models`
 - **Format**: `cargo fmt --all --check`
@@ -22,10 +22,9 @@
 
 ## Project-Specific Quirks
 - **Metal required for sim/train/eval**: `ForestEngine` runs on Apple Silicon Metal (macOS). Prefix unattended training runs with `caffeinate -dims`.
-- **G1 custom datasets**: Passing `--robot g1` alone enforces the 40-clip official LAFAN1 manifest (`MotionLibrary::load`). To train, evaluate, or record on custom CSV folders (e.g. `runs/data_*`), pass `--model runs/models/g1.json --robot-config configs/robots/g1.toml` to dispatch `MotionLibrary::load_for_model`.
 - **Fused reward/obs parity**: Reward and observation math in `crates/surprise-mimic/src/mdp/` has fused Metal counterparts in `crates/surprise-engine`. Whenever you change tracking reward/obs math, keep both paths aligned and verify with `cargo test -p surprise-mimic --lib fused_metal`.
 - **Pinned CubeCL patch**: `Cargo.toml` pins `cubecl*` via `[patch.crates-io]` for Metal BF16-to-FP32 accumulation. Do not unpin or bump `burn`/`cubecl` versions without explicit approval and full parity testing.
-- **Motion CSV format**: Headerless 30 Hz rows `px,py,pz,qx,qy,qz,qw,j_0..j_{nu-1}` (`xyzw` root quaternion; joint order matches `runs/models/<id>.json`), resampled internally to 50 Hz.
+- **Preprocessed 50 Hz `.npz` motion format**: `MotionLibrary::load_for_model` only loads preprocessed **50 Hz `wxyz` `.npz`** clips (recursively discovering subdirectories such as `lafan1/`, `omnixtreme/`, `stand_balance/`). Each `.npz` contains `qpos` (`[T, 7 + nj]` float32/float64, `[px, py, pz, qw, qx, qy, qz, j_0..j_{nj-1}]`, matching `runs/models/<id>.json` joint order) and optional `fps = 50` / `dt = 0.02`. Convert legacy 30 Hz `xyzw` CSVs offline via `python3 tools/convert_csv_to_npz.py <in_dir> <out_dir>`.
 - **Rollout videos**: Follow `.agents/rules/rollout-video-style.md` (full-clip `cargo x record --follow`, 1.5–2.0 s live-physics tail, studio render via `../surprise-mimic-render`).
 
 ## Boundaries

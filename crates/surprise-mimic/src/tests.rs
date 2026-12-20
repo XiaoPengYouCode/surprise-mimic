@@ -1157,7 +1157,18 @@ fn motion_goal_vjp_dot_matches_full_autodiff() -> TestResult<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn fused_metal_tracking_reward_matches_burn_forward_and_autodiff_vjp() -> TestResult<()> {
-    use crate::mdp::commands::EXTRA_MOTION_LIBRARY;
+    verify_fused_metal_tracking_reward(None)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fused_metal_tracking_reward_mirrored_matches_burn_forward_and_autodiff_vjp() -> TestResult<()> {
+    verify_fused_metal_tracking_reward(Some(&[false, true, true, false, true, false, false, true]))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestResult<()> {
+    use crate::mdp::commands::{EXTRA_MOTION_LIBRARY, MotionCommandParams};
     use surprise_lab::envs::{EnvState, EnvView, KinematicsLeaves};
     use surprise_lab::managers::{
         ActionManager, CommandManager, CompileContext, CompiledRewardTerm, RewardManager,
@@ -1169,7 +1180,17 @@ fn fused_metal_tracking_reward_matches_burn_forward_and_autodiff_vjp() -> TestRe
     register_plugin();
     let d = surprise_engine::ForestEngine::default_device()?;
     let model = Model::new()?;
-    let cfg = humanoid_mimic_grounded();
+    let mut cfg = humanoid_mimic_grounded();
+    if mirrored_flags.is_some() {
+        for term in &mut cfg.commands.terms {
+            if term.func == crate::mdp::commands::FUNC_MOTION {
+                let mut p: MotionCommandParams =
+                    serde_json::from_value(term.params.clone()).unwrap_or_default();
+                p.mirror_prob = 0.5;
+                term.params = serde_json::to_value(&p)?;
+            }
+        }
+    }
     let lib = Arc::new(fixture(&d)?);
     let actions = ActionManager::compile(&cfg.actions, &model, &d)?;
     let sensors = SensorManager::compile(&cfg.sensors, &model, None, cfg.sim.control_dt, &d)?;
@@ -1199,9 +1220,15 @@ fn fused_metal_tracking_reward_matches_burn_forward_and_autodiff_vjp() -> TestRe
 
     let n = 8usize;
     let starts: Vec<u32> = (0..n).map(|i| (i * 2 + 1) as u32).collect();
-    commands
-        .get_mut::<MotionCommand>("motion")?
-        .set_starts(starts)?;
+    if let Some(flags) = mirrored_flags {
+        commands
+            .get_mut::<MotionCommand>("motion")?
+            .set_starts_with_mirror(starts, flags.to_vec())?;
+    } else {
+        commands
+            .get_mut::<MotionCommand>("motion")?
+            .set_starts(starts)?;
+    }
     let _ = commands.reset_all(n, &model, Mode::Eval, 1.0, Key::seed(7), &d)?;
 
     let ctx = CompileContext {
@@ -1608,7 +1635,18 @@ fn fused_metal_tracking_reward_matches_burn_forward_and_autodiff_vjp() -> TestRe
 #[cfg(target_os = "macos")]
 #[test]
 fn fused_metal_tracking_obs_matches_burn_forward_and_autodiff_vjp() -> TestResult<()> {
-    use crate::mdp::commands::EXTRA_MOTION_LIBRARY;
+    verify_fused_metal_tracking_obs(None)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fused_metal_tracking_obs_mirrored_matches_burn_forward_and_autodiff_vjp() -> TestResult<()> {
+    verify_fused_metal_tracking_obs(Some(&[false, true, true, false, true, false, false, true]))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResult<()> {
+    use crate::mdp::commands::{EXTRA_MOTION_LIBRARY, MotionCommandParams};
     use burn::tensor::Bool;
     use surprise_lab::envs::{EnvState, EnvView, KinematicsLeaves};
     use surprise_lab::managers::{
@@ -1620,8 +1658,22 @@ fn fused_metal_tracking_obs_matches_burn_forward_and_autodiff_vjp() -> TestResul
 
     register_plugin();
     let d = surprise_engine::ForestEngine::default_device()?;
-    let model = Model::new()?;
-    let cfg = humanoid_mimic_grounded();
+    let mut model = Model::new()?;
+    // Deliberately break default_pose symmetry on one joint when mirrored to exercise `goal_bias`.
+    if mirrored_flags.is_some() {
+        model.offset[0] += 0.07;
+    }
+    let mut cfg = humanoid_mimic_grounded();
+    if mirrored_flags.is_some() {
+        for term in &mut cfg.commands.terms {
+            if term.func == crate::mdp::commands::FUNC_MOTION {
+                let mut p: MotionCommandParams =
+                    serde_json::from_value(term.params.clone()).unwrap_or_default();
+                p.mirror_prob = 0.5;
+                term.params = serde_json::to_value(&p)?;
+            }
+        }
+    }
     let lib = Arc::new(fixture(&d)?);
     let actions = ActionManager::compile(&cfg.actions, &model, &d)?;
     let sensors = SensorManager::compile(&cfg.sensors, &model, None, cfg.sim.control_dt, &d)?;
@@ -1651,9 +1703,15 @@ fn fused_metal_tracking_obs_matches_burn_forward_and_autodiff_vjp() -> TestResul
 
     let n = 8usize;
     let starts: Vec<u32> = (0..n).map(|i| (i * 2 + 1) as u32).collect();
-    commands
-        .get_mut::<MotionCommand>("motion")?
-        .set_starts(starts)?;
+    if let Some(flags) = mirrored_flags {
+        commands
+            .get_mut::<MotionCommand>("motion")?
+            .set_starts_with_mirror(starts, flags.to_vec())?;
+    } else {
+        commands
+            .get_mut::<MotionCommand>("motion")?
+            .set_starts(starts)?;
+    }
     let _ = commands.reset_all(n, &model, Mode::Train, 1.0, Key::seed(19), &d)?;
 
     let ctx = CompileContext {
@@ -2043,5 +2101,200 @@ fn fused_metal_tracking_obs_matches_burn_forward_and_autodiff_vjp() -> TestResul
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn motion_command_mirror_snapshot_splice_and_drain_preserve_flags() -> TestResult<()> {
+    use crate::mdp::commands::MotionCommandParams;
+    use burn::tensor::Bool;
+    use surprise_lab::managers::CommandTerm;
+
+    let d = Device::default();
+    let model = Model::new()?;
+    let lib = Arc::new(fixture(&d)?);
+    let params = MotionCommandParams {
+        mirror_prob: 0.5,
+        ..MotionCommandParams::default()
+    };
+    let mut cmd = MotionCommand::new(lib, &model, &params, &d)?;
+    assert!(cmd.mirror_enabled());
+
+    cmd.set_starts_with_mirror(vec![0, 2, 4, 6], vec![false, true, false, true])?;
+    let _ = cmd.reset_all(4, &model, Mode::Train, 1.0, Key::seed(1), &d)?;
+    assert_eq!(cmd.mirrored_vec()?, vec![false, true, false, true]);
+
+    // Step once and verify window sample readback preserves per-world mirror flags.
+    let no_done: Tensor<1, Bool> = Tensor::from_data(TensorData::new(vec![false; 4], [4]), &d);
+    cmd.step(&no_done, Mode::Train, 1.0, Key::seed(2), &d)?;
+    let (frames, mirrored) = cmd.drain_window_samples();
+    assert_eq!(frames, vec![0, 2, 4, 6]);
+    assert_eq!(mirrored, vec![false, true, false, true]);
+
+    // Snapshot a fresh pool with inverted mirror flags and splice worlds 0 & 3 only.
+    let mut pool = MotionCommand::new(cmd.library().clone(), &model, &params, &d)?;
+    pool.prepare_reset_samples(&[8, 10, 12, 14], &[true, false, true, false])?;
+    let _ = pool.reset_all(4, &model, Mode::Train, 1.0, Key::seed(3), &d)?;
+    let snap = pool.snapshot();
+    let splice_mask: Tensor<1, Bool> =
+        Tensor::from_data(TensorData::new(vec![true, false, false, true], [4]), &d);
+    assert!(cmd.splice_from_snapshot(&splice_mask, &snap, &d)?);
+    assert_eq!(cmd.frames_vec()?, vec![8, 3, 5, 14]);
+    assert_eq!(cmd.mirrored_vec()?, vec![true, true, false, false]);
+    Ok(())
+}
+
+#[test]
+fn motion_sampling_groups_resolve_exact_prior_and_reject_unmatched() -> TestResult<()> {
+    use crate::mdp::commands::{IntraGroupBalance, MotionSamplingCfg, MotionSamplingGroup};
+    use crate::motion::MotionLibrary;
+
+    let d = Device::default();
+    let model = Model::new()?;
+    let pose = {
+        let mut q = vec![0.0_f64; model.qpos()];
+        q[2] = 0.78;
+        q[3] = 1.0;
+        q
+    };
+    let lib = MotionLibrary::from_poses(
+        &[
+            ("lafan1/walk1", vec![pose.clone(); 400]),         // 8 bins
+            ("omnixtreme/flip_short", vec![pose.clone(); 50]), // 1 bin
+            ("omnixtreme/flip_long", vec![pose.clone(); 150]), // 3 bins
+            ("stand_balance/idle", vec![pose; 50]),            // 1 bin
+        ],
+        &model,
+        &d,
+    )?;
+
+    // 70% lafan1, 20% omnixtreme (uniform per clip -> 10% each), 10% stand_balance.
+    let cfg = MotionSamplingCfg::weighted_groups([
+        MotionSamplingGroup::new("lafan1", ["lafan1/*"], 0.70),
+        MotionSamplingGroup::new("omnixtreme", ["omnixtreme/*"], 0.20)
+            .with_intra_group(IntraGroupBalance::UniformClips),
+        MotionSamplingGroup::new("stand_balance", ["stand_balance/*"], 0.10),
+    ]);
+    let prior = cfg
+        .resolve_bin_prior(&lib, 50)?
+        .ok_or("expected non-uniform bin prior")?;
+    assert_eq!(prior.len(), 13);
+    let sum: f32 = prior.iter().sum();
+    assert!((sum - 1.0).abs() < 1e-5);
+
+    let lafan_mass: f32 = prior[0..8].iter().sum();
+    let flip_short_mass: f32 = prior[8];
+    let flip_long_mass: f32 = prior[9..12].iter().sum();
+    let stand_mass: f32 = prior[12];
+    assert!((lafan_mass - 0.70).abs() < 1e-4, "lafan={lafan_mass}");
+    assert!(
+        (flip_short_mass - 0.10).abs() < 1e-4,
+        "flip_short={flip_short_mass}"
+    );
+    assert!(
+        (flip_long_mass - 0.10).abs() < 1e-4,
+        "flip_long={flip_long_mass}"
+    );
+    assert!((stand_mass - 0.10).abs() < 1e-4, "stand={stand_mass}");
+
+    // Typo in group pattern must fail fast when unmatched_weight is None.
+    let typo = MotionSamplingCfg::weighted_groups([
+        MotionSamplingGroup::new("lafan1", ["lafan1/*"], 0.70),
+        MotionSamplingGroup::new("typo", ["omniextreme/*"], 0.20),
+        MotionSamplingGroup::new("stand", ["stand_balance/*"], 0.10),
+    ]);
+    assert!(typo.resolve_bin_prior(&lib, 50).is_err());
+
+    // Providing unmatched_weight allows unmatched clips cleanly.
+    let with_fallback = typo.with_unmatched_weight(0.20);
+    let fb_prior = with_fallback
+        .resolve_bin_prior(&lib, 50)?
+        .ok_or("expected fallback prior")?;
+    assert!((fb_prior.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
+fn motion_library_load_for_model_discovers_nested_subdirs_and_loads_50hz_npz() -> TestResult<()> {
+    use crate::motion::MotionLibrary;
+    use crate::npz::encode_test_npz;
+
+    let d = Device::default();
+    let model = Model::new()?;
+    let root = std::env::temp_dir().join(format!(
+        "surprise_mimic_nested_npz_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("lafan1"))?;
+    std::fs::create_dir_all(root.join("stand_balance"))?;
+    std::fs::create_dir_all(root.join(".hidden"))?;
+
+    let mut p0 = vec![0.0_f64; model.qpos()];
+    p0[2] = 0.78;
+    p0[3] = 1.0;
+    let mut p1 = p0.clone();
+    p1[0] = 0.02;
+    let npz_bytes = encode_test_npz(&[p0, p1], Some(50.0));
+
+    std::fs::write(root.join("lafan1/walk1.npz"), &npz_bytes)?;
+    std::fs::write(root.join("stand_balance/idle.npz"), &npz_bytes)?;
+    std::fs::write(root.join(".hidden/skip.npz"), &npz_bytes)?;
+    // Legacy CSV files must be ignored now that MotionLibrary only loads preprocessed 50 Hz NPZ.
+    std::fs::write(root.join("legacy_ignored.csv"), "0,0,0\n")?;
+
+    let loaded = MotionLibrary::load_for_model(&root, &model, &d);
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = loaded?;
+    let names: Vec<&str> = lib.clips.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["lafan1/walk1", "stand_balance/idle"]);
+    assert_eq!(lib.frames, 4);
+    Ok(())
+}
+
+#[test]
+fn python_convert_csv_to_npz_roundtrips_into_motion_library() -> TestResult<()> {
+    use crate::motion::MotionLibrary;
+    use std::fmt::Write as _;
+    use std::path::Path;
+    use std::process::Command;
+
+    let d = Device::default();
+    let model = Model::new()?;
+    let base = std::env::temp_dir().join(format!(
+        "surprise_mimic_py_conv_test_{}",
+        std::process::id()
+    ));
+    let csv_dir = base.join("csv");
+    let npz_dir = base.join("npz");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(csv_dir.join("lafan1"))?;
+
+    // Write a 30 Hz xyzw CSV clip (4 frames -> 0.1s -> 5 frames at 50 Hz).
+    let mut csv = String::new();
+    for f in 0..4 {
+        let _ = write!(csv, "{:.4},0.0,0.78,0.0,0.0,0.0,1.0", f as f64 * 0.03);
+        for _ in 0..model.joints() {
+            csv.push_str(",0.0");
+        }
+        csv.push('\n');
+    }
+    std::fs::write(csv_dir.join("lafan1/sample.csv"), &csv)?;
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/convert_csv_to_npz.py");
+    let status = Command::new("python3")
+        .arg(&script)
+        .arg(&csv_dir)
+        .arg(&npz_dir)
+        .status()?;
+    assert!(status.success(), "tools/convert_csv_to_npz.py failed");
+
+    let loaded = MotionLibrary::load_for_model(&npz_dir, &model, &d);
+    let _ = std::fs::remove_dir_all(&base);
+    let lib = loaded?;
+    assert_eq!(lib.clips.len(), 1);
+    assert_eq!(lib.clips[0].name, "lafan1/sample");
+    // 4 frames @ 30 Hz spans 0.10 s -> 6 inclusive 50 Hz samples [0.00..=0.10] (mjlab convention).
+    assert_eq!(lib.clips[0].frames, 6);
     Ok(())
 }

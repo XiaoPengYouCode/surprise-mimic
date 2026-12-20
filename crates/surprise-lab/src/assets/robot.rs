@@ -123,6 +123,9 @@ pub struct RobotSpec {
     pub position_step_delta: Option<f64>,
     /// Optional SurprisePO target step size (rad/s) override for velocity-controlled joints.
     pub velocity_step_delta: Option<f64>,
+    /// Optional position-control target limit margin expressed as a multiple of `action_scale`:
+    /// `[limit_lo - margin * scale, limit_hi + margin * scale]`. `None` leaves targets unclamped.
+    pub ctrl_limit_scale_margin: Option<f64>,
     /// Upper-body / torso collision primitives that must not contact the floor.
     pub clearance_boxes: Vec<ClearanceBox>,
     /// Link index used as the torso reference for root-relative observations.
@@ -196,6 +199,7 @@ impl RobotSpec {
             velocity_joints: vec![false; joints],
             position_step_delta: None,
             velocity_step_delta: None,
+            ctrl_limit_scale_margin: Some(4.0),
             clearance_boxes: Vec::new(),
             torso,
             actuated_joint_indices: (0..joints).collect(),
@@ -531,6 +535,7 @@ impl RobotSpec {
             velocity_joints,
             position_step_delta: None,
             velocity_step_delta: None,
+            ctrl_limit_scale_margin: None,
             clearance_boxes,
             torso,
             actuated_joint_indices,
@@ -590,6 +595,7 @@ impl RobotSpec {
             .collect();
         self.position_step_delta = profile.control.position_step_delta;
         self.velocity_step_delta = profile.control.velocity_step_delta;
+        self.ctrl_limit_scale_margin = profile.control.ctrl_limit_scale_margin;
         Ok(self)
     }
 }

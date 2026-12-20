@@ -37,6 +37,14 @@ pub struct TrackingObsInputs<'a> {
     pub clip_end: &'a Tensor<1, BurnInt>,
     /// Optional `[N, 2]` `U32` per-world Threefry key words (`cmd.noise_keys()`).
     pub noise_keys: Option<&'a Tensor<2, BurnInt>>,
+    /// Optional `[N]` `I32` per-world sagittal mirror flags (`0` or `1`).
+    pub mirrored: Option<&'a Tensor<1, BurnInt>>,
+    /// Optional `[goal_ch]` `I32` goal-channel mirror permutation (required when `mirrored.is_some()`).
+    pub mirror_goal_perm: Option<&'a Tensor<1, BurnInt>>,
+    /// Optional `[goal_ch]` `F32` goal-channel mirror signs (required when `mirrored.is_some()`).
+    pub mirror_goal_sign: Option<&'a Tensor<1>>,
+    /// Optional `[goal_ch]` `F32` goal-channel mirror additive biases (required when `mirrored.is_some()`).
+    pub mirror_goal_bias: Option<&'a Tensor<1>>,
 }
 
 /// Scalar configuration for fused motion-tracking observation forward evaluation.
@@ -45,6 +53,7 @@ pub struct TrackingObsConfig {
     pub nj: usize,
     pub torso_body_id: usize,
     pub torso_tracked: usize,
+    pub torso_mirror_tracked: usize,
     pub goal_knots: usize,
     pub goal_stride: usize,
     pub obs_key: [u32; 2],
@@ -72,11 +81,13 @@ pub struct TrackingObsVjpInputs<'a> {
     pub xquat: Option<&'a Tensor<3>>,
     pub ref_bodies_lib: &'a Tensor<3>,
     pub frames: &'a Tensor<1, BurnInt>,
+    pub mirrored: Option<&'a Tensor<1, BurnInt>>,
     pub d_history: Option<&'a Tensor<2>>,
     pub d_goal: Option<&'a Tensor<2>>,
     pub nj: usize,
     pub torso_body_id: usize,
     pub torso_tracked: usize,
+    pub torso_mirror_tracked: usize,
 }
 
 /// Exact analytical gradients returned by [`tracking_obs_vjp`].
@@ -160,6 +171,10 @@ mod metal {
         frames: &[i32],
         clip_end: &[i32],
         noise_keys: &[u32],
+        mirrored: &[i32],
+        mirror_goal_perm: &[i32],
+        mirror_goal_sign: &[f32],
+        mirror_goal_bias: &[f32],
         out_history: &mut [f32],
         out_goal: &mut [f32],
         out_critic: &mut [f32],
@@ -174,9 +189,11 @@ mod metal {
         goal_stride: u32,
         torso_body_id: u32,
         torso_tracked: u32,
+        torso_mirror_tracked: u32,
         obs_k0: u32,
         obs_k1: u32,
         use_noise_keys: u32,
+        use_mirror: u32,
         apply_proprio_noise: u32,
         apply_goal_noise: u32,
         sn_jpos: f32,
@@ -337,6 +354,7 @@ mod metal {
             let c_goal_base = c_base + proprio_dim;
 
             // Static 4-knot reference goal window
+            let mir = use_mirror != 0u32 && mirrored[w] != 0i32;
             for knot in 0..gk_u {
                 let mut fk = f + knot * gs_u;
                 if fk > end_f {
@@ -345,7 +363,12 @@ mod metal {
                 let src = fk * gc_u;
                 let dst_off = knot * gc_u;
                 for c in 0..gc_u {
-                    let val = ref_goal_lib[src + c];
+                    let val = if mir {
+                        let sc = mirror_goal_perm[c] as usize;
+                        ref_goal_lib[src + sc] * mirror_goal_sign[c] + mirror_goal_bias[c]
+                    } else {
+                        ref_goal_lib[src + c]
+                    };
                     if want_goal != 0u32 {
                         out_goal[g_base + dst_off + c] = val;
                     }
@@ -357,7 +380,11 @@ mod metal {
 
             // Torso pose & reference torso pose
             let tb_u = torso_body_id as usize;
-            let tt_u = torso_tracked as usize;
+            let tt_u = if mir {
+                torso_mirror_tracked as usize
+            } else {
+                torso_tracked as usize
+            };
             let tq_at = (w * nb_u + tb_u) * 4usize;
             let tw = xquat[tq_at];
             let tx = xquat[tq_at + 1usize];
@@ -365,9 +392,11 @@ mod metal {
             let tz = xquat[tq_at + 3usize];
             let rb_at = (f * b_u + tt_u) * 13usize;
             let rw = ref_bodies_lib[rb_at + 3usize];
-            let rx = ref_bodies_lib[rb_at + 4usize];
+            let rx_raw = ref_bodies_lib[rb_at + 4usize];
             let ry = ref_bodies_lib[rb_at + 5usize];
-            let rz = ref_bodies_lib[rb_at + 6usize];
+            let rz_raw = ref_bodies_lib[rb_at + 6usize];
+            let rx = if mir { 0.0f32 - rx_raw } else { rx_raw };
+            let rz = if mir { 0.0f32 - rz_raw } else { rz_raw };
 
             // inv = conj(q_torso) = (tw, -tx, -ty, -tz); e = multiply(inv, q_ref)
             let iw = tw;
@@ -453,8 +482,10 @@ mod metal {
 
                 // 3. Full torso-frame anchor: [rel_pos(3), ori_6d(6)]
                 let tp_at = (w * nb_u + tb_u) * 3usize;
+                let ref_py_raw = ref_bodies_lib[rb_at + 1usize];
+                let ref_py = if mir { 0.0f32 - ref_py_raw } else { ref_py_raw };
                 let dx = ref_bodies_lib[rb_at] - xpos[tp_at];
-                let dy = ref_bodies_lib[rb_at + 1usize] - xpos[tp_at + 1usize];
+                let dy = ref_py - xpos[tp_at + 1usize];
                 let dz = ref_bodies_lib[rb_at + 2usize] - xpos[tp_at + 2usize];
                 let rtx = 2.0f32 * (iy * dz - iz * dy);
                 let rty = 2.0f32 * (iz * dx - ix * dz);
@@ -496,6 +527,7 @@ mod metal {
         xquat: &[f32],
         ref_bodies_lib: &[f32],
         frames: &[i32],
+        mirrored: &[i32],
         d_history: &[f32],
         d_goal: &[f32],
         out_dqpos: &mut [f32],
@@ -511,8 +543,10 @@ mod metal {
         goal_dim: u32,
         torso_body_id: u32,
         torso_tracked: u32,
+        torso_mirror_tracked: u32,
         has_history: u32,
         has_goal: u32,
+        use_mirror: u32,
     ) {
         let w = ABSOLUTE_POS;
         if w >= n as usize {
@@ -586,8 +620,13 @@ mod metal {
         }
 
         if has_goal != 0u32 {
+            let mir = use_mirror != 0u32 && mirrored[w] != 0i32;
             let tb_u = torso_body_id as usize;
-            let tt_u = torso_tracked as usize;
+            let tt_u = if mir {
+                torso_mirror_tracked as usize
+            } else {
+                torso_tracked as usize
+            };
             let xq_world = w * nb_u * 4usize;
             for idx in 0..(nb_u * 4usize) {
                 out_dxquat[xq_world + idx] = 0.0f32;
@@ -602,9 +641,11 @@ mod metal {
             let f = frames[w] as usize;
             let rb_at = (f * b_u + tt_u) * 13usize;
             let rw = ref_bodies_lib[rb_at + 3usize];
-            let rx = ref_bodies_lib[rb_at + 4usize];
+            let rx_raw = ref_bodies_lib[rb_at + 4usize];
             let ry = ref_bodies_lib[rb_at + 5usize];
-            let rz = ref_bodies_lib[rb_at + 6usize];
+            let rz_raw = ref_bodies_lib[rb_at + 6usize];
+            let rx = if mir { 0.0f32 - rx_raw } else { rx_raw };
+            let rz = if mir { 0.0f32 - rz_raw } else { rz_raw };
 
             let iw = tw;
             let ix = -tx;
@@ -922,6 +963,61 @@ mod metal {
             (0u32, client.empty(4), 1usize)
         };
 
+        let (
+            use_mirror,
+            mir_handle,
+            mir_len,
+            mgp_handle,
+            mgp_len,
+            mgs_handle,
+            mgs_len,
+            mgb_handle,
+            mgb_len,
+        ) = if let Some(mir) = inputs.mirrored {
+            let perm = inputs.mirror_goal_perm?;
+            let sign = inputs.mirror_goal_sign?;
+            let bias = inputs.mirror_goal_bias?;
+            if mir.dims() != [n]
+                || perm.dims() != [goal_ch]
+                || sign.dims() != [goal_ch]
+                || bias.dims() != [goal_ch]
+                || cfg.torso_mirror_tracked >= b_tracked
+                || mir.device().without_autodiff() != device
+                || perm.device().without_autodiff() != device
+                || sign.device().without_autodiff() != device
+                || bias.device().without_autodiff() != device
+            {
+                return None;
+            }
+            let mir_c = to_i32(mir)?;
+            let perm_c = to_i32(perm)?;
+            let sign_c = to_f32(sign)?;
+            let bias_c = to_f32(bias)?;
+            (
+                1u32,
+                mir_c.handle,
+                n,
+                perm_c.handle,
+                goal_ch,
+                sign_c.handle,
+                goal_ch,
+                bias_c.handle,
+                goal_ch,
+            )
+        } else {
+            (
+                0u32,
+                client.empty(4),
+                1usize,
+                client.empty(4),
+                1usize,
+                client.empty(4),
+                1usize,
+                client.empty(4),
+                1usize,
+            )
+        };
+
         let proprio_dim = 3 * nj + 6;
         let goal_dim = cfg.goal_knots * goal_ch + 6;
         let critic_dim = proprio_dim + goal_dim + 1 + 3 + 9 + 1 + nj + 3;
@@ -964,6 +1060,10 @@ mod metal {
                 BufferArg::from_raw_parts(fr_c.handle, n),
                 BufferArg::from_raw_parts(ce_c.handle, f_len),
                 BufferArg::from_raw_parts(nk_handle, nk_len),
+                BufferArg::from_raw_parts(mir_handle, mir_len),
+                BufferArg::from_raw_parts(mgp_handle, mgp_len),
+                BufferArg::from_raw_parts(mgs_handle, mgs_len),
+                BufferArg::from_raw_parts(mgb_handle, mgb_len),
                 BufferArg::from_raw_parts(h_handle.clone(), h_elems),
                 BufferArg::from_raw_parts(g_handle.clone(), g_elems),
                 BufferArg::from_raw_parts(c_handle.clone(), c_elems),
@@ -978,9 +1078,11 @@ mod metal {
                 u32::try_from(cfg.goal_stride).ok()?,
                 u32::try_from(cfg.torso_body_id).ok()?,
                 u32::try_from(cfg.torso_tracked).ok()?,
+                u32::try_from(cfg.torso_mirror_tracked).ok()?,
                 cfg.obs_key[0],
                 cfg.obs_key[1],
                 use_noise_keys,
+                use_mirror,
                 u32::from(apply_proprio_noise),
                 u32::from(apply_goal_noise),
                 cfg.sn_joint_pos,
@@ -1118,6 +1220,19 @@ mod metal {
         };
         let _ = f_len;
 
+        let (use_mirror, mir_handle, mir_len) = if has_goal && let Some(mir) = inputs.mirrored {
+            if mir.dims() != [n]
+                || inputs.torso_mirror_tracked >= b_tracked
+                || mir.device().without_autodiff() != device
+            {
+                return None;
+            }
+            let mir_c = to_i32(mir)?;
+            (1u32, mir_c.handle, n)
+        } else {
+            (0u32, client.empty(4), 1usize)
+        };
+
         let dq_elems = n.checked_mul(nq)?;
         let dv_elems = n.checked_mul(nv)?;
         let dp_elems = n.checked_mul(nj)?;
@@ -1138,6 +1253,7 @@ mod metal {
                 BufferArg::from_raw_parts(xq_handle, xq_elems),
                 BufferArg::from_raw_parts(rb_handle, rb_elems),
                 BufferArg::from_raw_parts(fr_handle, fr_elems),
+                BufferArg::from_raw_parts(mir_handle, mir_len),
                 BufferArg::from_raw_parts(dh_handle, dh_elems),
                 BufferArg::from_raw_parts(dg_handle, dg_elems),
                 BufferArg::from_raw_parts(dq_handle.clone(), dq_elems),
@@ -1153,8 +1269,10 @@ mod metal {
                 u32::try_from(goal_dim).ok()?,
                 u32::try_from(inputs.torso_body_id).ok()?,
                 u32::try_from(inputs.torso_tracked).ok()?,
+                u32::try_from(inputs.torso_mirror_tracked).ok()?,
                 u32::from(has_history),
                 u32::from(has_goal),
+                use_mirror,
             );
         }
 

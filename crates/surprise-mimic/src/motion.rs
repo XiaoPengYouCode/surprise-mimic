@@ -1,6 +1,7 @@
 use crate::Result;
+use crate::npz::load_npz_motion;
 use burn::tensor::{Device, Tensor, TensorData};
-use nalgebra::{Quaternion, UnitQuaternion, Vector3};
+use nalgebra::{UnitQuaternion, Vector3};
 use std::{fs, path::Path};
 use surprise_lab::assets::{
     Model,
@@ -13,6 +14,7 @@ pub struct Clip {
     pub start: u32,
     pub frames: u32,
 }
+
 pub struct MotionLibrary {
     pub clips: Vec<Clip>,
     pub frames: u32,
@@ -22,40 +24,29 @@ pub struct MotionLibrary {
     pub goal: Tensor<2>,
     pub(crate) last: Vec<u32>,
 }
-pub const LAFAN1_G1_MANIFEST: &str = include_str!("../assets/lafan1_g1.txt");
 
 impl MotionLibrary {
-    /// Read the 40 official G1 LAFAN1 motion clips, resample them, and upload to `device`.
-    pub fn load(directory: &Path, device: &Device) -> Result<Self> {
-        let names = read_csv_names(directory)?;
-        if names
-            .iter()
-            .map(String::as_str)
-            .ne(LAFAN1_G1_MANIFEST.lines())
-        {
-            return Err(crate::Error::Invalid(
-                "expected the 40 official G1 LAFAN1 CSVs".into(),
-            ));
-        }
-        let model = Model::new()?;
-        Self::load_clips(directory, &names, &model, device)
-    }
-
-    /// Read all `.csv` motion clips for an arbitrary [`Model`] (each row has
-    /// `model.qpos()` columns in `[px, py, pz, qx, qy, qz, qw, j_0, ..., j_{nj-1}]`
-    /// order at 30 Hz, resampled to 50 Hz).
+    /// Reads all preprocessed 50 Hz `wxyz` `.npz` motion clips for an arbitrary [`Model`].
+    ///
+    /// Each `.npz` must contain a 2D C-contiguous `qpos` array (`[T, model.qpos()]`, `T >= 2`) in
+    /// MuJoCo `wxyz` quaternion order (`[px, py, pz, qw, qx, qy, qz, j_0, ..., j_{nj-1}]`) at
+    /// 50 Hz (`dt = 0.02s`). Optional `fps` / `dt` entries are validated to be 50 Hz.
+    ///
+    /// Discovers `.npz` files directly under `directory` (clip name `stem`) and recursively inside
+    /// subdirectories (clip name `subdir/stem`), enabling natural group-based dataset layouts such
+    /// as `lafan1/`, `omnixtreme/`, and `stand_balance/`.
     pub fn load_for_model(directory: &Path, model: &Model, device: &Device) -> Result<Self> {
-        let names = read_csv_names(directory)?;
+        let names = read_npz_relative_names(directory)?;
         if names.is_empty() {
             return Err(crate::Error::Invalid(format!(
-                "no CSV motion clips found in {}",
+                "no 50 Hz .npz motion clips found in {} (convert legacy 30 Hz CSVs offline with tools/convert_csv_to_npz.py)",
                 directory.display()
             )));
         }
         Self::load_clips(directory, &names, model, device)
     }
 
-    /// Construct a motion library directly from already-resampled 50 Hz poses
+    /// Constructs a motion library directly from already-preprocessed 50 Hz poses
     /// (in MuJoCo `wxyz` quaternion order `[px, py, pz, qw, qx, qy, qz, joints...]`).
     pub fn from_poses(
         clips_input: &[(&str, Vec<Vec<f64>>)],
@@ -120,18 +111,18 @@ impl MotionLibrary {
         let mut goals = Vec::new();
         for name in names {
             let path = directory.join(name);
-            let data = fs::read_to_string(&path).map_err(|source| crate::Error::MotionFile {
+            let bytes = fs::read(&path).map_err(|source| crate::Error::MotionFile {
                 path: path.clone(),
                 source: Box::new(source),
             })?;
-            let q = parse(&data, model.qpos())
-                .and_then(|raw| resample(&raw, model))
-                .map_err(|source| crate::Error::MotionFile {
+            let q = load_npz_motion(&bytes, model.qpos()).map_err(|source| {
+                crate::Error::MotionFile {
                     path,
                     source: Box::new(source),
-                })?;
+                }
+            })?;
             append_clip(
-                name.trim_end_matches(".csv"),
+                name.trim_end_matches(".npz"),
                 &q,
                 model,
                 &mut clips,
@@ -163,6 +154,7 @@ impl MotionLibrary {
             ..self
         }
     }
+
     pub fn valid_frames(&self) -> Vec<bool> {
         self.last
             .iter()
@@ -170,6 +162,7 @@ impl MotionLibrary {
             .map(|(i, &end)| i < end as usize)
             .collect()
     }
+
     pub fn clip_end(&self, frame: u32) -> Result<u32> {
         self.last
             .get(frame as usize)
@@ -178,24 +171,39 @@ impl MotionLibrary {
     }
 }
 
-fn read_csv_names(directory: &Path) -> Result<Vec<String>> {
+fn read_npz_relative_names(root: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    for item in fs::read_dir(directory).map_err(|source| crate::Error::MotionFile {
-        path: directory.to_owned(),
-        source: Box::new(source),
-    })? {
-        let path = item?.path();
-        if path.extension().is_some_and(|v| v == "csv") {
-            names.push(
-                path.file_name()
-                    .and_then(|x| x.to_str())
-                    .ok_or_else(|| crate::Error::Invalid("invalid clip name".into()))?
-                    .to_owned(),
-            );
-        }
-    }
+    collect_npz_recursive(root, "", &mut names)?;
     names.sort();
     Ok(names)
+}
+
+fn collect_npz_recursive(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+    for item in fs::read_dir(dir).map_err(|source| crate::Error::MotionFile {
+        path: dir.to_owned(),
+        source: Box::new(source),
+    })? {
+        let entry = item?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return Err(crate::Error::Invalid("invalid clip name".into()));
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        if path.is_dir() {
+            collect_npz_recursive(&path, &rel, out)?;
+        } else if path.extension().is_some_and(|v| v == "npz") {
+            out.push(rel);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,61 +255,6 @@ fn append_clip(
         goals.push(p[2] as f32);
     }
     Ok(())
-}
-
-fn parse(csv: &str, width: usize) -> Result<Vec<Vec<f64>>> {
-    csv.lines()
-        .filter(|s| !s.trim().is_empty())
-        .enumerate()
-        .map(|(i, line)| {
-            let mut row = Vec::with_capacity(width);
-            let mut values = line.split(',');
-            for _ in 0..width {
-                let v = values
-                    .next()
-                    .ok_or_else(|| crate::Error::Invalid("missing CSV column".into()))?
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|source| crate::Error::CsvNumber { row: i + 1, source })?;
-                row.push(v);
-            }
-            if values.next().is_some() || row.iter().any(|v| !v.is_finite()) {
-                return Err(crate::Error::Invalid(format!("invalid CSV row {}", i + 1)));
-            }
-            Ok(row)
-        })
-        .collect()
-}
-
-fn resample(raw: &[Vec<f64>], m: &Model) -> Result<Vec<Vec<f64>>> {
-    if raw.len() < 2 {
-        return Err(crate::Error::Invalid("clip needs two source frames".into()));
-    }
-    let width = m.qpos();
-    let n = (((raw.len() - 1) as f64 / 30.) / 0.02).ceil() as usize;
-    let mut frames = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = (i as f64 * 0.02) * 30.;
-        let t = (x.floor() as usize).min(raw.len() - 2);
-        let w = x - t as f64;
-        let (a, b) = (&raw[t], &raw[t + 1]);
-        let mut q: Vec<f64> = (0..width).map(|j| a[j] * (1. - w) + b[j] * w).collect();
-        let qa = Quaternion::new(a[6], a[3], a[4], a[5]);
-        let mut qb = Quaternion::new(b[6], b[3], b[4], b[5]);
-        let dot = qa.coords.dot(&qb.coords);
-        if dot < 0. {
-            qb = -qb
-        };
-        let theta = dot.abs().clamp(-1., 1.).acos();
-        let r = if theta < 1e-6 {
-            qa * (1. - w) + qb * w
-        } else {
-            (qa * ((1. - w) * theta).sin() + qb * (w * theta).sin()) / theta.sin()
-        };
-        q[3..7].copy_from_slice(&wxyz(UnitQuaternion::new_normalize(r)));
-        frames.push(q);
-    }
-    Ok(frames)
 }
 
 fn velocity(poses: &[Vec<f64>], i: usize, nv: usize) -> Vec<f64> {

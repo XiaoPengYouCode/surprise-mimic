@@ -21,8 +21,6 @@ pub enum Error {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("starting curl: {0}")]
-    StartDownload(#[source] std::io::Error),
     #[error("{0}")]
     Invalid(String),
     #[error("tensor read: {0}")]

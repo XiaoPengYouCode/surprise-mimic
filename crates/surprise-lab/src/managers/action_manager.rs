@@ -980,6 +980,7 @@ mod tests {
             ]),
             position_step_delta: None,
             velocity_step_delta: None,
+            ctrl_limit_scale_margin: None,
             clearance_boxes: Vec::new(),
             actuated_joint_indices: vec![0, 2, 3, 5, 7, 8],
             actuator_slots: vec![0, 1, 2, 3, 4, 5],

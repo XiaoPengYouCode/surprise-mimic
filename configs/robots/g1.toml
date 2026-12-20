@@ -31,6 +31,7 @@ preserve_xml_actuators = true
 default_kp = 75.0
 default_kv = 2.0
 default_action_scale = 0.50
+ctrl_limit_scale_margin = 4.0
 
 [[joints]]
 match = "hip_pitch"
