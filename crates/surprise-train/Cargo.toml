@@ -6,8 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["half-width", "linear-frames", "swanlab"]
-half-width = ["surprise-po/half-width"]
+default = ["linear-frames", "swanlab"]
 linear-frames = ["surprise-po/linear-frames"]
 mujoco = ["surprise-model/mujoco"]
 swanlab = ["dep:swanlab-sdk"]

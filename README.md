@@ -59,7 +59,7 @@ After one update, look for `training.jsonl` and `model_0.bpk` in `logs/ckpt/YYYY
 
 For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. For unattended macOS runs, prefix the command with `caffeinate -dims` to prevent display sleep from throttling Metal GPU clocks. [LAFAN1 configuration](crates/surprise-train/assets/lafan1.toml)
 
-Both `half-width` and `linear-frames` are enabled by default. The actor hidden widths are [1024, 512, 256, 128]. The policy uses frames 0, 3, 6 and 9 of the ten-frame reference and sensor histories. It folds piecewise-linear interpolation into the first-layer weights and trains the four-knot matrices directly. Use the same features to resume, evaluate or record a training checkpoint.
+`linear-frames` is enabled by default. The actor hidden widths are `[2048, 1024, 512, 256]`. The policy uses frames 0, 3, 6 and 9 of the ten-frame reference and sensor histories. It folds piecewise-linear interpolation into the first-layer weights and trains the four-knot matrices directly. Use the same features to resume, evaluate or record a training checkpoint.
 
 Training saves a full checkpoint every 500 iterations and at the last iteration on normal completion. Filenames use zero-based iteration indices. A 1,533-update run writes `model_0.bpk`, `model_500.bpk`, `model_1000.bpk`, `model_1500.bpk`, and `model_1532.bpk` in the run directory.
 

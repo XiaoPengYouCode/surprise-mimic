@@ -12,11 +12,7 @@ pub const DEFAULT_FF_ACTOR_HIDDEN: [usize; 3] = [512, 256, 128];
 pub const DEFAULT_CRITIC_HIDDEN: [usize; 3] = [256, 128, 0];
 
 /// Hidden widths shared by the reference encoder and action decoder.
-pub const ACTOR_HIDDEN: [usize; 4] = if cfg!(feature = "half-width") {
-    [1024, 512, 256, 128]
-} else {
-    [2048, 1024, 512, 256]
-};
+pub const ACTOR_HIDDEN: [usize; 4] = [2048, 1024, 512, 256];
 pub(crate) const FRAMES: usize = if cfg!(feature = "linear-frames") {
     4
 } else {

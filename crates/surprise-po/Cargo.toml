@@ -5,8 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["half-width", "linear-frames"]
-half-width = []
+default = ["linear-frames"]
 linear-frames = []
 metal = ["surprise-random/metal", "burn/metal", "burn/extension", "dep:burn-autodiff", "dep:burn-cubecl", "dep:burn-dispatch", "dep:cubecl"]
 
