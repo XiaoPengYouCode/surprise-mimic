@@ -64,6 +64,8 @@ pub struct UpdateMetrics<'a> {
     pub forward_s: f64,
     pub backward_s: f64,
     pub optimizer_s: f64,
+    /// Periodic failure-probe sweep duration when executed on this update (`None` otherwise).
+    pub probe_s: Option<f64>,
     pub window_env_steps: usize,
     pub rollout_metrics: &'a BTreeMap<String, f64>,
     pub curriculum: Option<CurriculumMetrics>,
@@ -326,6 +328,9 @@ impl TrainingTracker {
             points.push(("perf/forward_s", m.forward_s));
             points.push(("perf/backward_s", m.backward_s));
             points.push(("perf/optimizer_s", m.optimizer_s));
+            if let Some(probe_s) = m.probe_s {
+                points.push(("perf/probe_s", probe_s));
+            }
             if m.step_s > 0.0 && m.window_env_steps > 0 {
                 points.push(("perf/env_steps_per_s", m.window_env_steps as f64 / m.step_s));
             }
@@ -473,6 +478,7 @@ mod tests {
             forward_s: 2.3,
             backward_s: 2.1,
             optimizer_s: 1.7,
+            probe_s: Some(1.2),
             window_env_steps: 131_072,
             rollout_metrics: &rollout_metrics,
             curriculum: None,

@@ -1027,11 +1027,25 @@ impl PersistentMotionProbeEnv {
         probe_mc.set_starts_with_mirror(starts, mirrored)?;
         let mut obs = self.env.reset(None)?;
 
-        let mut live = vec![true; n];
-        let mut world_steps = vec![0u32; n];
-        let mut world_terminated = vec![false; n];
+        // Keep per-world survival state GPU-resident so we avoid per-step Metal→CPU sync stalls;
+        // check early exit only every 64 steps and read back once at the end.
+        let device = self.env.device().clone();
+        let stop_steps_gpu = Tensor::<1>::from_data(
+            TensorData::new(
+                drawn
+                    .iter()
+                    .map(|p| p.stop_steps as f32)
+                    .collect::<Vec<_>>(),
+                [n],
+            ),
+            &device,
+        );
+        let mut live = Tensor::<1, Bool>::from_data(TensorData::new(vec![true; n], [n]), &device);
+        let mut world_steps = Tensor::<1>::zeros([n], &device);
+        let mut world_terminated =
+            Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), &device);
 
-        for _ in 0..horizon {
+        for step in 0..horizon {
             let actions =
                 learner.ema_act(required_obs(&obs, "history")?, required_obs(&obs, "goal")?)?;
             let out = self.env.step(&actions)?;
@@ -1040,40 +1054,41 @@ impl PersistentMotionProbeEnv {
                     "probe VecEnv step output length mismatch for {n} envs"
                 )));
             }
-            let packed = Tensor::cat(
-                vec![
-                    out.terminated.float().unsqueeze_dim::<2>(1),
-                    out.truncated.float().unsqueeze_dim::<2>(1),
-                ],
-                1,
-            )
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
-            if packed.len() != n * 2 {
-                return Err(Error::Invalid(format!(
-                    "probe VecEnv step output length mismatch for {n} envs"
-                )));
-            }
-            for i in 0..n {
-                if !live[i] {
-                    continue;
-                }
-                let term_i = packed[2 * i] > 0.5;
-                let trunc_i = packed[2 * i + 1] > 0.5;
-                world_steps[i] += 1;
-                if term_i {
-                    world_terminated[i] = true;
-                    live[i] = false;
-                } else if trunc_i || world_steps[i] >= drawn[i].stop_steps {
-                    live[i] = false;
-                }
-            }
+            world_steps = world_steps + live.clone().float();
+            let newly_term = live.clone().bool_and(out.terminated.clone());
+            world_terminated = world_terminated.bool_or(newly_term);
+            let reached_stop = world_steps.clone().greater_equal(stop_steps_gpu.clone());
+            let done_step = out.terminated.bool_or(out.truncated).bool_or(reached_stop);
+            live = live.bool_and(done_step.bool_not());
             obs = out.obs;
-            if !live.iter().any(|&v| v) {
+            if (step + 1).is_multiple_of(64)
+                && step + 1 < horizon
+                && !live.clone().any().into_scalar::<bool>()
+            {
                 break;
             }
         }
-        Ok((world_steps, world_terminated))
+        let packed = Tensor::cat(
+            vec![
+                world_steps.unsqueeze_dim::<2>(1),
+                world_terminated.float().unsqueeze_dim::<2>(1),
+            ],
+            1,
+        )
+        .try_into_data()?
+        .try_into_vec::<f32>()?;
+        if packed.len() != n * 2 {
+            return Err(Error::Invalid(format!(
+                "probe VecEnv output length mismatch for {n} envs"
+            )));
+        }
+        let mut steps_out = Vec::with_capacity(n);
+        let mut terminated_out = Vec::with_capacity(n);
+        for i in 0..n {
+            steps_out.push(packed[2 * i].round() as u32);
+            terminated_out.push(packed[2 * i + 1] > 0.5);
+        }
+        Ok((steps_out, terminated_out))
     }
 }
 
@@ -1665,6 +1680,7 @@ fn train_impl(
             }
         }
 
+        let mut probe_s: Option<f64> = None;
         if let ActiveLearner::Motion {
             run,
             probes,
@@ -1682,6 +1698,7 @@ fn train_impl(
                 .update_with_mirror(&rollout_frames, &rollout_mirrored, &targets, valid)?;
 
             if it >= 300 && (it - 300).is_multiple_of(150) {
+                let probe_start = Instant::now();
                 let probe_worlds = probes.tile_count().min(dims.worlds);
                 let drawn = probes.draw_with_stops(probe_worlds);
                 let runner = match probe_env {
@@ -1699,6 +1716,17 @@ fn train_impl(
                     &probe_fell,
                     valid,
                 )?;
+                let elapsed_probe = probe_start.elapsed().as_secs_f64();
+                probe_s = Some(elapsed_probe);
+                let probe_line = format!(
+                    "probe upd {:4}/{:<4} worlds={} ({:.2}s)",
+                    it + 1,
+                    until,
+                    probe_worlds,
+                    elapsed_probe,
+                );
+                eprintln!("{probe_line}");
+                tracker.log_line(it, &probe_line);
             }
         }
 
@@ -1717,8 +1745,9 @@ fn train_impl(
             None
         };
 
-        let step_s = start.elapsed().as_secs_f64();
-        active.add_seconds(step_s);
+        let wall_step_s = start.elapsed().as_secs_f64();
+        let step_s = (wall_step_s - probe_s.unwrap_or(0.0)).max(0.0);
+        active.add_seconds(wall_step_s);
         let elapsed_s = active.seconds();
 
         let mut record = json!({
@@ -1736,6 +1765,9 @@ fn train_impl(
             "env_steps": active.learner().env_steps(),
             "metrics": rollout.metrics,
         });
+        if let Some(ps) = probe_s {
+            record["probe_s"] = json!(ps);
+        }
         if let Some(snap) = curr_snap {
             record["curriculum"] = json!({
                 "mean_terrain_level": snap.mean_terrain_level,
@@ -1760,6 +1792,7 @@ fn train_impl(
             forward_s: rollout.forward_s,
             backward_s: rollout.backward_s,
             optimizer_s,
+            probe_s,
             window_env_steps: dims.worlds * dims.horizon,
             rollout_metrics: &rollout.metrics,
             curriculum: curr_snap.map(|snap| CurriculumMetrics {
