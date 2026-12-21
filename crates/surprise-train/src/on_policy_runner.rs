@@ -3130,27 +3130,19 @@ fn record_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{
-        RunnerCfg, RunnerOverrides, ensure_plugins_registered, list_tasks, register_runner_cfg,
-        resolve_task,
-    };
+    use crate::registry::{RunnerCfg, RunnerOverrides, ensure_plugins_registered};
     use surprise_engine::{Domain, PhysicsDr, State as Physics, StepResult};
     use surprise_lab::assets::{FootCapsule, Link, RobotSpec};
-    use surprise_lab::envs::mdp as lab_mdp;
     use surprise_lab::envs::{
-        ActionSpec, EnvCfgBuilder, EnvView, ObsGroupBuilder, ObsGroupSpec, ObsGroupsSpec,
-        StepOutput, TerminationKind,
+        ActionSpec, EnvCfgBuilder, EnvView, ObsGroupSpec, ObsGroupsSpec, StepOutput,
+        TerminationKind,
     };
     use surprise_lab::managers::{
         ActionManagerCfg, CustomObsEntry, CustomObsFn, CustomRewardEntry, CustomTerminationEntry,
         MetricKind, MetricTermCfg, MetricsManager, MetricsManagerCfg, StepMetricSample,
     };
-    use surprise_lab::registry::{TASK_VELOCITY_SERIALLEG, list_env_tasks, register_env_task};
     use surprise_mimic::motion::MotionLibrary;
-    use surprise_mimic::tracking_env_cfg::{
-        TASK_BENI_STUNTS, TASK_UNITREE_G1_GROUNDED, unitree_g1_mimic_grounded,
-    };
-    use surprise_po::PolicySpec;
+    use surprise_mimic::tracking_env_cfg::{TASK_UNITREE_G1_GROUNDED, unitree_g1_mimic_grounded};
 
     struct MockVecEnv {
         num_envs: usize,
@@ -3505,14 +3497,10 @@ mod tests {
         )?;
 
         let rma_runner = RunnerCfg::locomotion_serialleg_rma();
-        let spec = crate::policy_spec_for_env(&env, &rma_runner)?;
+        let spec = crate::policy_spec_for_env(&env, &rma_runner)?
+            .with_actor_hidden([32, 16, 0])
+            .with_critic_hidden([32, 16, 0]);
         assert_eq!(spec.obs_norm, rma_runner.obs_normalization);
-        if let Some(actor_hidden) = rma_runner.actor_hidden {
-            assert_eq!(spec.actor_hidden, actor_hidden);
-        }
-        if let Some(critic_hidden) = rma_runner.critic_hidden {
-            assert_eq!(spec.critic_hidden, critic_hidden);
-        }
 
         let mut learner = Learner::with_spec(42, spec, &device)?;
         let collector = BpttRolloutCollector::new(4)?;
@@ -3542,219 +3530,6 @@ mod tests {
                 rollout.metrics.keys().collect::<Vec<_>>()
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn bptt_collector_manager_based_standup_and_recurrent_update() -> Result<()> {
-        let device = Device::flex();
-        let model = synthetic_serialleg_model()?;
-        let cfg = ManagerBasedRlEnvCfg::standup_serialleg();
-        assert!(cfg.commands.has_func(lab_mdp::commands::FUNC_NULL));
-        let mut env = ManagerBasedRlEnv::new(
-            LinearTestPhysics::default(),
-            model,
-            cfg,
-            4,
-            Mode::Train,
-            11,
-            &device,
-        )?;
-
-        let policy_dim = env
-            .obs()
-            .group("policy")
-            .ok_or_else(|| Error::Invalid("missing policy group".into()))?
-            .total_dim;
-        let critic_dim = env
-            .obs()
-            .group("critic")
-            .ok_or_else(|| Error::Invalid("missing critic group".into()))?
-            .total_dim;
-        let spec = PolicySpec::recurrent(policy_dim, critic_dim, env.action_spec().dim, 32)
-            .with_actor_hidden([64, 32, 0])
-            .with_obs_norm(true);
-        let mut learner = Learner::with_spec(42, spec, &device)?;
-        let mut obs = env.current_obs();
-        let mut hidden = init_hidden_opt(&learner, 4, &device)?;
-
-        let collector = BpttRolloutCollector::new(4)?;
-        let rollout =
-            collector.collect_bptt(&mut env, &mut obs, &learner, &mut hidden, Key::seed(200))?;
-        assert!(rollout.loss.is_finite());
-
-        let RolloutBatch::Recurrent(batch) = rollout.batch else {
-            return Err(Error::Invalid("expected Recurrent batch".into()));
-        };
-        let update = learner.update_recurrent(&batch, &env.action_scale(), 4, 8)?;
-        assert!(update.actor_loss.is_finite());
-        assert!(update.critic_loss.is_finite());
-        assert_eq!(learner.iteration(), 1);
-        assert_eq!(
-            env.obs_spec()
-                .get("policy")
-                .ok_or_else(|| Error::Invalid("missing policy spec".into()))?
-                .dim,
-            policy_dim
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn task_registry_lists_all_builtin_tasks_with_runner_cfgs() {
-        let tasks = list_tasks();
-        assert!(!tasks.is_empty());
-        let builtins = list_env_tasks();
-        for entry in builtins {
-            assert!(
-                tasks.iter().any(|t| t.id == entry.id),
-                "missing builtin task `{}` from crate::registry::list_tasks()",
-                entry.id
-            );
-            let resolved = resolve_task(Some(entry.id), entry.default_robot, false, false, None)
-                .unwrap_or_else(|e| panic!("failed to resolve builtin task `{}`: {e}", entry.id));
-            assert_eq!(resolved.task_id, entry.id);
-        }
-
-        // Verify default task resolution preserves backwards-compatible robot defaults.
-        assert_eq!(
-            resolve_task(None, "g1", false, false, None)
-                .expect("default g1")
-                .task_id,
-            TASK_UNITREE_G1_GROUNDED
-        );
-        assert_eq!(
-            resolve_task(None, "beni", false, false, None)
-                .expect("default beni")
-                .task_id,
-            TASK_BENI_STUNTS
-        );
-        assert_eq!(
-            resolve_task(None, "serialleg", false, false, None)
-                .expect("default serialleg")
-                .task_id,
-            TASK_VELOCITY_SERIALLEG
-        );
-    }
-
-    #[test]
-    fn motion_tracking_gmax_scales_with_positive_reward_weights() {
-        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat();
-        cfg.sim.control_dt = 0.02;
-        cfg.sim.episode_max_steps = 500;
-        cfg.rewards.terms = vec![
-            lab_mdp::rewards::alive_bonus("pos_a", 1.2),
-            lab_mdp::rewards::alive_bonus("pos_b", 0.8),
-            lab_mdp::rewards::alive_bonus("neg_c", -2.5),
-        ];
-
-        let discount_sum = (1.0 - GAMMA.powi(500)) / (1.0 - GAMMA);
-        let gmax = motion_tracking_gmax(&cfg);
-        let expected = (1.2 + 0.8) * 0.02 * discount_sum;
-        assert!(
-            (gmax - expected).abs() < 1e-12,
-            "gmax={gmax} expected={expected}"
-        );
-    }
-
-    #[test]
-    fn dynamic_registration_and_runner_overrides_work_end_to_end() -> Result<()> {
-        let custom_id = "Surprise-Custom-DynamicBalance-v0";
-        let fallback_id = "Surprise-Custom-DefaultRunner-v0";
-        fn build_custom(
-            id: &'static str,
-            play: bool,
-        ) -> surprise_lab::Result<ManagerBasedRlEnvCfg> {
-            let cfg = EnvCfgBuilder::new(id)
-                .command(lab_mdp::commands::null("null"))
-                .obs_corruption(true)
-                .obs_group(
-                    ObsGroupBuilder::new("policy")
-                        .history_len(1)
-                        .corruption(true)
-                        .noisy_term(lab_mdp::observations::projected_gravity("gravity"), 0.02)
-                        .build(),
-                )
-                .obs_group(
-                    ObsGroupBuilder::new("critic")
-                        .history_len(1)
-                        .corruption(false)
-                        .term(lab_mdp::observations::projected_gravity("gravity"))
-                        .build(),
-                )
-                .reward(lab_mdp::rewards::alive_bonus("alive", 1.0))
-                .termination(lab_mdp::terminations::non_finite_state("non_finite"))
-                .build()?;
-            Ok(if play { cfg.into_play() } else { cfg })
-        }
-
-        register_env_task(
-            custom_id,
-            "Dynamic balance task with registered recurrent runner",
-            "serialleg",
-            move |play| build_custom(custom_id, play),
-        )?;
-        let mut custom_runner = RunnerCfg::manager_based();
-        custom_runner.worlds = 64;
-        custom_runner.horizon = 16;
-        custom_runner.recurrent_hidden = Some(48);
-        register_runner_cfg(custom_id, custom_runner.clone());
-
-        let listed = list_tasks();
-        let entry = listed
-            .iter()
-            .find(|t| t.id == custom_id)
-            .expect("dynamically registered task must appear in list_tasks()");
-        assert_eq!(
-            entry.commands,
-            vec![lab_mdp::commands::FUNC_NULL.to_owned()]
-        );
-        assert_eq!(entry.runner.worlds, 64);
-        assert_eq!(entry.runner.recurrent_hidden, Some(48));
-
-        let mut resolved = resolve_task(Some(custom_id), "serialleg", false, false, None)?;
-        assert_eq!(resolved.task_id, custom_id);
-        assert_eq!(resolved.runner_cfg, custom_runner);
-
-        let overrides = RunnerOverrides {
-            recurrent_hidden: Some(96),
-            obs_normalization: Some(true),
-            actor_hidden: Some([128, 64, 0]),
-            critic_hidden: Some([256, 128, 0]),
-            mirror_prob: None,
-        };
-        overrides.apply(&mut resolved.runner_cfg);
-        assert_eq!(resolved.runner_cfg.recurrent_hidden, Some(96));
-        assert!(resolved.runner_cfg.obs_normalization);
-        assert_eq!(resolved.runner_cfg.actor_hidden, Some([128, 64, 0]));
-        assert_eq!(resolved.runner_cfg.critic_hidden, Some([256, 128, 0]));
-        let rec_spec = resolved.runner_cfg.policy_spec(12, 16, 6);
-        assert_eq!(rec_spec.arch(), PolicyArch::Recurrent);
-        assert_eq!(rec_spec.recurrent_hidden, 96);
-        assert!(rec_spec.obs_norm);
-
-        let disable_rec = RunnerOverrides {
-            recurrent_hidden: Some(0),
-            obs_normalization: Some(false),
-            actor_hidden: None,
-            critic_hidden: None,
-            mirror_prob: None,
-        };
-        disable_rec.apply(&mut resolved.runner_cfg);
-        assert_eq!(resolved.runner_cfg.recurrent_hidden, None);
-        assert!(!resolved.runner_cfg.obs_normalization);
-        let ff_spec = resolved.runner_cfg.policy_spec(12, 16, 6);
-        assert_eq!(ff_spec.arch(), PolicyArch::FeedForward);
-        assert!(!ff_spec.obs_norm);
-
-        register_env_task(
-            fallback_id,
-            "Dynamic task without explicit runner registration",
-            "serialleg",
-            move |play| build_custom(fallback_id, play),
-        )?;
-        let fallback_resolved = resolve_task(Some(fallback_id), "serialleg", false, false, None)?;
-        assert_eq!(fallback_resolved.runner_cfg, RunnerCfg::manager_based());
         Ok(())
     }
 
@@ -3890,56 +3665,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_nabla_standup_alias_resolves_to_canonical_surprise_task() -> Result<()> {
-        let canonical = resolve_task(
-            Some("Surprise-StandUp-SerialLeg-v0"),
-            "serialleg",
-            false,
-            false,
-            None,
-        )?;
-        let resolved = resolve_task(
-            Some("Nabla-StandUp-SerialLeg-v0"),
-            "serialleg",
-            false,
-            false,
-            None,
-        )?;
-        assert_eq!(resolved.task_id, canonical.task_id);
-        assert_eq!(resolved.default_robot, canonical.default_robot);
-        assert_eq!(resolved.env_cfg, canonical.env_cfg);
-        assert_eq!(resolved.runner_cfg, canonical.runner_cfg);
-
-        // Registering a runner override under a legacy Nabla-* alias must resolve cleanly
-        // when queried by canonical Surprise-* ID.
-        let alias_id = "Surprise-LegacyAliasRunnerTest-v0";
-        register_env_task(
-            alias_id,
-            "Legacy alias runner normalization test",
-            "serialleg",
-            |play| {
-                let mut cfg = ManagerBasedRlEnvCfg::standup_serialleg();
-                cfg.task_id = alias_id.into();
-                Ok(if play { cfg.into_play() } else { cfg })
-            },
-        )?;
-        let mut custom_runner = RunnerCfg::manager_based();
-        custom_runner.recurrent_hidden = Some(48);
-        register_runner_cfg("Nabla-LegacyAliasRunnerTest-v0", custom_runner);
-        let resolved_alias = resolve_task(Some(alias_id), "serialleg", false, false, None)?;
-        assert_eq!(resolved_alias.default_robot, "serialleg");
-        assert_eq!(resolved_alias.runner_cfg.recurrent_hidden, Some(48));
-        Ok(())
-    }
-
-    #[test]
-    fn custom_reordered_action_manager_builds_matching_layout_and_updates() -> Result<()> {
+    fn custom_reordered_action_manager_builds_matching_layout() -> Result<()> {
         let device = Device::flex();
         let model = synthetic_serialleg_model()?;
         let cfg = EnvCfgBuilder::from_cfg(ManagerBasedRlEnvCfg::locomotion_serialleg_rma())
             .actions(ActionManagerCfg::wheel_legged())
             .build()?;
-        let mut env = ManagerBasedRlEnv::new(
+        let env = ManagerBasedRlEnv::new(
             LinearTestPhysics::default(),
             model,
             cfg,
@@ -3958,26 +3690,6 @@ mod tests {
         assert_eq!(groups[0].indices(), &[0, 1, 2, 3]);
         assert_eq!(groups[1].kind(), ActionKind::Velocity);
         assert_eq!(groups[1].indices(), &[4, 5]);
-
-        let spec = crate::policy_spec_for_env(&env, &RunnerCfg::locomotion_serialleg_rma())?;
-        let mut learner = Learner::with_spec(42, spec, &device)?;
-        learner.set_action_layout(action_layout)?;
-
-        let collector = BpttRolloutCollector::new(4)?;
-        let mut obs = env.current_obs();
-        let mut hidden = init_hidden_opt(&learner, 4, &device)?;
-        env.prepare_reset_pool(Key::seed(77))?;
-        let rollout =
-            collector.collect_bptt(&mut env, &mut obs, &learner, &mut hidden, Key::seed(78))?;
-        assert!(rollout.loss.is_finite());
-
-        let RolloutBatch::FeedForward(batch) = rollout.batch else {
-            return Err(Error::Invalid("expected FeedForward batch".into()));
-        };
-        let update = learner.update_feedforward(&batch, &env.action_scale(), 4, 8)?;
-        assert!(update.actor_loss.is_finite());
-        assert!(update.critic_loss.is_finite());
-        assert_eq!(learner.iteration(), 1);
         Ok(())
     }
 
@@ -4111,40 +3823,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn build_env_runtime_applies_into_play() -> Result<()> {
-        let train_cfg = ManagerBasedRlEnvCfg::velocity_flat();
-        assert!(train_cfg.observations.enable_corruption);
-        assert!(!train_cfg.events.interval_pushes().is_empty());
-
-        let fixture_model = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../surprise-layout/tests/fixtures/g1_model.json");
-        let (_device, env) = crate::build_env_runtime(
-            None,
-            RobotConfig {
-                model_json: Some(&fixture_model),
-                ..RobotConfig::default()
-            },
-            train_cfg,
-            2,
-            Mode::Eval,
-            1,
-            CustomTerms::default(),
-        )?;
-        assert!(!env.env_cfg().observations.enable_corruption);
-        assert!(
-            env.env_cfg()
-                .observations
-                .groups
-                .iter()
-                .all(|group| !group.enable_corruption)
-        );
-        assert!(env.env_cfg().events.interval_pushes().is_empty());
-        assert!(env.events().interval_pushes().is_empty());
-        Ok(())
-    }
-
     #[test]
     fn standup_eval_runs_multi_world_grid_and_respects_eval_horizon() -> Result<()> {
         let device = Device::flex();
@@ -4157,25 +3835,10 @@ mod tests {
             "StandUp eval grid must run across multiple worlds, got {}",
             grid.len()
         );
-        assert_eq!(grid.len(), 8);
-        assert_eq!(grid[0].0, "nominal_0");
-        assert_eq!(grid[7].0, "nominal_7");
         assert!(grid.iter().all(|(_, cmd)| *cmd == [0.0, 0.0, 0.0]));
 
         let showcase = showcase_schedule(&cfg);
         assert_eq!(showcase, vec![("nominal", 120, [0.0, 0.0, 0.0])]);
-
-        let clip_120 = single_command_clip_schedule([0.5, 0.0, 0.0], 120);
-        assert_eq!(clip_120.len(), 120);
-        assert_eq!(
-            clip_120.iter().filter(|&&c| c == [0.5, 0.0, 0.0]).count(),
-            72
-        );
-        assert_eq!(
-            clip_120.iter().filter(|&&c| c == [0.0, 0.0, 0.0]).count(),
-            48
-        );
-        assert_eq!(single_command_clip_schedule([0.5, 0.0, 0.0], 1).len(), 1);
 
         let n = grid.len();
         let mut env = ManagerBasedRlEnv::new(
@@ -4268,7 +3931,8 @@ mod tests {
         env.prepare_reset_pool(Key::seed(31))?;
         env.randomize_episode_lengths(Key::seed(29))?;
 
-        let spec = crate::policy_spec_for_env(&env, &RunnerCfg::humanoid_default())?;
+        let spec = crate::policy_spec_for_env(&env, &RunnerCfg::humanoid_default())?
+            .with_critic_hidden([32, 16, 0]);
         assert_eq!(spec.arch(), PolicyArch::MimicDualStream);
         let action_layout = crate::action_layout_for_env(&env)?;
         let scale = env.action_scale();

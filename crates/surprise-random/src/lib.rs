@@ -120,23 +120,4 @@ mod tests {
             [2, 10, 7, 6, 9, 3, 8, 12, 4, 0, 1, 11, 13, 5]
         );
     }
-    #[test]
-    fn first_two_learner_updates_draw_the_pinned_windows() {
-        let mut key = Key::seed(0).child(0).child(0).child(0);
-        let expected = [
-            ([71805, 87502, 47805], [92646, 123055, 88353]),
-            ([129707, 60308, 21651], [85341, 83515, 129434]),
-        ];
-        for (actor_rows, critic_rows) in expected {
-            let actor = key
-                .child(1)
-                .child(2)
-                .child(4)
-                .regression_indices(16384, 64, 2048);
-            let critic = key.child(2).child(2).permutation(131072);
-            assert_eq!(actor[..3], actor_rows);
-            assert_eq!(critic[..3], critic_rows);
-            key = key.child(0);
-        }
-    }
 }

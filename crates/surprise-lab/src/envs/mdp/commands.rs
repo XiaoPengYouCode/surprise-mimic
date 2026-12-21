@@ -950,10 +950,9 @@ pub(crate) fn register_terms() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managers::metrics_cfg::MetricsManagerCfg;
 
     #[test]
-    fn velocity_command_reset_step_snapshot_and_metrics() -> Result<()> {
+    fn velocity_command_reset_step_and_snapshot() -> Result<()> {
         let d = Device::flex();
         let model = Model::new()?;
         let params = VelocityCommandParams {
@@ -993,30 +992,6 @@ mod tests {
             .try_into_data()?
             .try_into_vec_as::<f32>()?;
         assert_eq!(before, restored_vals);
-
-        // Metrics recording
-        let mut qpos = vec![0.0f32; 4 * model.qpos()];
-        for i in 0..4 {
-            qpos[i * model.qpos() + 3] = 1.0;
-        }
-        let state = EnvState {
-            qpos: Tensor::from_data(TensorData::new(qpos, [4, model.qpos()]), &d),
-            qvel: Tensor::zeros([4, model.qvel()], &d),
-            warm: Tensor::zeros([4, model.qvel()], &d),
-            previous: Tensor::zeros([4, model.num_actions()], &d),
-            friction: Tensor::ones([4], &d),
-            com: Tensor::zeros([4, 3], &d),
-            bias: Tensor::zeros([4, model.joints()], &d),
-            terrain_tiles: vec![0; 4],
-            steps: Tensor::zeros([4], &d),
-        };
-        let mut metrics = MetricsManager::new(&MetricsManagerCfg::standard_locomotion())?;
-        let mut deferred = DeferredMetrics::default();
-        cmd.record_metrics(&state, None, &metrics, &mut deferred);
-        deferred.flush_into(&mut metrics)?;
-        let summary = metrics.drain();
-        assert!(summary.contains_key("vel/lin_err"));
-        assert!(summary.contains_key("vel/ang_err"));
         Ok(())
     }
 

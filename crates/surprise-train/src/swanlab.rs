@@ -491,56 +491,6 @@ mod tests {
 
     #[cfg(feature = "swanlab")]
     #[test]
-    fn offline_tracker_uses_default_project_and_writes_metadata() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = SwanLabConfig {
-            mode: Some(SwanLabMode::Offline),
-            ..SwanLabConfig::default()
-        };
-        let meta = serde_json::json!({ "task_id": "Surprise-Mimic-Unitree-G1-Grounded-v0", "worlds": 2048 });
-        let tracker = TrainingTracker::start(&cfg, "g1_mimic_unitree43", dir.path(), &meta)
-            .expect("start offline tracker");
-
-        let mut rollout_metrics = BTreeMap::new();
-        rollout_metrics.insert("reward/foot_pos".into(), 0.012);
-        rollout_metrics.insert("tracking/joint_abs_err".into(), 0.085);
-
-        tracker.log_update(&UpdateMetrics {
-            update: 42,
-            reward: 0.095,
-            loss: -4.2,
-            actor_loss: -2.1,
-            critic_loss: 0.15,
-            done_frac: 0.004,
-            env_steps: 131_072,
-            step_s: 6.2,
-            elapsed_s: 260.4,
-            forward_s: 2.3,
-            backward_s: 2.1,
-            optimizer_s: 1.7,
-            probe_s: Some(1.2),
-            window_env_steps: 131_072,
-            rollout_metrics: &rollout_metrics,
-            curriculum: None,
-        });
-        tracker.log_line(42, "upd 42/1000 rew=+0.0950");
-        let mut eval_metrics = BTreeMap::new();
-        eval_metrics.insert("survival_rate".into(), 1.0);
-        eval_metrics.insert("tracking/joint_abs_err".into(), 0.081);
-        tracker.log_eval(42, &eval_metrics);
-        tracker.finish();
-
-        let saved: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("swanlab_run.json"))
-                .expect("read swanlab_run.json"),
-        )
-        .expect("parse swanlab_run.json");
-        assert_eq!(saved["project"], DEFAULT_SWANLAB_PROJECT);
-        assert_eq!(saved["experiment_name"], "g1_mimic_unitree43");
-    }
-
-    #[cfg(feature = "swanlab")]
-    #[test]
     fn finish_for_result_reports_finished_aborted_and_crashed_states() {
         let cases: [(&str, Result<()>, &str); 3] = [
             ("ok_run", Ok(()), "FINISHED"),

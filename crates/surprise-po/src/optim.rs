@@ -361,24 +361,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn muon_matches_pinned_optax_step() {
+    fn muon_orthogonalize_preserves_invariants_across_wide_and_tall() {
         let d = &Device::flex();
-        let input = Tensor::from_data([[0.248f32, -0.177, 0.39], [0.116, 0.71, -0.32]], d);
-        let expected = [
-            0.723191f32,
-            0.11660016,
-            0.73628145,
-            0.3362881,
-            0.70554125,
-            -0.07039049,
-        ];
-        let got = orthogonalize(input, DType::F32)
+        // Wide matrix (2x3) and its tall transpose (3x2) exercise both branches of `orthogonalize`.
+        let wide = Tensor::from_data([[0.248f32, -0.177, 0.39], [0.116, 0.71, -0.32]], d);
+        let tall = wide.clone().transpose();
+
+        let orth_wide = orthogonalize(wide.clone(), DType::F32);
+        let orth_tall = orthogonalize(tall, DType::F32);
+
+        // 1. Transpose equivariance: orthogonalize(M^T) == orthogonalize(M)^T.
+        let transpose_diff: f32 = (orth_tall.transpose() - orth_wide.clone())
+            .abs()
+            .max()
+            .into_scalar();
+        assert!(
+            transpose_diff < 1e-6,
+            "transpose equivariance diff={transpose_diff}"
+        );
+
+        // 2. Positive scale invariance: Frobenius normalization makes output invariant to c > 0.
+        let orth_scaled = orthogonalize(wide * 7.5, DType::F32);
+        let scale_diff: f32 = (orth_scaled - orth_wide.clone()).abs().max().into_scalar();
+        assert!(scale_diff < 1e-5, "scale invariance diff={scale_diff}");
+
+        // 3. Orthonormal rows stay strictly orthogonal with equal singular values, scaled by 0.1 * sqrt(max(r,c)).
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let q = Tensor::from_data([[s, s, 0.0f32], [0.0, 0.0, 1.0]], d);
+        let scale = 0.1 * (3.0f32).sqrt();
+        let norm_q = orthogonalize(q, DType::F32) / scale;
+        let gram = norm_q
+            .clone()
+            .matmul(norm_q.transpose())
             .into_data()
             .try_into_vec::<f32>()
             .unwrap();
-        for (v, r) in got.into_iter().zip(expected) {
-            assert!((v - r * 0.1 * 3f32.sqrt()).abs() < 5e-7);
-        }
+        assert!(
+            (gram[0] - gram[3]).abs() < 1e-5,
+            "equal singular values drifted: {gram:?}"
+        );
+        assert!(
+            gram[1].abs() < 1e-5 && gram[2].abs() < 1e-5,
+            "orthonormal rows lost orthogonality: {gram:?}"
+        );
+        assert!(
+            gram[0] > 0.5 && gram[0] < 1.5,
+            "unexpected Newton-Schulz fixed-point norm: {gram:?}"
+        );
     }
 
     #[test]

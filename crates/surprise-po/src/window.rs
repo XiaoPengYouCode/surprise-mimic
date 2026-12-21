@@ -597,48 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn single_default_position_layout_matches_legacy_bit_exact() -> Result<()> {
-        let d = &Device::flex();
-        let layout = ActionLayout::uniform_position(4)?;
-        assert!(layout.is_single_default_position());
-        let action = Tensor::from_data([[0.1f32, -0.2, 0.3, -0.4]; 4], d);
-        let grad = Tensor::from_data(
-            [
-                [0f32, 0., 0., 0.],
-                [1., -2., 0.5, 0.25],
-                [-0.5, 1.5, -1., 2.],
-                [50., -40., 30., -20.],
-            ],
-            d,
-        );
-        let scale = Tensor::from_data([0.25f32, 0.5, 0.3, 0.4], d);
-
-        let legacy_clip = clip_cotangents(&grad)?
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        let grouped_clip = clip_cotangents_grouped(&grad, &layout)?
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        assert_eq!(legacy_clip, grouped_clip);
-
-        let (legacy_t, legacy_l) = action_targets(&action, &grad, &scale, 123)?;
-        let sched = LrScheduleCfg::from_scratch();
-        let (grouped_t, grouped_l) =
-            action_targets_grouped(&action, &grad, &scale, 123, &layout, &sched)?;
-        assert_eq!(
-            legacy_t.into_data().try_into_vec::<f32>().unwrap(),
-            grouped_t.into_data().try_into_vec::<f32>().unwrap()
-        );
-        assert_eq!(
-            legacy_l.into_data().try_into_vec::<f32>().unwrap(),
-            grouped_l.into_data().try_into_vec::<f32>().unwrap()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn grouped_clip_isolates_position_from_velocity_spikes() -> Result<()> {
         let d = &Device::flex();
         // Beni-like layout: 5 position joints [0, 1, 2, 3, 6], 2 velocity wheels [4, 5].

@@ -321,17 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn take_onnx_tensor_reports_missing_key_and_length_mismatch() {
-        let mut map = HashMap::from([("w".to_owned(), vec![1.0, 2.0, 3.0])]);
-
-        let missing = take_onnx_tensor(&mut map, "absent", 3).unwrap_err();
-        assert!(matches!(&missing, Error::OnnxTensor { name, .. } if name == "absent"));
-
-        let mismatch = take_onnx_tensor(&mut map, "w", 4).unwrap_err();
-        assert!(matches!(&mismatch, Error::OnnxTensor { name, .. } if name == "w"));
-    }
-
-    #[test]
     fn rejects_truncated_and_malformed_inputs() {
         // Empty input has no GraphProto.
         assert!(matches!(

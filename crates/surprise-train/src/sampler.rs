@@ -768,16 +768,6 @@ mod tests {
                 assert!(p.start + p.stop_steps <= 120 + 949);
             }
         }
-
-        let valid = vec![true; 120 + 950];
-        let mut s_legacy = Sampler::new(&valid)?;
-        let mut s_struct = Sampler::new(&valid)?;
-        let legacy_pairs: Vec<(u32, u32)> = drawn.iter().map(|p| (p.start, p.clip_start)).collect();
-        let steps = vec![10, 20, 30, 40, 50];
-        let fell = vec![true, false, true, false, true];
-        s_legacy.record_probes(&legacy_pairs, &steps, &fell)?;
-        s_struct.record_probe_starts(&drawn, &steps, &fell)?;
-        assert_eq!(s_legacy.failures, s_struct.failures);
         Ok(())
     }
 

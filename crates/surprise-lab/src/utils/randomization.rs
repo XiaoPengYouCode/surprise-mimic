@@ -187,31 +187,22 @@ mod tests {
     }
 
     #[test]
-    fn physics_dr_nominal_and_zero_scale() -> Result<()> {
-        let device = Device::flex();
-        let n = 16;
-        let nom = PhysicsDrBatch::nominal(n, &device);
-        assert_eq!(nom.params.dims(), [n, 6]);
-        let nom_vals = nom.params.into_data().try_into_vec::<f32>().unwrap();
-
-        let keys = Keys::root(Key::seed(7), &device).split(n)?;
-        let zero = PhysicsDrBatch::sample(&keys, &sample_params(), 0.0, &device)?;
-        assert_eq!(zero.params.dims(), [n, 6]);
-        let zero_vals = zero.params.into_data().try_into_vec::<f32>().unwrap();
-
-        assert_eq!(zero_vals, nom_vals);
-        for row in zero_vals.as_chunks::<6>().0 {
-            assert_eq!(*row, [1.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn physics_dr_full_and_partial_scale_bounds() -> Result<()> {
+    fn physics_dr_zero_partial_and_full_scale_bounds() -> Result<()> {
         let device = Device::flex();
         let n = 64;
         let p = sample_params();
         let keys = Keys::root(Key::seed(42), &device).split(n)?;
+
+        let nom = PhysicsDrBatch::nominal(n, &device);
+        let zero = PhysicsDrBatch::sample(&keys, &p, 0.0, &device)?;
+        let zero_vals = zero.params.into_data().try_into_vec::<f32>().unwrap();
+        assert_eq!(
+            zero_vals,
+            nom.params.into_data().try_into_vec::<f32>().unwrap()
+        );
+        for row in zero_vals.as_chunks::<6>().0 {
+            assert_eq!(*row, [1.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
+        }
 
         let full = PhysicsDrBatch::sample(&keys, &p, 1.0, &device)?;
         let full_vals = full.params.into_data().try_into_vec::<f32>().unwrap();

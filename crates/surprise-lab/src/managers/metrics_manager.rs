@@ -472,38 +472,31 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_omits_all_sample_families() {
-        let mut mgr = MetricsManager::new(&MetricsManagerCfg::default()).expect("valid empty cfg");
-        assert!(mgr.is_empty());
-
-        mgr.record(&full_sample(0));
-        assert!(mgr.is_empty());
-        assert!(mgr.summary().is_empty());
-        assert!(mgr.drain().is_empty());
-    }
-
-    #[test]
     fn respects_enabled_metric_kind_filters() {
         // standard_locomotion enables everything except JumpStats and TrackingStats.
         let mut std_mgr =
             MetricsManager::new(&MetricsManagerCfg::standard_locomotion()).expect("valid std cfg");
-        assert!(std_mgr.tracks_reward_breakdown());
-        assert!(!std_mgr.tracks_tracking_stats());
-        assert!(std_mgr.tracks_action_energy());
-
         std_mgr.record(&full_sample(0));
         let std_summary = std_mgr.summary();
-
         assert!(std_summary.contains_key("reward/track_lin_vel"));
         assert!(std_summary.contains_key("vel/lin_err"));
         assert!(std_summary.contains_key("contact/force_mean"));
         assert!(std_summary.contains_key("curriculum/mean_terrain_level"));
         assert!(std_summary.contains_key("energy/action_rate_sq"));
         assert!(!std_summary.contains_key("jump/root_height_mean"));
-        assert!(!std_summary.contains_key("jump/active_frac"));
-        assert!(!std_summary.contains_key("jump/root_height_max"));
         assert!(!std_summary.contains_key("tracking/joint_abs_err"));
-        assert!(!std_summary.contains_key("tracking/joint_signed_err"));
+
+        // standard_motion_tracking keeps rewards, tracking, and energy while filtering locomotion/jump.
+        let mut track_mgr = MetricsManager::new(&MetricsManagerCfg::standard_motion_tracking())
+            .expect("valid tracking cfg");
+        track_mgr.record(&full_sample(0));
+        let track_summary = track_mgr.summary();
+        assert!(track_summary.contains_key("reward/track_lin_vel"));
+        assert!(track_summary.contains_key("tracking/joint_abs_err"));
+        assert!(track_summary.contains_key("energy/action_rate_sq"));
+        assert!(!track_summary.contains_key("vel/lin_err"));
+        assert!(!track_summary.contains_key("contact/force_mean"));
+        assert!(!track_summary.contains_key("jump/root_height_mean"));
 
         // Single-kind config only records that kind, even with duplicate entries.
         let vel_only_cfg = MetricsManagerCfg {
@@ -526,38 +519,6 @@ mod tests {
         assert_eq!(vel_summary.len(), 2);
         assert_close(vel_summary.get("vel/lin_err"), 0.3);
         assert_close(vel_summary.get("vel/ang_err"), 0.075);
-    }
-
-    #[test]
-    fn averages_multiple_steps_and_tracks_maxes() {
-        let mut mgr = MetricsManager::new(&full_cfg()).expect("valid full cfg");
-        mgr.record(&full_sample(0));
-        mgr.record(&full_sample(1));
-        mgr.record_scalar("custom/loss", 2.0);
-        mgr.record_scalar("custom/loss", 4.0);
-        assert!(!mgr.is_empty());
-
-        let summary = mgr.summary();
-        assert_close(summary.get("reward/track_lin_vel"), 1.5);
-        assert_close(summary.get("reward/action_rate"), -0.15);
-        assert_close(summary.get("vel/lin_err"), 0.3);
-        assert_close(summary.get("vel/ang_err"), 0.075);
-        assert_close(summary.get("contact/force_mean"), 135.0);
-        assert_close(summary.get("contact/frac"), 0.625);
-        assert_close(summary.get("contact/air_time_mean"), 0.125);
-        assert_close(summary.get("curriculum/mean_terrain_level"), 2.0);
-        assert_close(summary.get("curriculum/command_vel_scale"), 0.75);
-        assert_close(summary.get("curriculum/dr_scale"), 0.4);
-        // Step 0 max = 5, step 1 max = 3 -> overall max = 5.
-        assert_close(summary.get("curriculum/max_terrain_level"), 5.0);
-        assert_close(summary.get("jump/root_height_mean"), 0.85);
-        assert_close(summary.get("jump/active_frac"), 0.5);
-        // Step 0 max = 1.4, step 1 max = 1.2 -> overall max = 1.4.
-        assert_close(summary.get("jump/root_height_max"), 1.4);
-        assert_close(summary.get("energy/action_rate_sq"), 0.5);
-        assert_close(summary.get("tracking/joint_abs_err"), 0.125);
-        assert_close(summary.get("tracking/joint_signed_err"), 0.01);
-        assert_close(summary.get("custom/loss"), 3.0);
     }
 
     #[test]
@@ -651,13 +612,16 @@ mod tests {
     fn drain_clears_accumulators_and_allows_fresh_window() {
         let mut mgr = MetricsManager::new(&full_cfg()).expect("valid full cfg");
         mgr.record(&full_sample(0));
-        mgr.record_scalar("custom/metric", 5.0);
+        mgr.record(&full_sample(1));
+        mgr.record_scalar("custom/metric", 2.0);
+        mgr.record_scalar("custom/metric", 4.0);
 
         let peek = mgr.summary();
         assert!(!mgr.is_empty());
-        assert_close(peek.get("vel/lin_err"), 0.2);
+        assert_close(peek.get("vel/lin_err"), 0.3);
         assert_close(peek.get("jump/root_height_max"), 1.4);
-        assert_close(peek.get("custom/metric"), 5.0);
+        assert_close(peek.get("curriculum/max_terrain_level"), 5.0);
+        assert_close(peek.get("custom/metric"), 3.0);
 
         let drained = mgr.drain();
         assert_eq!(drained, peek);
@@ -665,7 +629,7 @@ mod tests {
         assert!(mgr.summary().is_empty());
         assert!(mgr.drain().is_empty());
 
-        // Second rollout window only reflects post-drain samples.
+        // Second rollout window only reflects post-drain samples (peak maxes do not leak).
         mgr.record(&full_sample(1));
         let next = mgr.drain();
         assert_close(next.get("vel/lin_err"), 0.4);
@@ -676,154 +640,23 @@ mod tests {
     }
 
     #[test]
-    fn standard_motion_tracking_records_rewards_tracking_and_energy() {
-        let mut mgr = MetricsManager::new(&MetricsManagerCfg::standard_motion_tracking())
-            .expect("valid standard_motion_tracking cfg");
-        assert!(mgr.tracks_reward_breakdown());
-        assert!(mgr.tracks_tracking_stats());
-        assert!(mgr.tracks_action_energy());
-
-        let mut step0_rewards = BTreeMap::new();
-        step0_rewards.insert("body_pos".into(), 0.8);
-        step0_rewards.insert("action_rate".into(), -0.05);
-        mgr.record(&StepMetricSample {
-            reward_terms: step0_rewards,
-            lin_vel_err: Some(0.5),
-            contact_force_mean: Some(200.0),
-            root_height_mean: Some(0.9),
-            action_rate_sq: Some(0.2),
-            joint_abs_err: Some(0.12),
-            joint_signed_err: Some(-0.04),
-            ..Default::default()
-        });
-
-        let mut step1_rewards = BTreeMap::new();
-        step1_rewards.insert("body_pos".into(), 1.0);
-        step1_rewards.insert("action_rate".into(), -0.15);
-        mgr.record(&StepMetricSample {
-            reward_terms: step1_rewards,
-            lin_vel_err: Some(0.7),
-            contact_force_mean: Some(250.0),
-            root_height_mean: Some(1.1),
-            action_rate_sq: Some(0.4),
-            joint_abs_err: Some(0.08),
-            joint_signed_err: Some(0.02),
-            ..Default::default()
-        });
-
-        let summary = mgr.summary();
-        assert_eq!(summary.len(), 5);
-        assert_close(summary.get("reward/body_pos"), 0.9);
-        assert_close(summary.get("reward/action_rate"), -0.1);
-        assert_close(summary.get("tracking/joint_abs_err"), 0.1);
-        assert_close(summary.get("tracking/joint_signed_err"), -0.01);
-        assert_close(summary.get("energy/action_rate_sq"), 0.3);
-        assert!(!summary.contains_key("vel/lin_err"));
-        assert!(!summary.contains_key("contact/force_mean"));
-        assert!(!summary.contains_key("jump/root_height_mean"));
-    }
-
-    #[test]
-    fn tracks_flags_clear_and_record_max_scalar_behave_as_expected() {
-        let mut std_mgr =
-            MetricsManager::new(&MetricsManagerCfg::standard_locomotion()).expect("valid std cfg");
-        assert!(std_mgr.tracks_reward_breakdown());
-        assert!(std_mgr.tracks_velocity());
-        assert!(std_mgr.tracks_contact());
-        assert!(std_mgr.tracks_curriculum());
-        assert!(!std_mgr.tracks_jump());
-        assert!(std_mgr.tracks_action_energy());
-        assert!(!std_mgr.tracks_tracking_stats());
-
-        std_mgr.record_scalar("custom/mean", 2.0);
-        std_mgr.record_max_scalar("custom/peak", 3.5);
-        std_mgr.record_max_scalar("custom/peak", 1.5);
-        std_mgr.record_max_scalar("custom/peak", f64::NAN);
-        assert_close(std_mgr.summary().get("custom/peak"), 3.5);
-
-        std_mgr.clear();
-        assert!(std_mgr.is_empty());
-        assert!(std_mgr.summary().is_empty());
-
-        let full_mgr = MetricsManager::new(&full_cfg()).expect("valid full cfg");
-        assert!(full_mgr.tracks_jump());
-        assert!(full_mgr.tracks_tracking_stats());
-    }
-
-    #[test]
-    fn deferred_metrics_flush_into_batches_means_and_maxes_and_skips_non_finite() -> Result<()> {
+    fn masked_1d_reductions_ignore_inactive_nan_and_skip_all_dead() -> Result<()> {
         use burn::tensor::{Device, TensorData};
 
         let d = Device::flex();
-        let mut mgr = MetricsManager::new(&full_cfg())?;
-        let mut deferred = DeferredMetrics::default();
-        assert!(deferred.is_empty());
-
-        let s = |v: f32| Tensor::<1>::from_data(TensorData::new(vec![v], [1]), &d);
-        deferred.record_mean_tensor("vel/lin_err", s(0.2));
-        deferred.record_mean_tensor("vel/lin_err", s(0.6));
-        deferred.record_mean_tensor("vel/lin_err", s(f32::NAN));
-        deferred.record_mean_tensor("vel/nan_only", s(f32::INFINITY));
-        deferred.record_max_tensor("jump/root_height_max", s(1.1));
-        deferred.record_max_tensor("jump/root_height_max", s(1.7));
-        deferred.record_max_tensor("jump/root_height_max", s(f32::NEG_INFINITY));
-        deferred.record_max_tensor("jump/all_dead", s(f32::NEG_INFINITY));
-        assert!(!deferred.is_empty());
-
-        deferred.flush_into(&mut mgr)?;
-        assert!(deferred.is_empty());
-
-        let drained = mgr.drain();
-        assert!(drained.values().all(|v| v.is_finite()));
-        assert!((drained["vel/lin_err"] - 0.4).abs() < 1e-6);
-        assert!((drained["jump/root_height_max"] - 1.7).abs() < 1e-6);
-        assert!(!drained.contains_key("vel/nan_only"));
-        assert!(!drained.contains_key("jump/all_dead"));
-
-        // Flushing an empty queue is a clean no-op.
-        deferred.flush_into(&mut mgr)?;
-        assert!(mgr.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn masked_mean_and_max_1d_ignore_inactive_nan_and_huge_worlds() -> Result<()> {
-        use burn::tensor::{Device, TensorData};
-
-        let d = Device::flex();
-        let vals = Tensor::<1>::from_data(TensorData::new(vec![f32::NAN, 2.0, 4.0, 1e9], [4]), &d);
+        // Partially masked with NaN and huge values in inactive slots.
+        let dirty = Tensor::<1>::from_data(TensorData::new(vec![f32::NAN, 2.0, 4.0, 1e9], [4]), &d);
         let mask =
             Tensor::<1, Bool>::from_data(TensorData::new(vec![false, true, true, false], [4]), &d);
-
-        let mean = masked_mean_1d(&vals, Some(&mask))
+        let mean = masked_mean_1d(&dirty, Some(&mask))
             .try_into_data()?
             .try_into_vec::<f32>()?;
-        let max = masked_max_1d(&vals, Some(&mask))
+        let max = masked_max_1d(&dirty, Some(&mask))
             .try_into_data()?
             .try_into_vec::<f32>()?;
-        assert_eq!(mean.len(), 1);
-        assert_eq!(max.len(), 1);
         assert!((mean[0] - 3.0).abs() < 1e-6, "got mean={}", mean[0]);
         assert!((max[0] - 4.0).abs() < 1e-6, "got max={}", max[0]);
 
-        // Unmasked path reduces over all worlds.
-        let clean = Tensor::<1>::from_data(TensorData::new(vec![2.0f32, 4.0, 6.0], [3]), &d);
-        let mean_all = masked_mean_1d(&clean, None)
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
-        let max_all = masked_max_1d(&clean, None)
-            .try_into_data()?
-            .try_into_vec::<f32>()?;
-        assert!((mean_all[0] - 4.0).abs() < 1e-6);
-        assert!((max_all[0] - 6.0).abs() < 1e-6);
-        Ok(())
-    }
-
-    #[test]
-    fn masked_reductions_skip_all_inactive_steps_without_biasing_metrics() -> Result<()> {
-        use burn::tensor::{Device, TensorData};
-
-        let d = Device::flex();
         let mut mgr = MetricsManager::new(&full_cfg())?;
         let mut deferred = DeferredMetrics::default();
 
@@ -989,6 +822,10 @@ mod tests {
         assert!((drained["energy/action_rate_sq"] - 0.25).abs() < 1e-6);
         assert!((drained["jump/root_height_max"] - 1.8).abs() < 1e-6);
         assert!(!drained.contains_key("reward/nan_only"));
+
+        // Flushing an empty queue is a clean no-op.
+        deferred.flush_into(&mut mgr)?;
+        assert!(mgr.is_empty());
         Ok(())
     }
 }

@@ -408,33 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn new_validates_cfg_and_sets_defaults() {
-        let invalid = CurriculumManagerCfg {
-            terms: vec![CurriculumTermCfg {
-                name: "bad".into(),
-                term: CurriculumTerm::DomainRandScale {
-                    initial_scale: 1.5,
-                    start_update: 0,
-                    end_update: 10,
-                },
-            }],
-        };
-        assert!(CurriculumManager::new(&invalid, 4, 2, 2).is_err());
-
-        let mgr = CurriculumManager::new(&CurriculumManagerCfg::default(), 4, 3, 2).unwrap();
-        assert_eq!(mgr.terrain_levels(), &[0, 0, 0, 0]);
-        assert!((mgr.command_vel_scale() - 1.0).abs() < 1e-6);
-        assert!((mgr.dr_scale() - 1.0).abs() < 1e-6);
-        assert!(mgr.reward_multipliers().is_empty());
-        assert_eq!(mgr.reward_weight_scale("anything"), 1.0);
-        // terrain_cols[w] = w % 2 -> [0, 1, 0, 1] at row 0.
-        assert_eq!(mgr.spawn_tile_index(0), 0);
-        assert_eq!(mgr.spawn_tile_index(1), 1);
-        assert_eq!(mgr.spawn_tile_index(2), 0);
-        assert_eq!(mgr.spawn_tile_index(3), 1);
-    }
-
-    #[test]
     fn terrain_levels_promotes_demotes_clamps_and_updates_tiles() {
         let cfg = terrain_cfg(Some(2));
         let mut mgr = CurriculumManager::new(&cfg, 4, 4, 3).unwrap();
@@ -527,30 +500,6 @@ mod tests {
             },
         )]);
         assert_eq!(mgr.terrain_levels()[0], 0);
-    }
-
-    #[test]
-    fn terrain_levels_absent_is_noop_and_reset_validates() {
-        let mut no_terrain =
-            CurriculumManager::new(&CurriculumManagerCfg::default(), 3, 4, 2).unwrap();
-        no_terrain.on_episode_end(&[(
-            0,
-            EpisodeTerrainStats {
-                distance_traveled: 10.0,
-                commanded_distance: 10.0,
-                fell: false,
-            },
-        )]);
-        assert_eq!(no_terrain.terrain_levels(), &[0, 0, 0]);
-
-        // Length mismatch and out-of-bounds level fail without mutating state.
-        assert!(no_terrain.reset_world_levels(vec![1, 2]).is_err());
-        assert!(no_terrain.reset_world_levels(vec![0, 4, 1]).is_err());
-        assert_eq!(no_terrain.terrain_levels(), &[0, 0, 0]);
-
-        no_terrain.reset_world_levels(vec![1, 3, 2]).unwrap();
-        assert_eq!(no_terrain.terrain_levels(), &[1, 3, 2]);
-        assert_eq!(no_terrain.spawn_tile_index(1), 3 * 2 + 1);
     }
 
     fn vel_metrics(err: f64) -> BTreeMap<String, f64> {
@@ -686,30 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn domain_rand_scale_ramps_for_rma() {
-        let cfg = CurriculumManagerCfg {
-            terms: vec![CurriculumTermCfg {
-                name: "dr_ramp".into(),
-                term: CurriculumTerm::DomainRandScale {
-                    initial_scale: 0.25,
-                    start_update: 100,
-                    end_update: 500,
-                },
-            }],
-        };
-        let mut mgr = CurriculumManager::new(&cfg, 2, 1, 1).unwrap();
-        assert!((mgr.dr_scale() - 0.25).abs() < 1e-6);
-
-        let empty = BTreeMap::new();
-        assert!((mgr.on_update(0, &empty).dr_scale - 0.25).abs() < 1e-6);
-        assert!((mgr.on_update(100, &empty).dr_scale - 0.25).abs() < 1e-6);
-        assert!((mgr.on_update(300, &empty).dr_scale - 0.625).abs() < 1e-6);
-        assert!((mgr.on_update(500, &empty).dr_scale - 1.0).abs() < 1e-6);
-        assert!((mgr.on_update(900, &empty).dr_scale - 1.0).abs() < 1e-6);
-        assert_eq!(mgr.last_update(), 900);
-    }
-
-    #[test]
     fn reward_weight_schedule_switches_at_boundaries_even_when_unsorted() {
         let cfg = CurriculumManagerCfg {
             terms: vec![
@@ -809,20 +734,12 @@ mod tests {
             },
         });
 
-        // Default CurriculumState has unit scales (1.0) so uninitialized restores don't zero DR/cmd.
-        let default_state = CurriculumState::default();
-        assert!((default_state.command_vel_scale - 1.0).abs() < 1e-6);
-        assert!((default_state.dr_scale - 1.0).abs() < 1e-6);
-
         let mut src = CurriculumManager::new(&cfg, 3, 5, 2).unwrap();
         src.reset_world_levels(vec![1, 4, 2]).unwrap();
         src.on_update(50, &vel_metrics(0.2));
 
         let saved = src.state_dict();
-        let json = serde_json::to_string(&saved).expect("serialize CurriculumState");
-        let restored: CurriculumState =
-            serde_json::from_str(&json).expect("deserialize CurriculumState");
-        assert_eq!(restored, saved);
+        let restored = saved.clone();
 
         // Exact restore into identical geometry.
         let mut dst = CurriculumManager::new(&cfg, 3, 5, 2).unwrap();

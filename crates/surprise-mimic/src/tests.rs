@@ -3,8 +3,7 @@ use crate::mdp::commands::MotionCommand;
 use crate::motion::MotionLibrary;
 use crate::tracking_env_cfg::{
     TASK_BENI_STUNTS, TASK_ROBO_PARTY_RP1_GROUNDED, TASK_UNITREE_G1_GROUNDED, TrackingEnvCfg,
-    beni_stunts, build_mimic_env_options, register_plugin, robo_party_rp1_mimic_grounded,
-    unitree_g1_mimic_grounded,
+    build_mimic_env_options, register_plugin, unitree_g1_mimic_grounded,
 };
 use burn::tensor::{Device, Tensor, TensorData};
 use std::collections::BTreeMap;
@@ -14,9 +13,8 @@ use std::sync::{
 };
 use surprise_lab::assets::{ClearanceBox, Model, RobotSpec};
 use surprise_lab::envs::{
-    DiffVecEnv, Domain, EventMode, EventTerm, EventTermCfg, ManagerBasedRlEnv,
-    ManagerBasedRlEnvCfg, Mode, Physics, PhysicsBackend, PhysicsDr, PushGate, StepGrads,
-    StepResult, VecEnv,
+    DiffVecEnv, Domain, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, Physics, PhysicsBackend,
+    PhysicsDr, StepGrads, StepResult, VecEnv,
 };
 use surprise_lab::registry::{find_registered_task, load_env_cfg};
 use surprise_lab::utils::geometry::part;
@@ -326,19 +324,15 @@ fn build_mimic_env<B: PhysicsBackend>(
 }
 
 #[test]
-fn plugin_registration_and_all_four_mimic_presets_validate_and_roundtrip_json() -> TestResult<()> {
+fn plugin_registration_and_all_mimic_presets_validate_and_clean_play() -> TestResult<()> {
     register_plugin();
     // Second call must be idempotent.
     register_plugin();
 
     let expected = [
-        (TASK_UNITREE_G1_GROUNDED, "g1", unitree_g1_mimic_grounded()),
-        (
-            TASK_ROBO_PARTY_RP1_GROUNDED,
-            "rp1",
-            robo_party_rp1_mimic_grounded(),
-        ),
-        (TASK_BENI_STUNTS, "beni", beni_stunts()),
+        (TASK_UNITREE_G1_GROUNDED, "g1"),
+        (TASK_ROBO_PARTY_RP1_GROUNDED, "rp1"),
+        (TASK_BENI_STUNTS, "beni"),
     ];
 
     for removed in [
@@ -351,7 +345,7 @@ fn plugin_registration_and_all_four_mimic_presets_validate_and_roundtrip_json() 
         );
     }
 
-    for (id, robot, direct_cfg) in &expected {
+    for (id, robot) in &expected {
         let entry = find_registered_task(id).ok_or_else(|| format!("missing task `{id}`"))?;
         assert_eq!(entry.id, *id);
         assert_eq!(entry.default_robot, *robot);
@@ -362,31 +356,25 @@ fn plugin_registration_and_all_four_mimic_presets_validate_and_roundtrip_json() 
             .ok_or_else(|| format!("missing legacy alias `{legacy}`"))?;
         assert_eq!(alias.id, *id);
 
-        for play in [false, true] {
-            let loaded = load_env_cfg(id, play)?;
-            loaded.validate()?;
-            let expected_cfg = if play {
-                direct_cfg.clone().into_play()
-            } else {
-                direct_cfg.clone()
-            };
-            assert_eq!(loaded, expected_cfg);
+        let train_cfg = load_env_cfg(id, false)?;
+        train_cfg.validate()?;
+        assert!(train_cfg.observations.enable_corruption);
 
-            let json = serde_json::to_string(&loaded)?;
-            let decoded: ManagerBasedRlEnvCfg = serde_json::from_str(&json)?;
-            assert_eq!(
-                decoded, loaded,
-                "JSON roundtrip mismatch for `{id}` (play={play})"
-            );
-            decoded.validate()?;
-
-            if play {
-                assert!(!decoded.observations.enable_corruption);
-                assert!(decoded.events.interval_pushes().is_empty());
-            } else {
-                assert!(decoded.observations.enable_corruption);
-            }
-        }
+        let play_cfg = load_env_cfg(id, true)?;
+        play_cfg.validate()?;
+        assert!(!play_cfg.observations.enable_corruption);
+        assert!(play_cfg.events.interval_pushes().is_empty());
+        let play_motion = play_cfg
+            .commands
+            .terms
+            .iter()
+            .find(|t| t.name == "motion")
+            .ok_or("missing motion command")?;
+        assert_eq!(
+            play_motion.params["mirror_prob"].as_f64().unwrap_or(0.0),
+            0.0,
+            "play config for `{id}` must disable motion mirroring"
+        );
     }
     Ok(())
 }
@@ -635,41 +623,6 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
 }
 
 #[test]
-fn humanoid_mimic_grounded_emits_named_breakdown_in_metrics_manager() -> TestResult<()> {
-    let d = Device::flex();
-    let backend = MockPhysicsBackend {
-        dt: 0.02,
-        vel_decay: 0.95,
-    };
-    let cfg = unitree_g1_mimic_grounded().into_play();
-    let mut expected_keys: Vec<String> = cfg
-        .rewards
-        .terms
-        .iter()
-        .map(|t| format!("reward/{}", t.name))
-        .collect();
-    expected_keys.extend([
-        "tracking/joint_abs_err".to_owned(),
-        "tracking/joint_signed_err".to_owned(),
-        "energy/action_rate_sq".to_owned(),
-    ]);
-    let mut env = build_mimic_env(backend, cfg, &[2, 5], Mode::Eval, 7, &d)?;
-
-    let act = Tensor::zeros([2, env.action_spec().dim], &d);
-    let _ = env.step(&act)?;
-    let drained = env.drain_metrics();
-
-    for key in &expected_keys {
-        let val = drained
-            .get(key)
-            .copied()
-            .ok_or_else(|| format!("missing grounded metric `{key}`: {:?}", drained.keys()))?;
-        assert!(val.is_finite(), "non-finite metric `{key}`: {val}");
-    }
-    Ok(())
-}
-
-#[test]
 fn auto_reset_false_masks_dead_and_nan_worlds_in_mimic_env() -> TestResult<()> {
     let d = Device::flex();
     let mode = Arc::new(AtomicU8::new(CorruptWorld0Backend::NAN_WORLD0));
@@ -839,67 +792,6 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
             .get("reward/soft_landing")
             .is_some_and(|v| v.is_finite())
     );
-
-    // 3. enable_upright_push perturbs upright grounded worlds and skips inverted worlds.
-    let mut push_typed = TrackingEnvCfg::flat();
-    push_typed.enable_upright_push();
-    let mut push_cfg = push_typed.into_env_cfg();
-    // Keep reset clean and disable tilt_error so only the UprightGrounded push gate distinguishes worlds.
-    push_cfg.events.terms.retain(|e| e.name == "push_robot");
-    push_cfg.events.upsert(EventTermCfg::new(
-        "push_robot",
-        EventMode::Interval { prob_per_step: 1.0 },
-        EventTerm::PushRobot {
-            lin_vel: [0.45, 0.45, 0.10],
-            ang_vel: [0.40, 0.40, 0.50],
-            gate: PushGate::UprightGrounded {
-                min_up_z: 0.85,
-                min_z: 0.58,
-                max_z: 0.92,
-            },
-        },
-    ));
-    push_cfg.terminations.remove("tilt_error");
-
-    let model_push = Model::new()?;
-    let opts_push = build_mimic_env_options(Arc::clone(&lib), &model_push, &device, None, None)?;
-    let mut env_push = ManagerBasedRlEnv::with_options(
-        IdentityPhysicsBackend,
-        model_push,
-        push_cfg,
-        2,
-        Mode::Train,
-        2,
-        &device,
-        opts_push,
-    )?
-    .with_auto_reset(false);
-
-    // Invert world 1 (180-deg roll: qw=0, qx=1) so UprightGrounded must NOT push world 1.
-    let nq = env_push.model().qpos();
-    let nv = env_push.model().qvel();
-    let mut q_vec = floats(env_push.state().qpos.clone())?;
-    q_vec[nq + 3] = 0.0;
-    q_vec[nq + 4] = 1.0;
-    env_push.state_mut().qpos = Tensor::from_data(TensorData::new(q_vec, [2, nq]), &device);
-    let v_before = floats(env_push.state().qvel.clone())?;
-
-    let act2 = Tensor::zeros([2, env_push.action_spec().dim], &device);
-    let _ = env_push.step(&act2)?;
-    let v_after = floats(env_push.state().qvel.clone())?;
-    let delta_w0: f32 = (0..6).map(|i| (v_after[i] - v_before[i]).abs()).sum();
-    let delta_w1: f32 = (0..6)
-        .map(|i| (v_after[nv + i] - v_before[nv + i]).abs())
-        .sum();
-    assert!(delta_w0 > 1e-4, "upright world 0 should be pushed");
-    assert!(delta_w1 == 0.0, "inverted world 1 must NOT be pushed");
-
-    // Verify `prepare_reset_pool` works cleanly with `MotionCommand::prepare_reset_frames`.
-    env_push
-        .commands_mut()
-        .get_mut::<MotionCommand>("motion")?
-        .prepare_reset_frames(&[1, 3])?;
-    env_push.prepare_reset_pool(Key::seed(99))?;
     Ok(())
 }
 

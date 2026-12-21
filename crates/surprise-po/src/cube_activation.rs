@@ -29,16 +29,6 @@ fn is_metal_device(tensor: &Tensor<2>) -> bool {
     )
 }
 
-#[cfg(test)]
-pub(super) fn supported(input: &Tensor<2>) -> bool {
-    let [rows, width] = input.dims();
-    rows > 0
-        && (1..=8 * LANES as usize).contains(&width)
-        && u32::try_from(rows).is_ok()
-        && input.dtype() == DType::F32
-        && is_metal_device(input)
-}
-
 pub(super) fn supported_fused(
     input: &Tensor<2>,
     lin_bias: &Tensor<2>,
@@ -310,41 +300,6 @@ fn run_backward(
     (grad_input, grad_lin_bias, grad_gain, grad_bias)
 }
 
-#[cfg(test)]
-#[derive(Debug)]
-struct LayerNormSilu;
-
-#[cfg(test)]
-impl Backward<Wgpu, 3> for LayerNormSilu {
-    type State = [CubeTensor; 3];
-
-    fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _: &mut Checkpointer) {
-        let [input, gain, bias] = ops.state;
-        let [input_node, gain_node, bias_node] = ops.parents;
-        let parameter_grads = gain_node.is_some() || bias_node.is_some();
-        let output_grad = into_contiguous(grads.consume::<Wgpu>(&ops.node));
-        let (grad_input, _, grad_gain, grad_bias) = run_backward(
-            input,
-            gain.clone(),
-            gain,
-            bias,
-            output_grad,
-            false,
-            input_node.is_some(),
-            parameter_grads,
-        );
-        if let Some(node) = input_node {
-            grads.register::<Wgpu>(node.id, grad_input);
-        }
-        if let Some(node) = gain_node {
-            grads.register::<Wgpu>(node.id, grad_gain);
-        }
-        if let Some(node) = bias_node {
-            grads.register::<Wgpu>(node.id, grad_bias);
-        }
-    }
-}
-
 #[derive(Debug)]
 struct LayerNormSiluFused;
 
@@ -379,47 +334,6 @@ impl Backward<Wgpu, 4> for LayerNormSiluFused {
         if let Some(node) = norm_bias_node {
             grads.register::<Wgpu>(node.id, grad_norm_bias);
         }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn apply(input: Tensor<2>, gain: Tensor<2>, bias: Tensor<2>) -> Tensor<2> {
-    let inputs = [input, gain, bias];
-    if inputs.iter().any(Tensor::is_autodiff) {
-        let parents = inputs.map(|t| {
-            t.autodiff()
-                .try_into_primitive::<Autodiff<Wgpu>>()
-                .expect("native Metal autodiff tensor")
-        });
-        let prep = LayerNormSilu
-            .prepare::<NoCheckpointing>(parents.each_ref().map(|t| t.node()))
-            .compute_bound()
-            .stateful();
-        let inputs = parents.map(|t| into_contiguous(t.into_primitive()));
-        let output = launch_forward(
-            &inputs[0],
-            &inputs[1],
-            &inputs[1],
-            &inputs[2],
-            DType::F32,
-            false,
-        );
-        let result = match prep {
-            OpsKind::Tracked(p) => p.finish(inputs, output),
-            OpsKind::UnTracked(p) => p.finish(output),
-        };
-        Tensor::from_primitive::<Autodiff<Wgpu>>(result)
-    } else {
-        let inputs = inputs
-            .map(|t| into_contiguous(t.try_into_primitive::<Wgpu>().expect("native Metal tensor")));
-        Tensor::from_primitive::<Wgpu>(launch_forward(
-            &inputs[0],
-            &inputs[1],
-            &inputs[1],
-            &inputs[2],
-            DType::F32,
-            false,
-        ))
     }
 }
 
@@ -492,15 +406,22 @@ mod tests {
                     &device,
                 )
             };
+            let lin_bias = vector(0.3);
             let gain = vector(0.7);
             let bias = vector(-0.4);
             let cot = (h.clone() * 1.3 + 0.7).cos();
-            assert!(supported(&h));
-            let plain = apply(h.clone(), gain.clone(), bias.clone());
-            let expected = reference_activation(h.clone(), &gain, &bias);
+            assert!(supported_fused(&h, &lin_bias, &gain, &bias, DType::F32));
+            let plain = apply_fused(
+                h.clone(),
+                lin_bias.clone(),
+                gain.clone(),
+                bias.clone(),
+                DType::F32,
+            );
+            let expected = reference_activation(h.clone() + lin_bias.clone(), &gain, &bias);
             assert!(!plain.is_autodiff());
             assert!((plain - expected).abs().max().into_scalar::<f32>() < 1e-4);
-            for mask in 1..8 {
+            for mask in 1..16 {
                 let track = |t: &Tensor<2>, bit| {
                     if mask & bit != 0 {
                         t.clone().autodiff().require_grad()
@@ -508,20 +429,31 @@ mod tests {
                         t.clone()
                     }
                 };
-                let [x, g, b] = [track(&h, 1), track(&gain, 2), track(&bias, 4)];
+                let [x, lb, g, b] = [
+                    track(&h, 1),
+                    track(&lin_bias, 2),
+                    track(&gain, 4),
+                    track(&bias, 8),
+                ];
                 let eval = |y: Tensor<2>| {
                     let grad = (y.clone() * cot.clone()).sum().backward();
                     let mut values = vec![y.inner()];
                     values.extend(
-                        [&x, &g, &b]
+                        [&x, &lb, &g, &b]
                             .into_iter()
                             .filter(|t| t.is_tracked())
                             .map(|t| t.grad(&grad).expect("tracked input gradient")),
                     );
                     values
                 };
-                let expected = eval(reference_activation(x.clone(), &g, &b));
-                let actual = eval(apply(x.clone(), g.clone(), b.clone()));
+                let expected = eval(reference_activation(x.clone() + lb.clone(), &g, &b));
+                let actual = eval(apply_fused(
+                    x.clone(),
+                    lb.clone(),
+                    g.clone(),
+                    b.clone(),
+                    DType::F32,
+                ));
                 for (a, e) in actual.into_iter().zip(expected) {
                     let scale = e.clone().abs().max().into_scalar::<f32>().max(1.);
                     let err = (a - e).abs().max().into_scalar::<f32>();

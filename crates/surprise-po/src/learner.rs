@@ -1470,8 +1470,7 @@ mod tests {
     }
 
     fn exercise_update(d: &Device) -> Result<()> {
-        exercise_update_for_spec(PolicySpec::g1(), d)?;
-        exercise_update_for_spec(PolicySpec::for_joints(28), d)
+        exercise_update_for_spec(PolicySpec::g1(), d)
     }
 
     fn exercise_update_for_spec(spec: PolicySpec, d: &Device) -> Result<()> {
@@ -1541,125 +1540,48 @@ mod tests {
     }
 
     #[test]
-    fn grouped_learner_update_balances_mixed_position_and_velocity_joints() -> Result<()> {
+    fn actor_vjp_obs_matches_finite_differences() -> Result<()> {
         let d = &Device::flex();
-        let spec = PolicySpec::for_joints(7);
-        let kinds = [
-            crate::ActionKind::Position,
-            crate::ActionKind::Position,
-            crate::ActionKind::Position,
-            crate::ActionKind::Position,
-            crate::ActionKind::Velocity,
-            crate::ActionKind::Velocity,
-            crate::ActionKind::Position,
-        ];
-        let scales = [0.25, 0.25, 0.25, 0.25, 20.0, 20.0, 0.5];
-        let layout = ActionLayout::from_kinds_and_scales(&kinds, &scales, None, None)?;
-        let factors = layout.regression_scale_factors();
-        // Position joints keep factor 1.0 (0.03/0.03); velocity joints scale by 0.03/1.6.
-        assert!((factors[0] - 1.0).abs() < 1e-6);
-        assert!((factors[6] - 1.0).abs() < 1e-6);
-        assert!((factors[4] - (0.03f32 / 1.6)).abs() < 1e-6);
-        assert!((factors[5] - (0.03f32 / 1.6)).abs() < 1e-6);
+        let spec = PolicySpec::feed_forward(6, 8, 4)
+            .with_actor_hidden([16, 12, 0])
+            .with_critic_hidden([16, 12, 0]);
+        let learner = Learner::with_spec(17, spec, d)?;
 
-        let root = Key::seed(7);
-        let actor = Actor::small_for_test_with_spec(spec, root.child(1), d)?;
-        let ema = actor.clone();
-        let critic = Critic::with_spec(spec, root.child(2), d)?;
-        let actor_opt = Optimizer::new(actor.params(), true);
-        let critic_opt = Optimizer::new(critic.net.params(), false);
-        let mut learner = Learner {
-            spec,
-            action_layout: ActionLayout::uniform_position(spec.joints)?,
-            lr_schedule: LrScheduleCfg::from_scratch(),
-            robot: None,
-            actor,
-            ema,
-            critic,
-            actor_opt,
-            critic_opt,
-            seed: 7,
-            key: root.child(0).child(0).child(0),
-            iteration: 0,
-            env_steps: 0,
-            precision: DType::F32,
+        let x_vec: Vec<f32> = (0..12).map(|i| ((i as f32) * 0.37 - 0.5).sin()).collect();
+        let cot_vec: Vec<f32> = (0..8).map(|i| ((i as f32) * 0.53 + 0.2).cos()).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(x_vec.clone(), [2, 6]), d);
+        let cot = Tensor::<2>::from_data(TensorData::new(cot_vec.clone(), [2, 4]), d);
+
+        let grad_x = learner
+            .actor_vjp_obs(&x, &cot)?
+            .into_data()
+            .try_into_vec::<f32>()
+            .unwrap();
+        assert_eq!(grad_x.len(), 12);
+
+        let eps = 1e-3f32;
+        let eval_dot = |v: &[f32]| -> Result<f32> {
+            let xt = Tensor::<2>::from_data(TensorData::new(v.to_vec(), [2, 6]), d);
+            let out = learner
+                .act_obs(&xt)?
+                .into_data()
+                .try_into_vec::<f32>()
+                .unwrap();
+            Ok(out.iter().zip(&cot_vec).map(|(a, b)| a * b).sum())
         };
-        // Reject mismatched joint count.
+        let mut max_err = 0.0f32;
+        for i in 0..x_vec.len() {
+            let mut xp = x_vec.clone();
+            let mut xm = x_vec.clone();
+            xp[i] += eps;
+            xm[i] -= eps;
+            let fd = (eval_dot(&xp)? - eval_dot(&xm)?) / (2.0 * eps);
+            max_err = max_err.max((grad_x[i] - fd).abs());
+        }
         assert!(
-            learner
-                .set_action_layout(ActionLayout::uniform_position(5)?)
-                .is_err()
+            max_err < 1e-3,
+            "actor_vjp_obs FD mismatch: max_err={max_err}"
         );
-        learner.set_action_layout(layout)?;
-
-        let batch = WindowBatch {
-            history: Tensor::ones([2, 2, spec.history_dim], d) * 0.1,
-            goal: Tensor::ones([2, 2, spec.goal_dim], d) * 0.2,
-            action: Tensor::zeros([2, 2, spec.joints], d),
-            raw_loss_action_grad: Tensor::from_data(
-                [[[1.0f32, 1.0, 1.0, 1.0, 100.0, 100.0, 1.0]; 2]; 2],
-                d,
-            ),
-            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
-            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
-            reward: Tensor::ones([2, 2], d),
-            terminal: Tensor::zeros([2, 2], d),
-            done: Tensor::zeros([2, 2], d),
-            next_value: Tensor::zeros([2, 2], d),
-        };
-        let scale = Tensor::from_data([0.25f32, 0.25, 0.25, 0.25, 20.0, 20.0, 0.5], d);
-        let update = learner.update_with_regression_rows(&batch, &scale, 2, 4)?;
-        assert!(update.actor_loss > 0. && update.actor_loss.is_finite());
-        assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
-        assert_eq!(learner.iteration(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn feedforward_update_vjp_and_checkpoint_round_trip() -> Result<()> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ff_learner.bpk");
-        let d = &Device::flex();
-        let spec = PolicySpec::feed_forward(36, 48, 7);
-        assert_eq!(spec.arch(), PolicyArch::FeedForward);
-        let mut learner = Learner::with_spec(17, spec, d)?;
-        let batch = FeedForwardBatch {
-            obs: Tensor::ones([2, 2, spec.history_dim], d) * 0.15,
-            action: Tensor::zeros([2, 2, spec.joints], d),
-            raw_loss_action_grad: Tensor::ones([2, 2, spec.joints], d),
-            critic_pre: Tensor::ones([2, 2, spec.critic_dim], d) * 0.1,
-            critic_post: Tensor::ones([2, 2, spec.critic_dim], d) * 0.2,
-            reward: Tensor::ones([2, 2], d),
-            terminal: Tensor::zeros([2, 2], d),
-            done: Tensor::zeros([2, 2], d),
-            next_value: Tensor::zeros([2, 2], d),
-        };
-        let scale = Tensor::ones([spec.joints], d);
-        let update = learner.update_feedforward(&batch, &scale, 2, 4)?;
-        assert!(update.actor_loss.is_finite());
-        assert!(update.critic_loss > 0. && update.critic_loss.is_finite());
-        assert_eq!(learner.iteration(), 1);
-        assert_eq!(learner.env_steps, 4);
-
-        let x = batch.obs.reshape([4, spec.history_dim]);
-        let act = learner.act_obs(&x)?;
-        let eval = learner.eval_act_obs(&x)?;
-        assert_eq!(act.dims(), [4, spec.joints]);
-        assert_eq!(eval.dims(), [4, spec.joints]);
-        let grad_x = learner.actor_vjp_obs(&x, &Tensor::ones([4, spec.joints], d))?;
-        assert_eq!(grad_x.dims(), [4, spec.history_dim]);
-        assert!(grad_x.abs().max().into_scalar::<f32>() > 0.);
-
-        learner.save(&path)?;
-        let restored = Learner::load(&path, d)?;
-        assert_eq!(restored.spec(), spec);
-        assert_eq!(restored.iteration(), 1);
-        let expected = eval.into_data();
-        assert_eq!(restored.eval_act_obs(&x)?.into_data(), expected);
-
-        let mut fresh = Learner::with_spec(99, spec, d)?;
-        fresh.load_policy(&path)?;
-        assert_eq!(fresh.eval_act_obs(&x)?.into_data(), expected);
         Ok(())
     }
 

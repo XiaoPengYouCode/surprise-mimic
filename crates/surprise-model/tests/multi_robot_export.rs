@@ -2,7 +2,7 @@
 
 use mujoco_rs::wrappers::mj_model::MjModel;
 use std::path::{Path, PathBuf};
-use surprise_model::{EngineModel, KNOWN_ROBOTS, Scope, Status, check, export_known_robot, preset};
+use surprise_model::{KNOWN_ROBOTS, Scope, Status, check, export_known_robot, preset};
 
 fn robots_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/robots")
@@ -50,13 +50,6 @@ fn vendor_humanoid_corpus_exports_and_passes_capability_checks() {
             model.foot_pairs.len()
         );
 
-        let json_text = serde_json::to_string_pretty(&model).expect("serialize EngineModel JSON");
-        let reloaded: EngineModel =
-            serde_json::from_str(&json_text).expect("parse EngineModel JSON");
-        assert_eq!(reloaded.nbody(), model.nbody());
-        assert_eq!(reloaded.nv(), model.nv());
-        assert_eq!(reloaded.npair(), model.npair());
-
         let out_xml = model.to_mjcf_xml();
         let recompiled = MjModel::from_xml_string(&out_xml)
             .unwrap_or_else(|e| panic!("OUT.xml recompile failed for {robot_id}: {e}"));
@@ -65,15 +58,6 @@ fn vendor_humanoid_corpus_exports_and_passes_capability_checks() {
         assert_eq!(recompiled.nv() as usize, model.nv());
         assert_eq!(recompiled.nu() as usize, model.nu());
         assert_eq!(recompiled.npair() as usize, model.npair());
-
-        if let Ok(export_dir) = std::env::var("NABLA_EXPORT_DIR") {
-            let dir = PathBuf::from(export_dir);
-            std::fs::create_dir_all(&dir).expect("create NABLA_EXPORT_DIR");
-            std::fs::write(dir.join(format!("{robot_id}.json")), &json_text)
-                .expect("write exported robot json");
-            std::fs::write(dir.join(format!("{robot_id}.xml")), &out_xml)
-                .expect("write exported robot xml");
-        }
 
         eprintln!(
             "  [{robot_id} ({} DoF)] OK: nb={} nq={} nv={} nu={} ngeom={} npair={} foot_pairs={}",

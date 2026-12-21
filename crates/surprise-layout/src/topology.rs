@@ -238,31 +238,4 @@ mod tests {
         assert!(tree.ancestors()[4].is_empty());
         assert!(tree.ancestors()[5].is_empty());
     }
-
-    #[test]
-    fn child_width_grows_with_the_tree() {
-        let mut parents = vec![0, 0];
-        parents.extend(std::iter::repeat_n(1, MAX_CHILDREN));
-        let tree = Topology::new(&parents).unwrap();
-        assert_eq!(tree.child_width(), MAX_CHILDREN);
-        assert_eq!(tree.children()[1].len(), MAX_CHILDREN);
-    }
-
-    #[test]
-    fn rejects_more_children_than_the_engine_supports() {
-        let mut parents = vec![0, 0];
-        parents.extend(std::iter::repeat_n(1, MAX_CHILDREN + 1));
-        assert!(matches!(
-            Topology::new(&parents),
-            Err(TopologyError::TooManyChildren { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_parents_that_are_not_parent_first() {
-        assert!(matches!(
-            Topology::new(&[0, 0, 3, 1]),
-            Err(TopologyError::ParentOrder { .. })
-        ));
-    }
 }

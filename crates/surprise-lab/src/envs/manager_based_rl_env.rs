@@ -4335,11 +4335,14 @@ mod tests {
             init_dr
         );
 
-        // Restoring curriculum state re-runs startup initialization with a fresh epoch key.
+        // Restoring curriculum state invalidates cached reset_pool and re-runs startup initialization.
+        env.prepare_reset_pool(Key::seed(404))?;
+        assert!(env.reset_pool.is_some());
         let saved_curr = env
             .curriculum_state()
             .ok_or_else(|| Error::Invalid("missing curriculum_state".into()))?;
         env.load_curriculum_state(&saved_curr)?;
+        assert!(env.reset_pool.is_none());
         assert_ne!(floats(env.state.friction.clone())?, init_friction);
         assert_ne!(
             floats(
@@ -4472,83 +4475,6 @@ mod tests {
         assert_eq!(preserved_startup_calls.load(Ordering::SeqCst), 1);
         assert_eq!(preserved_reset_calls.load(Ordering::SeqCst), 3);
         assert!((floats(env.state.friction.clone())?[0] - 1.15).abs() < 1e-6);
-        Ok(())
-    }
-
-    #[test]
-    fn reset_all_preserves_startup_dr_while_load_curriculum_reinitializes() -> Result<()> {
-        let d = Device::flex();
-        let mut cfg = ManagerBasedRlEnvCfg::velocity_rough();
-        cfg.events.upsert(EventTermCfg {
-            name: "foot_friction".into(),
-            mode: EventMode::Startup,
-            term: EventTerm::RandomizeFriction { min: 0.3, max: 1.3 },
-            preserve_on_play: false,
-        });
-        cfg.events.upsert(EventTermCfg {
-            name: "phys_dr".into(),
-            mode: EventMode::Startup,
-            term: EventTerm::RandomizePhysics {
-                mass_scale: [0.8, 1.2],
-                kp_scale: [0.85, 1.15],
-                kv_scale: [0.85, 1.15],
-                motor_strength_scale: [0.85, 1.15],
-                joint_friction_scale: [0.5, 1.5],
-                restitution_range: [0.0, 0.1],
-            },
-            preserve_on_play: false,
-        });
-
-        let backend = MockPhysicsBackend {
-            dt: 0.02,
-            vel_decay: 0.95,
-        };
-        let mut env = ManagerBasedRlEnv::new(backend, Model::new()?, cfg, 2, Mode::Train, 303, &d)?;
-        let init_friction = floats(env.state.friction.clone())?;
-        let init_dr = floats(
-            env.dr
-                .as_ref()
-                .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
-                .params
-                .clone(),
-        )?;
-
-        let _ = env.reset(None)?;
-        assert_eq!(floats(env.state.friction.clone())?, init_friction);
-        assert_eq!(
-            floats(
-                env.dr
-                    .as_ref()
-                    .ok_or_else(|| Error::Invalid("missing startup PhysicsDr".into()))?
-                    .params
-                    .clone()
-            )?,
-            init_dr
-        );
-
-        env.prepare_reset_pool(Key::seed(404))?;
-        assert!(env.reset_pool.is_some());
-
-        let mut restored = env
-            .curriculum_state()
-            .ok_or_else(|| Error::Invalid("missing curriculum_state".into()))?;
-        restored.terrain_levels = vec![1, 2];
-        restored.dr_scale = 1.0;
-        env.load_curriculum_state(&restored)?;
-
-        assert!(env.reset_pool.is_none());
-        assert_eq!(env.curriculum.terrain_levels(), &[1, 2]);
-        assert_ne!(floats(env.state.friction.clone())?, init_friction);
-        assert_ne!(
-            floats(
-                env.dr
-                    .as_ref()
-                    .ok_or_else(|| Error::Invalid("missing reinitialized PhysicsDr".into()))?
-                    .params
-                    .clone()
-            )?,
-            init_dr
-        );
         Ok(())
     }
 

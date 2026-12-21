@@ -1448,70 +1448,6 @@ mod tests {
     }
 
     #[test]
-    fn contact_body_filters_and_empty_contact_dim() -> TestResult {
-        let device = Device::flex();
-        let model = Model::new()?;
-
-        let empty_mgr =
-            SensorManager::compile(&SensorManagerCfg::default(), &model, None, 0.02, &device)?;
-        assert!(!empty_mgr.has_contact(None));
-        assert!(!empty_mgr.has_imu(None));
-        assert!(!empty_mgr.has_height_scan(None));
-        assert!(!empty_mgr.has_differentiable_kinematics());
-        assert_eq!(empty_mgr.contact_dim(None), 0);
-        assert_eq!(empty_mgr.height_scan_dim(None), 0);
-
-        let all_cfg = SensorManagerCfg {
-            sensors: vec![SensorTermCfg {
-                name: "all".into(),
-                kind: SensorKind::Contact {
-                    bodies: ContactBodyFilter::AllBodies,
-                    force_threshold: 1.0,
-                    track_air_time: false,
-                },
-            }],
-        };
-        let all_mgr = SensorManager::compile(&all_cfg, &model, None, 0.02, &device)?;
-        assert_eq!(all_mgr.contact_dim(None), model.links.len());
-        assert_eq!(all_mgr.contact_dim(Some("all")), model.links.len());
-
-        let ankle_cfg = SensorManagerCfg {
-            sensors: vec![SensorTermCfg {
-                name: "ankles".into(),
-                kind: SensorKind::Contact {
-                    bodies: ContactBodyFilter::BodyNames(vec!["ANKLE_ROLL".into()]),
-                    force_threshold: 1.0,
-                    track_air_time: true,
-                },
-            }],
-        };
-        let ankle_mgr = SensorManager::compile(&ankle_cfg, &model, None, 0.02, &device)?;
-        assert_eq!(ankle_mgr.contact_dim(None), 2);
-
-        let missing_cfg = SensorManagerCfg {
-            sensors: vec![SensorTermCfg {
-                name: "missing".into(),
-                kind: SensorKind::Contact {
-                    bodies: ContactBodyFilter::BodyNames(vec!["no_such_link".into()]),
-                    force_threshold: 1.0,
-                    track_air_time: true,
-                },
-            }],
-        };
-        assert!(SensorManager::compile(&missing_cfg, &model, None, 0.02, &device).is_err());
-
-        let feet_cfg = SensorManagerCfg::standard_locomotion();
-        let feet_mgr = SensorManager::compile(&feet_cfg, &model, None, 0.02, &device)?;
-        assert_eq!(feet_mgr.contact_dim(None), model.feet().len());
-        assert_eq!(
-            feet_mgr.contact_dim(Some("contact_feet")),
-            model.feet().len()
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn contact_sensor_ground_air_timers_and_engine_forces() -> TestResult {
         let device = Device::flex();
         let model = Model::new()?;
@@ -1627,6 +1563,23 @@ mod tests {
         assert_eq!(&forces4[6..], &[0.0, 0.0, 0.0, 88.0, 88.0, 88.0]);
         assert_eq!(&in_c4[..6], &[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
         assert_eq!(&in_c4[6..], &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+
+        // Splicing world 0 resets its air_time to 0 while preserving world 1's air_time.
+        let q_air = standing_qpos(&model, n, 0.30, &device);
+        let air_reset = mgr.reset(&q_air, &v_zero, Mode::Eval, key.child(5))?;
+        let air_step = mgr.update(&air_reset, &q_air, &v_zero, None, Mode::Eval, key.child(6))?;
+        let done = Tensor::from_data(TensorData::new(vec![true, false], [2]), &device);
+        let spliced = mgr.splice(&done, &air_reset, air_step)?;
+        let sp_air = floats(
+            spliced
+                .readings
+                .contact(None)
+                .ok_or("missing contact")?
+                .air_time
+                .clone(),
+        )?;
+        assert!(sp_air[..b].iter().all(|&t| t == 0.0));
+        assert!(sp_air[b..].iter().all(|&t| (t - dt as f32).abs() < 1e-5));
         Ok(())
     }
 
@@ -1797,86 +1750,6 @@ mod tests {
                 .clone(),
         )?;
         assert!(flat_scan.iter().all(|&v| (v - 1.25).abs() < 1e-5));
-        Ok(())
-    }
-
-    #[test]
-    fn contact_splice_and_torso_imu_train_bias() -> TestResult {
-        let device = Device::flex();
-        let model = Model::new()?;
-        let dt = 0.02;
-        let cfg = SensorManagerCfg {
-            sensors: vec![
-                SensorTermCfg {
-                    name: "contact_feet".into(),
-                    kind: SensorKind::Contact {
-                        bodies: ContactBodyFilter::Feet,
-                        force_threshold: 1.0,
-                        track_air_time: true,
-                    },
-                },
-                SensorTermCfg {
-                    name: "torso_imu".into(),
-                    kind: SensorKind::Imu {
-                        body_name: Some("torso_link".into()),
-                        lin_acc_noise: 0.2,
-                        ang_vel_noise: 0.05,
-                        lin_acc_bias: 0.1,
-                        ang_vel_bias: 0.02,
-                        delay_steps: 0,
-                    },
-                },
-            ],
-        };
-        let mgr = SensorManager::compile(&cfg, &model, None, dt, &device)?;
-        let n = 2usize;
-        let b = mgr.contact_dim(None);
-        let q_air = standing_qpos(&model, n, 0.30, &device);
-        let v_zero = zero_qvel(&model, n, &device);
-
-        let key = Key::seed(99);
-        let reset_state = mgr.reset(&q_air, &v_zero, Mode::Train, key)?;
-        let lin_bias = floats(
-            reset_state
-                .imu_lin_biases
-                .get("torso_imu")
-                .ok_or("missing torso_imu lin_bias")?
-                .clone(),
-        )?;
-        let ang_bias = floats(
-            reset_state
-                .imu_ang_biases
-                .get("torso_imu")
-                .ok_or("missing torso_imu ang_bias")?
-                .clone(),
-        )?;
-        assert!(lin_bias.iter().all(|&x| x.abs() <= 0.1 + 1e-6));
-        assert!(ang_bias.iter().all(|&x| x.abs() <= 0.02 + 1e-6));
-        assert_ne!(lin_bias[..3], lin_bias[3..]);
-
-        let stepped = mgr.update(
-            &reset_state,
-            &q_air,
-            &v_zero,
-            None,
-            Mode::Train,
-            key.child(1),
-        )?;
-        let done = Tensor::from_data(TensorData::new(vec![true, false], [2]), &device);
-        let spliced = mgr.splice(&done, &reset_state, stepped)?;
-        let sp_c = spliced.readings.contact(None).ok_or("missing contact")?;
-        let sp_air = floats(sp_c.air_time.clone())?;
-        // World 0 reset -> air_time == 0; World 1 kept -> air_time == dt.
-        assert!(sp_air[..b].iter().all(|&t| t == 0.0));
-        assert!(sp_air[b..].iter().all(|&t| (t - dt as f32).abs() < 1e-5));
-
-        let sp_imu = spliced.readings.imu(None).ok_or("missing imu")?;
-        let sp_acc = floats(sp_imu.lin_acc.clone())?;
-        let sp_ang = floats(sp_imu.ang_vel.clone())?;
-        // Bounded around [0, 0, 9.81] and [0, 0, 0] within bias + noise.
-        assert!((sp_acc[2] - 9.81).abs() <= 0.1 + 1e-5);
-        assert!((sp_acc[5] - 9.81).abs() <= 0.3 + 1e-5);
-        assert!(sp_ang.iter().all(|&w| w.abs() <= 0.07 + 1e-5));
         Ok(())
     }
 

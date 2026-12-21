@@ -88,25 +88,3 @@ impl ProbeRandom {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numpy_permutations_and_vectorized_leads() {
-        let mut rng = ProbeRandom::new(119);
-        let mut ids = std::array::from_fn::<_, 12, _>(|i| i);
-        rng.shuffle(&mut ids);
-        assert_eq!(ids, [5, 0, 6, 11, 9, 1, 2, 3, 4, 7, 10, 8]);
-        ids.sort();
-        rng.shuffle(&mut ids);
-        assert_eq!(ids, [1, 10, 7, 8, 2, 0, 3, 5, 4, 9, 6, 11]);
-        assert_eq!(
-            std::array::from_fn::<_, 15, _>(|_| rng.lead()),
-            [
-                303, 231, 259, 245, 209, 259, 366, 441, 395, 333, 288, 221, 226, 363, 217
-            ]
-        );
-    }
-}

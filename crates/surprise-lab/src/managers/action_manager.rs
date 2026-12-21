@@ -1162,6 +1162,20 @@ mod tests {
         let v3 = c3.try_into_data()?.try_into_vec_as::<f32>()?;
         assert!((v3[1] - 0.0).abs() < 1e-5);
         assert!((v3[8 + 1] - (-30.0)).abs() < 1e-5);
+
+        // Randomized delay samples per-world steps in [min_steps..=max_steps].
+        let mut rand_cfg = ActionManagerCfg::model_default();
+        rand_cfg.delay = ActionDelayCfg {
+            min_steps: 1,
+            max_steps: 3,
+        };
+        let rand_am = ActionManager::compile(&rand_cfg, &model, d)?;
+        let rand_st = rand_am.reset(32, Key::seed(42))?;
+        assert_eq!(rand_st.delay_buffer.len(), 3);
+        assert!(rand_st.world_delays.iter().all(|&wd| (1..=3).contains(&wd)));
+        let distinct: std::collections::BTreeSet<_> =
+            rand_st.world_delays.iter().copied().collect();
+        assert!(distinct.len() > 1);
         Ok(())
     }
 
@@ -1278,71 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn randomized_delay_sampling_and_validation_checks() -> Result<()> {
-        let d = &Device::flex();
-        let model = underactuated_wheel_legged_model()?;
-
-        let mut cfg = ActionManagerCfg::model_default();
-        cfg.delay = ActionDelayCfg {
-            min_steps: 1,
-            max_steps: 3,
-        };
-        let am = ActionManager::compile(&cfg, &model, d)?;
-        let st = am.reset(32, Key::seed(42))?;
-        assert_eq!(st.delay_buffer.len(), 3);
-        assert_eq!(st.world_delays.len(), 32);
-        assert!(st.world_delays.iter().all(|&wd| (1..=3).contains(&wd)));
-        // With 32 samples over 3 values, should see more than 1 distinct delay.
-        let mut seen = std::collections::BTreeSet::new();
-        for &wd in &st.world_delays {
-            seen.insert(wd);
-        }
-        assert!(seen.len() > 1);
-
-        // Duplicate actuator slot must fail compile.
-        let dup_cfg = ActionManagerCfg {
-            terms: vec![
-                ActionTermCfg {
-                    name: "all".into(),
-                    term: ActionTerm::JointPosition {
-                        mask: JointMask::ActuatedAll,
-                        scale: None,
-                        use_default_offset: true,
-                        clip: None,
-                    },
-                },
-                ActionTermCfg {
-                    name: "wheels".into(),
-                    term: ActionTerm::JointVelocity {
-                        mask: JointMask::VelocityOnly,
-                        scale: None,
-                        clip: None,
-                    },
-                },
-            ],
-            ..Default::default()
-        };
-        assert!(ActionManager::compile(&dup_cfg, &model, d).is_err());
-
-        // Zero action_dim (e.g. VelocityOnly on humanoid with no velocity joints) must fail compile.
-        let g1 = Model::new()?;
-        let empty_cfg = ActionManagerCfg {
-            terms: vec![ActionTermCfg {
-                name: "wheels_only".into(),
-                term: ActionTerm::JointVelocity {
-                    mask: JointMask::VelocityOnly,
-                    scale: None,
-                    clip: None,
-                },
-            }],
-            ..Default::default()
-        };
-        assert!(ActionManager::compile(&empty_cfg, &g1, d).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_incompatible_actuator_modes_and_exposes_metadata() -> Result<()> {
+    fn rejects_incompatible_actuator_modes_and_duplicate_slots() -> Result<()> {
         let d = &Device::flex();
         let model = underactuated_wheel_legged_model()?;
 
@@ -1429,17 +1379,6 @@ mod tests {
                 ..
             })
         ));
-
-        // Valid wheel_legged exposes accurate action_spec, scales, velocity flags, and joint indices.
-        let wl = ActionManager::compile(&ActionManagerCfg::wheel_legged(), &model, d)?;
-        assert_eq!(wl.action_spec(), ActionSpec { dim: 6 });
-        assert_eq!(wl.action_joint_indices(), &[0, 3, 5, 8, 2, 7]);
-        assert_eq!(
-            wl.action_velocity_flags(),
-            &[false, false, false, false, true, true]
-        );
-        assert_eq!(wl.action_scales(), &[0.25, 0.25, 0.25, 0.25, 15.0, 15.0]);
-        assert_eq!(wl.action_scale_tensor().dims(), [6]);
         Ok(())
     }
 

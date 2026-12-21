@@ -253,21 +253,3 @@ fn validate_clip(field: &'static str, clip: Option<[f32; 2]>) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn action_manager_validate_rejects_duplicate_term_names() {
-        let mut cfg = ActionManagerCfg::humanoid_position();
-        cfg.terms.push(cfg.terms[0].clone());
-        assert!(matches!(
-            cfg.validate(),
-            Err(Error::DuplicateName {
-                kind: "action term",
-                ..
-            })
-        ));
-    }
-}

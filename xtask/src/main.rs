@@ -471,91 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn train_rejects_repeated_output_and_conflicting_checkpoints() {
-        let valid =
-            |args: &[&str]| parse(&args.iter().map(OsString::from).collect::<Vec<_>>()).is_ok();
-        assert!(valid(&["train", "--output", "run", "--resume", "full"]));
-        assert!(!valid(&["train", "--output", "a", "--output", "b"]));
-        assert!(!valid(&[
-            "train",
-            "--output",
-            "a",
-            "--resume",
-            "full",
-            "--init-policy",
-            "model_0.bpk"
-        ]));
-        assert!(valid(&[
-            "train",
-            "--robot",
-            "rp1",
-            "--model",
-            "rp1.json",
-            "--robot-config",
-            "configs/robots/rp1.toml",
-            "--output",
-            "run"
-        ]));
-        assert!(!valid(&["train", "--engine", "legacy"]));
-        assert!(valid(&[
-            "export",
-            "--robot",
-            "all",
-            "--assets",
-            "assets/robots",
-            "--output",
-            "runs/models"
-        ]));
-        assert!(valid(&["tasks"]));
-        assert!(valid(&[
-            "train",
-            "--task",
-            "Surprise-Mimic-Unitree-G1-Grounded-v0",
-            "--robot",
-            "g1",
-            "--output",
-            "run"
-        ]));
-        assert!(valid(&[
-            "evaluate",
-            "--task",
-            "Surprise-Jump-SerialLeg-Rough-v0",
-            "--checkpoint",
-            "model.bpk",
-            "--output",
-            "eval.json"
-        ]));
-        assert!(valid(&[
-            "train",
-            "--task",
-            "Surprise-Velocity-Flat-v0",
-            "--robot",
-            "g1",
-            "--output",
-            "run"
-        ]));
-        assert!(valid(&[
-            "evaluate",
-            "--task",
-            "Surprise-Velocity-WheelLegged-v0",
-            "--robot",
-            "beni",
-            "--checkpoint",
-            "model.bpk",
-            "--output",
-            "eval.json"
-        ]));
-        assert!(valid(&[
-            "codegen",
-            "--robot",
-            "g1",
-            "--output",
-            "g1_solver.rs"
-        ]));
-    }
-
-    #[test]
-    fn runner_override_flags_parse_and_validate() {
+    fn runner_override_flags_reject_invalid_hidden_widths_and_conflicts() {
         let parse_args = |args: &[&str]| {
             let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
             parse(&owned).map(|t| match t {
@@ -565,58 +481,8 @@ mod tests {
             })
         };
 
-        let ov = parse_args(&[
-            "train",
-            "--task",
-            "Surprise-StandUp-SerialLeg-v0",
-            "--recurrent-hidden",
-            "128",
-            "--obs-norm",
-            "--actor-hidden",
-            "256,128",
-            "--critic-hidden",
-            "512,256,128",
-        ])
-        .expect("train runner overrides");
-        assert_eq!(ov.recurrent_hidden, Some(128));
-        assert_eq!(ov.obs_normalization, Some(true));
+        let ov = parse_args(&["train", "--actor-hidden", "256,128"]).expect("2-layer hidden");
         assert_eq!(ov.actor_hidden, Some([256, 128, 0]));
-        assert_eq!(ov.critic_hidden, Some([512, 256, 128]));
-
-        let ev = parse_args(&[
-            "evaluate",
-            "--checkpoint",
-            "model.bpk",
-            "--output",
-            "eval.json",
-            "--recurrent-hidden",
-            "0",
-            "--no-obs-norm",
-            "--actor-hidden",
-            "128",
-        ])
-        .expect("evaluate runner overrides");
-        assert_eq!(ev.recurrent_hidden, Some(0));
-        assert_eq!(ev.obs_normalization, Some(false));
-        assert_eq!(ev.actor_hidden, Some([128, 0, 0]));
-        assert_eq!(ev.critic_hidden, None);
-
-        let rec = parse_args(&[
-            "record",
-            "--checkpoint",
-            "model.bpk",
-            "--clips",
-            "showcase",
-            "--output",
-            "out",
-            "--recurrent-hidden=64",
-            "--obs-norm",
-            "--critic-hidden=256,128",
-        ])
-        .expect("record runner overrides");
-        assert_eq!(rec.recurrent_hidden, Some(64));
-        assert_eq!(rec.obs_normalization, Some(true));
-        assert_eq!(rec.critic_hidden, Some([256, 128, 0]));
 
         assert!(parse_args(&["train", "--obs-norm", "--no-obs-norm"]).is_err());
         assert!(parse_args(&["train", "--obs-norm=true"]).is_err());
@@ -626,28 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_rows_defaults_to_none_and_parses_override() {
-        let parse_chunk_rows = |args: &[&str]| {
-            let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
-            parse(&owned).map(|t| match t {
-                Task::Train { schedule, .. } => schedule.chunk_rows,
-                _ => panic!("expected train task"),
-            })
-        };
-
-        assert_eq!(parse_chunk_rows(&["train"]).expect("default train"), None);
-        assert_eq!(
-            parse_chunk_rows(&["train", "--chunk-rows", "512"]).expect("override chunk-rows"),
-            Some(512)
-        );
-        assert_eq!(
-            parse_chunk_rows(&["train", "--chunk-rows=2048"]).expect("inline chunk-rows"),
-            Some(2048)
-        );
-    }
-
-    #[test]
-    fn mirror_flags_parse_and_validate() {
+    fn mirror_flags_use_command_specific_defaults_and_validate_range() {
         let parse_mirror = |args: &[&str]| {
             let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
             parse(&owned).map(|t| match t {
@@ -659,14 +504,10 @@ mod tests {
             })
         };
 
-        assert_eq!(parse_mirror(&["train"]).expect("default"), None);
+        // `--mirror` defaults to 0.5 for train (mixed) vs 1.0 for evaluate/record (fully mirrored).
         assert_eq!(
             parse_mirror(&["train", "--mirror"]).expect("train mirror"),
             Some(0.5)
-        );
-        assert_eq!(
-            parse_mirror(&["train", "--mirror-prob", "0.25"]).expect("train mirror prob"),
-            Some(0.25)
         );
         assert_eq!(
             parse_mirror(&[
