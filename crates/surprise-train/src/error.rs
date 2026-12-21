@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("interrupted by {signal}")]
+    Interrupted {
+        signal: crate::signal::TerminationSignal,
+    },
     #[error("invalid schedule field `{field}`: {reason}")]
     InvalidSchedule { field: &'static str, reason: String },
     #[error("non-finite training metric `{metric}` at update {update}")]

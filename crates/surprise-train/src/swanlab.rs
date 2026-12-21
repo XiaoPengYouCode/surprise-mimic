@@ -18,7 +18,7 @@ use crate::checkpoint::put_json;
 #[cfg(feature = "swanlab")]
 use serde_json::json;
 #[cfg(feature = "swanlab")]
-pub use swanlab_sdk::{LogLevel, RunMode as SwanLabMode};
+pub use swanlab_sdk::{LogLevel, RunMode as SwanLabMode, RunState as SwanLabRunState};
 
 #[cfg(not(feature = "swanlab"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,20 +409,61 @@ impl TrainingTracker {
 
     /// Flushes all pending metrics and marks the SwanLab run as `FINISHED`.
     pub fn finish(self) {
+        self.finish_with_outcome(TrackerOutcome::Finished);
+    }
+
+    /// Flushes all pending metrics and marks the SwanLab run as `ABORTED`
+    /// (e.g. after `SIGINT` / `Ctrl+C` or `SIGTERM`).
+    pub fn abort(self) {
+        self.finish_with_outcome(TrackerOutcome::Aborted);
+    }
+
+    /// Flushes all pending metrics and marks the SwanLab run as `CRASHED`
+    /// (e.g. after a non-finite metric or runtime error).
+    pub fn crash(self) {
+        self.finish_with_outcome(TrackerOutcome::Crashed);
+    }
+
+    /// Finalizes the SwanLab run according to the training loop outcome, mirroring
+    /// `rsl_rl`'s `OnPolicyRunner.learn()` logger lifecycle (`FINISHED` / `ABORTED` / `CRASHED`).
+    pub fn finish_for_result<T>(self, result: &Result<T>) {
+        match result {
+            Ok(_) => self.finish(),
+            Err(crate::Error::Interrupted { .. }) => self.abort(),
+            Err(_) => self.crash(),
+        }
+    }
+
+    fn finish_with_outcome(self, outcome: TrackerOutcome) {
         #[cfg(feature = "swanlab")]
         {
+            let state = match outcome {
+                TrackerOutcome::Finished => SwanLabRunState::Finished,
+                TrackerOutcome::Aborted => SwanLabRunState::Aborted,
+                TrackerOutcome::Crashed => SwanLabRunState::Crashed,
+            };
             let mut this = self;
             if let Some(run) = this.run.take()
-                && let Err(err) = run.finish()
+                && let Err(err) = run.finish_with_state(state)
             {
-                eprintln!("SwanLab warning: failed finishing run cleanly: {err}");
+                eprintln!(
+                    "SwanLab warning: failed reporting final state {} cleanly: {err}",
+                    state.as_str()
+                );
             }
         }
         #[cfg(not(feature = "swanlab"))]
         {
-            let _ = self;
+            let _ = (self, outcome);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackerOutcome {
+    Finished,
+    Aborted,
+    Crashed,
 }
 
 #[cfg(test)]
@@ -496,5 +537,57 @@ mod tests {
         .expect("parse swanlab_run.json");
         assert_eq!(saved["project"], DEFAULT_SWANLAB_PROJECT);
         assert_eq!(saved["experiment_name"], "g1_mimic_unitree43");
+    }
+
+    #[cfg(feature = "swanlab")]
+    #[test]
+    fn finish_for_result_reports_finished_aborted_and_crashed_states() {
+        let cases: [(&str, Result<()>, &str); 3] = [
+            ("ok_run", Ok(()), "FINISHED"),
+            (
+                "interrupted_run",
+                Err(crate::Error::Interrupted {
+                    signal: crate::signal::TerminationSignal::SigInt,
+                }),
+                "ABORTED",
+            ),
+            (
+                "crashed_run",
+                Err(crate::Error::NonFiniteMetric {
+                    update: 7,
+                    metric: "reward",
+                }),
+                "CRASHED",
+            ),
+        ];
+
+        for (name, outcome, expected_state) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cfg = SwanLabConfig {
+                mode: Some(SwanLabMode::Offline),
+                ..SwanLabConfig::default()
+            };
+            let tracker = TrainingTracker::start(&cfg, name, dir.path(), &serde_json::json!({}))
+                .expect("start offline tracker");
+            tracker.finish_for_result(&outcome);
+
+            let saved: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("swanlab_run.json"))
+                    .expect("read swanlab_run.json"),
+            )
+            .expect("parse swanlab_run.json");
+            let exp_id = saved["experiment_id"]
+                .as_str()
+                .expect("experiment_id string");
+            let state_path = dir.path().join("swanlab").join(exp_id).join("state.json");
+            let state_json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&state_path).expect("read offline state.json"),
+            )
+            .expect("parse offline state.json");
+            assert_eq!(
+                state_json["state"], expected_state,
+                "unexpected final SwanLab state for {name}"
+            );
+        }
     }
 }

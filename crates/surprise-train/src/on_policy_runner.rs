@@ -479,6 +479,7 @@ impl BpttRolloutCollector {
         let mut steps_executed = 0usize;
 
         for _ in 0..self.horizon {
+            crate::signal::check_interrupted()?;
             let actions = policy(&obs)?;
             let out = env.step(&actions)?;
             steps_executed += 1;
@@ -610,6 +611,7 @@ impl BpttRolloutCollector {
 
         let timer = Instant::now();
         for t in 0..horizon {
+            crate::signal::check_interrupted()?;
             let key = window_key.child(u32::try_from(t)?);
             let critic_obs = required_obs(obs, "critic")?.clone();
             let prev_hidden = hidden.clone();
@@ -728,6 +730,7 @@ impl BpttRolloutCollector {
             .try_into_vec::<bool>()?;
 
         for (t, step) in steps.into_iter().enumerate().rev() {
+            crate::signal::check_interrupted()?;
             let last = carry.is_none();
             let mut d_obs = BTreeMap::new();
             if last || any_trunc_per_step[t] {
@@ -1046,6 +1049,7 @@ impl PersistentMotionProbeEnv {
             Tensor::<1, Bool>::from_data(TensorData::new(vec![false; n], [n]), &device);
 
         for step in 0..horizon {
+            crate::signal::check_interrupted()?;
             let actions =
                 learner.ema_act(required_obs(&obs, "history")?, required_obs(&obs, "goal")?)?;
             let out = self.env.step(&actions)?;
@@ -1296,6 +1300,7 @@ fn train_impl(
     mut resolved: ResolvedTask,
     custom: CustomTerms,
 ) -> Result<()> {
+    let _signal_guard = crate::signal::install();
     let started = chrono::Local::now();
     let is_motion = is_motion_tracking_cfg(&resolved.env_cfg);
     if is_motion {
@@ -1551,6 +1556,7 @@ fn train_impl(
                 .map(|stamp| format!("{}-{}-{stamp}", robot_meta.robot_id, resolved.task_id))
                 .unwrap_or_else(|| format!("{}-{}", robot_meta.robot_id, resolved.task_id))
         });
+    crate::signal::check_interrupted()?;
     let tracker = TrainingTracker::start(
         &SwanLabConfig::default(),
         &default_exp_name,
@@ -1558,343 +1564,363 @@ fn train_impl(
         &run_meta,
     )?;
 
-    let has_curriculum = !env.env_cfg().curriculum.terms.is_empty();
-    if let Some(resume_path) = schedule.resume
-        && has_curriculum
-    {
-        let sidecar = curriculum_sidecar_path(resume_path);
-        if sidecar.exists() {
-            let text = fs::read_to_string(&sidecar)
-                .map_err(|source| Error::file("reading curriculum state", &sidecar, source))?;
-            let curr_state: CurriculumState = serde_json::from_str(&text)
-                .map_err(|source| Error::file("parsing curriculum state", &sidecar, source))?;
-            env.load_curriculum_state(&curr_state)?;
-        } else if start_update > 0 {
-            eprintln!(
-                "Warning: curriculum sidecar `{}` not found when resuming at update {start_update}; advancing update-based curriculum schedules from empty metrics",
-                sidecar.display(),
-            );
-            let _ = env.update_curriculum(
-                u64::try_from(start_update.saturating_sub(1))?,
-                &BTreeMap::new(),
-            );
-            let _ = env.reset(None)?;
-        }
-    }
-
-    let kr_init = Key::seed(seed).child(0).child(0).child(1);
-    if let ActiveLearner::Motion { run, valid, .. } = &active {
-        let (starts, starts_mirrored) =
-            run.sampler
-                .draw_with_mirror(valid, dims.worlds, kr_init.child(0), &device)?;
-        let (_, mc) = env
-            .commands_mut()
-            .first_of_type_mut::<MotionCommand>()
-            .ok_or_else(|| Error::Invalid("missing MotionCommand in motion-tracking env".into()))?;
-        mc.set_starts_with_mirror(starts, starts_mirrored)?;
-        let _ = env.reset(None)?;
-        if let Some((_, mc)) = env.commands_mut().first_of_type_mut::<MotionCommand>() {
-            let _ = mc.drain_window_samples();
-        }
-    }
-    env.randomize_episode_lengths(kr_init.child(1))?;
-    let mut obs = env.current_obs();
-    let mut hidden = init_hidden_opt(active.learner(), dims.worlds, &device)?;
-    let scale = env.action_scale();
-    let collector = BpttRolloutCollector::new(dims.horizon)?;
-    let mut log = File::create(out.join("training.jsonl"))?;
-
-    for it in start_update..until {
-        let start = Instant::now();
-        let key = active.learner().actor_step_key();
-        if let ActiveLearner::Motion { run, valid, .. } = &active {
-            let kr = key.child(0);
-            let (frames, mirrored) =
-                run.sampler
-                    .draw_with_mirror(valid, dims.worlds, kr.child(0), &device)?;
-            let (_, mc) = env
-                .commands_mut()
-                .first_of_type_mut::<MotionCommand>()
-                .ok_or_else(|| {
-                    Error::Invalid("missing MotionCommand in motion-tracking env".into())
-                })?;
-            mc.prepare_reset_samples(&frames, &mirrored)?;
-            env.prepare_reset_pool(kr.child(1))?;
-        } else {
-            env.prepare_reset_pool(key.child(0))?;
-        }
-
-        let rollout = collector.collect_bptt(
-            &mut env,
-            &mut obs,
-            active.learner(),
-            &mut hidden,
-            key.child(1),
-        )?;
-        let (rollout_frames, rollout_mirrored) = if matches!(active, ActiveLearner::Motion { .. }) {
-            let (_, mc) = env
-                .commands_mut()
-                .first_of_type_mut::<MotionCommand>()
-                .ok_or_else(|| {
-                    Error::Invalid("missing MotionCommand in motion-tracking env".into())
-                })?;
-            mc.drain_window_samples()
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        let opt_start = Instant::now();
-        let rewards = rollout.batch.reward().clone();
-        let update = match rollout.batch {
-            RolloutBatch::FeedForward(batch) => active.learner_mut().update_feedforward(
-                &batch,
-                &scale,
-                chunk_rows,
-                dims.regression_rows,
-            )?,
-            RolloutBatch::Recurrent(batch) => active.learner_mut().update_recurrent(
-                &batch,
-                &scale,
-                chunk_rows,
-                dims.regression_rows,
-            )?,
-            RolloutBatch::DualStream(batch) => active.learner_mut().update_with_regression_rows(
-                &batch,
-                &scale,
-                chunk_rows,
-                dims.regression_rows,
-            )?,
-        };
-        device.sync()?;
-        let optimizer_s = opt_start.elapsed().as_secs_f64();
-        let reward = rewards.mean().into_scalar::<f32>();
-
-        for (metric, value) in [
-            ("rollout_loss", rollout.loss),
-            ("actor_loss", update.actor_loss),
-            ("critic_loss", update.critic_loss),
-            ("reward", reward),
-        ] {
-            if !value.is_finite() {
-                return Err(Error::NonFiniteMetric { update: it, metric });
-            }
-        }
-
-        let mut probe_s: Option<f64> = None;
-        if let ActiveLearner::Motion {
-            run,
-            probes,
-            probe_env,
-            valid,
-            gmax,
-            base_policy,
-            ..
-        } = &mut active
+    let train_result: Result<()> = (|| {
+        let has_curriculum = !env.env_cfg().curriculum.terms.is_empty();
+        if let Some(resume_path) = schedule.resume
+            && has_curriculum
         {
-            let targets = (update.targets / *gmax)
-                .try_into_data()?
-                .try_into_vec::<f32>()?;
-            run.sampler
-                .update_with_mirror(&rollout_frames, &rollout_mirrored, &targets, valid)?;
-
-            if it >= 300 && (it - 300).is_multiple_of(150) {
-                let probe_start = Instant::now();
-                let probe_worlds = probes.tile_count().min(dims.worlds);
-                let drawn = probes.draw_with_stops(probe_worlds);
-                let runner = match probe_env {
-                    Some(existing) => existing.as_mut(),
-                    None => {
-                        let created =
-                            PersistentMotionProbeEnv::new(&env, base_policy.clone(), probe_worlds)?;
-                        probe_env.insert(Box::new(created)).as_mut()
-                    }
-                };
-                let (probe_steps, probe_fell) = runner.run(&run.learner, &drawn)?;
-                run.sampler.record_probe_starts_with_mirror(
-                    &drawn,
-                    &probe_steps,
-                    &probe_fell,
-                    valid,
-                )?;
-                let elapsed_probe = probe_start.elapsed().as_secs_f64();
-                probe_s = Some(elapsed_probe);
-                let probe_line = format!(
-                    "probe upd {:4}/{:<4} worlds={} ({:.2}s)",
-                    it + 1,
-                    until,
-                    probe_worlds,
-                    elapsed_probe,
+            let sidecar = curriculum_sidecar_path(resume_path);
+            if sidecar.exists() {
+                let text = fs::read_to_string(&sidecar)
+                    .map_err(|source| Error::file("reading curriculum state", &sidecar, source))?;
+                let curr_state: CurriculumState = serde_json::from_str(&text)
+                    .map_err(|source| Error::file("parsing curriculum state", &sidecar, source))?;
+                env.load_curriculum_state(&curr_state)?;
+            } else if start_update > 0 {
+                eprintln!(
+                    "Warning: curriculum sidecar `{}` not found when resuming at update {start_update}; advancing update-based curriculum schedules from empty metrics",
+                    sidecar.display(),
                 );
-                eprintln!("{probe_line}");
-                tracker.log_line(it, &probe_line);
+                let _ = env.update_curriculum(
+                    u64::try_from(start_update.saturating_sub(1))?,
+                    &BTreeMap::new(),
+                );
+                let _ = env.reset(None)?;
             }
         }
 
-        let curr_snap = if has_curriculum {
-            let mean_lin_err = rollout
-                .metrics
-                .get("vel/lin_err")
-                .copied()
-                .unwrap_or_else(|| f64::from(env.last_lin_vel_err()));
-            let mut curr_metrics = rollout.metrics.clone();
-            curr_metrics
-                .entry("vel/lin_err".into())
-                .or_insert(mean_lin_err);
-            Some(env.update_curriculum(u64::try_from(it)?, &curr_metrics))
-        } else {
-            None
-        };
-
-        let wall_step_s = start.elapsed().as_secs_f64();
-        let step_s = (wall_step_s - probe_s.unwrap_or(0.0)).max(0.0);
-        active.add_seconds(wall_step_s);
-        let elapsed_s = active.seconds();
-
-        let mut record = json!({
-            "update": it,
-            "loss": rollout.loss,
-            "actor_loss": update.actor_loss,
-            "critic_loss": update.critic_loss,
-            "reward": reward,
-            "done_frac": rollout.done_frac,
-            "step_s": step_s,
-            "elapsed_s": elapsed_s,
-            "forward_s": rollout.forward_s,
-            "backward_s": rollout.backward_s,
-            "optimizer_s": optimizer_s,
-            "env_steps": active.learner().env_steps(),
-            "metrics": rollout.metrics,
-        });
-        if let Some(ps) = probe_s {
-            record["probe_s"] = json!(ps);
-        }
-        if let Some(snap) = curr_snap {
-            record["curriculum"] = json!({
-                "mean_terrain_level": snap.mean_terrain_level,
-                "max_terrain_level": snap.max_terrain_level,
-                "command_vel_scale": snap.command_vel_scale,
-                "dr_scale": snap.dr_scale,
-            });
-        }
-        writeln!(log, "{record}")?;
-        log.flush()?;
-
-        tracker.log_update(&UpdateMetrics {
-            update: it,
-            reward: f64::from(reward),
-            loss: f64::from(rollout.loss),
-            actor_loss: f64::from(update.actor_loss),
-            critic_loss: f64::from(update.critic_loss),
-            done_frac: f64::from(rollout.done_frac),
-            env_steps: active.learner().env_steps(),
-            step_s,
-            elapsed_s,
-            forward_s: rollout.forward_s,
-            backward_s: rollout.backward_s,
-            optimizer_s,
-            probe_s,
-            window_env_steps: dims.worlds * dims.horizon,
-            rollout_metrics: &rollout.metrics,
-            curriculum: curr_snap.map(|snap| CurriculumMetrics {
-                mean_terrain_level: snap.mean_terrain_level,
-                max_terrain_level: snap.max_terrain_level as f64,
-                command_vel_scale: snap.command_vel_scale,
-                dr_scale: snap.dr_scale,
-            }),
-        });
-
-        if it == start_update || (it + 1).is_multiple_of(10) || it + 1 == until {
-            let summary_line = format!(
-                "upd {:4}/{:<4} rew={:+.4} loss={:+.4} done={:.3} act_l={:.4} crit_l={:.4} ({:.2}s)",
-                it + 1,
-                until,
-                reward,
-                rollout.loss,
-                rollout.done_frac,
-                update.actor_loss,
-                update.critic_loss,
-                step_s,
-            );
-            eprintln!("{summary_line}");
-            tracker.log_line(it, &summary_line);
-        }
-        if it == 0 || (it + 1).is_multiple_of(500) || it + 1 == until {
-            let ckpt_path = out.join(format!("model_{it}.bpk"));
-            active.save_checkpoint(&ckpt_path)?;
-            if has_curriculum && let Some(curr_state) = env.curriculum_state() {
-                put_json(&curriculum_sidecar_path(&ckpt_path), &curr_state)?;
+        let kr_init = Key::seed(seed).child(0).child(0).child(1);
+        if let ActiveLearner::Motion { run, valid, .. } = &active {
+            let (starts, starts_mirrored) =
+                run.sampler
+                    .draw_with_mirror(valid, dims.worlds, kr_init.child(0), &device)?;
+            let (_, mc) = env
+                .commands_mut()
+                .first_of_type_mut::<MotionCommand>()
+                .ok_or_else(|| {
+                    Error::Invalid("missing MotionCommand in motion-tracking env".into())
+                })?;
+            mc.set_starts_with_mirror(starts, starts_mirrored)?;
+            let _ = env.reset(None)?;
+            if let Some((_, mc)) = env.commands_mut().first_of_type_mut::<MotionCommand>() {
+                let _ = mc.drain_window_samples();
             }
         }
-        if (it + 1).is_multiple_of(PERIODIC_EVAL_EVERY)
-            && let ActiveLearner::Motion {
+        env.randomize_episode_lengths(kr_init.child(1))?;
+        let mut obs = env.current_obs();
+        let mut hidden = init_hidden_opt(active.learner(), dims.worlds, &device)?;
+        let scale = env.action_scale();
+        let collector = BpttRolloutCollector::new(dims.horizon)?;
+        let mut log = File::create(out.join("training.jsonl"))?;
+
+        for it in start_update..until {
+            crate::signal::check_interrupted()?;
+            let start = Instant::now();
+            let key = active.learner().actor_step_key();
+            if let ActiveLearner::Motion { run, valid, .. } = &active {
+                let kr = key.child(0);
+                let (frames, mirrored) =
+                    run.sampler
+                        .draw_with_mirror(valid, dims.worlds, kr.child(0), &device)?;
+                let (_, mc) = env
+                    .commands_mut()
+                    .first_of_type_mut::<MotionCommand>()
+                    .ok_or_else(|| {
+                        Error::Invalid("missing MotionCommand in motion-tracking env".into())
+                    })?;
+                mc.prepare_reset_samples(&frames, &mirrored)?;
+                env.prepare_reset_pool(kr.child(1))?;
+            } else {
+                env.prepare_reset_pool(key.child(0))?;
+            }
+
+            let rollout = collector.collect_bptt(
+                &mut env,
+                &mut obs,
+                active.learner(),
+                &mut hidden,
+                key.child(1),
+            )?;
+            crate::signal::check_interrupted()?;
+            let (rollout_frames, rollout_mirrored) =
+                if matches!(active, ActiveLearner::Motion { .. }) {
+                    let (_, mc) = env
+                        .commands_mut()
+                        .first_of_type_mut::<MotionCommand>()
+                        .ok_or_else(|| {
+                            Error::Invalid("missing MotionCommand in motion-tracking env".into())
+                        })?;
+                    mc.drain_window_samples()
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+            let opt_start = Instant::now();
+            let rewards = rollout.batch.reward().clone();
+            let update = match rollout.batch {
+                RolloutBatch::FeedForward(batch) => active.learner_mut().update_feedforward(
+                    &batch,
+                    &scale,
+                    chunk_rows,
+                    dims.regression_rows,
+                )?,
+                RolloutBatch::Recurrent(batch) => active.learner_mut().update_recurrent(
+                    &batch,
+                    &scale,
+                    chunk_rows,
+                    dims.regression_rows,
+                )?,
+                RolloutBatch::DualStream(batch) => {
+                    active.learner_mut().update_with_regression_rows(
+                        &batch,
+                        &scale,
+                        chunk_rows,
+                        dims.regression_rows,
+                    )?
+                }
+            };
+            device.sync()?;
+            let optimizer_s = opt_start.elapsed().as_secs_f64();
+            let reward = rewards.mean().into_scalar::<f32>();
+
+            for (metric, value) in [
+                ("rollout_loss", rollout.loss),
+                ("actor_loss", update.actor_loss),
+                ("critic_loss", update.critic_loss),
+                ("reward", reward),
+            ] {
+                if !value.is_finite() {
+                    return Err(Error::NonFiniteMetric { update: it, metric });
+                }
+            }
+
+            let mut probe_s: Option<f64> = None;
+            if let ActiveLearner::Motion {
                 run,
-                eval_env,
+                probes,
+                probe_env,
+                valid,
+                gmax,
                 base_policy,
                 ..
             } = &mut active
-        {
-            let evaluator = match eval_env {
-                Some(existing) => existing.as_mut(),
-                None => {
-                    let created = PeriodicMotionEvalEnv::new(&env, base_policy.clone())?;
-                    eval_env.insert(Box::new(created)).as_mut()
-                }
-            };
-            let report = evaluator.run(&run.learner)?;
-            let eval_scalars = report.swanlab_metrics();
-            tracker.log_eval(it, &eval_scalars);
-            let jnt_err = report
-                .metrics
-                .get("tracking/joint_abs_err")
-                .copied()
-                .unwrap_or(f64::NAN);
-            let eval_line = format!(
-                "eval upd {:4}/{:<4} surv={}/{} ({:.1}%) alive={:.3} ret={:.2} rew={:+.4} jnt_err={:.4} ({:.2}s)",
-                it + 1,
-                until,
-                report.survived_clips,
-                report.total_clips,
-                report.survival_rate * 100.0,
-                report.mean_alive_frac,
-                report.mean_episode_return,
-                report.mean_step_reward,
-                jnt_err,
-                report.eval_s,
-            );
-            eprintln!("{eval_line}");
-            tracker.log_line(it, &eval_line);
-            let mut eval_log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(out.join("eval_history.jsonl"))?;
-            writeln!(
-                eval_log,
-                "{}",
-                json!({
-                    "update": it,
-                    "env_steps": run.learner.env_steps(),
-                    "survived_clips": report.survived_clips,
-                    "total_clips": report.total_clips,
-                    "survival_rate": report.survival_rate,
-                    "mean_alive_frac": report.mean_alive_frac,
-                    "mean_episode_return": report.mean_episode_return,
-                    "mean_step_reward": report.mean_step_reward,
-                    "eval_s": report.eval_s,
-                    "metrics": report.metrics,
-                })
-            )?;
-            eval_log.flush()?;
-        }
-    }
+            {
+                let targets = (update.targets / *gmax)
+                    .try_into_data()?
+                    .try_into_vec::<f32>()?;
+                run.sampler.update_with_mirror(
+                    &rollout_frames,
+                    &rollout_mirrored,
+                    &targets,
+                    valid,
+                )?;
 
-    if usize::try_from(active.learner().iteration())? == UPDATES {
-        put_json(
-            &out.join("complete.json"),
-            &json!({"updates": active.learner().iteration(), "training_s": active.seconds()}),
-        )?;
-    }
-    tracker.finish();
-    Ok(())
+                if it >= 300 && (it - 300).is_multiple_of(150) {
+                    crate::signal::check_interrupted()?;
+                    let probe_start = Instant::now();
+                    let probe_worlds = probes.tile_count().min(dims.worlds);
+                    let drawn = probes.draw_with_stops(probe_worlds);
+                    let runner = match probe_env {
+                        Some(existing) => existing.as_mut(),
+                        None => {
+                            let created = PersistentMotionProbeEnv::new(
+                                &env,
+                                base_policy.clone(),
+                                probe_worlds,
+                            )?;
+                            probe_env.insert(Box::new(created)).as_mut()
+                        }
+                    };
+                    let (probe_steps, probe_fell) = runner.run(&run.learner, &drawn)?;
+                    run.sampler.record_probe_starts_with_mirror(
+                        &drawn,
+                        &probe_steps,
+                        &probe_fell,
+                        valid,
+                    )?;
+                    let elapsed_probe = probe_start.elapsed().as_secs_f64();
+                    probe_s = Some(elapsed_probe);
+                    let probe_line = format!(
+                        "probe upd {:4}/{:<4} worlds={} ({:.2}s)",
+                        it + 1,
+                        until,
+                        probe_worlds,
+                        elapsed_probe,
+                    );
+                    eprintln!("{probe_line}");
+                    tracker.log_line(it, &probe_line);
+                }
+            }
+
+            let curr_snap = if has_curriculum {
+                let mean_lin_err = rollout
+                    .metrics
+                    .get("vel/lin_err")
+                    .copied()
+                    .unwrap_or_else(|| f64::from(env.last_lin_vel_err()));
+                let mut curr_metrics = rollout.metrics.clone();
+                curr_metrics
+                    .entry("vel/lin_err".into())
+                    .or_insert(mean_lin_err);
+                Some(env.update_curriculum(u64::try_from(it)?, &curr_metrics))
+            } else {
+                None
+            };
+
+            let wall_step_s = start.elapsed().as_secs_f64();
+            let step_s = (wall_step_s - probe_s.unwrap_or(0.0)).max(0.0);
+            active.add_seconds(wall_step_s);
+            let elapsed_s = active.seconds();
+
+            let mut record = json!({
+                "update": it,
+                "loss": rollout.loss,
+                "actor_loss": update.actor_loss,
+                "critic_loss": update.critic_loss,
+                "reward": reward,
+                "done_frac": rollout.done_frac,
+                "step_s": step_s,
+                "elapsed_s": elapsed_s,
+                "forward_s": rollout.forward_s,
+                "backward_s": rollout.backward_s,
+                "optimizer_s": optimizer_s,
+                "env_steps": active.learner().env_steps(),
+                "metrics": rollout.metrics,
+            });
+            if let Some(ps) = probe_s {
+                record["probe_s"] = json!(ps);
+            }
+            if let Some(snap) = curr_snap {
+                record["curriculum"] = json!({
+                    "mean_terrain_level": snap.mean_terrain_level,
+                    "max_terrain_level": snap.max_terrain_level,
+                    "command_vel_scale": snap.command_vel_scale,
+                    "dr_scale": snap.dr_scale,
+                });
+            }
+            writeln!(log, "{record}")?;
+            log.flush()?;
+
+            tracker.log_update(&UpdateMetrics {
+                update: it,
+                reward: f64::from(reward),
+                loss: f64::from(rollout.loss),
+                actor_loss: f64::from(update.actor_loss),
+                critic_loss: f64::from(update.critic_loss),
+                done_frac: f64::from(rollout.done_frac),
+                env_steps: active.learner().env_steps(),
+                step_s,
+                elapsed_s,
+                forward_s: rollout.forward_s,
+                backward_s: rollout.backward_s,
+                optimizer_s,
+                probe_s,
+                window_env_steps: dims.worlds * dims.horizon,
+                rollout_metrics: &rollout.metrics,
+                curriculum: curr_snap.map(|snap| CurriculumMetrics {
+                    mean_terrain_level: snap.mean_terrain_level,
+                    max_terrain_level: snap.max_terrain_level as f64,
+                    command_vel_scale: snap.command_vel_scale,
+                    dr_scale: snap.dr_scale,
+                }),
+            });
+
+            if it == start_update || (it + 1).is_multiple_of(10) || it + 1 == until {
+                let summary_line = format!(
+                    "upd {:4}/{:<4} rew={:+.4} loss={:+.4} done={:.3} act_l={:.4} crit_l={:.4} ({:.2}s)",
+                    it + 1,
+                    until,
+                    reward,
+                    rollout.loss,
+                    rollout.done_frac,
+                    update.actor_loss,
+                    update.critic_loss,
+                    step_s,
+                );
+                eprintln!("{summary_line}");
+                tracker.log_line(it, &summary_line);
+            }
+            if it == 0 || (it + 1).is_multiple_of(500) || it + 1 == until {
+                let ckpt_path = out.join(format!("model_{it}.bpk"));
+                active.save_checkpoint(&ckpt_path)?;
+                if has_curriculum && let Some(curr_state) = env.curriculum_state() {
+                    put_json(&curriculum_sidecar_path(&ckpt_path), &curr_state)?;
+                }
+            }
+            if (it + 1).is_multiple_of(PERIODIC_EVAL_EVERY)
+                && let ActiveLearner::Motion {
+                    run,
+                    eval_env,
+                    base_policy,
+                    ..
+                } = &mut active
+            {
+                crate::signal::check_interrupted()?;
+                let evaluator = match eval_env {
+                    Some(existing) => existing.as_mut(),
+                    None => {
+                        let created = PeriodicMotionEvalEnv::new(&env, base_policy.clone())?;
+                        eval_env.insert(Box::new(created)).as_mut()
+                    }
+                };
+                let report = evaluator.run(&run.learner)?;
+                let eval_scalars = report.swanlab_metrics();
+                tracker.log_eval(it, &eval_scalars);
+                let jnt_err = report
+                    .metrics
+                    .get("tracking/joint_abs_err")
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                let eval_line = format!(
+                    "eval upd {:4}/{:<4} surv={}/{} ({:.1}%) alive={:.3} ret={:.2} rew={:+.4} jnt_err={:.4} ({:.2}s)",
+                    it + 1,
+                    until,
+                    report.survived_clips,
+                    report.total_clips,
+                    report.survival_rate * 100.0,
+                    report.mean_alive_frac,
+                    report.mean_episode_return,
+                    report.mean_step_reward,
+                    jnt_err,
+                    report.eval_s,
+                );
+                eprintln!("{eval_line}");
+                tracker.log_line(it, &eval_line);
+                let mut eval_log = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(out.join("eval_history.jsonl"))?;
+                writeln!(
+                    eval_log,
+                    "{}",
+                    json!({
+                        "update": it,
+                        "env_steps": run.learner.env_steps(),
+                        "survived_clips": report.survived_clips,
+                        "total_clips": report.total_clips,
+                        "survival_rate": report.survival_rate,
+                        "mean_alive_frac": report.mean_alive_frac,
+                        "mean_episode_return": report.mean_episode_return,
+                        "mean_step_reward": report.mean_step_reward,
+                        "eval_s": report.eval_s,
+                        "metrics": report.metrics,
+                    })
+                )?;
+                eval_log.flush()?;
+            }
+        }
+
+        if usize::try_from(active.learner().iteration())? == UPDATES {
+            put_json(
+                &out.join("complete.json"),
+                &json!({"updates": active.learner().iteration(), "training_s": active.seconds()}),
+            )?;
+        }
+        Ok(())
+    })();
+
+    tracker.finish_for_result(&train_result);
+    train_result
 }
 
 fn eval_command_grid(env_cfg: &ManagerBasedRlEnvCfg) -> Vec<(&'static str, [f32; 3])> {

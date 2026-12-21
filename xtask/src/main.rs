@@ -444,6 +444,7 @@ impl Task<'_> {
 }
 
 fn main() -> ExitCode {
+    let _signal_guard = surprise_train::signal::install();
     let argv: Vec<_> = env::args_os().skip(1).collect();
     let task = match parse(&argv) {
         Ok(task) => task,
@@ -454,6 +455,10 @@ fn main() -> ExitCode {
     };
     match task.run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(surprise_train::Error::Interrupted { signal }) => {
+            eprintln!("Interrupted by {signal}; exiting.");
+            ExitCode::from(signal.exit_code())
+        }
         Err(e) => {
             eprintln!("Error: {e}");
             ExitCode::FAILURE

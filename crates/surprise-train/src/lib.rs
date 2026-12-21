@@ -7,6 +7,7 @@ pub mod on_policy_runner;
 mod probe_random;
 pub mod registry;
 pub mod sampler;
+pub mod signal;
 pub mod sim_engine;
 pub mod swanlab;
 
