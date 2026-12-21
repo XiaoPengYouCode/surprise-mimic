@@ -5,8 +5,8 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-surprise-layout = { path = "../surprise-layout" }
-surprise-model = { path = "../surprise-model" }
+surprise-layout.workspace = true
+surprise-model.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -9,11 +9,11 @@ default = []
 mujoco = ["surprise-model/mujoco", "dep:mujoco-rs"]
 
 [dependencies]
-surprise-layout = { path = "../surprise-layout" }
-surprise-model = { path = "../surprise-model" }
+surprise-layout.workspace = true
+surprise-model.workspace = true
 nalgebra = { workspace = true, features = ["std"] }
-serde = { workspace = true }
-mujoco-rs = { version = "7.2.0", optional = true }
+serde.workspace = true
+mujoco-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

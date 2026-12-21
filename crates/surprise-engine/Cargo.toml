@@ -6,10 +6,10 @@ license.workspace = true
 
 [dependencies]
 burn = { workspace = true, features = ["std"] }
-surprise-codegen = { path = "../surprise-codegen" }
-surprise-layout = { path = "../surprise-layout" }
-surprise-model = { path = "../surprise-model" }
-surprise-sim = { path = "../surprise-sim" }
+surprise-codegen.workspace = true
+surprise-layout.workspace = true
+surprise-model.workspace = true
+surprise-sim.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
