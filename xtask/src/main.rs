@@ -505,7 +505,7 @@ mod tests {
         assert!(valid(&[
             "train",
             "--task",
-            "Surprise-Mimic-Humanoid-Push-v0",
+            "Surprise-Mimic-Unitree-G1-Grounded-v0",
             "--robot",
             "g1",
             "--output",

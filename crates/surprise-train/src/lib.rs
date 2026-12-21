@@ -38,10 +38,11 @@ use surprise_po::{ActionKind, ActionLayout, PolicySpec};
 /// Robot and task selection for training, evaluation, and recording.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RobotConfig<'a> {
-    /// Registered Surprise Lab task ID (e.g., `Surprise-Mimic-Humanoid-Push-v0`).
+    /// Registered Surprise Lab task ID (e.g., `Surprise-Mimic-Unitree-G1-Grounded-v0`).
     /// When omitted, defaults to `Surprise-Mimic-Beni-Stunts-v0` for `beni`,
-    /// `Surprise-Velocity-SerialLeg-v0` for `serialleg`, and
-    /// `Surprise-Mimic-Humanoid-Flat-v0` otherwise.
+    /// `Surprise-Velocity-SerialLeg-v0` for `serialleg`,
+    /// `Surprise-Mimic-Robo-Party-RP1-Grounded-v0` for `rp1`, and
+    /// `Surprise-Mimic-Unitree-G1-Grounded-v0` otherwise.
     pub task: Option<&'a str>,
     /// Robot identifier (`"g1"` by default, or any robot id matching `model_json`).
     pub robot: Option<&'a str>,

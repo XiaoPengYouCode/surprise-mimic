@@ -8,7 +8,7 @@ Inspired by **NVIDIA Isaac Lab 3.0 / 4.0**, **BeyondMimic**, and **`mjlab`** (wi
 | --- | --- | --- |
 | **Robot Body** | `configs/robots/<id>.toml` + `surprise-model` / `surprise-layout` | Physical URDF/MJCF, actuators, default pose, tracked links, action scales — **never** task rewards or terminations. |
 | **Core Environment & Managers** | `crates/surprise-lab` (`envs`, `managers`, `scene`, `sensors`, `terrains`, `assets`, `utils`, `registry`) | One single unified environment `ManagerBasedRlEnv` implementing `VecEnv` + `DiffVecEnv` and holding all 9 peer runtime managers: `CommandManager`, `ActionManager`, `ObservationManager` (`ObsManager`), `SensorManager`, `EventManager`, `RewardManager`, `TerminationManager`, `CurriculumManager`, and `MetricsManager`. Formula-free `RewardManager`, `TerminationManager`, and `ObservationManager` execute independent MDP functions via `TermRegistry` using declarative `{ func, params }` JSON configs. Includes `InteractiveSceneCfg`, `TerrainGeneratorCfg`, and global task registration (`surprise_lab::registry::register_env_task`). Crate root exports only `Error` / `Result` and subpackages — no flat root re-exports (matching upstream `isaaclab/__init__.py`). |
-| **Task Plugin (`surprise-mimic`)** | `crates/surprise-mimic` (`tracking_env_cfg`, `mdp::*`, `base_policy`, `motion`) | Pure task plugin crate — no separate environment class. Mirrors BeyondMimic's `tasks/tracking/tracking_env_cfg.py` + `mdp/` layout: registers all `"mimic::*"` command, observation, reward, and termination MDP functions into `surprise_lab::managers::TermRegistry` and registers the 4 `Surprise-Mimic-*` presets into `surprise-lab`, all executed directly by `surprise_lab::envs::ManagerBasedRlEnv`. Crate root exports only `Error` / `Result` and subpackages (no flat root re-exports). |
+| **Task Plugin (`surprise-mimic`)** | `crates/surprise-mimic` (`tracking_env_cfg`, `mdp::*`, `base_policy`, `motion`) | Pure task plugin crate — no separate environment class. Mirrors BeyondMimic's `tasks/tracking/tracking_env_cfg.py` + `mdp/` layout: registers all `"mimic::*"` command, observation, reward, and termination MDP functions into `surprise_lab::managers::TermRegistry` and registers the 3 `Surprise-Mimic-*` presets into `surprise-lab`, all executed directly by `surprise_lab::envs::ManagerBasedRlEnv`. Crate root exports only `Error` / `Result` and subpackages (no flat root re-exports). |
 | **Algorithm & Runner** | `crates/surprise-po` (`PolicyArch`, `PolicySpec`, `LrScheduleCfg`, `Learner`) + `crates/surprise-train` (`registry`, `on_policy_runner`, `sim_engine`, `checkpoint`, `sampler`) | Dual-stream (`MimicDualStream`), single-stream (`FeedForward`), and GRU (`Recurrent`) actor + asymmetric critic, Muon/Adam + TD(λ), grouped Position/Velocity action targets, `LrScheduleCfg` (`from_scratch` vs `finetune(N)`), and a single-path `surprise_train::on_policy_runner` with unified `MetricsManager` diagnostics across all 13 built-in tasks (`cargo x tasks`, `--task`). |
 
 ## Module Layout (Isaac Lab & BeyondMimic Alignment)
@@ -44,7 +44,7 @@ crates/surprise-lab/src/                 # Mirrors upstream isaaclab
 
 crates/surprise-mimic/src/               # Mirrors upstream BeyondMimic
 ├── lib.rs                               # Subpackage module tree + Error / Result (no flat re-exports)
-├── tracking_env_cfg.rs                  # TrackingEnvCfg + 4 Surprise-Mimic-* presets, register_plugin,
+├── tracking_env_cfg.rs                  # TrackingEnvCfg + 3 Surprise-Mimic-* presets, register_plugin,
 │                                        # build_mimic_env_options (mirrors tracking_env_cfg.py)
 ├── mdp/                                 # Motion-tracking MDP terms ("mimic::*")
 │   ├── commands.rs                      # MotionCommand, MotionReferenceBaseController
@@ -64,10 +64,10 @@ Every task — motion tracking, velocity locomotion, rough-terrain jumping, stan
 
 1. **Nine Peer Runtime Managers**: `CommandManager`, `ActionManager`, `ObsManager`, `SensorManager`, `EventManager`, `RewardManager`, `TerminationManager`, `CurriculumManager`, and `MetricsManager` compose cleanly with a fixed per-step order (`ActionManager` → physics step → `SensorManager` → `EventManager` → `CommandManager` → `RewardManager` / `TerminationManager` → `CurriculumManager` → `MetricsManager` → `ObsManager`).
 2. **Formula-Free Managers via `TermRegistry`**: `RewardManager`, `TerminationManager`, `ObsManager`, and `CommandManager` contain no hardcoded task equations or task-family switches. Instead, each config entry specifies a registered `func` name (such as `"lab::track_lin_vel_xy_exp"` or `"mimic::body_pos"`) plus typed JSON `params`, compiled once at environment startup from `surprise_lab::envs::mdp::*`, `surprise_mimic::mdp::*`, or user-registered factories (`register_command_term`, `register_obs_term`, `register_reward_term`, `register_termination_term`).
-3. **Pure Plugin Composition (`surprise-mimic`)**: Calling `surprise_mimic::tracking_env_cfg::register_plugin()` registers `MotionCommand` (`"mimic::motion"`), the `"mimic::*"` observation/reward/termination functions, and the 4 `Surprise-Mimic-*` presets into `surprise-lab`. Reference motion data (`MotionLibrary`) and optional base controllers (`BeniOnnxBaseController` or `MotionReferenceBaseController`) are injected through `EnvBuildOptions` when constructing `ManagerBasedRlEnv`.
+3. **Pure Plugin Composition (`surprise-mimic`)**: Calling `surprise_mimic::tracking_env_cfg::register_plugin()` registers `MotionCommand` (`"mimic::motion"`), the `"mimic::*"` observation/reward/termination functions, and the 3 `Surprise-Mimic-*` presets into `surprise-lab`. Reference motion data (`MotionLibrary`) and optional base controllers (`BeniOnnxBaseController` or `MotionReferenceBaseController`) are injected through `EnvBuildOptions` when constructing `ManagerBasedRlEnv`.
 4. **Single-Path Runner & Unified Diagnostics**: `surprise_train::on_policy_runner` drives `ManagerBasedRlEnv` through `VecEnv` / `DiffVecEnv` for every task, recording per-term rewards, termination counts, command errors, and episode metrics through `MetricsManager` and writing `env_cfg.resolved.json` alongside every training run.
 
-## Built-in Registered Tasks (13)
+## Built-in Registered Tasks (12)
 
 Inspect all registered tasks (9 built-in `surprise-lab` presets + 4 `surprise-mimic` plugin presets + any dynamically registered tasks) at any time with:
 
@@ -79,9 +79,8 @@ Legacy `Nabla-*` task ID prefixes remain accepted as backwards-compatible aliase
 
 | Task ID | Command(s) | Policy Arch | Default Robot | Key Managers & MDP Terms |
 | --- | --- | --- | --- | --- |
-| `Surprise-Mimic-Humanoid-Flat-v0` | `mimic::motion` | `MimicDualStream` | `g1` | `surprise-mimic` plugin preset: `MotionCommand`, dual-stream `history(10)`/`goal`/`critic` obs, whole-body tracking rewards/terminations, and reset DR. |
-| `Surprise-Mimic-Humanoid-Grounded-v0` | `mimic::motion` | `MimicDualStream` | `g1` | Inherits Flat + `mimic::pelvis_ori`, `mimic::foot_pos`, `mimic::foot_ori`, and `mimic::foot_landing_impact` contact/landing shaping. |
-| `Surprise-Mimic-Humanoid-Push-v0` | `mimic::motion` | `MimicDualStream` | `g1` | Inherits Flat + `EventMode::Interval` `PushRobot` (`UprightGrounded` gate, `±0.45 m/s` horizontal impulse). Stripped automatically when `play = true` (eval/record). |
+| `Surprise-Mimic-Unitree-G1-Grounded-v0` | `mimic::motion` | `MimicDualStream` | `g1` | `surprise-mimic` plugin preset for Unitree G1: `MotionCommand` (50% mirroring, 70:30 LAFAN1:OmniXtreme), dual-stream `history(10)`/`goal`/`critic` obs, whole-body tracking + `mimic::pelvis_ori`/`mimic::foot_ori` shaping, and reset DR. |
+| `Surprise-Mimic-Robo-Party-RP1-Grounded-v0` | `mimic::motion` | `MimicDualStream` | `rp1` | `surprise-mimic` plugin preset for RoboParty RP1: same grounded tracking rewards, mirroring, and 70:30 LAFAN1:OmniXtreme sampling with RP1 defaults. |
 | `Surprise-Mimic-Beni-Stunts-v0` | `mimic::motion` | `MimicDualStream` | `beni` | Inherits Flat + `lab::torso_clearance_penalty`, `mimic::soft_landing_absorption`, `lab::torso_clearance` failure termination, `joint_limit = -3.0`, and `256w x 32h` runner defaults. |
 | `Surprise-Velocity-Flat-v0` | `lab::velocity_2d` | `FeedForward` | `g1` | **Zero-mocap** body-frame 2D velocity command locomotion (`lab::velocity_2d`) with composable `ObsManager` (`policy` + asymmetric privileged `critic`), automatic nominal standing height, and upright interval pushes. |
 | `Surprise-Velocity-Rough-v0` | `lab::velocity_2d` | `FeedForward` | `g1` | **Zero-mocap** rough-terrain locomotion using `TerrainCfg::Generator` (multi-tile curriculum heightfield: cobbles/waves/slopes/discrete boxes) + asymmetric `lab::height_scan` critic and `TerrainLevels` curriculum. |
@@ -96,9 +95,9 @@ Legacy `Nabla-*` task ID prefixes remain accepted as backwards-compatible aliase
 ## CLI Usage
 
 ```sh
-# 1. Fine-tune G1 acrobatics with upright push recovery (auto-selects finetune cosine LR schedule)
+# 1. Fine-tune Unitree G1 whole-body tracking (auto-selects finetune cosine LR schedule)
 cargo x train \
-  --task Surprise-Mimic-Humanoid-Push-v0 \
+  --task Surprise-Mimic-Unitree-G1-Grounded-v0 \
   --robot g1 \
   --model runs/models/g1.json \
   --robot-config configs/robots/g1.toml \

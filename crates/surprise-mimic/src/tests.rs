@@ -2,9 +2,9 @@ use crate::fixture::fixture;
 use crate::mdp::commands::MotionCommand;
 use crate::motion::MotionLibrary;
 use crate::tracking_env_cfg::{
-    TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_GROUNDED, TASK_HUMANOID_PUSH, beni_stunts,
-    build_mimic_env_options, humanoid_mimic_flat, humanoid_mimic_grounded, humanoid_mimic_push,
-    register_plugin,
+    TASK_BENI_STUNTS, TASK_ROBO_PARTY_RP1_GROUNDED, TASK_UNITREE_G1_GROUNDED, TrackingEnvCfg,
+    beni_stunts, build_mimic_env_options, register_plugin, robo_party_rp1_mimic_grounded,
+    unitree_g1_mimic_grounded,
 };
 use burn::tensor::{Device, Tensor, TensorData};
 use std::collections::BTreeMap;
@@ -332,11 +332,24 @@ fn plugin_registration_and_all_four_mimic_presets_validate_and_roundtrip_json() 
     register_plugin();
 
     let expected = [
-        (TASK_HUMANOID_FLAT, "g1", humanoid_mimic_flat()),
-        (TASK_HUMANOID_GROUNDED, "g1", humanoid_mimic_grounded()),
-        (TASK_HUMANOID_PUSH, "g1", humanoid_mimic_push()),
+        (TASK_UNITREE_G1_GROUNDED, "g1", unitree_g1_mimic_grounded()),
+        (
+            TASK_ROBO_PARTY_RP1_GROUNDED,
+            "rp1",
+            robo_party_rp1_mimic_grounded(),
+        ),
         (TASK_BENI_STUNTS, "beni", beni_stunts()),
     ];
+
+    for removed in [
+        "Surprise-Mimic-Humanoid-Flat-v0",
+        "Surprise-Mimic-Humanoid-Push-v0",
+    ] {
+        assert!(
+            find_registered_task(removed).is_none(),
+            "removed preset `{removed}` must not be registered"
+        );
+    }
 
     for (id, robot, direct_cfg) in &expected {
         let entry = find_registered_task(id).ok_or_else(|| format!("missing task `{id}`"))?;
@@ -388,7 +401,7 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
     let starts = [2u32, 5];
     let mut env = build_mimic_env(
         backend,
-        humanoid_mimic_flat().into_play(),
+        TrackingEnvCfg::flat().into_play(),
         &starts,
         Mode::Eval,
         13,
@@ -487,7 +500,7 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
     let make_probe = || -> TestResult<ManagerBasedRlEnv<MockPhysicsBackend>> {
         build_mimic_env(
             backend,
-            humanoid_mimic_flat().into_play(),
+            TrackingEnvCfg::flat().into_play(),
             &starts,
             Mode::Eval,
             13,
@@ -628,7 +641,7 @@ fn humanoid_mimic_grounded_emits_named_breakdown_in_metrics_manager() -> TestRes
         dt: 0.02,
         vel_decay: 0.95,
     };
-    let cfg = humanoid_mimic_grounded().into_play();
+    let cfg = unitree_g1_mimic_grounded().into_play();
     let mut expected_keys: Vec<String> = cfg
         .rewards
         .terms
@@ -663,7 +676,7 @@ fn auto_reset_false_masks_dead_and_nan_worlds_in_mimic_env() -> TestResult<()> {
 
     let mut env = build_mimic_env(
         CorruptWorld0Backend::new(Arc::clone(&mode)),
-        humanoid_mimic_flat().into_play(),
+        TrackingEnvCfg::flat().into_play(),
         &[2, 5],
         Mode::Eval,
         13,
@@ -675,7 +688,7 @@ fn auto_reset_false_masks_dead_and_nan_worlds_in_mimic_env() -> TestResult<()> {
             dt: 0.02,
             vel_decay: 0.95,
         },
-        humanoid_mimic_flat().into_play(),
+        TrackingEnvCfg::flat().into_play(),
         &[5],
         Mode::Eval,
         13,
@@ -827,8 +840,10 @@ fn torso_clearance_and_push_robot_gating() -> TestResult<()> {
             .is_some_and(|v| v.is_finite())
     );
 
-    // 3. humanoid_mimic_push perturbs upright grounded worlds and skips inverted worlds.
-    let mut push_cfg = humanoid_mimic_push();
+    // 3. enable_upright_push perturbs upright grounded worlds and skips inverted worlds.
+    let mut push_typed = TrackingEnvCfg::flat();
+    push_typed.enable_upright_push();
+    let mut push_cfg = push_typed.into_env_cfg();
     // Keep reset clean and disable tilt_error so only the UprightGrounded push gate distinguishes worlds.
     push_cfg.events.terms.retain(|e| e.name == "push_robot");
     push_cfg.events.upsert(EventTermCfg::new(
@@ -907,7 +922,7 @@ fn motion_command_gpu_splice_and_reset_pool_parity() -> TestResult<()> {
         let mut env = ManagerBasedRlEnv::with_options(
             backend,
             model,
-            humanoid_mimic_flat().into_play(),
+            TrackingEnvCfg::flat().into_play(),
             starts.len(),
             Mode::Eval,
             42,
@@ -1071,8 +1086,8 @@ fn motion_goal_vjp_dot_matches_full_autodiff() -> TestResult<()> {
 
     for mode in [Mode::Eval, Mode::Train] {
         let fast_cfg = match mode {
-            Mode::Eval => humanoid_mimic_flat().into_play(),
-            Mode::Train => humanoid_mimic_flat(),
+            Mode::Eval => TrackingEnvCfg::flat().into_play(),
+            Mode::Train => TrackingEnvCfg::flat().into_env_cfg(),
         };
         let mut ref_cfg = fast_cfg.clone();
         // Adding a non-binding wide clip forces `ObsManager::compute_group_vjp_dot` to skip
@@ -1180,7 +1195,7 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
     register_plugin();
     let d = surprise_engine::ForestEngine::default_device()?;
     let model = Model::new()?;
-    let mut cfg = humanoid_mimic_grounded();
+    let mut cfg = unitree_g1_mimic_grounded();
     if mirrored_flags.is_some() {
         for term in &mut cfg.commands.terms {
             if term.func == crate::mdp::commands::FUNC_MOTION {
@@ -1255,7 +1270,7 @@ fn verify_fused_metal_tracking_reward(mirrored_flags: Option<&[bool]>) -> TestRe
     let ref_mgr = RewardManager::new(compiled.clone())?;
     let mut fused_mgr = RewardManager::new(compiled)?;
     let fused_eval = compile_fused_reward(&ctx, &cfg.rewards.terms)?
-        .ok_or("expected fused tracking reward evaluator for humanoid_mimic_grounded")?;
+        .ok_or("expected fused tracking reward evaluator for unitree_g1_mimic_grounded")?;
     fused_mgr.set_fused_evaluator(fused_eval);
 
     let nb = model.links.len() + 1;
@@ -1663,7 +1678,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
     if mirrored_flags.is_some() {
         model.offset[0] += 0.07;
     }
-    let mut cfg = humanoid_mimic_grounded();
+    let mut cfg = unitree_g1_mimic_grounded();
     if mirrored_flags.is_some() {
         for term in &mut cfg.commands.terms {
             if term.func == crate::mdp::commands::FUNC_MOTION {
@@ -1728,7 +1743,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
     let ref_mgr = ObsManager::compile(&cfg.observations, &ctx)?;
     let mut fused_mgr = ObsManager::compile(&cfg.observations, &ctx)?;
     let fused_eval = compile_fused_obs(&ctx, &cfg.observations)?
-        .ok_or("expected fused tracking obs evaluator for humanoid_mimic_grounded")?;
+        .ok_or("expected fused tracking obs evaluator for unitree_g1_mimic_grounded")?;
     fused_mgr.set_fused_evaluator(fused_eval);
 
     let nb = model.links.len() + 1;

@@ -3122,7 +3122,7 @@ mod tests {
     use surprise_lab::registry::{TASK_VELOCITY_SERIALLEG, list_env_tasks, register_env_task};
     use surprise_mimic::motion::MotionLibrary;
     use surprise_mimic::tracking_env_cfg::{
-        TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, humanoid_mimic_grounded,
+        TASK_BENI_STUNTS, TASK_UNITREE_G1_GROUNDED, unitree_g1_mimic_grounded,
     };
     use surprise_po::PolicySpec;
 
@@ -3595,7 +3595,7 @@ mod tests {
             resolve_task(None, "g1", false, false, None)
                 .expect("default g1")
                 .task_id,
-            TASK_HUMANOID_FLAT
+            TASK_UNITREE_G1_GROUNDED
         );
         assert_eq!(
             resolve_task(None, "beni", false, false, None)
@@ -4213,7 +4213,7 @@ mod tests {
             &model,
             &device,
         )?);
-        let cfg = humanoid_mimic_grounded();
+        let cfg = unitree_g1_mimic_grounded();
         assert!(is_motion_tracking_cfg(&cfg));
 
         let starts = [0u32, 2, 4, 6];
@@ -4291,7 +4291,7 @@ mod tests {
         assert!(update.critic_loss.is_finite());
         assert_eq!(learner.iteration(), 1);
 
-        let eval_cfg = humanoid_mimic_grounded().into_play();
+        let eval_cfg = unitree_g1_mimic_grounded().into_play();
         let eval_options = build_mimic_env_options(library, &model, &device, None, None)?;
         let mut eval_env = ManagerBasedRlEnv::with_options(
             LinearTestPhysics::default(),
@@ -4335,7 +4335,7 @@ mod tests {
     fn persistent_probe_and_periodic_eval_envs_reuse_cleanly() -> Result<()> {
         ensure_plugins_registered();
         let device = surprise_engine::ForestEngine::default_device()?;
-        let mut env_cfg = humanoid_mimic_grounded();
+        let mut env_cfg = unitree_g1_mimic_grounded();
         for entry in &mut env_cfg.commands.terms {
             if entry.func == surprise_mimic::mdp::commands::FUNC_MOTION
                 && let Some(obj) = entry.params.as_object_mut()
@@ -4384,7 +4384,7 @@ mod tests {
             options,
         )?;
         let runner_cfg = crate::registry::resolve_task(
-            Some("Surprise-Mimic-Humanoid-Grounded-v0"),
+            Some(TASK_UNITREE_G1_GROUNDED),
             "g1",
             false,
             false,

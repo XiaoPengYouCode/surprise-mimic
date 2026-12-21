@@ -456,8 +456,7 @@ mod tests {
             mode: Some(SwanLabMode::Offline),
             ..SwanLabConfig::default()
         };
-        let meta =
-            serde_json::json!({ "task_id": "Surprise-Mimic-Humanoid-Flat-v0", "worlds": 2048 });
+        let meta = serde_json::json!({ "task_id": "Surprise-Mimic-Unitree-G1-Grounded-v0", "worlds": 2048 });
         let tracker = TrainingTracker::start(&cfg, "g1_mimic_unitree43", dir.path(), &meta)
             .expect("start offline tracker");
 

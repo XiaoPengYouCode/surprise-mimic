@@ -14,8 +14,7 @@ use surprise_lab::registry::{
 };
 use surprise_mimic::mdp::commands::FUNC_MOTION;
 use surprise_mimic::tracking_env_cfg::{
-    TASK_BENI_STUNTS, TASK_HUMANOID_FLAT, TASK_HUMANOID_GROUNDED, TASK_HUMANOID_PUSH,
-    TASK_RP1_GROUNDED, register_plugin,
+    TASK_BENI_STUNTS, TASK_ROBO_PARTY_RP1_GROUNDED, TASK_UNITREE_G1_GROUNDED, register_plugin,
 };
 use surprise_po::{HORIZON, LrScheduleCfg, PolicySpec, UPDATES, WORLDS};
 
@@ -63,9 +62,9 @@ fn default_task_id_for_robot(robot_id: &str) -> &'static str {
     {
         TASK_VELOCITY_SERIALLEG
     } else if robot_id.eq_ignore_ascii_case("rp1") {
-        TASK_RP1_GROUNDED
+        TASK_ROBO_PARTY_RP1_GROUNDED
     } else {
-        TASK_HUMANOID_FLAT
+        TASK_UNITREE_G1_GROUNDED
     }
 }
 
@@ -122,7 +121,7 @@ impl RunnerCfg {
     #[must_use]
     pub fn rp1_default() -> Self {
         Self {
-            experiment_name: Some("rp1_mimic_grounded".into()),
+            experiment_name: Some("robo_party_rp1_mimic_grounded".into()),
             default_data: Some("datasets/retargeted/roboparty_rp1".into()),
             ..Self::humanoid_default()
         }
@@ -437,22 +436,12 @@ fn runner_for_task(task_id: &str) -> RunnerCfg {
 }
 
 fn default_runner_for_task(task_id: &str) -> RunnerCfg {
-    if task_id.eq_ignore_ascii_case(TASK_HUMANOID_FLAT) {
+    if task_id.eq_ignore_ascii_case(TASK_UNITREE_G1_GROUNDED) {
         RunnerCfg {
-            experiment_name: Some("g1_mimic_flat".into()),
+            experiment_name: Some("unitree_g1_mimic_grounded".into()),
             ..RunnerCfg::humanoid_default()
         }
-    } else if task_id.eq_ignore_ascii_case(TASK_HUMANOID_GROUNDED) {
-        RunnerCfg {
-            experiment_name: Some("g1_mimic_grounded".into()),
-            ..RunnerCfg::humanoid_default()
-        }
-    } else if task_id.eq_ignore_ascii_case(TASK_HUMANOID_PUSH) {
-        RunnerCfg {
-            experiment_name: Some("g1_mimic_push".into()),
-            ..RunnerCfg::humanoid_default()
-        }
-    } else if task_id.eq_ignore_ascii_case(TASK_RP1_GROUNDED) {
+    } else if task_id.eq_ignore_ascii_case(TASK_ROBO_PARTY_RP1_GROUNDED) {
         RunnerCfg::rp1_default()
     } else if task_id.eq_ignore_ascii_case(TASK_BENI_STUNTS) {
         RunnerCfg::beni_default()
@@ -564,7 +553,8 @@ pub fn list_tasks() -> Vec<TaskSummary> {
 /// - Resolves `--task` from the Surprise Lab task registry (including plugin-provided tasks,
 ///   dynamically registered tasks, and legacy `Nabla-*` aliases), defaulting to
 ///   `Surprise-Mimic-Beni-Stunts-v0` for `--robot beni`, `Surprise-Velocity-SerialLeg-v0` for
-///   `serialleg`, and `Surprise-Mimic-Humanoid-Flat-v0` otherwise.
+///   `serialleg`, `Surprise-Mimic-Robo-Party-RP1-Grounded-v0` for `rp1`, and
+///   `Surprise-Mimic-Unitree-G1-Grounded-v0` otherwise.
 /// - When `play` is true (evaluation / recording), strips interval perturbations and sensor noise.
 /// - When `is_finetune` is true (`--init-policy`), adapts the LR schedule to `LrScheduleCfg::finetune`.
 pub fn resolve_task(

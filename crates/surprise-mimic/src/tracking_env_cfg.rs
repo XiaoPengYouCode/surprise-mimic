@@ -3,7 +3,7 @@
 //!
 //! Declares [`TrackingEnvCfg`], [`TrackingRewardsCfg`], and [`TrackingTerminationsCfg`] for
 //! compile-time-checked task composition and field-level customization, registers all `"mimic::*"`
-//! MDP terms and the four `Surprise-Mimic-*` presets into `surprise_lab`, and constructs
+//! MDP terms and the three `Surprise-Mimic-*` presets into `surprise_lab`, and constructs
 //! [`EnvBuildOptions`] wiring a [`MotionLibrary`] and base controller into
 //! [`surprise_lab::envs::ManagerBasedRlEnv`].
 
@@ -36,14 +36,10 @@ use surprise_lab::scene::InteractiveSceneCfg;
 use surprise_lab::sensors::SensorManagerCfg;
 use surprise_lab::terrains::TerrainCfg;
 
-/// Default clean humanoid whole-body motion tracking task on flat ground.
-pub const TASK_HUMANOID_FLAT: &str = "Surprise-Mimic-Humanoid-Flat-v0";
-/// Humanoid whole-body motion tracking with pelvis orientation and foot contact/landing shaping.
-pub const TASK_HUMANOID_GROUNDED: &str = "Surprise-Mimic-Humanoid-Grounded-v0";
-/// Humanoid whole-body motion tracking with BeyondMimic-style upright periodic push recovery.
-pub const TASK_HUMANOID_PUSH: &str = "Surprise-Mimic-Humanoid-Push-v0";
+/// Unitree G1 whole-body motion tracking with pelvis orientation and foot contact/landing shaping.
+pub const TASK_UNITREE_G1_GROUNDED: &str = "Surprise-Mimic-Unitree-G1-Grounded-v0";
 /// RoboParty RP1 whole-body motion tracking (grounded shaping, 50% mirroring, 70:30 LAFAN1:OmniXtreme).
-pub const TASK_RP1_GROUNDED: &str = "Surprise-Mimic-RP1-Grounded-v0";
+pub const TASK_ROBO_PARTY_RP1_GROUNDED: &str = "Surprise-Mimic-Robo-Party-RP1-Grounded-v0";
 /// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing absorption.
 pub const TASK_BENI_STUNTS: &str = "Surprise-Mimic-Beni-Stunts-v0";
 
@@ -284,12 +280,12 @@ pub struct TrackingEnvCfg {
 }
 
 impl TrackingEnvCfg {
-    /// Clean humanoid whole-body motion tracking on flat ground (`Surprise-Mimic-Humanoid-Flat-v0`).
+    /// Base humanoid whole-body motion tracking configuration on flat ground for preset composition.
     #[must_use]
     pub fn flat() -> Self {
         let sim = SimCfg::default();
         Self {
-            task_id: TASK_HUMANOID_FLAT.into(),
+            task_id: "Surprise-Mimic-Flat-v0".into(),
             sim,
             scene: InteractiveSceneCfg::default(),
             terrain: TerrainCfg::Plane,
@@ -335,33 +331,23 @@ impl TrackingEnvCfg {
         }
     }
 
-    /// Humanoid whole-body motion tracking with pelvis and foot orientation shaping
-    /// (`Surprise-Mimic-Humanoid-Grounded-v0`).
+    /// Unitree G1 whole-body motion tracking with pelvis and foot orientation shaping
+    /// (`Surprise-Mimic-Unitree-G1-Grounded-v0`).
     #[must_use]
-    pub fn grounded() -> Self {
+    pub fn unitree_g1_grounded() -> Self {
         let mut cfg = Self::flat();
-        cfg.task_id = TASK_HUMANOID_GROUNDED.into();
+        cfg.task_id = TASK_UNITREE_G1_GROUNDED.into();
         cfg.enable_grounded_shaping();
-        cfg
-    }
-
-    /// Humanoid motion tracking with BeyondMimic-style upright periodic push recovery
-    /// (`Surprise-Mimic-Humanoid-Push-v0`).
-    #[must_use]
-    pub fn push() -> Self {
-        let mut cfg = Self::flat();
-        cfg.task_id = TASK_HUMANOID_PUSH.into();
-        cfg.enable_upright_push();
         cfg
     }
 
     /// RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping,
     /// 50% on-the-fly sagittal mirroring, and 70:30 LAFAN1:OmniXtreme group sampling
-    /// (`Surprise-Mimic-RP1-Grounded-v0`).
+    /// (`Surprise-Mimic-Robo-Party-RP1-Grounded-v0`).
     #[must_use]
-    pub fn rp1_grounded() -> Self {
-        let mut cfg = Self::grounded();
-        cfg.task_id = TASK_RP1_GROUNDED.into();
+    pub fn robo_party_rp1_grounded() -> Self {
+        let mut cfg = Self::unitree_g1_grounded();
+        cfg.task_id = TASK_ROBO_PARTY_RP1_GROUNDED.into();
         cfg
     }
 
@@ -510,38 +496,20 @@ pub fn register_plugin() {
     PLUGIN_INIT.call_once(|| {
         mdp::register_terms();
         let _ = register_env_task(
-            TASK_HUMANOID_FLAT,
-            "Humanoid whole-body motion tracking on flat ground (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
+            TASK_UNITREE_G1_GROUNDED,
+            "Unitree G1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
             "g1",
             |play| {
-                let cfg = TrackingEnvCfg::flat();
+                let cfg = TrackingEnvCfg::unitree_g1_grounded();
                 Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
             },
         );
         let _ = register_env_task(
-            TASK_HUMANOID_GROUNDED,
-            "Humanoid whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
-            "g1",
-            |play| {
-                let cfg = TrackingEnvCfg::grounded();
-                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
-            },
-        );
-        let _ = register_env_task(
-            TASK_HUMANOID_PUSH,
-            "Humanoid whole-body tracking with BeyondMimic-style upright periodic push_robot recovery (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
-            "g1",
-            |play| {
-                let cfg = TrackingEnvCfg::push();
-                Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
-            },
-        );
-        let _ = register_env_task(
-            TASK_RP1_GROUNDED,
+            TASK_ROBO_PARTY_RP1_GROUNDED,
             "RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping (50% mirroring, 70:30 LAFAN1:OmniXtreme)",
             "rp1",
             |play| {
-                let cfg = TrackingEnvCfg::rp1_grounded();
+                let cfg = TrackingEnvCfg::robo_party_rp1_grounded();
                 Ok(if play { cfg.into_play() } else { cfg.into_env_cfg() })
             },
         );
@@ -557,31 +525,19 @@ pub fn register_plugin() {
     });
 }
 
-/// Clean humanoid whole-body motion tracking on flat ground (`Surprise-Mimic-Humanoid-Flat-v0`).
+/// Unitree G1 whole-body motion tracking with pelvis and foot orientation shaping
+/// (`Surprise-Mimic-Unitree-G1-Grounded-v0`).
 #[must_use]
-pub fn humanoid_mimic_flat() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::flat().into_env_cfg()
-}
-
-/// Humanoid whole-body motion tracking with pelvis and foot orientation shaping
-/// (`Surprise-Mimic-Humanoid-Grounded-v0`).
-#[must_use]
-pub fn humanoid_mimic_grounded() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::grounded().into_env_cfg()
-}
-
-/// Humanoid motion tracking with BeyondMimic-style upright periodic push recovery
-/// (`Surprise-Mimic-Humanoid-Push-v0`).
-#[must_use]
-pub fn humanoid_mimic_push() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::push().into_env_cfg()
+pub fn unitree_g1_mimic_grounded() -> ManagerBasedRlEnvCfg {
+    TrackingEnvCfg::unitree_g1_grounded().into_env_cfg()
 }
 
 /// RoboParty RP1 whole-body motion tracking with pelvis/foot orientation shaping,
-/// 50% on-the-fly mirroring, and 70:30 LAFAN1:OmniXtreme sampling (`Surprise-Mimic-RP1-Grounded-v0`).
+/// 50% on-the-fly mirroring, and 70:30 LAFAN1:OmniXtreme sampling
+/// (`Surprise-Mimic-Robo-Party-RP1-Grounded-v0`).
 #[must_use]
-pub fn rp1_mimic_grounded() -> ManagerBasedRlEnvCfg {
-    TrackingEnvCfg::rp1_grounded().into_env_cfg()
+pub fn robo_party_rp1_mimic_grounded() -> ManagerBasedRlEnvCfg {
+    TrackingEnvCfg::robo_party_rp1_grounded().into_env_cfg()
 }
 
 /// Wheeled-legged Beni stunt tracking with upper-body clearance guard and soft-landing bonuses
@@ -702,12 +658,16 @@ mod tests {
     }
 
     #[test]
-    fn tracking_env_cfg_all_four_presets_validate_and_roundtrip_json() -> TestResult<()> {
+    fn tracking_env_cfg_all_presets_validate_and_roundtrip_json() -> TestResult<()> {
         let presets = [
-            (TrackingEnvCfg::flat(), humanoid_mimic_flat()),
-            (TrackingEnvCfg::grounded(), humanoid_mimic_grounded()),
-            (TrackingEnvCfg::push(), humanoid_mimic_push()),
-            (TrackingEnvCfg::rp1_grounded(), rp1_mimic_grounded()),
+            (
+                TrackingEnvCfg::unitree_g1_grounded(),
+                unitree_g1_mimic_grounded(),
+            ),
+            (
+                TrackingEnvCfg::robo_party_rp1_grounded(),
+                robo_party_rp1_mimic_grounded(),
+            ),
             (TrackingEnvCfg::beni_stunts(), beni_stunts()),
         ];
 
