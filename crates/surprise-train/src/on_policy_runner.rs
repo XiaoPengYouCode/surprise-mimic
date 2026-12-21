@@ -960,8 +960,20 @@ impl PersistentMotionProbeEnv {
             .commands()
             .first_of_type::<MotionCommand>()
             .ok_or_else(|| Error::Invalid("missing MotionCommand for probe rollout".into()))?;
+        let mirror_enabled = motion_cmd.mirror_enabled();
         let library = motion_cmd.library().clone();
         let mut probe_cfg = train_env.env_cfg().clone().into_play();
+        if mirror_enabled {
+            // `into_play()` zeros `mirror_prob`; restore it so `MotionCommand` builds mirror
+            // lookup tables required when `ProbeSchedule` requests mirrored probe starts.
+            for entry in &mut probe_cfg.commands.terms {
+                if entry.func == surprise_mimic::mdp::commands::FUNC_MOTION
+                    && let Some(obj) = entry.params.as_object_mut()
+                {
+                    obj.insert("mirror_prob".into(), json!(0.5));
+                }
+            }
+        }
         disable_timeout_for_clip_eval(&mut probe_cfg);
         probe_cfg.metrics.terms.clear();
         let options = build_mimic_env_options(
@@ -4290,7 +4302,14 @@ mod tests {
     fn persistent_probe_and_periodic_eval_envs_reuse_cleanly() -> Result<()> {
         ensure_plugins_registered();
         let device = surprise_engine::ForestEngine::default_device()?;
-        let env_cfg = humanoid_mimic_grounded();
+        let mut env_cfg = humanoid_mimic_grounded();
+        for entry in &mut env_cfg.commands.terms {
+            if entry.func == surprise_mimic::mdp::commands::FUNC_MOTION
+                && let Some(obj) = entry.params.as_object_mut()
+            {
+                obj.insert("mirror_prob".into(), json!(0.5));
+            }
+        }
         let engine_model: surprise_model::EngineModel = serde_json::from_str(include_str!(
             "../../surprise-layout/tests/fixtures/g1_model.json"
         ))
@@ -4342,11 +4361,12 @@ mod tests {
         let spec = crate::policy_spec_for_env(&train_env, &runner_cfg)?;
         let learner = Learner::with_spec(0, spec, &device)?;
 
-        let mut probes = ProbeSchedule::new(&lib.clips, 0)?;
-        assert_eq!(probes.tile_count(), 2);
-        let mut probe_env = PersistentMotionProbeEnv::new(&train_env, None, probes.tile_count())?;
+        let mut probes = ProbeSchedule::new_mirrored(&lib.clips, 0, true)?;
+        assert_eq!(probes.tile_count(), 4);
+        let mut probe_env = PersistentMotionProbeEnv::new(&train_env, None, 2)?;
 
-        // Run twice with different starts/horizons to verify full reuse without rebuilding.
+        // Run twice with mixed unmirrored & mirrored starts/horizons to verify mirror-table
+        // preservation across `into_play()` and full reuse without rebuilding.
         let draw_1 = vec![
             ProbeStart {
                 start: 0,
@@ -4358,7 +4378,7 @@ mod tests {
                 start: 40,
                 clip_start: 40,
                 stop_steps: 8,
-                mirrored: false,
+                mirrored: true,
             },
         ];
         let (steps_1, fell_1) = probe_env.run(&learner, &draw_1)?;
@@ -4367,7 +4387,7 @@ mod tests {
         assert!(steps_1[0] <= 10);
         assert!(steps_1[1] <= 8);
 
-        let draw_2 = probes.draw_with_stops(probes.tile_count());
+        let draw_2 = probes.draw_with_stops(2);
         let (steps_2, fell_2) = probe_env.run(&learner, &draw_2)?;
         assert_eq!(steps_2.len(), 2);
         assert_eq!(fell_2.len(), 2);
