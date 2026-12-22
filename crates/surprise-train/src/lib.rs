@@ -9,10 +9,10 @@ pub mod registry;
 pub mod sampler;
 pub mod signal;
 pub mod sim_engine;
-pub mod swanlab;
+pub mod tracker;
 
 pub use error::{Error, Result};
-pub use swanlab::{SwanLabConfig, SwanLabMode};
+pub use tracker::{TrackerConfig, TrackerMode};
 
 use crate::registry::{RunnerCfg, RunnerOverrides};
 use crate::sim_engine::SimEngine;

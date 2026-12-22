@@ -3868,6 +3868,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mime"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5567,6 +5583,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "surprise-board-protocol"
+version = "0.1.0"
+source = "git+https://github.com/XiaoPengYouCode/surprise-board.git?branch=main#92067b6b16363937b6b6b245d53fc0febd6181ac"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "surprise-board-sdk"
+version = "0.1.0"
+source = "git+https://github.com/XiaoPengYouCode/surprise-board.git?branch=main#92067b6b16363937b6b6b245d53fc0febd6181ac"
+dependencies = [
+ "flate2",
+ "mime_guess",
+ "serde",
+ "serde_json",
+ "surprise-board-protocol",
+ "thiserror 2.0.21",
+ "ulid",
+ "ureq 3.6.0",
+]
+
+[[package]]
 name = "surprise-codegen"
 version = "0.1.0"
 dependencies = [
@@ -5691,6 +5733,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "surprise-board-sdk",
  "surprise-codegen",
  "surprise-engine",
  "surprise-lab",
@@ -5699,23 +5742,8 @@ dependencies = [
  "surprise-model",
  "surprise-po",
  "surprise-random",
- "swanlab-sdk",
  "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "swanlab-sdk"
-version = "0.1.0"
-source = "git+https://github.com/XiaoPengYouCode/swanlab-sdk-rs.git?branch=main#744bb60e93511873a1dcd7f2e991fda8bbd44561"
-dependencies = [
- "chrono",
- "percent-encoding",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ureq 3.6.0",
- "url",
 ]
 
 [[package]]
@@ -6383,6 +6411,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ulid"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
+dependencies = [
+ "rand 0.9.5",
+ "web-time",
+]
+
+[[package]]
 name = "uncased"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6390,6 +6428,12 @@ checksum = "e1b88fcfe09e89d3866a5c11019378088af2d24c3fbd4f0543f96b479ec90697"
 dependencies = [
  "version_check",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

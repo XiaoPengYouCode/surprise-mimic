@@ -53,9 +53,8 @@ pub enum Error {
     Tracking(#[from] surprise_mimic::Error),
     #[error("{0}")]
     Learner(#[from] surprise_po::Error),
-    #[cfg(feature = "swanlab")]
-    #[error("SwanLab error: {0}")]
-    SwanLab(#[from] swanlab_sdk::Error),
+    #[error("Tracker error: {0}")]
+    Tracker(#[from] surprise_board_sdk::Error),
 }
 
 impl From<burn::backend::ExecutionError> for Error {

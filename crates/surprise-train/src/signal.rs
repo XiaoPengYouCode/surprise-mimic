@@ -7,7 +7,7 @@
 //!   notice to `stderr`, and resets that signal's disposition to `SIG_DFL` so a second signal forces
 //!   immediate termination (preventing shutdown hangs or re-entrant signal cascades).
 //! - Training, probe, and evaluation loops poll [`check_interrupted`] at safe boundaries and return
-//!   [`crate::Error::Interrupted`], allowing the runner to flush and mark the SwanLab run `ABORTED`
+//!   [`crate::Error::Interrupted`], allowing the runner to flush and mark the tracked run `killed`
 //!   before exiting with POSIX status `128 + signum` (`130` for `SIGINT`, `143` for `SIGTERM`).
 
 use std::fmt;

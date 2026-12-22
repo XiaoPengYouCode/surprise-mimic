@@ -12,7 +12,7 @@ use crate::continuation::TrainingRun;
 use crate::registry::{ResolvedTask, is_motion_tracking_cfg};
 use crate::sampler::{ProbeSchedule, ProbeStart, SAMPLER_BIN_FRAMES, Sampler};
 use crate::sim_engine::SimEngine;
-use crate::swanlab::{CurriculumMetrics, SwanLabConfig, TrainingTracker, UpdateMetrics};
+use crate::tracker::{CurriculumMetrics, TrackerConfig, TrainingTracker, UpdateMetrics};
 use crate::{Error, Result, RobotConfig};
 use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
 use serde_json::json;
@@ -1108,7 +1108,7 @@ struct PeriodicEvalReport {
 }
 
 impl PeriodicEvalReport {
-    fn swanlab_metrics(&self) -> BTreeMap<String, f64> {
+    fn tracker_metrics(&self) -> BTreeMap<String, f64> {
         let mut out = BTreeMap::new();
         out.insert("survival_rate".to_owned(), self.survival_rate);
         out.insert("mean_alive_frac".to_owned(), self.mean_alive_frac);
@@ -1558,7 +1558,7 @@ fn train_impl(
         });
     crate::signal::check_interrupted()?;
     let tracker = TrainingTracker::start(
-        &SwanLabConfig::default(),
+        &TrackerConfig::default(),
         &default_exp_name,
         &out,
         &run_meta,
@@ -1748,7 +1748,6 @@ fn train_impl(
                         elapsed_probe,
                     );
                     eprintln!("{probe_line}");
-                    tracker.log_line(it, &probe_line);
                 }
             }
 
@@ -1838,7 +1837,6 @@ fn train_impl(
                     step_s,
                 );
                 eprintln!("{summary_line}");
-                tracker.log_line(it, &summary_line);
             }
             if it == 0 || (it + 1).is_multiple_of(500) || it + 1 == until {
                 let ckpt_path = out.join(format!("model_{it}.bpk"));
@@ -1864,8 +1862,8 @@ fn train_impl(
                     }
                 };
                 let report = evaluator.run(&run.learner)?;
-                let eval_scalars = report.swanlab_metrics();
-                tracker.log_eval(it, &eval_scalars);
+                let eval_scalars = report.tracker_metrics();
+                tracker.log_eval(it, elapsed_s, run.learner.env_steps(), &eval_scalars);
                 let jnt_err = report
                     .metrics
                     .get("tracking/joint_abs_err")
@@ -1885,7 +1883,6 @@ fn train_impl(
                     report.eval_s,
                 );
                 eprintln!("{eval_line}");
-                tracker.log_line(it, &eval_line);
                 let mut eval_log = OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -4125,7 +4122,7 @@ mod tests {
         assert_eq!(rep_1.survived_clips, rep_2.survived_clips);
         assert!((rep_1.mean_episode_return - rep_2.mean_episode_return).abs() < 1e-5);
         assert!((rep_1.mean_step_reward - rep_2.mean_step_reward).abs() < 1e-5);
-        let sl = rep_1.swanlab_metrics();
+        let sl = rep_1.tracker_metrics();
         assert!(sl.contains_key("survival_rate"));
         assert!(sl.contains_key("mean_alive_frac"));
         assert!(sl.contains_key("mean_step_reward"));
