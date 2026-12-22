@@ -380,6 +380,7 @@ struct DualStreamStepObs {
     history_frames: Tensor<2>,
     dynamic_goal: Tensor<2>,
     latent: Tensor<2>,
+    decoder_prods: Option<Vec<Tensor<2>>>,
 }
 
 enum StepActorObs {
@@ -620,7 +621,8 @@ impl BpttRolloutCollector {
                 PolicyArch::MimicDualStream => {
                     let history = required_obs(obs, "history")?;
                     let goal = required_obs(obs, "goal")?;
-                    let step_out = learner.act_with_latent_compact(history, goal)?;
+                    let step_out =
+                        learner.act_with_latent_compact_with_cache(history, goal, t > 0)?;
                     history_seq.push(step_out.history_frames.clone().cast(storage));
                     goal_seq.push(step_out.goal_compact.cast(storage));
                     (
@@ -630,6 +632,7 @@ impl BpttRolloutCollector {
                             history_frames: step_out.history_frames,
                             dynamic_goal: step_out.dynamic_goal,
                             latent: step_out.latent.inner(),
+                            decoder_prods: step_out.decoder_prods,
                         })),
                     )
                 }
@@ -759,10 +762,11 @@ impl BpttRolloutCollector {
                                 "missing history gap zero buffer in BPTT backward".into(),
                             )
                         })?;
-                        let (d_hist, d_dyn_goal) = learner.actor_vjp_from_latent_compact(
+                        let (d_hist, d_dyn_goal) = learner.actor_vjp_from_latent_compact_cached(
                             &dual.history_frames,
                             &dual.latent,
                             &dual.dynamic_goal,
+                            dual.decoder_prods.as_deref(),
                             &clipped_ga,
                             gap_zeros,
                         )?;

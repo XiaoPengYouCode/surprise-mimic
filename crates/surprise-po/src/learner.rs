@@ -110,6 +110,7 @@ pub struct CompactActorStep {
     pub history_frames: Tensor<2>,
     pub goal_compact: Tensor<2>,
     pub dynamic_goal: Tensor<2>,
+    pub decoder_prods: Option<Vec<Tensor<2>>>,
 }
 
 /// A time-major rollout consumed by one feed-forward learner update (non-Mimic tasks).
@@ -612,6 +613,17 @@ impl Learner {
         history: &Tensor<2>,
         goal: &Tensor<2>,
     ) -> Result<CompactActorStep> {
+        self.act_with_latent_compact_with_cache(history, goal, false)
+    }
+
+    /// Like [`Self::act_with_latent_compact`], optionally saving decoder pre-activations (`prod`)
+    /// for analytical VJP reuse in [`Self::actor_vjp_from_latent_compact_cached`].
+    pub fn act_with_latent_compact_with_cache(
+        &self,
+        history: &Tensor<2>,
+        goal: &Tensor<2>,
+        save_decoder_prods: bool,
+    ) -> Result<CompactActorStep> {
         self.check_actor_inputs(history, goal)?;
         let static_dim = self.spec.static_goal_dim();
         let history_frames = policy_frames(history, self.spec.hist_channels());
@@ -621,15 +633,27 @@ impl Learner {
             .actor
             .encode_frames(&static_goal, self.precision)
             .without_autodiff();
-        let action =
-            self.actor
-                .decode_frames(&latent, &history_frames, &dynamic_goal, self.precision);
+        let (action, decoder_prods) = if save_decoder_prods {
+            let (action, prods) = self.actor.decode_frames_saving_prods(
+                &latent,
+                &history_frames,
+                &dynamic_goal,
+                self.precision,
+            );
+            (action, Some(prods))
+        } else {
+            let action =
+                self.actor
+                    .decode_frames(&latent, &history_frames, &dynamic_goal, self.precision);
+            (action, None)
+        };
         Ok(CompactActorStep {
             action,
             latent,
             history_frames,
             goal_compact: goal.clone(),
             dynamic_goal,
+            decoder_prods,
         })
     }
 
@@ -881,6 +905,34 @@ impl Learner {
         cotangent: &Tensor<2>,
         zeros_gap: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {
+        self.actor_vjp_from_latent_compact_cached(
+            history_frames,
+            latent,
+            dynamic_goal,
+            None,
+            cotangent,
+            zeros_gap,
+        )
+    }
+
+    /// Like [`Self::actor_vjp_from_latent_compact`], reusing forward-cached `decoder_prods` for an
+    /// autodiff-free analytical VJP on Metal when available, and falling back to Burn autodiff
+    /// otherwise.
+    pub fn actor_vjp_from_latent_compact_cached(
+        &self,
+        history_frames: &Tensor<2>,
+        latent: &Tensor<2>,
+        dynamic_goal: &Tensor<2>,
+        decoder_prods: Option<&[Tensor<2>]>,
+        cotangent: &Tensor<2>,
+        zeros_gap: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        if self.spec.arch() != PolicyArch::MimicDualStream {
+            return Err(Error::UnsupportedArch {
+                expected: "MimicDualStream",
+                actual: format!("{:?}", self.spec.arch()),
+            });
+        }
         let batch = history_frames.dims()[0];
         let compact_hist = FRAMES * self.spec.hist_channels();
         if history_frames.dims() != [batch, compact_hist] {
@@ -910,6 +962,16 @@ impl Learner {
                 expected: format!("[{batch}, {}]", self.spec.joints),
                 actual: format!("{:?}", cotangent.dims()),
             });
+        }
+        if let Some(prods) = decoder_prods
+            && let Some(d_in) =
+                self.actor
+                    .decode_input_vjp_from_prods(prods, cotangent, self.precision)
+        {
+            let d_h_compact = d_in.clone().slice_dim(1, LATENT..LATENT + compact_hist);
+            let d_dg = d_in.slice_dim(1, LATENT + compact_hist..LATENT + compact_hist + TAIL);
+            let d_h = expand_policy_frame_grad(&d_h_compact, self.spec.hist_channels(), zeros_gap);
+            return Ok((d_h, d_dg));
         }
         let h = history_frames
             .clone()
@@ -2219,6 +2281,7 @@ mod tests {
             );
 
             let compact = learner.act_with_latent_compact(&h, &g)?;
+            assert!(compact.decoder_prods.is_none());
             let gap_zeros = learner.history_gap_zeros(n, d);
             let (compact_dh, compact_ddyn) = learner.actor_vjp_from_latent_compact(
                 &compact.history_frames,
@@ -2231,14 +2294,55 @@ mod tests {
                 .abs()
                 .max()
                 .into_scalar::<f32>();
-            let c_dh_err = (compact_dh - actual_dh).abs().max().into_scalar::<f32>();
-            let c_ddyn_err = (compact_ddyn - actual_ddyn)
+            let c_dh_err = (compact_dh - actual_dh.clone())
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            let c_ddyn_err = (compact_ddyn - actual_ddyn.clone())
                 .abs()
                 .max()
                 .into_scalar::<f32>();
             assert!(
                 c_act_err < 1e-6 && c_dh_err < 1e-6 && c_ddyn_err < 1e-6,
                 "precision={precision:?}: compact mismatch act={c_act_err} dh={c_dh_err} ddyn={c_ddyn_err}"
+            );
+
+            let cached = learner.act_with_latent_compact_with_cache(&h, &g, true)?;
+            let prods = cached
+                .decoder_prods
+                .as_deref()
+                .expect("cached decoder prods");
+            assert_eq!(prods.len(), 2);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+            if matches!(
+                d.clone().without_autodiff().as_dispatch(),
+                burn_dispatch::DispatchDevice::Cube(cubecl::Device::Metal(_))
+            ) {
+                assert!(
+                    learner
+                        .actor
+                        .decode_input_vjp_from_prods(prods, &cotangent, precision)
+                        .is_some(),
+                    "precision={precision:?}: expected analytical Metal VJP fast path"
+                );
+            }
+            let (cached_dh, cached_ddyn) = learner.actor_vjp_from_latent_compact_cached(
+                &cached.history_frames,
+                &cached.latent,
+                &cached.dynamic_goal,
+                Some(prods),
+                &cotangent,
+                &gap_zeros,
+            )?;
+            let cached_act_err = (cached.action - expected_action_ref)
+                .abs()
+                .max()
+                .into_scalar::<f32>();
+            let cached_dh_err = (cached_dh - actual_dh).abs().max().into_scalar::<f32>();
+            let cached_ddyn_err = (cached_ddyn - actual_ddyn).abs().max().into_scalar::<f32>();
+            assert!(
+                cached_act_err == 0.0 && cached_dh_err == 0.0 && cached_ddyn_err == 0.0,
+                "precision={precision:?}: cached analytical VJP mismatch act={cached_act_err} dh={cached_dh_err} ddyn={cached_ddyn_err}"
             );
         }
 

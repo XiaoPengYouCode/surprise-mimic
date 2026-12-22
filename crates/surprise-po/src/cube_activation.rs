@@ -300,6 +300,35 @@ fn run_backward(
     (grad_input, grad_lin_bias, grad_gain, grad_bias)
 }
 
+/// Analytical input VJP for [`apply_fused`] (`parameter_grads = false`), reusing saved `prod`.
+pub(super) fn input_vjp_fused(
+    input: &Tensor<2>,
+    lin_bias: &Tensor<2>,
+    gain: &Tensor<2>,
+    norm_bias: &Tensor<2>,
+    output_grad: &Tensor<2>,
+) -> Tensor<2> {
+    let to_c = |t: &Tensor<2>| {
+        into_contiguous(
+            t.clone()
+                .without_autodiff()
+                .try_into_primitive::<Wgpu>()
+                .expect("native Metal tensor"),
+        )
+    };
+    let (dx, _, _, _) = run_backward(
+        to_c(input),
+        to_c(lin_bias),
+        to_c(gain),
+        to_c(norm_bias),
+        to_c(output_grad),
+        true,
+        true,
+        false,
+    );
+    Tensor::from_primitive::<Wgpu>(dx)
+}
+
 #[derive(Debug)]
 struct LayerNormSiluFused;
 

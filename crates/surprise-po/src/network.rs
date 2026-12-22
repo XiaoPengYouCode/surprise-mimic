@@ -154,6 +154,20 @@ fn cast_if_needed(tensor: Tensor<2>, precision: DType) -> Tensor<2> {
     }
 }
 
+impl Layer {
+    fn weight_for(&self, precision: DType) -> Tensor<2> {
+        if self.weight.value.dtype() == precision {
+            self.weight.value.clone()
+        } else if precision == DType::BF16 && !self.weight.value.is_autodiff() {
+            self.weight_bf16
+                .get_or_init(|| self.weight.value.clone().cast(DType::BF16))
+                .clone()
+        } else {
+            self.weight.value.clone().cast(precision)
+        }
+    }
+}
+
 impl Mlp {
     fn new(
         name: &str,
@@ -256,17 +270,7 @@ impl Mlp {
     fn apply(&self, input: &Tensor<2>, precision: DType) -> Tensor<2> {
         let mut x = input.clone();
         for layer in &self.0 {
-            let weight = if layer.weight.value.dtype() == precision {
-                layer.weight.value.clone()
-            } else if precision == DType::BF16 && !layer.weight.value.is_autodiff() {
-                layer
-                    .weight_bf16
-                    .get_or_init(|| layer.weight.value.clone().cast(DType::BF16))
-                    .clone()
-            } else {
-                layer.weight.value.clone().cast(precision)
-            };
-            let prod = cast_if_needed(x, precision).matmul(weight);
+            let prod = cast_if_needed(x, precision).matmul(layer.weight_for(precision));
             x = if let Some((gain, bias)) = &layer.norm {
                 normalized_silu_fused(prod, &layer.bias.value, &gain.value, &bias.value, precision)
             } else {
@@ -274,6 +278,78 @@ impl Mlp {
             };
         }
         x
+    }
+
+    fn apply_saving_prods(
+        &self,
+        input: &Tensor<2>,
+        precision: DType,
+    ) -> (Tensor<2>, Vec<Tensor<2>>) {
+        let mut x = input.clone();
+        let mut prods = Vec::with_capacity(self.0.len().saturating_sub(1));
+        for layer in &self.0 {
+            let prod = cast_if_needed(x, precision).matmul(layer.weight_for(precision));
+            x = if let Some((gain, bias)) = &layer.norm {
+                prods.push(prod.clone().without_autodiff());
+                normalized_silu_fused(prod, &layer.bias.value, &gain.value, &bias.value, precision)
+            } else {
+                cast_if_needed(prod, DType::F32) + layer.bias.value.clone()
+            };
+        }
+        (x, prods)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    fn input_vjp_from_prods(
+        &self,
+        prods: &[Tensor<2>],
+        cotangent: &Tensor<2>,
+        precision: DType,
+    ) -> Option<Tensor<2>> {
+        let mut g = cast_if_needed(cotangent.clone().without_autodiff(), precision);
+        let mut prod_idx = prods.len();
+        for layer in self.0.iter().rev() {
+            if layer.weight.value.is_autodiff() {
+                return None;
+            }
+            if let Some((gain, bias)) = &layer.norm {
+                prod_idx = prod_idx.checked_sub(1)?;
+                let prod = &prods[prod_idx];
+                if prod.dims() != g.dims()
+                    || !crate::cube_activation::supported_fused(
+                        prod,
+                        &layer.bias.value,
+                        &gain.value,
+                        &bias.value,
+                        g.dtype(),
+                    )
+                {
+                    return None;
+                }
+                g = crate::cube_activation::input_vjp_fused(
+                    prod,
+                    &layer.bias.value,
+                    &gain.value,
+                    &bias.value,
+                    &g,
+                );
+            }
+            g = cast_if_needed(g, precision).matmul(layer.weight_for(precision).transpose());
+        }
+        if prod_idx != 0 {
+            return None;
+        }
+        Some(cast_if_needed(g, DType::F32))
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal")))]
+    fn input_vjp_from_prods(
+        &self,
+        _prods: &[Tensor<2>],
+        _cotangent: &Tensor<2>,
+        _precision: DType,
+    ) -> Option<Tensor<2>> {
+        None
     }
 }
 
@@ -562,6 +638,51 @@ impl Actor {
             ),
             ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
                 unreachable!("decode_frames() is only valid for MimicDualStream actors")
+            }
+        }
+    }
+
+    pub(crate) fn decode_frames_saving_prods(
+        &self,
+        latent: &Tensor<2>,
+        hist_frames: &Tensor<2>,
+        tail: &Tensor<2>,
+        precision: DType,
+    ) -> (Tensor<2>, Vec<Tensor<2>>) {
+        match &self.core {
+            ActorCore::DualStream { decoder, .. } => decoder.apply_saving_prods(
+                &Tensor::cat(
+                    vec![
+                        cast_if_needed(latent.clone(), precision),
+                        cast_if_needed(hist_frames.clone(), precision),
+                        cast_if_needed(tail.clone(), precision),
+                    ],
+                    1,
+                ),
+                precision,
+            ),
+            ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
+                unreachable!(
+                    "decode_frames_saving_prods() is only valid for MimicDualStream actors"
+                )
+            }
+        }
+    }
+
+    pub(crate) fn decode_input_vjp_from_prods(
+        &self,
+        prods: &[Tensor<2>],
+        cotangent: &Tensor<2>,
+        precision: DType,
+    ) -> Option<Tensor<2>> {
+        match &self.core {
+            ActorCore::DualStream { decoder, .. } => {
+                decoder.input_vjp_from_prods(prods, cotangent, precision)
+            }
+            ActorCore::FeedForward { .. } | ActorCore::Recurrent { .. } => {
+                unreachable!(
+                    "decode_input_vjp_from_prods() is only valid for MimicDualStream actors"
+                )
             }
         }
     }
