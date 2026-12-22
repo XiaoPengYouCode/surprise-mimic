@@ -291,6 +291,7 @@ struct FusedTrackingObs {
     critic_group: Option<String>,
     command_name: Option<String>,
     joint_offset: Tensor<1>,
+    torso_chain: Option<Tensor<2>>,
     nj: usize,
     torso_body_id: usize,
     torso_tracked: usize,
@@ -407,27 +408,18 @@ impl FusedObsEvaluator for FusedTrackingObs {
                 return Ok(None);
             }
         }
-        let fk_opt = if d_goal.is_some() {
-            let Some(fk) = view.kinematics_leaves()? else {
-                return Ok(None);
-            };
-            Some(fk)
-        } else {
-            None
-        };
         let torso_mirror_tracked = cmd
             .mirror_tables()
             .map_or(self.torso_tracked, |t| t.torso_mirror_tracked());
         let inputs = surprise_engine::TrackingObsVjpInputs {
             qpos: &view.next.qpos,
-            xquat: fk_opt.map(|fk| &fk.xquat),
+            torso_chain: self.torso_chain.as_ref(),
             ref_bodies_lib: &cmd.library().bodies,
             frames: cmd.frames_gpu(),
             mirrored: cmd.mirrored_gpu(),
             d_history,
             d_goal,
             nj: self.nj,
-            torso_body_id: self.torso_body_id,
             torso_tracked: self.torso_tracked,
             torso_mirror_tracked,
         };
@@ -439,7 +431,7 @@ impl FusedObsEvaluator for FusedTrackingObs {
             d_qvel: out.d_qvel,
             d_previous: out.d_previous,
             d_xpos: None,
-            d_xquat: out.d_xquat,
+            d_xquat: None,
             d_cvel: None,
             d_subtree_com: None,
         }))
@@ -521,12 +513,57 @@ fn try_compile_fused_tracking_obs(
     let offset_vals: Vec<f32> = ctx.model.offset.iter().map(|&x| x as f32).collect();
     let joint_offset = Tensor::from_data(TensorData::new(offset_vals, [nj]), ctx.device);
 
+    // Pack the short root-to-torso kinematic chain `[chain_len, 8]` so `tracking_obs_vjp`
+    // folds torso orientation gradients directly into `d_qpos` without launching full-body
+    // `kinematics_vjp`.
+    let mut chain_ids = Vec::new();
+    let mut cur = ctx.model.torso;
+    while cur != 0 {
+        chain_ids.push(cur);
+        cur = ctx.model.links[cur].parent;
+    }
+    chain_ids.reverse();
+    let torso_chain = if chain_ids.is_empty() {
+        None
+    } else {
+        let mut chain_vals = Vec::with_capacity(chain_ids.len() * 8);
+        for &id in &chain_ids {
+            let link = &ctx.model.links[id];
+            let rnorm = link
+                .rotation
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let anorm = link
+                .axis
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            chain_vals.push((id + 6) as f32);
+            for v in link.rotation {
+                chain_vals.push((v / rnorm) as f32);
+            }
+            for v in link.axis {
+                chain_vals.push((v / anorm) as f32);
+            }
+        }
+        Some(Tensor::from_data(
+            TensorData::new(chain_vals, [chain_ids.len(), 8]),
+            ctx.device,
+        ))
+    };
+
     Ok(Some(Arc::new(FusedTrackingObs {
         history_group,
         goal_group,
         critic_group,
         command_name,
         joint_offset,
+        torso_chain,
         nj,
         torso_body_id: ctx.model.torso + 1,
         torso_tracked: cmd.torso_tracked(),

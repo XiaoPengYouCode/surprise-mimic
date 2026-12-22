@@ -1837,14 +1837,9 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
     let q_leaf = qpos.clone().inner().autodiff().require_grad();
     let v_leaf = qvel.clone().inner().autodiff().require_grad();
     let p_leaf = prev.clone().inner().autodiff().require_grad();
-    let xq_leaf = xquat.clone().inner().autodiff().require_grad();
     let diff_state = make_state(q_leaf.clone(), v_leaf.clone(), p_leaf.clone());
-    let diff_fk = KinematicsLeaves {
-        xpos: xpos.clone().inner().autodiff().require_grad(),
-        xquat: xq_leaf.clone(),
-        cvel: cvel.clone().inner().autodiff().require_grad(),
-        subtree_com: subtree_com.clone().inner().autodiff().require_grad(),
-    };
+    // Pass `fk = None` so reference Burn autodiff differentiates `motion_goal` straight through
+    // `Kinematics::torso_pose(&q_leaf)` into `q_leaf`, matching the fused analytical torso-chain VJP.
     let diff_view = EnvView::new(
         &model,
         &d,
@@ -1862,7 +1857,7 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
         obs_key,
         &[],
         None,
-        Some(&diff_fk),
+        None,
         &kin,
     );
     let dot_hist =
@@ -1900,26 +1895,9 @@ fn verify_fused_metal_tracking_obs(mirrored_flags: Option<&[bool]>) -> TestResul
         fused_vjp.d_previous,
         p_leaf.grad(&grads).ok_or("missing ref d_previous")?,
     )?;
-    let got_dxq = floats(
-        fused_vjp
-            .d_xquat
-            .ok_or("expected d_xquat when d_goal is present")?
-            .reshape([n * nb, 4]),
-    )?;
-    let exp_dxq = floats(
-        xq_leaf
-            .grad(&grads)
-            .ok_or("missing ref d_xquat")?
-            .reshape([n * nb, 4]),
-    )?;
-    let dxq_diff = got_dxq
-        .iter()
-        .zip(exp_dxq.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
     assert!(
-        dxq_diff < 1e-4,
-        "fused obs VJP `d_xquat` mismatch: max_diff={dxq_diff}"
+        fused_vjp.d_xquat.is_none(),
+        "fused obs VJP must fold torso orientation gradients directly into d_qpos (no d_xquat)"
     );
 
     // 3. Fused ObsHistory push & fold_history_grad_metal parity (mixed reset & non-reset worlds).

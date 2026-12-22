@@ -78,24 +78,28 @@ pub struct TrackingObsForwardOut {
 /// Device-resident inputs for fused analytical observation VJP (`"history"` + `"goal"`).
 pub struct TrackingObsVjpInputs<'a> {
     pub qpos: &'a Tensor<2>,
-    pub xquat: Option<&'a Tensor<3>>,
+    /// Packed `[chain_len, 8]` f32 root-to-torso chain (`[qpos_idx, rw, rx, ry, rz, ax, ay, az]`).
+    /// When `chain_len == 0` (`torso == root`), pass `None`.
+    pub torso_chain: Option<&'a Tensor<2>>,
     pub ref_bodies_lib: &'a Tensor<3>,
     pub frames: &'a Tensor<1, BurnInt>,
     pub mirrored: Option<&'a Tensor<1, BurnInt>>,
     pub d_history: Option<&'a Tensor<2>>,
     pub d_goal: Option<&'a Tensor<2>>,
     pub nj: usize,
-    pub torso_body_id: usize,
     pub torso_tracked: usize,
     pub torso_mirror_tracked: usize,
 }
 
 /// Exact analytical gradients returned by [`tracking_obs_vjp`].
+///
+/// The torso orientation gradient from `"goal"` is folded analytically through the short
+/// root-to-torso kinematic chain straight into `d_qpos`, avoiding any full-body `kinematics_vjp`
+/// call or `[N, nb, 4]` intermediate buffer in `obs_vjp`.
 pub struct TrackingObsVjpOut {
     pub d_qpos: Tensor<2>,
     pub d_qvel: Tensor<2>,
     pub d_previous: Tensor<2>,
-    pub d_xquat: Option<Tensor<3>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -520,11 +524,30 @@ mod metal {
         }
     }
 
+    #[cube]
+    fn qmul(
+        aw: f32,
+        ax: f32,
+        ay: f32,
+        az: f32,
+        bw: f32,
+        bx: f32,
+        by: f32,
+        bz: f32,
+    ) -> (f32, f32, f32, f32) {
+        (
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        )
+    }
+
     #[cube(launch)]
     #[allow(clippy::too_many_arguments)]
     fn tracking_obs_vjp_kernel(
         qpos: &[f32],
-        xquat: &[f32],
+        torso_chain: &[f32],
         ref_bodies_lib: &[f32],
         frames: &[i32],
         mirrored: &[i32],
@@ -533,15 +556,13 @@ mod metal {
         out_dqpos: &mut [f32],
         out_dqvel: &mut [f32],
         out_dprev: &mut [f32],
-        out_dxquat: &mut [f32],
         n: u32,
-        nb: u32,
+        chain_len: u32,
         b_tracked: u32,
         nq: u32,
         nv: u32,
         nj: u32,
         goal_dim: u32,
-        torso_body_id: u32,
         torso_tracked: u32,
         torso_mirror_tracked: u32,
         has_history: u32,
@@ -555,7 +576,7 @@ mod metal {
         let nq_u = nq as usize;
         let nv_u = nv as usize;
         let nj_u = nj as usize;
-        let nb_u = nb as usize;
+        let cl_u = chain_len as usize;
         let b_u = b_tracked as usize;
         let gd_u = goal_dim as usize;
         let proprio_dim = 3usize * nj_u + 6usize;
@@ -620,23 +641,46 @@ mod metal {
         }
 
         if has_goal != 0u32 {
+            // 1. Forward walk along the short root-to-torso chain to compute exact `torso_quat`.
+            let raw_w = qpos[q_base + 3usize];
+            let raw_x = qpos[q_base + 4usize];
+            let raw_y = qpos[q_base + 5usize];
+            let raw_z = qpos[q_base + 6usize];
+            let r_norm_sq = raw_w * raw_w + raw_x * raw_x + raw_y * raw_y + raw_z * raw_z;
+            let inv_r_norm = 1.0f32 / f32::sqrt(f32::max(r_norm_sq, 1.0e-40f32));
+            let q0w = raw_w * inv_r_norm;
+            let q0x = raw_x * inv_r_norm;
+            let q0y = raw_y * inv_r_norm;
+            let q0z = raw_z * inv_r_norm;
+
+            let mut cw = q0w;
+            let mut cx = q0x;
+            let mut cy = q0y;
+            let mut cz = q0z;
+            for k in 0..cl_u {
+                let c_off = k * 8usize;
+                let q_idx = torso_chain[c_off] as usize;
+                let rot_w = torso_chain[c_off + 1usize];
+                let rot_x = torso_chain[c_off + 2usize];
+                let rot_y = torso_chain[c_off + 3usize];
+                let rot_z = torso_chain[c_off + 4usize];
+                let ax = torso_chain[c_off + 5usize];
+                let ay = torso_chain[c_off + 6usize];
+                let az = torso_chain[c_off + 7usize];
+                let (sw, sx, sy, sz) = qmul(cw, cx, cy, cz, rot_w, rot_x, rot_y, rot_z);
+                let half = 0.5f32 * qpos[q_base + q_idx];
+                let ch = f32::cos(half);
+                let sh = f32::sin(half);
+                (cw, cx, cy, cz) = qmul(sw, sx, sy, sz, ch, sh * ax, sh * ay, sh * az);
+            }
+
+            // 2. Cotangent of `anchor_ori_6d = columns(conj(torso_quat) * ref_torso_quat)`.
             let mir = use_mirror != 0u32 && mirrored[w] != 0i32;
-            let tb_u = torso_body_id as usize;
             let tt_u = if mir {
                 torso_mirror_tracked as usize
             } else {
                 torso_tracked as usize
             };
-            let xq_world = w * nb_u * 4usize;
-            for idx in 0..(nb_u * 4usize) {
-                out_dxquat[xq_world + idx] = 0.0f32;
-            }
-
-            let tq_at = xq_world + tb_u * 4usize;
-            let tw = xquat[tq_at];
-            let tx = xquat[tq_at + 1usize];
-            let ty = xquat[tq_at + 2usize];
-            let tz = xquat[tq_at + 3usize];
 
             let f = frames[w] as usize;
             let rb_at = (f * b_u + tt_u) * 13usize;
@@ -647,10 +691,10 @@ mod metal {
             let rx = if mir { 0.0f32 - rx_raw } else { rx_raw };
             let rz = if mir { 0.0f32 - rz_raw } else { rz_raw };
 
-            let iw = tw;
-            let ix = -tx;
-            let iy = -ty;
-            let iz = -tz;
+            let iw = cw;
+            let ix = -cx;
+            let iy = -cy;
+            let iz = -cz;
             let ew = iw * rw - (ix * rx + iy * ry + iz * rz);
             let ex = iw * rx + rw * ix + (iy * rz - iz * ry);
             let ey = iw * ry + rw * iy + (iz * rx - ix * rz);
@@ -675,15 +719,48 @@ mod metal {
                 - 4.0f32 * ez * b1
                 + 2.0f32 * ey * b2;
 
-            let diw = rw * dew + rx * dex + ry * dey + rz * dez;
-            let dix = -rx * dew + rw * dex - rz * dey + ry * dez;
-            let diy = -ry * dew + rz * dex + rw * dey - rx * dez;
-            let diz = -rz * dew - ry * dex + rx * dey + rw * dez;
+            let mut dqw = rw * dew + rx * dex + ry * dey + rz * dez;
+            let mut dqx = -(-rx * dew + rw * dex - rz * dey + ry * dez);
+            let mut dqy = -(-ry * dew + rz * dex + rw * dey - rx * dez);
+            let mut dqz = -(-rz * dew - ry * dex + rx * dey + rw * dez);
 
-            out_dxquat[tq_at] = diw;
-            out_dxquat[tq_at + 1usize] = -dix;
-            out_dxquat[tq_at + 2usize] = -diy;
-            out_dxquat[tq_at + 3usize] = -diz;
+            // 3. Reverse walk along the root-to-torso chain using exact unit-quaternion inverses.
+            for step in 0..cl_u {
+                let k = cl_u - 1usize - step;
+                let c_off = k * 8usize;
+                let q_idx = torso_chain[c_off] as usize;
+                let rot_w = torso_chain[c_off + 1usize];
+                let rot_x = torso_chain[c_off + 2usize];
+                let rot_y = torso_chain[c_off + 3usize];
+                let rot_z = torso_chain[c_off + 4usize];
+                let ax = torso_chain[c_off + 5usize];
+                let ay = torso_chain[c_off + 6usize];
+                let az = torso_chain[c_off + 7usize];
+
+                let half = 0.5f32 * qpos[q_base + q_idx];
+                let ch = f32::cos(half);
+                let sh = f32::sin(half);
+                let lx = sh * ax;
+                let ly = sh * ay;
+                let lz = sh * az;
+
+                // Recover `s_k = q_{k+1} * conj(l_k)` and pull `dq` into `angle_k` and `q_k`.
+                let (sw, sx, sy, sz) = qmul(cw, cx, cy, cz, ch, -lx, -ly, -lz);
+                let (dlw, dlx, dly, dlz) = qmul(sw, -sx, -sy, -sz, dqw, dqx, dqy, dqz);
+                let d_angle = 0.5f32 * (-sh * dlw + ch * (dlx * ax + dly * ay + dlz * az));
+                out_dqpos[q_base + q_idx] += d_angle;
+
+                let (dsw, dsx, dsy, dsz) = qmul(dqw, dqx, dqy, dqz, ch, -lx, -ly, -lz);
+                (dqw, dqx, dqy, dqz) = qmul(dsw, dsx, dsy, dsz, rot_w, -rot_x, -rot_y, -rot_z);
+                (cw, cx, cy, cz) = qmul(sw, sx, sy, sz, rot_w, -rot_x, -rot_y, -rot_z);
+            }
+
+            // 4. Root quaternion normalization VJP: `(dq - q0 * dot(dq, q0)) / ||q_raw||`.
+            let q_dot = q0w * dqw + q0x * dqx + q0y * dqy + q0z * dqz;
+            out_dqpos[q_base + 3usize] += (dqw - q0w * q_dot) * inv_r_norm;
+            out_dqpos[q_base + 4usize] += (dqx - q0x * q_dot) * inv_r_norm;
+            out_dqpos[q_base + 5usize] += (dqy - q0y * q_dot) * inv_r_norm;
+            out_dqpos[q_base + 6usize] += (dqz - q0z * q_dot) * inv_r_norm;
         }
     }
 
@@ -1142,72 +1219,71 @@ mod metal {
         };
 
         let (
-            nb,
+            chain_len,
             b_tracked,
             f_len,
             goal_dim,
-            xq_handle,
-            xq_elems,
+            tc_handle,
+            tc_elems,
             rb_handle,
             rb_elems,
             fr_handle,
             fr_elems,
             dg_handle,
             dg_elems,
-            dxq_handle,
-            dxq_elems,
         ) = if let Some(dg) = inputs.d_goal {
-            let xquat = inputs.xquat?;
-            let [n_xq, nb, q4] = xquat.dims();
             let [f_len, b_tracked, b13] = inputs.ref_bodies_lib.dims();
             let [n_fr] = inputs.frames.dims();
             let [n_dg, goal_dim] = dg.dims();
-            if n_xq != n
-                || q4 != 4
-                || inputs.torso_body_id >= nb
-                || f_len == 0
+            if f_len == 0
                 || b13 != 13
                 || inputs.torso_tracked >= b_tracked
                 || n_fr != n
                 || n_dg != n
                 || goal_dim < 6
-                || xquat.device().without_autodiff() != device
                 || inputs.ref_bodies_lib.device().without_autodiff() != device
                 || inputs.frames.device().without_autodiff() != device
                 || dg.device().without_autodiff() != device
             {
                 return None;
             }
-            let xq_c = to_f32(xquat)?;
+            let (chain_len, tc_handle, tc_elems) = if let Some(tc) = inputs.torso_chain {
+                let [cl, cols] = tc.dims();
+                if cols != 8 || tc.device().without_autodiff() != device {
+                    return None;
+                }
+                if cl == 0 {
+                    (0usize, client.empty(4), 1usize)
+                } else {
+                    let tc_c = to_f32(tc)?;
+                    (cl, tc_c.handle, cl * 8)
+                }
+            } else {
+                (0usize, client.empty(4), 1usize)
+            };
             let rb_c = to_f32(inputs.ref_bodies_lib)?;
             let fr_c = to_i32(inputs.frames)?;
             let dg_c = to_f32(dg)?;
-            let dxq_elems = n.checked_mul(nb)?.checked_mul(4)?;
-            let dxq_handle = client.empty(dxq_elems.checked_mul(size_of::<f32>())?.max(4));
             (
-                nb,
+                chain_len,
                 b_tracked,
                 f_len,
                 goal_dim,
-                xq_c.handle,
-                dxq_elems,
+                tc_handle,
+                tc_elems,
                 rb_c.handle,
                 f_len * b_tracked * 13,
                 fr_c.handle,
                 n,
                 dg_c.handle,
                 n * goal_dim,
-                dxq_handle,
-                dxq_elems,
             )
         } else {
             (
-                1usize,
+                0usize,
                 1usize,
                 1usize,
                 6usize,
-                client.empty(4),
-                1usize,
                 client.empty(4),
                 1usize,
                 client.empty(4),
@@ -1250,7 +1326,7 @@ mod metal {
                 CubeCount::Static(blocks, 1, 1),
                 CubeDim::new_1d(64),
                 BufferArg::from_raw_parts(qpos_c.handle, dq_elems),
-                BufferArg::from_raw_parts(xq_handle, xq_elems),
+                BufferArg::from_raw_parts(tc_handle, tc_elems),
                 BufferArg::from_raw_parts(rb_handle, rb_elems),
                 BufferArg::from_raw_parts(fr_handle, fr_elems),
                 BufferArg::from_raw_parts(mir_handle, mir_len),
@@ -1259,15 +1335,13 @@ mod metal {
                 BufferArg::from_raw_parts(dq_handle.clone(), dq_elems),
                 BufferArg::from_raw_parts(dv_handle.clone(), dv_elems),
                 BufferArg::from_raw_parts(dp_handle.clone(), dp_elems),
-                BufferArg::from_raw_parts(dxq_handle.clone(), dxq_elems),
                 n_u32,
-                u32::try_from(nb).ok()?,
+                u32::try_from(chain_len).ok()?,
                 u32::try_from(b_tracked).ok()?,
                 u32::try_from(nq).ok()?,
                 u32::try_from(nv).ok()?,
                 u32::try_from(nj).ok()?,
                 u32::try_from(goal_dim).ok()?,
-                u32::try_from(inputs.torso_body_id).ok()?,
                 u32::try_from(inputs.torso_tracked).ok()?,
                 u32::try_from(inputs.torso_mirror_tracked).ok()?,
                 u32::from(has_history),
@@ -1280,7 +1354,6 @@ mod metal {
             d_qpos: wrap_f32(&client, cube_device, [n, nq], dq_handle),
             d_qvel: wrap_f32(&client, cube_device, [n, nv], dv_handle),
             d_previous: wrap_f32(&client, cube_device, [n, nj], dp_handle),
-            d_xquat: has_goal.then(|| wrap_f32(&client, cube_device, [n, nb, 4], dxq_handle)),
         })
     }
 
