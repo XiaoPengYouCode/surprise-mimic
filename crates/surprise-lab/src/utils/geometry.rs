@@ -136,30 +136,33 @@ impl Kinematics {
                 let mut offsets = Vec::with_capacity(3 * count);
                 let mut rotations = Vec::with_capacity(4 * count);
                 for path in &paths {
-                    let id = path.get(depth).copied().unwrap_or(0);
-                    let link = &model.links[id];
-                    indices.push(if id == 0 {
-                        i32::try_from(joints)?
+                    if let Some(&id) = path.get(depth) {
+                        let link = &model.links[id];
+                        indices.push(i32::try_from(id - 1)?);
+                        let anorm = link
+                            .axis
+                            .iter()
+                            .map(|v| v * v)
+                            .sum::<f64>()
+                            .sqrt()
+                            .max(1e-12);
+                        axes.extend(link.axis.map(|v| (v / anorm) as f32));
+                        offsets.extend(link.offset.map(|v| v as f32));
+                        let norm = link
+                            .rotation
+                            .iter()
+                            .map(|v| v * v)
+                            .sum::<f64>()
+                            .sqrt()
+                            .max(1e-12);
+                        rotations.extend(link.rotation.map(|v| (v / norm) as f32));
                     } else {
-                        i32::try_from(id - 1)?
-                    });
-                    let anorm = link
-                        .axis
-                        .iter()
-                        .map(|v| v * v)
-                        .sum::<f64>()
-                        .sqrt()
-                        .max(1e-12);
-                    axes.extend(link.axis.map(|v| (v / anorm) as f32));
-                    offsets.extend(link.offset.map(|v| v as f32));
-                    let norm = link
-                        .rotation
-                        .iter()
-                        .map(|v| v * v)
-                        .sum::<f64>()
-                        .sqrt()
-                        .max(1e-12);
-                    rotations.extend(link.rotation.map(|v| (v / norm) as f32));
+                        // Chain already terminated: apply identity transform and zero joint angle/vel.
+                        indices.push(i32::try_from(joints)?);
+                        axes.extend([0.0f32, 0.0, 1.0]);
+                        offsets.extend([0.0f32, 0.0, 0.0]);
+                        rotations.extend([1.0f32, 0.0, 0.0, 0.0]);
+                    }
                 }
                 Ok(Layer {
                     index: Tensor::from_data(TensorData::new(indices, [count]), device),
@@ -267,4 +270,83 @@ impl Kinematics {
 pub fn unit_root(qpos: &Tensor<2>) -> Tensor<2> {
     let root = part(qpos, 3, 4);
     root.clone() / root.square().sum_dim(1).clamp_min(1e-40).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinematics_bodies_matches_cpu_when_root_link_has_nonzero_offset_and_rotation() -> Result<()>
+    {
+        let mut model = Model::new()?;
+        // Simulate exported MJCF models (e.g. rp1.json, g1.json) where links[0] carries the
+        // standing spawn offset and a non-identity orientation.
+        model.links[0].offset = [0.12, -0.08, 0.78];
+        model.links[0].rotation = [0.9238795, 0.0, 0.3826834, 0.0];
+
+        let device = Device::default();
+        let kin = Kinematics::new(&model, &device)?;
+
+        let mut q = vec![0.0_f64; model.qpos()];
+        q[0] = 0.25;
+        q[1] = -0.15;
+        q[2] = 0.81;
+        // Non-identity unit root quaternion.
+        let rq = [0.91_f64, 0.18, -0.22, 0.30];
+        let rnorm = rq.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for (i, v) in rq.iter().enumerate() {
+            q[3 + i] = v / rnorm;
+        }
+        for j in 0..model.joints() {
+            q[7 + j] = 0.15 * ((j as f64) * 0.7 + 0.3).sin();
+        }
+        let mut v = vec![0.0_f64; model.qvel()];
+        v[0] = 0.4;
+        v[1] = -0.2;
+        v[2] = 0.1;
+        v[3] = -0.3;
+        v[4] = 0.5;
+        v[5] = -0.4;
+        for j in 0..model.joints() {
+            v[6 + j] = 0.3 * ((j as f64) * 0.5 - 0.2).cos();
+        }
+
+        let cpu_all = model.bodies(&q, &v);
+        let q_t = Tensor::<2>::from_data(
+            TensorData::new(q.iter().map(|&x| x as f32).collect(), [1, model.qpos()]),
+            &device,
+        );
+        let v_t = Tensor::<2>::from_data(
+            TensorData::new(v.iter().map(|&x| x as f32).collect(), [1, model.qvel()]),
+            &device,
+        );
+        let gpu_flat: Vec<f32> = kin.bodies(&q_t, &v_t).try_into_data()?.try_into_vec()?;
+
+        let mut max_err = 0.0_f64;
+        for (slot, &body_id) in model.tracked.iter().enumerate() {
+            let cpu: Vec<f64> = cpu_all[body_id].components().collect();
+            let gpu = &gpu_flat[slot * 13..(slot + 1) * 13];
+            // Position (0..3), linear vel (7..10), angular vel (10..13) match directly;
+            // quaternion (3..7) matches up to sign `q ~ -q`.
+            let q_sign = if (0..4)
+                .map(|k| cpu[3 + k] * f64::from(gpu[3 + k]))
+                .sum::<f64>()
+                < 0.0
+            {
+                -1.0
+            } else {
+                1.0
+            };
+            for k in 0..13 {
+                let g = f64::from(gpu[k]) * if (3..7).contains(&k) { q_sign } else { 1.0 };
+                max_err = max_err.max((cpu[k] - g).abs());
+            }
+        }
+        assert!(
+            max_err < 1e-4,
+            "Kinematics::bodies diverged from Model::bodies: max_err={max_err:.3e}"
+        );
+        Ok(())
+    }
 }
