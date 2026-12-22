@@ -105,7 +105,7 @@ impl RunnerCfg {
         Self {
             worlds: WORLDS,
             horizon: HORIZON,
-            regression_rows: 16384,
+            regression_rows: 8192,
             chunk_rows: 16384,
             updates: UPDATES,
             lr_schedule: LrScheduleCfg::from_scratch(),

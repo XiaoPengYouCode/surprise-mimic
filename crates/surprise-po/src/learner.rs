@@ -8,7 +8,7 @@ use crate::optim::{Accumulator, LrScheduleCfg, Optimizer, ema};
 use crate::window::{ActionLayout, action_targets_grouped, indices};
 use crate::{Error, PolicyArch, PolicySpec, Result, RobotMetadata, td_lambda};
 
-const REGRESSION_ROWS: u32 = 16384;
+const REGRESSION_ROWS: u32 = 8192;
 const ACTOR_STEPS: u32 = 8;
 const CRITIC_EPOCHS: u32 = 5;
 const CRITIC_MINIBATCHES: usize = 4;

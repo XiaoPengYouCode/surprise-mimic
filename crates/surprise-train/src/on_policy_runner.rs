@@ -59,7 +59,7 @@ impl Default for Dimensions {
         Self {
             worlds: WORLDS,
             horizon: HORIZON,
-            regression_rows: 16384,
+            regression_rows: 8192,
         }
     }
 }
