@@ -110,7 +110,7 @@ pub struct CompactActorStep {
     pub history_frames: Tensor<2>,
     pub goal_compact: Tensor<2>,
     pub dynamic_goal: Tensor<2>,
-    pub decoder_prods: Option<Vec<Tensor<2>>>,
+    pub decoder_prods: Option<Vec<(Tensor<2>, Option<Tensor<2>>)>>,
 }
 
 /// A time-major rollout consumed by one feed-forward learner update (non-Mimic tasks).
@@ -923,7 +923,7 @@ impl Learner {
         history_frames: &Tensor<2>,
         latent: &Tensor<2>,
         dynamic_goal: &Tensor<2>,
-        decoder_prods: Option<&[Tensor<2>]>,
+        decoder_prods: Option<&[(Tensor<2>, Option<Tensor<2>>)]>,
         cotangent: &Tensor<2>,
         zeros_gap: &Tensor<2>,
     ) -> Result<(Tensor<2>, Tensor<2>)> {

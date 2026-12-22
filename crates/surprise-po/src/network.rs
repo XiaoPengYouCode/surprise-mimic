@@ -284,14 +284,22 @@ impl Mlp {
         &self,
         input: &Tensor<2>,
         precision: DType,
-    ) -> (Tensor<2>, Vec<Tensor<2>>) {
+    ) -> (Tensor<2>, Vec<(Tensor<2>, Option<Tensor<2>>)>) {
         let mut x = input.clone();
         let mut prods = Vec::with_capacity(self.0.len().saturating_sub(1));
         for layer in &self.0 {
             let prod = cast_if_needed(x, precision).matmul(layer.weight_for(precision));
             x = if let Some((gain, bias)) = &layer.norm {
-                prods.push(prod.clone().without_autodiff());
-                normalized_silu_fused(prod, &layer.bias.value, &gain.value, &bias.value, precision)
+                let prod_saved = prod.clone().without_autodiff();
+                let (out, stats) = normalized_silu_fused_saving_stats(
+                    prod,
+                    &layer.bias.value,
+                    &gain.value,
+                    &bias.value,
+                    precision,
+                );
+                prods.push((prod_saved, stats));
+                out
             } else {
                 cast_if_needed(prod, DType::F32) + layer.bias.value.clone()
             };
@@ -302,7 +310,7 @@ impl Mlp {
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
     fn input_vjp_from_prods(
         &self,
-        prods: &[Tensor<2>],
+        prods: &[(Tensor<2>, Option<Tensor<2>>)],
         cotangent: &Tensor<2>,
         precision: DType,
     ) -> Option<Tensor<2>> {
@@ -314,7 +322,7 @@ impl Mlp {
             }
             if let Some((gain, bias)) = &layer.norm {
                 prod_idx = prod_idx.checked_sub(1)?;
-                let prod = &prods[prod_idx];
+                let (prod, stats) = &prods[prod_idx];
                 if prod.dims() != g.dims()
                     || !crate::cube_activation::supported_fused(
                         prod,
@@ -332,6 +340,7 @@ impl Mlp {
                     &gain.value,
                     &bias.value,
                     &g,
+                    stats.as_ref(),
                 );
             }
             g = cast_if_needed(g, precision).matmul(layer.weight_for(precision).transpose());
@@ -345,12 +354,41 @@ impl Mlp {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal")))]
     fn input_vjp_from_prods(
         &self,
-        _prods: &[Tensor<2>],
+        _prods: &[(Tensor<2>, Option<Tensor<2>>)],
         _cotangent: &Tensor<2>,
         _precision: DType,
     ) -> Option<Tensor<2>> {
         None
     }
+}
+
+fn normalized_silu_fused_saving_stats(
+    prod: Tensor<2>,
+    lin_bias: &Tensor<2>,
+    gain: &Tensor<2>,
+    norm_bias: &Tensor<2>,
+    out_dtype: DType,
+) -> (Tensor<2>, Option<Tensor<2>>) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    if !prod.is_autodiff()
+        && !lin_bias.is_autodiff()
+        && !gain.is_autodiff()
+        && !norm_bias.is_autodiff()
+        && crate::cube_activation::supported_fused(&prod, lin_bias, gain, norm_bias, out_dtype)
+    {
+        let (out, stats) = crate::cube_activation::apply_fused_saving_stats(
+            prod,
+            lin_bias.clone(),
+            gain.clone(),
+            norm_bias.clone(),
+            out_dtype,
+        );
+        return (out, Some(stats));
+    }
+    (
+        normalized_silu_fused(prod, lin_bias, gain, norm_bias, out_dtype),
+        None,
+    )
 }
 
 fn normalized_silu_fused(
@@ -648,7 +686,7 @@ impl Actor {
         hist_frames: &Tensor<2>,
         tail: &Tensor<2>,
         precision: DType,
-    ) -> (Tensor<2>, Vec<Tensor<2>>) {
+    ) -> (Tensor<2>, Vec<(Tensor<2>, Option<Tensor<2>>)>) {
         match &self.core {
             ActorCore::DualStream { decoder, .. } => decoder.apply_saving_prods(
                 &Tensor::cat(
@@ -671,7 +709,7 @@ impl Actor {
 
     pub(crate) fn decode_input_vjp_from_prods(
         &self,
-        prods: &[Tensor<2>],
+        prods: &[(Tensor<2>, Option<Tensor<2>>)],
         cotangent: &Tensor<2>,
         precision: DType,
     ) -> Option<Tensor<2>> {

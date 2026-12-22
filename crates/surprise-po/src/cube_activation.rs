@@ -66,9 +66,13 @@ fn empty(input: &CubeTensor, shape: [usize; 2], dtype: DType) -> CubeTensor {
     )
 }
 
+fn forward_tile_rows_for(rows: usize) -> usize {
+    if rows >= 512 { 16 } else { 1 }
+}
+
 fn tile_rows_for(rows: usize, parameter_grads: bool) -> usize {
     if !parameter_grads {
-        1
+        if rows >= 512 { 8 } else { 1 }
     } else if rows >= 4096 {
         64
     } else if rows >= 512 {
@@ -87,12 +91,22 @@ fn launch_forward(
     bias: &CubeTensor,
     out_dtype: DType,
     has_lin_bias: bool,
-) -> CubeTensor {
+    save_stats: bool,
+) -> (CubeTensor, CubeTensor) {
     let shape = input.meta.shape();
     let (rows, width) = (shape[0], shape[1]);
+    let tile_rows = forward_tile_rows_for(rows);
+    let tiles = rows.div_ceil(tile_rows);
     let output = empty(input, [rows, width], out_dtype);
-    let grid = CubeCount::Static(rows as u32, 1, 1);
+    let stats = empty(
+        input,
+        if save_stats { [rows, 2] } else { [1, 1] },
+        DType::F32,
+    );
+    let grid = CubeCount::Static(tiles as u32, 1, 1);
     let dim = CubeDim::new_1d(LANES);
+    let total_rows_u32 = rows as u32;
+    let tile_rows_u32 = tile_rows as u32;
     match (input.dtype, out_dtype) {
         (DType::F32, DType::F32) => kernels::forward::launch::<f32, f32>(
             &input.client,
@@ -103,8 +117,12 @@ fn launch_forward(
             gain.clone().into_tensor_arg(),
             bias.clone().into_tensor_arg(),
             output.clone().into_tensor_arg(),
+            stats.clone().into_tensor_arg(),
+            total_rows_u32,
+            tile_rows_u32,
             width,
             has_lin_bias,
+            save_stats,
         ),
         (DType::BF16, DType::BF16) => kernels::forward::launch::<bf16, bf16>(
             &input.client,
@@ -115,8 +133,12 @@ fn launch_forward(
             gain.clone().into_tensor_arg(),
             bias.clone().into_tensor_arg(),
             output.clone().into_tensor_arg(),
+            stats.clone().into_tensor_arg(),
+            total_rows_u32,
+            tile_rows_u32,
             width,
             has_lin_bias,
+            save_stats,
         ),
         (DType::BF16, DType::F32) => kernels::forward::launch::<bf16, f32>(
             &input.client,
@@ -127,8 +149,12 @@ fn launch_forward(
             gain.clone().into_tensor_arg(),
             bias.clone().into_tensor_arg(),
             output.clone().into_tensor_arg(),
+            stats.clone().into_tensor_arg(),
+            total_rows_u32,
+            tile_rows_u32,
             width,
             has_lin_bias,
+            save_stats,
         ),
         (DType::F32, DType::BF16) => kernels::forward::launch::<f32, bf16>(
             &input.client,
@@ -139,12 +165,16 @@ fn launch_forward(
             gain.clone().into_tensor_arg(),
             bias.clone().into_tensor_arg(),
             output.clone().into_tensor_arg(),
+            stats.clone().into_tensor_arg(),
+            total_rows_u32,
+            tile_rows_u32,
             width,
             has_lin_bias,
+            save_stats,
         ),
         other => unreachable!("unsupported cube_activation dtype pair: {other:?}"),
     }
-    output
+    (output, stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,6 +184,7 @@ fn run_backward(
     gain: CubeTensor,
     bias: CubeTensor,
     output_grad: CubeTensor,
+    stats: Option<CubeTensor>,
     has_lin_bias: bool,
     write_dx: bool,
     parameter_grads: bool,
@@ -165,6 +196,8 @@ fn run_backward(
     let tile_rows = tile_rows_for(rows, parameter_grads);
     let tiles = rows.div_ceil(tile_rows);
     let slots = if has_lin_bias { 3 } else { 2 };
+    let use_stats = stats.is_some();
+    let stats_buf = stats.unwrap_or_else(|| empty(&input, [1, 1], DType::F32));
 
     let grad_input = empty(
         &input,
@@ -195,6 +228,7 @@ fn run_backward(
             gain.into_tensor_arg(),
             bias.into_tensor_arg(),
             output_grad.into_tensor_arg(),
+            stats_buf.into_tensor_arg(),
             grad_input.clone().into_tensor_arg(),
             param_partials.clone().into_tensor_arg(),
             total_rows_u32,
@@ -203,6 +237,7 @@ fn run_backward(
             has_lin_bias,
             parameter_grads,
             write_dx,
+            use_stats,
         ),
         (DType::BF16, DType::BF16) => kernels::backward::launch::<bf16, bf16>(
             &input.client,
@@ -213,6 +248,7 @@ fn run_backward(
             gain.into_tensor_arg(),
             bias.into_tensor_arg(),
             output_grad.into_tensor_arg(),
+            stats_buf.into_tensor_arg(),
             grad_input.clone().into_tensor_arg(),
             param_partials.clone().into_tensor_arg(),
             total_rows_u32,
@@ -221,6 +257,7 @@ fn run_backward(
             has_lin_bias,
             parameter_grads,
             write_dx,
+            use_stats,
         ),
         (DType::BF16, DType::F32) => kernels::backward::launch::<bf16, f32>(
             &input.client,
@@ -231,6 +268,7 @@ fn run_backward(
             gain.into_tensor_arg(),
             bias.into_tensor_arg(),
             output_grad.into_tensor_arg(),
+            stats_buf.into_tensor_arg(),
             grad_input.clone().into_tensor_arg(),
             param_partials.clone().into_tensor_arg(),
             total_rows_u32,
@@ -239,6 +277,7 @@ fn run_backward(
             has_lin_bias,
             parameter_grads,
             write_dx,
+            use_stats,
         ),
         (DType::F32, DType::BF16) => kernels::backward::launch::<f32, bf16>(
             &input.client,
@@ -249,6 +288,7 @@ fn run_backward(
             gain.into_tensor_arg(),
             bias.into_tensor_arg(),
             output_grad.into_tensor_arg(),
+            stats_buf.into_tensor_arg(),
             grad_input.clone().into_tensor_arg(),
             param_partials.clone().into_tensor_arg(),
             total_rows_u32,
@@ -257,6 +297,7 @@ fn run_backward(
             has_lin_bias,
             parameter_grads,
             write_dx,
+            use_stats,
         ),
         other => unreachable!("unsupported cube_activation backward dtype pair: {other:?}"),
     }
@@ -300,13 +341,15 @@ fn run_backward(
     (grad_input, grad_lin_bias, grad_gain, grad_bias)
 }
 
-/// Analytical input VJP for [`apply_fused`] (`parameter_grads = false`), reusing saved `prod`.
+/// Analytical input VJP for [`apply_fused`] (`parameter_grads = false`), reusing saved `prod`
+/// and optional forward-saved `[rows, 2]` `(mean, signed_inv)` `stats`.
 pub(super) fn input_vjp_fused(
     input: &Tensor<2>,
     lin_bias: &Tensor<2>,
     gain: &Tensor<2>,
     norm_bias: &Tensor<2>,
     output_grad: &Tensor<2>,
+    stats: Option<&Tensor<2>>,
 ) -> Tensor<2> {
     let to_c = |t: &Tensor<2>| {
         into_contiguous(
@@ -316,12 +359,16 @@ pub(super) fn input_vjp_fused(
                 .expect("native Metal tensor"),
         )
     };
+    let stats_c = stats
+        .filter(|s| s.dims() == [input.dims()[0], 2] && s.dtype() == DType::F32)
+        .map(to_c);
     let (dx, _, _, _) = run_backward(
         to_c(input),
         to_c(lin_bias),
         to_c(gain),
         to_c(norm_bias),
         to_c(output_grad),
+        stats_c,
         true,
         true,
         false,
@@ -333,10 +380,10 @@ pub(super) fn input_vjp_fused(
 struct LayerNormSiluFused;
 
 impl Backward<Wgpu, 4> for LayerNormSiluFused {
-    type State = [CubeTensor; 4];
+    type State = [CubeTensor; 5];
 
     fn backward(self, ops: Ops<Self::State, 4>, grads: &mut Gradients, _: &mut Checkpointer) {
-        let [input, lin_bias, gain, norm_bias] = ops.state;
+        let [input, lin_bias, gain, norm_bias, stats] = ops.state;
         let [input_node, lin_bias_node, gain_node, norm_bias_node] = ops.parents;
         let parameter_grads =
             lin_bias_node.is_some() || gain_node.is_some() || norm_bias_node.is_some();
@@ -347,6 +394,7 @@ impl Backward<Wgpu, 4> for LayerNormSiluFused {
             gain,
             norm_bias,
             output_grad,
+            Some(stats),
             true,
             input_node.is_some(),
             parameter_grads,
@@ -364,6 +412,31 @@ impl Backward<Wgpu, 4> for LayerNormSiluFused {
             grads.register::<Wgpu>(node.id, grad_norm_bias);
         }
     }
+}
+
+/// Non-autodiff fused forward returning `(output, stats)` where `stats` is `[rows, 2]` F32
+/// `(mean, signed_inv)` for reuse in [`input_vjp_fused`].
+pub(super) fn apply_fused_saving_stats(
+    input: Tensor<2>,
+    lin_bias: Tensor<2>,
+    gain: Tensor<2>,
+    norm_bias: Tensor<2>,
+    out_dtype: DType,
+) -> (Tensor<2>, Tensor<2>) {
+    let inputs = [input, lin_bias, gain, norm_bias].map(|t| {
+        into_contiguous(
+            t.without_autodiff()
+                .try_into_primitive::<Wgpu>()
+                .expect("native Metal tensor"),
+        )
+    });
+    let (output, stats) = launch_forward(
+        &inputs[0], &inputs[1], &inputs[2], &inputs[3], out_dtype, true, true,
+    );
+    (
+        Tensor::from_primitive::<Wgpu>(output),
+        Tensor::from_primitive::<Wgpu>(stats),
+    )
 }
 
 /// Fused `cast(input, F32) + lin_bias -> LayerNorm(gain, norm_bias) -> SiLU -> cast(out_dtype)`.
@@ -385,21 +458,21 @@ pub(super) fn apply_fused(
             .prepare::<NoCheckpointing>(parents.each_ref().map(|t| t.node()))
             .compute_bound()
             .stateful();
-        let inputs = parents.map(|t| into_contiguous(t.into_primitive()));
-        let output = launch_forward(
-            &inputs[0], &inputs[1], &inputs[2], &inputs[3], out_dtype, true,
-        );
+        let save_stats = matches!(prep, OpsKind::Tracked(_));
+        let [x, lb, g, b] = parents.map(|t| into_contiguous(t.into_primitive()));
+        let (output, stats) = launch_forward(&x, &lb, &g, &b, out_dtype, true, save_stats);
         let result = match prep {
-            OpsKind::Tracked(p) => p.finish(inputs, output),
+            OpsKind::Tracked(p) => p.finish([x, lb, g, b, stats], output),
             OpsKind::UnTracked(p) => p.finish(output),
         };
         Tensor::from_primitive::<Autodiff<Wgpu>>(result)
     } else {
         let inputs = inputs
             .map(|t| into_contiguous(t.try_into_primitive::<Wgpu>().expect("native Metal tensor")));
-        Tensor::from_primitive::<Wgpu>(launch_forward(
-            &inputs[0], &inputs[1], &inputs[2], &inputs[3], out_dtype, true,
-        ))
+        let (output, _) = launch_forward(
+            &inputs[0], &inputs[1], &inputs[2], &inputs[3], out_dtype, true, false,
+        );
+        Tensor::from_primitive::<Wgpu>(output)
     }
 }
 

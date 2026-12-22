@@ -380,7 +380,7 @@ struct DualStreamStepObs {
     history_frames: Tensor<2>,
     dynamic_goal: Tensor<2>,
     latent: Tensor<2>,
-    decoder_prods: Option<Vec<Tensor<2>>>,
+    decoder_prods: Option<Vec<(Tensor<2>, Option<Tensor<2>>)>>,
 }
 
 enum StepActorObs {
