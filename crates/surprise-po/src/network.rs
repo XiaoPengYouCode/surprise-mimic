@@ -3,6 +3,7 @@ use crate::{
     random::{Key, Keys},
 };
 use burn::tensor::{DType, Device, Tensor, activation};
+use std::sync::OnceLock;
 
 pub(crate) const LATENT: usize = 32;
 pub(crate) const TAIL: usize = 6;
@@ -115,6 +116,7 @@ pub(crate) struct Parameter {
 #[derive(Clone)]
 struct Layer {
     weight: Parameter,
+    weight_bf16: OnceLock<Tensor<2>>,
     bias: Parameter,
     norm: Option<(Parameter, Parameter)>,
 }
@@ -194,6 +196,7 @@ impl Mlp {
                         truncated_matrix(input, output, variance, key.child(index), device)?,
                         weight_role,
                     ),
+                    weight_bf16: OnceLock::new(),
                     bias: param(
                         1,
                         Tensor::zeros([1, output], (device, DType::F32)),
@@ -228,6 +231,9 @@ impl Mlp {
     }
 
     pub(crate) fn params_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
+        for layer in &mut self.0 {
+            layer.weight_bf16 = OnceLock::new();
+        }
         self.0.iter_mut().flat_map(|layer| {
             [&mut layer.weight, &mut layer.bias]
                 .into_iter()
@@ -250,8 +256,17 @@ impl Mlp {
     fn apply(&self, input: &Tensor<2>, precision: DType) -> Tensor<2> {
         let mut x = input.clone();
         for layer in &self.0 {
-            let prod = cast_if_needed(x, precision)
-                .matmul(cast_if_needed(layer.weight.value.clone(), precision));
+            let weight = if layer.weight.value.dtype() == precision {
+                layer.weight.value.clone()
+            } else if precision == DType::BF16 && !layer.weight.value.is_autodiff() {
+                layer
+                    .weight_bf16
+                    .get_or_init(|| layer.weight.value.clone().cast(DType::BF16))
+                    .clone()
+            } else {
+                layer.weight.value.clone().cast(precision)
+            };
+            let prod = cast_if_needed(x, precision).matmul(weight);
             x = if let Some((gain, bias)) = &layer.norm {
                 normalized_silu_fused(prod, &layer.bias.value, &gain.value, &bias.value, precision)
             } else {
