@@ -224,10 +224,6 @@ impl Sampler {
         for w in &mut weights {
             *w /= sum;
         }
-        let valid_mass = weights.iter().map(|&v| f64::from(v)).sum::<f64>() as f32;
-        for w in &mut weights {
-            *w /= valid_mass;
-        }
         weights
     }
 
@@ -474,23 +470,6 @@ impl Sampler {
         }
         self.record_probe_iter(
             probes.iter().map(|&(s, c)| (s, c, false)),
-            steps,
-            fell,
-            None,
-        )
-    }
-
-    pub fn record_probe_starts(
-        &mut self,
-        probes: &[ProbeStart],
-        steps: &[u32],
-        fell: &[bool],
-    ) -> Result<()> {
-        if probes.len() != steps.len() || steps.len() != fell.len() {
-            return Err(Error::Invalid("invalid probe report".into()));
-        }
-        self.record_probe_iter(
-            probes.iter().map(|p| (p.start, p.clip_start, p.mirrored)),
             steps,
             fell,
             None,

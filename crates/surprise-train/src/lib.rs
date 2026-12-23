@@ -367,6 +367,79 @@ fn build_shared_runtime(
 /// Builds the single unified [`ManagerBasedRlEnv<SimEngine>`] for any registered task
 /// (motion-tracking, velocity locomotion, jump, stand-up, RMA, or custom user tasks),
 /// also returning any loaded residual [`BeniOnnxBase`] handle for lightweight probe/eval reuse.
+pub(crate) struct MotionEvalRuntime {
+    pub(crate) device: Device,
+    shared: SharedRuntime,
+    pub(crate) library: Arc<MotionLibrary>,
+    base_policy: Option<Arc<BeniOnnxBase>>,
+}
+
+impl MotionEvalRuntime {
+    pub(crate) fn build_env(
+        self,
+        num_envs: usize,
+        seed: u64,
+        custom: CustomTerms,
+    ) -> Result<(Device, ManagerBasedRlEnv<SimEngine>, Arc<MotionLibrary>)> {
+        let mut options = build_mimic_env_options(
+            Arc::clone(&self.library),
+            &self.shared.model,
+            &self.device,
+            self.base_policy,
+            Some(self.shared.forest.clone()),
+        )?;
+        options.custom = custom;
+        let env = ManagerBasedRlEnv::with_options(
+            SimEngine::new(self.shared.forest),
+            self.shared.model,
+            self.shared.env_cfg,
+            num_envs,
+            Mode::Eval,
+            seed,
+            &self.device,
+            options,
+        )?;
+        Ok((self.device, env, self.library))
+    }
+}
+
+pub(crate) fn load_motion_eval_runtime(
+    data: Option<&Path>,
+    robot: RobotConfig<'_>,
+    env_cfg: ManagerBasedRlEnvCfg,
+) -> Result<MotionEvalRuntime> {
+    registry::ensure_plugins_registered();
+    let shared = build_shared_runtime(robot, env_cfg, true)?;
+    let data_dir = data.ok_or_else(|| {
+        Error::Invalid(format!(
+            "motion-tracking task `{}` requires a motion data directory (--data)",
+            shared.env_cfg.task_id
+        ))
+    })?;
+    let library = Arc::new(MotionLibrary::load_for_model(
+        data_dir,
+        &shared.model,
+        &shared.device,
+    )?);
+    let base_policy = if let Some(onnx_path) = robot.base_policy {
+        Some(Arc::new(BeniOnnxBase::load(
+            onnx_path,
+            &shared.model,
+            &shared.engine_model,
+            &shared.device,
+        )?))
+    } else {
+        None
+    };
+    let device = shared.device.clone();
+    Ok(MotionEvalRuntime {
+        device,
+        shared,
+        library,
+        base_policy,
+    })
+}
+
 pub(crate) fn build_env_runtime_with_base(
     data: Option<&Path>,
     robot: RobotConfig<'_>,

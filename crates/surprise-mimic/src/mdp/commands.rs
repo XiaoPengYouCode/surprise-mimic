@@ -584,10 +584,6 @@ pub struct MotionCommand {
     starts_mirrored_gpu: Option<Tensor<1, Int>>,
     window_frame_tensors: Vec<Tensor<1, Int>>,
     window_mirrored_tensors: Vec<Tensor<1, Int>>,
-    reset_pool_frames: Option<Vec<u32>>,
-    reset_pool_frames_gpu: Option<Tensor<1, Int>>,
-    reset_pool_mirrored: Option<Vec<bool>>,
-    reset_pool_mirrored_gpu: Option<Tensor<1, Int>>,
     tracked_ids: Tensor<1, Int>,
     torso_tracked: usize,
     pelvis_tracked: Option<usize>,
@@ -787,10 +783,6 @@ impl MotionCommand {
             starts_mirrored_gpu: None,
             window_frame_tensors: Vec::new(),
             window_mirrored_tensors: Vec::new(),
-            reset_pool_frames: None,
-            reset_pool_frames_gpu: None,
-            reset_pool_mirrored: None,
-            reset_pool_mirrored_gpu: None,
             tracked_ids,
             torso_tracked,
             pelvis_tracked,
@@ -937,10 +929,6 @@ impl MotionCommand {
         self.starts_gpu = Some(tensor);
         self.starts_mirrored = None;
         self.starts_mirrored_gpu = None;
-        self.reset_pool_frames = None;
-        self.reset_pool_frames_gpu = None;
-        self.reset_pool_mirrored = None;
-        self.reset_pool_mirrored_gpu = None;
         Ok(())
     }
 
@@ -974,62 +962,13 @@ impl MotionCommand {
 
     /// Pre-stages reset frame indices for subsequent `reset_all` and `reset_masked` splices.
     pub fn prepare_reset_frames(&mut self, frames: &[u32]) -> LabResult<()> {
-        if frames.is_empty() {
-            return Err(LabError::InvalidConfig {
-                field: "commands.motion.reset_pool_frames",
-                reason: "reset pool frames must be non-empty".into(),
-            });
-        }
-        if self.num_envs > 0 && frames.len() != self.num_envs {
-            return Err(LabError::ShapeMismatch {
-                context: "MotionCommand::prepare_reset_frames",
-                expected: format!("len {}", self.num_envs),
-                actual: format!("len {}", frames.len()),
-            });
-        }
-        for &f in frames {
-            self.library.clip_end(f).map_err(mimic_err)?;
-        }
-        let tensor = Self::frame_ids(frames, &self.device)?;
-        let cloned = frames.to_vec();
-        self.reset_pool_frames = Some(cloned.clone());
-        self.reset_pool_frames_gpu = Some(tensor.clone());
-        self.reset_pool_mirrored = None;
-        self.reset_pool_mirrored_gpu = None;
-        self.starts = cloned;
-        self.starts_gpu = Some(tensor);
-        self.starts_mirrored = None;
-        self.starts_mirrored_gpu = None;
-        Ok(())
+        self.set_starts(frames.to_vec())
     }
 
     /// Pre-stages reset frame indices and per-world mirror flags for subsequent `reset_all` and
     /// `reset_masked` splices.
     pub fn prepare_reset_samples(&mut self, frames: &[u32], mirrored: &[bool]) -> LabResult<()> {
-        if frames.len() != mirrored.len() {
-            return Err(LabError::ShapeMismatch {
-                context: "MotionCommand::prepare_reset_samples",
-                expected: format!("mirrored len {}", frames.len()),
-                actual: format!("len {}", mirrored.len()),
-            });
-        }
-        if mirrored.iter().any(|&m| m) && self.mirror_tables.is_none() {
-            return Err(LabError::InvalidConfig {
-                field: "commands.motion.mirror_prob",
-                reason: "mirrored reset samples requested while runtime mirroring is disabled"
-                    .into(),
-            });
-        }
-        self.prepare_reset_frames(frames)?;
-        if self.mirror_tables.is_some() {
-            let m_gpu = Self::mirror_flags_tensor(mirrored, &self.device);
-            let m_vec = mirrored.to_vec();
-            self.reset_pool_mirrored = Some(m_vec.clone());
-            self.reset_pool_mirrored_gpu = Some(m_gpu.clone());
-            self.starts_mirrored = Some(m_vec);
-            self.starts_mirrored_gpu = Some(m_gpu);
-        }
-        Ok(())
+        self.set_starts_with_mirror(frames.to_vec(), mirrored.to_vec())
     }
 
     /// Drains pre-step reference frame indices accumulated across `CommandTerm::step` calls
@@ -1623,23 +1562,7 @@ impl CommandTerm for MotionCommand {
                 actual: format!("mask={n}, done_vec={}", done_vec.len()),
             });
         }
-        let source_tensor = if let Some(pool_gpu) = &self.reset_pool_frames_gpu
-            && pool_gpu.dims() == [n]
-            && pool_gpu.device() == *device
-        {
-            pool_gpu.clone()
-        } else if let Some(pool) = &self.reset_pool_frames {
-            if pool.len() != n {
-                return Err(LabError::ShapeMismatch {
-                    context: "MotionCommand::reset_masked starts",
-                    expected: format!("len {n}"),
-                    actual: format!("len {}", pool.len()),
-                });
-            }
-            let t = Self::frame_ids(pool, device)?;
-            self.reset_pool_frames_gpu = Some(t.clone());
-            t
-        } else if let Some(starts_gpu) = &self.starts_gpu
+        let source_tensor = if let Some(starts_gpu) = &self.starts_gpu
             && starts_gpu.dims() == [n]
             && starts_gpu.device() == *device
         {
@@ -1657,18 +1580,7 @@ impl CommandTerm for MotionCommand {
             t
         };
         let source_mirrored = if self.mirror_tables.is_some() {
-            let m = if let Some(pool_gpu) = &self.reset_pool_mirrored_gpu
-                && pool_gpu.dims() == [n]
-                && pool_gpu.device() == *device
-            {
-                pool_gpu.clone()
-            } else if let Some(pool) = &self.reset_pool_mirrored
-                && pool.len() == n
-            {
-                let t = Self::mirror_flags_tensor(pool, device);
-                self.reset_pool_mirrored_gpu = Some(t.clone());
-                t
-            } else if let Some(starts_gpu) = &self.starts_mirrored_gpu
+            let m = if let Some(starts_gpu) = &self.starts_mirrored_gpu
                 && starts_gpu.dims() == [n]
                 && starts_gpu.device() == *device
             {
@@ -1761,10 +1673,6 @@ impl CommandTerm for MotionCommand {
             starts_mirrored_gpu: self.starts_mirrored_gpu.clone(),
             window_frame_tensors: Vec::new(),
             window_mirrored_tensors: Vec::new(),
-            reset_pool_frames: self.reset_pool_frames.clone(),
-            reset_pool_frames_gpu: self.reset_pool_frames_gpu.clone(),
-            reset_pool_mirrored: self.reset_pool_mirrored.clone(),
-            reset_pool_mirrored_gpu: self.reset_pool_mirrored_gpu.clone(),
             tracked_ids: self.tracked_ids.clone(),
             torso_tracked: self.torso_tracked,
             pelvis_tracked: self.pelvis_tracked,

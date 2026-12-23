@@ -212,66 +212,6 @@ pub struct Update {
     pub critic_loss: f32,
 }
 
-/// Live inference weights, without the critic, EMA or optimizer moments.
-#[derive(Clone)]
-pub struct ActorPolicy {
-    pub(crate) actor: Actor,
-    precision: DType,
-}
-
-impl ActorPolicy {
-    pub fn spec(&self) -> PolicySpec {
-        self.actor.spec
-    }
-
-    pub fn act(&self, history: &Tensor<2>, goal: &Tensor<2>) -> Result<Tensor<2>> {
-        Learner::check_actor_inputs_for(self.actor.spec, history, goal)?;
-        Ok(self.actor.apply(history, goal, self.precision))
-    }
-
-    pub fn act_obs(&self, obs: &Tensor<2>) -> Result<Tensor<2>> {
-        Learner::check_obs_input_for(self.actor.spec, obs)?;
-        Ok(self.actor.apply_obs(obs, self.precision))
-    }
-
-    pub fn init_hidden(&self, batch: usize, device: &Device) -> Result<Tensor<2>> {
-        if self.actor.spec.arch() != PolicyArch::Recurrent {
-            return Err(Error::UnsupportedArch {
-                expected: "Recurrent",
-                actual: format!("{:?}", self.actor.spec.arch()),
-            });
-        }
-        Ok(Tensor::zeros(
-            [batch, self.actor.spec.recurrent_hidden],
-            (device, DType::F32),
-        ))
-    }
-
-    pub fn act_recurrent(
-        &self,
-        obs: &Tensor<2>,
-        hidden: &Tensor<2>,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        Learner::check_recurrent_inputs_for(self.actor.spec, obs, hidden)?;
-        Ok(self.actor.apply_recurrent(obs, hidden, self.precision))
-    }
-
-    pub fn to_device(mut self, device: &Device) -> Self {
-        let device = device.clone().without_autodiff();
-        for param in self.actor.params_mut() {
-            param.value = param.value.clone().to_device(&device);
-        }
-        if let Some(mean) = &mut self.actor.obs_mean {
-            *mean = mean.clone().to_device(&device);
-        }
-        if let Some(var) = &mut self.actor.obs_var {
-            *var = var.clone().to_device(&device);
-        }
-        self.precision = rollout_precision(&device);
-        self
-    }
-}
-
 fn rollout_precision(device: &Device) -> DType {
     if device.supports_dtype(DType::BF16) {
         DType::BF16
@@ -418,17 +358,6 @@ impl Learner {
     #[must_use]
     pub fn env_steps(&self) -> u64 {
         self.env_steps
-    }
-
-    pub fn actor_policy(&self) -> ActorPolicy {
-        ActorPolicy {
-            actor: self.actor.clone(),
-            precision: self.precision,
-        }
-    }
-
-    pub fn set_actor_policy(&mut self, policy: ActorPolicy) {
-        self.actor = policy.actor;
     }
 
     fn check_obs_input_for(spec: PolicySpec, obs: &Tensor<2>) -> Result<()> {
@@ -583,41 +512,9 @@ impl Learner {
         Ok(self.actor.apply(history, goal, self.precision))
     }
 
-    /// Runs the live actor at rollout precision, returning `(action, latent)` with the
-    /// encoded static-goal `latent` detached for reuse in [`Self::actor_vjp_from_latent`].
-    pub fn act_with_latent(
-        &self,
-        history: &Tensor<2>,
-        goal: &Tensor<2>,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        self.check_actor_inputs(history, goal)?;
-        let static_dim = self.spec.static_goal_dim();
-        let latent = self
-            .actor
-            .encode(
-                &goal.clone().slice_dim(1, 0..static_dim).without_autodiff(),
-                self.precision,
-            )
-            .without_autodiff();
-        let dynamic_goal = goal.clone().slice_dim(1, static_dim..self.spec.goal_dim);
-        let action = self
-            .actor
-            .decode(&latent, history, &dynamic_goal, self.precision);
-        Ok((action, latent))
-    }
-
-    /// Runs the live dual-stream actor and returns compact knot-extracted history/goal tensors
-    /// so BPTT rollouts avoid storing or re-slicing unused intermediate frames under `linear-frames`.
-    pub fn act_with_latent_compact(
-        &self,
-        history: &Tensor<2>,
-        goal: &Tensor<2>,
-    ) -> Result<CompactActorStep> {
-        self.act_with_latent_compact_with_cache(history, goal, false)
-    }
-
-    /// Like [`Self::act_with_latent_compact`], optionally saving decoder pre-activations (`prod`)
-    /// for analytical VJP reuse in [`Self::actor_vjp_from_latent_compact_cached`].
+    /// Runs the live dual-stream actor and returns compact knot-extracted history/goal tensors,
+    /// optionally saving decoder pre-activations (`prod`) for analytical VJP reuse in
+    /// [`Self::actor_vjp_from_latent_compact_cached`].
     pub fn act_with_latent_compact_with_cache(
         &self,
         history: &Tensor<2>,
@@ -657,8 +554,8 @@ impl Learner {
         })
     }
 
-    /// Pre-allocates the zero gap tensor used by [`Self::actor_vjp_from_latent_compact`] to expand
-    /// 4-knot history gradients back to the full 10-frame history width.
+    /// Pre-allocates the zero gap tensor used by [`Self::actor_vjp_from_latent_compact_cached`] to
+    /// expand 4-knot history gradients back to the full 10-frame history width.
     #[must_use]
     pub fn history_gap_zeros(&self, batch: usize, device: &Device) -> Tensor<2> {
         Tensor::zeros([batch, 2 * self.spec.hist_channels()], (device, DType::F32))
@@ -832,8 +729,9 @@ impl Learner {
         Ok((grad_x, grad_h))
     }
 
-    /// Returns the action cotangent projected into both actor observation inputs.
-    pub fn actor_vjp(
+    /// Reference autodiff VJP used in unit tests to verify analytical/compact actor VJPs.
+    #[cfg(test)]
+    fn actor_vjp(
         &self,
         history: &Tensor<2>,
         goal: &Tensor<2>,
@@ -860,63 +758,9 @@ impl Learner {
         ))
     }
 
-    /// Returns the action cotangent projected into `(history, dynamic_goal)` using a cached
-    /// static-goal `latent`, avoiding re-encoding the constant static goal during BPTT backward.
-    pub fn actor_vjp_from_latent(
-        &self,
-        history: &Tensor<2>,
-        latent: &Tensor<2>,
-        dynamic_goal: &Tensor<2>,
-        cotangent: &Tensor<2>,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        if cotangent.dims() != [history.dims()[0], self.spec.joints] {
-            return Err(Error::ShapeMismatch {
-                context: "actor cotangent",
-                expected: format!("[{}, {}]", history.dims()[0], self.spec.joints),
-                actual: format!("{:?}", cotangent.dims()),
-            });
-        }
-        let h = history.clone().without_autodiff().autodiff().require_grad();
-        let dg = dynamic_goal
-            .clone()
-            .without_autodiff()
-            .autodiff()
-            .require_grad();
-        let lat = latent.clone().without_autodiff();
-        let mut grads = (self.decode(&lat, &h, &dg)? * cotangent.clone().without_autodiff())
-            .sum()
-            .backward();
-        let observation_grad = |grads: &mut _, leaf: &Tensor<2>, name: &'static str| {
-            leaf.grad_remove(grads).ok_or(Error::MissingGradient(name))
-        };
-        Ok((
-            observation_grad(&mut grads, &h, "actor history")?,
-            observation_grad(&mut grads, &dg, "actor dynamic goal")?,
-        ))
-    }
-
-    /// Like [`Self::actor_vjp_from_latent`], but takes knot-extracted `history_frames` directly
-    /// and expands the resulting gradient back to the full 10-frame history width.
-    pub fn actor_vjp_from_latent_compact(
-        &self,
-        history_frames: &Tensor<2>,
-        latent: &Tensor<2>,
-        dynamic_goal: &Tensor<2>,
-        cotangent: &Tensor<2>,
-        zeros_gap: &Tensor<2>,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        self.actor_vjp_from_latent_compact_cached(
-            history_frames,
-            latent,
-            dynamic_goal,
-            None,
-            cotangent,
-            zeros_gap,
-        )
-    }
-
-    /// Like [`Self::actor_vjp_from_latent_compact`], reusing forward-cached `decoder_prods` for an
-    /// autodiff-free analytical VJP on Metal when available, and falling back to Burn autodiff
+    /// Computes the dual-stream action cotangent projected into `(history, dynamic_goal)` from
+    /// compact knot-extracted `history_frames`, reusing forward-cached `decoder_prods` for an
+    /// autodiff-free analytical VJP on Metal when available and falling back to Burn autodiff
     /// otherwise.
     pub fn actor_vjp_from_latent_compact_cached(
         &self,
@@ -1662,7 +1506,6 @@ mod tests {
     fn obs_norm_updates_statistics_changes_output_and_round_trips() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("obs_norm_ff.bpk");
-        let policy_path = dir.path().join("obs_norm_actor.bpk");
         let d = &Device::flex();
         let spec = PolicySpec::feed_forward(6, 10, 3)
             .with_actor_hidden([16, 8, 0])
@@ -1745,18 +1588,6 @@ mod tests {
         let restored = Learner::load(&path, d)?;
         assert_eq!(restored.spec(), spec);
         assert_eq!(restored.eval_act_obs(&probe)?.into_data(), out_normed);
-
-        // ActorPolicy checkpoint round-trip + to_device preserves obs_mean/obs_var.
-        let policy = learner.actor_policy().to_device(d);
-        let live_out = policy.act_obs(&probe)?.into_data();
-        policy
-            .checkpoint()
-            .into_writer()
-            .write_to_file(&policy_path)?;
-        let loaded_policy = Learner::with_spec(1, spec, d)?
-            .actor_policy()
-            .load_checkpoint(&crate::Checkpoint::open(&policy_path)?)?;
-        assert_eq!(loaded_policy.act_obs(&probe)?.into_data(), live_out);
 
         // Warm-start into different critic_dim + critic_hidden succeeds and preserves obs_norm stats.
         let rough_spec = PolicySpec::feed_forward(6, 24, 3)
@@ -2047,12 +1878,6 @@ mod tests {
         assert_eq!(got_a.into_data(), exp_a.clone().into_data());
         assert_eq!(got_h.into_data(), exp_h.clone().into_data());
 
-        // ActorPolicy::act_recurrent matches live actor.
-        let (live_a, live_h) = base.act_recurrent(&probe_x, &probe_h)?;
-        let (pol_a, pol_h) = base.actor_policy().act_recurrent(&probe_x, &probe_h)?;
-        assert_eq!(pol_a.into_data(), live_a.into_data());
-        assert_eq!(pol_h.into_data(), live_h.into_data());
-
         // load_policy warm-start onto a different critic_dim + critic_hidden succeeds.
         let rough_spec = PolicySpec::recurrent(6, 20, 3, 5)
             .with_actor_hidden([12, 6, 0])
@@ -2248,68 +2073,39 @@ mod tests {
         let static_dim = learner.static_goal_dim();
         let dyn_goal = g.clone().slice_dim(1, static_dim..spec.goal_dim);
 
+        let gap_zeros = learner.history_gap_zeros(n, d);
+
         for precision in [DType::F32, rollout_precision(d)] {
             learner.precision = precision;
             let expected_action = learner.act(&h, &g)?;
-            let expected_action_ref = expected_action.clone();
-            let (actual_action, latent) = learner.act_with_latent(&h, &g)?;
-            assert!(!latent.is_autodiff());
-            assert_eq!(latent.dims(), [n, LATENT]);
-            let act_err = (expected_action - actual_action)
-                .abs()
-                .max()
-                .into_scalar::<f32>();
-            assert!(
-                act_err < 1e-6,
-                "precision={precision:?}: action mismatch {act_err}"
-            );
-
             let (expected_dh, expected_dg) = learner.actor_vjp(&h, &g, &cotangent)?;
             let expected_ddyn = expected_dg.slice_dim(1, static_dim..spec.goal_dim);
-            let (actual_dh, actual_ddyn) =
-                learner.actor_vjp_from_latent(&h, &latent, &dyn_goal, &cotangent)?;
 
-            assert_eq!(actual_dh.dims(), [n, spec.history_dim]);
-            assert_eq!(actual_ddyn.dims(), [n, spec.goal_dim - static_dim]);
-            assert!(actual_dh.clone().abs().max().into_scalar::<f32>() > 1e-6);
-            assert!(actual_ddyn.clone().abs().max().into_scalar::<f32>() > 1e-6);
-
-            let dh_err = (expected_dh.clone() - actual_dh.clone())
-                .abs()
-                .max()
-                .into_scalar::<f32>();
-            let ddyn_err = (expected_ddyn.clone() - actual_ddyn.clone())
-                .abs()
-                .max()
-                .into_scalar::<f32>();
-            assert!(
-                dh_err < 1e-6,
-                "precision={precision:?}: d_history mismatch {dh_err}"
-            );
-            assert!(
-                ddyn_err < 1e-6,
-                "precision={precision:?}: d_dynamic_goal mismatch {ddyn_err}"
-            );
-
-            let compact = learner.act_with_latent_compact(&h, &g)?;
+            let compact = learner.act_with_latent_compact_with_cache(&h, &g, false)?;
+            assert!(!compact.latent.is_autodiff());
+            assert_eq!(compact.latent.dims(), [n, LATENT]);
             assert!(compact.decoder_prods.is_none());
-            let gap_zeros = learner.history_gap_zeros(n, d);
-            let (compact_dh, compact_ddyn) = learner.actor_vjp_from_latent_compact(
+            let (compact_dh, compact_ddyn) = learner.actor_vjp_from_latent_compact_cached(
                 &compact.history_frames,
                 &compact.latent,
                 &compact.dynamic_goal,
+                None,
                 &cotangent,
                 &gap_zeros,
             )?;
-            let c_act_err = (compact.action - expected_action_ref.clone())
+            assert_eq!(compact_dh.dims(), [n, spec.history_dim]);
+            assert_eq!(compact_ddyn.dims(), [n, spec.goal_dim - static_dim]);
+            assert!(compact_dh.clone().abs().max().into_scalar::<f32>() > 1e-6);
+            assert!(compact_ddyn.clone().abs().max().into_scalar::<f32>() > 1e-6);
+            let c_act_err = (compact.action - expected_action.clone())
                 .abs()
                 .max()
                 .into_scalar::<f32>();
-            let c_dh_err = (compact_dh - actual_dh.clone())
+            let c_dh_err = (compact_dh.clone() - expected_dh.clone())
                 .abs()
                 .max()
                 .into_scalar::<f32>();
-            let c_ddyn_err = (compact_ddyn - actual_ddyn.clone())
+            let c_ddyn_err = (compact_ddyn.clone() - expected_ddyn.clone())
                 .abs()
                 .max()
                 .into_scalar::<f32>();
@@ -2345,50 +2141,59 @@ mod tests {
                 &cotangent,
                 &gap_zeros,
             )?;
-            let cached_act_err = (cached.action - expected_action_ref)
+            let cached_act_err = (cached.action - expected_action)
                 .abs()
                 .max()
                 .into_scalar::<f32>();
-            let cached_dh_err = (cached_dh - actual_dh).abs().max().into_scalar::<f32>();
-            let cached_ddyn_err = (cached_ddyn - actual_ddyn).abs().max().into_scalar::<f32>();
+            let cached_dh_err = (cached_dh - compact_dh).abs().max().into_scalar::<f32>();
+            let cached_ddyn_err = (cached_ddyn - compact_ddyn)
+                .abs()
+                .max()
+                .into_scalar::<f32>();
             assert!(
                 cached_act_err == 0.0 && cached_dh_err == 0.0 && cached_ddyn_err == 0.0,
                 "precision={precision:?}: cached analytical VJP mismatch act={cached_act_err} dh={cached_dh_err} ddyn={cached_ddyn_err}"
             );
         }
 
-        // Shape mismatch checks on actor_vjp_from_latent.
-        let (_, latent) = learner.act_with_latent(&h, &g)?;
+        // Shape mismatch checks on actor_vjp_from_latent_compact_cached.
+        let step = learner.act_with_latent_compact_with_cache(&h, &g, false)?;
         assert!(matches!(
-            learner.actor_vjp_from_latent(
-                &h,
+            learner.actor_vjp_from_latent_compact_cached(
+                &step.history_frames,
                 &Tensor::zeros([n, LATENT - 1], d),
                 &dyn_goal,
+                None,
                 &cotangent,
+                &gap_zeros,
             ),
             Err(Error::ShapeMismatch {
-                context: "decoder latent",
+                context: "actor latent",
                 ..
             })
         ));
         assert!(matches!(
-            learner.actor_vjp_from_latent(
-                &h,
-                &latent,
+            learner.actor_vjp_from_latent_compact_cached(
+                &step.history_frames,
+                &step.latent,
                 &Tensor::zeros([n, TAIL - 1], d),
+                None,
                 &cotangent,
+                &gap_zeros,
             ),
             Err(Error::ShapeMismatch {
-                context: "decoder tail",
+                context: "actor dynamic goal",
                 ..
             })
         ));
         assert!(matches!(
-            learner.actor_vjp_from_latent(
-                &h,
-                &latent,
+            learner.actor_vjp_from_latent_compact_cached(
+                &step.history_frames,
+                &step.latent,
                 &dyn_goal,
+                None,
                 &Tensor::zeros([n, spec.joints - 1], d),
+                &gap_zeros,
             ),
             Err(Error::ShapeMismatch {
                 context: "actor cotangent",

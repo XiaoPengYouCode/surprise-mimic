@@ -30,24 +30,6 @@ pub fn is_motion_tracking_cfg(cfg: &ManagerBasedRlEnvCfg) -> bool {
     cfg.commands.terms.iter().any(|c| c.func == FUNC_MOTION)
 }
 
-/// Returns `true` when `cfg` configures a `"lab::velocity_2d"` command term.
-#[must_use]
-pub fn has_velocity_command_cfg(cfg: &ManagerBasedRlEnvCfg) -> bool {
-    cfg.commands
-        .terms
-        .iter()
-        .any(|c| c.func == surprise_lab::envs::mdp::commands::FUNC_VELOCITY_2D)
-}
-
-/// Returns `true` when `cfg` configures a `"lab::jump"` command term.
-#[must_use]
-pub fn has_jump_command_cfg(cfg: &ManagerBasedRlEnvCfg) -> bool {
-    cfg.commands
-        .terms
-        .iter()
-        .any(|c| c.func == surprise_lab::envs::mdp::commands::FUNC_JUMP)
-}
-
 /// Default task ID selected when `--task` is omitted for backwards-compatible CLI invocation.
 fn default_task_id_for_robot(robot_id: &str) -> &'static str {
     if robot_id.eq_ignore_ascii_case("beni")

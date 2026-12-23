@@ -18,7 +18,7 @@ pub use surprise_random as random;
 mod window;
 
 pub use learner::{
-    ActorPolicy, CompactActorStep, FeedForwardBatch, Learner, RecurrentBatch, Update, WindowBatch,
+    CompactActorStep, FeedForwardBatch, Learner, RecurrentBatch, Update, WindowBatch,
 };
 pub use network::{ACTOR_HIDDEN, DEFAULT_CRITIC_HIDDEN, DEFAULT_FF_ACTOR_HIDDEN};
 pub use optim::LrScheduleCfg;

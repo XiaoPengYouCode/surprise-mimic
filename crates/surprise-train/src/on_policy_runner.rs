@@ -403,7 +403,7 @@ struct BpttStep<T> {
 ///
 /// Executes forward windows through [`DiffVecEnv::step_diff`] and exact multi-step reverse-mode
 /// BPTT through [`DiffVecEnv::step_vjp`], [`Learner::value_vjp`],
-/// [`Learner::actor_vjp_from_latent`] / [`Learner::actor_vjp_obs`] / [`Learner::actor_vjp_recurrent`],
+/// [`Learner::actor_vjp_from_latent_compact_cached`] / [`Learner::actor_vjp_obs`] / [`Learner::actor_vjp_recurrent`],
 /// and [`DiffVecEnv::obs_vjp`].
 #[derive(Clone, Copy, Debug)]
 pub struct BpttRolloutCollector {
@@ -2200,24 +2200,8 @@ fn evaluate_impl(
             });
         }
         disable_timeout_for_clip_eval(&mut resolved.env_cfg);
-        let (device, mut env, base_policy) = crate::build_env_runtime_with_base(
-            data,
-            robot,
-            resolved.env_cfg.clone(),
-            1,
-            Mode::Eval,
-            1,
-            custom.clone(),
-        )?;
-        let (library, clips) = {
-            let (_, mc) = env
-                .commands()
-                .first_of_type::<MotionCommand>()
-                .ok_or_else(|| {
-                    Error::Invalid("missing MotionCommand in motion-tracking eval env".into())
-                })?;
-            (mc.library().clone(), mc.library().clips.clone())
-        };
+        let runtime = crate::load_motion_eval_runtime(data, robot, resolved.env_cfg)?;
+        let clips = runtime.library.clips.clone();
         if clips.is_empty() {
             return Err(Error::Invalid(
                 "no motion clips available for evaluation".into(),
@@ -2235,26 +2219,7 @@ fn evaluate_impl(
                 "motion clips contain no evaluation steps".into(),
             ));
         }
-        if starts.len() > 1 {
-            let mut options = build_mimic_env_options(
-                library,
-                env.model(),
-                &device,
-                base_policy,
-                Some(env.backend().forest().clone()),
-            )?;
-            options.custom = custom;
-            env = ManagerBasedRlEnv::with_options(
-                env.backend().clone(),
-                env.model().clone(),
-                env.env_cfg().clone(),
-                starts.len(),
-                Mode::Eval,
-                1,
-                &device,
-                options,
-            )?;
-        }
+        let (device, mut env, _library) = runtime.build_env(starts.len(), 1, custom)?;
         env.set_auto_reset(false);
         env.set_skip_critic_obs(true);
         let (_, mc) = env
@@ -2781,28 +2746,11 @@ fn record_impl(
             });
         }
         disable_timeout_for_clip_eval(&mut resolved.env_cfg);
-        let (device, mut env, base_policy) = crate::build_env_runtime_with_base(
-            data,
-            robot,
-            resolved.env_cfg,
-            1,
-            Mode::Eval,
-            1,
-            custom.clone(),
-        )?;
-        let library = {
-            let (_, mc) = env
-                .commands()
-                .first_of_type::<MotionCommand>()
-                .ok_or_else(|| {
-                    Error::Invalid("missing MotionCommand in motion-tracking record env".into())
-                })?;
-            mc.library().clone()
-        };
-        let nq = env.model().qpos();
+        let runtime = crate::load_motion_eval_runtime(data, robot, resolved.env_cfg)?;
         let mut clips = Vec::new();
         for name in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let clip = library
+            let clip = runtime
+                .library
                 .clips
                 .iter()
                 .find(|clip| clip.name == name)
@@ -2830,26 +2778,8 @@ fn record_impl(
             return Err(Error::Invalid("empty recording horizon".into()));
         }
         let num_clips = starts.len();
-        if num_clips > 1 {
-            let mut options = build_mimic_env_options(
-                library.clone(),
-                env.model(),
-                &device,
-                base_policy,
-                Some(env.backend().forest().clone()),
-            )?;
-            options.custom = custom;
-            env = ManagerBasedRlEnv::with_options(
-                env.backend().clone(),
-                env.model().clone(),
-                env.env_cfg().clone(),
-                num_clips,
-                Mode::Eval,
-                1,
-                &device,
-                options,
-            )?;
-        }
+        let (device, mut env, library) = runtime.build_env(num_clips, 1, custom)?;
+        let nq = env.model().qpos();
         env.set_auto_reset(false);
         env.set_skip_critic_obs(true);
         let spec = crate::policy_spec_for_env(&env, &resolved.runner_cfg)?;

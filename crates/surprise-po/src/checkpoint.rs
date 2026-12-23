@@ -8,7 +8,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::network::Parameter;
 use crate::optim::{Moment, Optimizer};
-use crate::{ActorPolicy, Error, Learner, PolicySpec, Result, RobotMetadata};
+use crate::{Error, Learner, PolicySpec, Result, RobotMetadata};
 
 const ROBOT_META_TENSOR: &str = "meta/robot_metadata";
 
@@ -241,32 +241,6 @@ fn restore_optimizer<'a>(
         restore_weight(files, &format!("{name}/m"), m)?;
     }
     Ok(())
-}
-
-impl ActorPolicy {
-    pub fn checkpoint(&self) -> Checkpoint {
-        let mut tensors: Vec<PackTensor> = self
-            .actor
-            .params()
-            .map(|p| bridge::from_tensor(&p.value, format!("actor/{}", p.name), None))
-            .collect();
-        if let (Some(mean), Some(var)) = (&self.actor.obs_mean, &self.actor.obs_var) {
-            tensors.push(bridge::from_tensor(mean, "actor/obs_mean".into(), None));
-            tensors.push(bridge::from_tensor(var, "actor/obs_var".into(), None));
-        }
-        Checkpoint::new(tensors)
-    }
-
-    pub fn load_checkpoint(mut self, record: &Checkpoint) -> Result<Self> {
-        for p in self.actor.params_mut() {
-            restore_weight(&record.tensors, &format!("actor/{}", p.name), &mut p.value)?;
-        }
-        if let (Some(mean), Some(var)) = (&mut self.actor.obs_mean, &mut self.actor.obs_var) {
-            restore_weight(&record.tensors, "actor/obs_mean", mean)?;
-            restore_weight(&record.tensors, "actor/obs_var", var)?;
-        }
-        Ok(self)
-    }
 }
 
 impl Learner {
