@@ -587,8 +587,9 @@ impl Learner {
 
     /// Returns the critic value cotangent projected into the critic observation input.
     ///
-    /// Non-finite critic predictions are masked to zero before differentiation so NaN/Inf
-    /// values never poison BPTT cotangents.
+    /// Uses double-where sanitization: non-finite inputs and cotangents are replaced with zero
+    /// before differentiation (preventing `0 * NaN = NaN` through activation backwards), and any
+    /// row with non-finite inputs, predictions, cotangents, or gradients is zeroed out.
     pub fn value_vjp(&self, obs: &Tensor<2>, cotangent: &Tensor<1>) -> Result<Tensor<2>> {
         let batch = obs.dims()[0];
         if obs.dims()[1] != self.spec.critic_dim {
@@ -605,13 +606,22 @@ impl Learner {
                 actual: format!("{:?}", cotangent.dims()),
             });
         }
-        let x = obs.clone().without_autodiff().autodiff().require_grad();
+        let (obs_safe, bad_obs_row) = sanitize_2d(obs.clone().without_autodiff());
+        let cot_raw = cotangent.clone().without_autodiff();
+        let bad_cot = cot_raw.clone().is_finite().bool_not();
+        let cot_safe = cot_raw.mask_fill(bad_cot.clone(), 0.0);
+
+        let x = obs_safe.autodiff().require_grad();
         let v = self.critic.value(&x, self.precision);
-        let invalid = v.clone().is_finite().bool_not();
-        let v = v.mask_fill(invalid, 0.0);
-        let mut grads = (v * cotangent.clone().without_autodiff()).sum().backward();
-        Ok(x.grad_remove(&mut grads)
-            .unwrap_or_else(|| x.zeros_like().inner()))
+        let bad_row = bad_obs_row
+            .bool_or(v.clone().inner().is_finite().bool_not())
+            .bool_or(bad_cot);
+        let v = v.mask_fill(bad_row.clone().autodiff(), 0.0);
+        let mut grads = (v * cot_safe.autodiff()).sum().backward();
+        let grad = x
+            .grad_remove(&mut grads)
+            .unwrap_or_else(|| x.zeros_like().inner());
+        Ok(sanitize_grad_2d(grad, &bad_row))
     }
 
     /// Encodes the static portion of an actor goal at rollout precision.
@@ -672,8 +682,10 @@ impl Learner {
     }
 
     /// Returns the action cotangent projected into the observation input for a
-    /// [`PolicyArch::FeedForward`] actor.
+    /// [`PolicyArch::FeedForward`] actor, zeroing rows with non-finite inputs, outputs, or
+    /// cotangents via double-where sanitization.
     pub fn actor_vjp_obs(&self, obs: &Tensor<2>, cotangent: &Tensor<2>) -> Result<Tensor<2>> {
+        Self::check_obs_input_for(self.spec, obs)?;
         if cotangent.dims() != [obs.dims()[0], self.spec.joints] {
             return Err(Error::ShapeMismatch {
                 context: "actor cotangent",
@@ -681,16 +693,35 @@ impl Learner {
                 actual: format!("{:?}", cotangent.dims()),
             });
         }
-        let x = obs.clone().without_autodiff().autodiff().require_grad();
-        let mut grads = (self.act_obs(&x)? * cotangent.clone().without_autodiff())
+        let (obs_safe, bad_obs_row) = sanitize_2d(obs.clone().without_autodiff());
+        let (cot_safe, bad_cot_row) = sanitize_2d(cotangent.clone().without_autodiff());
+        let x = obs_safe.autodiff().require_grad();
+        let out = self.act_obs(&x)?;
+        let bad_out_row = out
+            .clone()
+            .inner()
+            .is_finite()
+            .bool_not()
+            .any_dim(1)
+            .squeeze_dim::<1>(1);
+        let bad_row = bad_obs_row.bool_or(bad_cot_row).bool_or(bad_out_row);
+        let bad_out_mask = bad_row
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(out.dims())
+            .autodiff();
+        let mut grads = (out.mask_fill(bad_out_mask, 0.0) * cot_safe.autodiff())
             .sum()
             .backward();
-        x.grad_remove(&mut grads)
-            .ok_or(Error::MissingGradient("actor obs"))
+        let grad = x
+            .grad_remove(&mut grads)
+            .ok_or(Error::MissingGradient("actor obs"))?;
+        Ok(sanitize_grad_2d(grad, &bad_row))
     }
 
     /// Returns action and next-hidden cotangents projected into `(obs, hidden)` for a
-    /// [`PolicyArch::Recurrent`] actor.
+    /// [`PolicyArch::Recurrent`] actor, zeroing rows with non-finite inputs, outputs, or
+    /// cotangents via double-where sanitization.
     pub fn actor_vjp_recurrent(
         &self,
         obs: &Tensor<2>,
@@ -714,11 +745,45 @@ impl Learner {
                 actual: format!("{:?}", d_next_hidden.dims()),
             });
         }
-        let x = obs.clone().without_autodiff().autodiff().require_grad();
-        let h = hidden.clone().without_autodiff().autodiff().require_grad();
+        let (obs_safe, bad_obs) = sanitize_2d(obs.clone().without_autodiff());
+        let (h_safe, bad_h) = sanitize_2d(hidden.clone().without_autodiff());
+        let (da_safe, bad_da) = sanitize_2d(d_action.clone().without_autodiff());
+        let (dh_safe, bad_dh) = sanitize_2d(d_next_hidden.clone().without_autodiff());
+        let x = obs_safe.autodiff().require_grad();
+        let h = h_safe.autodiff().require_grad();
         let (action, next_hidden) = self.act_recurrent(&x, &h)?;
-        let loss = (action * d_action.clone().without_autodiff()).sum()
-            + (next_hidden * d_next_hidden.clone().without_autodiff()).sum();
+        let bad_act = action
+            .clone()
+            .inner()
+            .is_finite()
+            .bool_not()
+            .any_dim(1)
+            .squeeze_dim::<1>(1);
+        let bad_nh = next_hidden
+            .clone()
+            .inner()
+            .is_finite()
+            .bool_not()
+            .any_dim(1)
+            .squeeze_dim::<1>(1);
+        let bad_row = bad_obs
+            .bool_or(bad_h)
+            .bool_or(bad_da)
+            .bool_or(bad_dh)
+            .bool_or(bad_act)
+            .bool_or(bad_nh);
+        let act_mask = bad_row
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(action.dims())
+            .autodiff();
+        let nh_mask = bad_row
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(next_hidden.dims())
+            .autodiff();
+        let loss = (action.mask_fill(act_mask, 0.0) * da_safe.autodiff()).sum()
+            + (next_hidden.mask_fill(nh_mask, 0.0) * dh_safe.autodiff()).sum();
         let mut grads = loss.backward();
         let grad_x = x
             .grad_remove(&mut grads)
@@ -726,7 +791,10 @@ impl Learner {
         let grad_h = h
             .grad_remove(&mut grads)
             .ok_or(Error::MissingGradient("actor hidden"))?;
-        Ok((grad_x, grad_h))
+        Ok((
+            sanitize_grad_2d(grad_x, &bad_row),
+            sanitize_grad_2d(grad_h, &bad_row),
+        ))
     }
 
     /// Reference autodiff VJP used in unit tests to verify analytical/compact actor VJPs.
@@ -807,37 +875,52 @@ impl Learner {
                 actual: format!("{:?}", cotangent.dims()),
             });
         }
+        let (h_safe, bad_h) = sanitize_2d(history_frames.clone().without_autodiff());
+        let (lat_safe, bad_lat) = sanitize_2d(latent.clone().without_autodiff());
+        let (dg_safe, bad_dg) = sanitize_2d(dynamic_goal.clone().without_autodiff());
+        let (cot_safe, bad_cot) = sanitize_2d(cotangent.clone().without_autodiff());
+        let bad_in = bad_h.bool_or(bad_lat).bool_or(bad_dg).bool_or(bad_cot);
+
         if let Some(prods) = decoder_prods
             && let Some(d_in) =
                 self.actor
-                    .decode_input_vjp_from_prods(prods, cotangent, self.precision)
+                    .decode_input_vjp_from_prods(prods, &cot_safe, self.precision)
         {
+            let d_in = sanitize_grad_2d(d_in, &bad_in);
             let d_h_compact = d_in.clone().slice_dim(1, LATENT..LATENT + compact_hist);
             let d_dg = d_in.slice_dim(1, LATENT + compact_hist..LATENT + compact_hist + TAIL);
             let d_h = expand_policy_frame_grad(&d_h_compact, self.spec.hist_channels(), zeros_gap);
             return Ok((d_h, d_dg));
         }
-        let h = history_frames
+        let h = h_safe.autodiff().require_grad();
+        let dg = dg_safe.autodiff().require_grad();
+        let out = self.actor.decode_frames(&lat_safe, &h, &dg, self.precision);
+        let bad_out = out
             .clone()
-            .without_autodiff()
-            .autodiff()
-            .require_grad();
-        let dg = dynamic_goal
+            .inner()
+            .is_finite()
+            .bool_not()
+            .any_dim(1)
+            .squeeze_dim::<1>(1);
+        let bad_row = bad_in.bool_or(bad_out);
+        let out_mask = bad_row
             .clone()
-            .without_autodiff()
-            .autodiff()
-            .require_grad();
-        let lat = latent.clone().without_autodiff();
-        let out = self.actor.decode_frames(&lat, &h, &dg, self.precision);
-        let mut grads = (out * cotangent.clone().without_autodiff())
+            .unsqueeze_dim::<2>(1)
+            .expand(out.dims())
+            .autodiff();
+        let mut grads = (out.mask_fill(out_mask, 0.0) * cot_safe.autodiff())
             .sum()
             .backward();
-        let d_h_compact = h
-            .grad_remove(&mut grads)
-            .ok_or(Error::MissingGradient("actor history"))?;
-        let d_dg = dg
-            .grad_remove(&mut grads)
-            .ok_or(Error::MissingGradient("actor dynamic goal"))?;
+        let d_h_compact = sanitize_grad_2d(
+            h.grad_remove(&mut grads)
+                .ok_or(Error::MissingGradient("actor history"))?,
+            &bad_row,
+        );
+        let d_dg = sanitize_grad_2d(
+            dg.grad_remove(&mut grads)
+                .ok_or(Error::MissingGradient("actor dynamic goal"))?,
+            &bad_row,
+        );
         let d_h = expand_policy_frame_grad(&d_h_compact, self.spec.hist_channels(), zeros_gap);
         Ok((d_h, d_dg))
     }
@@ -904,12 +987,12 @@ impl Learner {
         }
     }
 
-    fn update_obs_normalizer(&mut self, obs_f32: &Tensor<2>, rows: u32, chunk_rows: usize) {
+    fn update_obs_normalizer(&mut self, obs_f32: &Tensor<2>, chunk_rows: usize) {
         if self.spec.obs_norm
             && let (Some(actor_mean), Some(actor_var)) =
                 (&mut self.actor.obs_mean, &mut self.actor.obs_var)
         {
-            let (mean, var) = compute_batch_mean_var(obs_f32, rows, chunk_rows, actor_mean);
+            let (mean, var) = compute_batch_mean_var(obs_f32, chunk_rows, actor_mean, actor_var);
             *actor_mean = ema(actor_mean, &mean, 0.99);
             *actor_var = ema(actor_var, &var, 0.99);
             self.ema.obs_mean = Some(actor_mean.clone());
@@ -939,32 +1022,40 @@ impl Learner {
             &done.clone().without_autodiff(),
             &next_value.clone().without_autodiff(),
         )?;
-        let y = targets.clone().reshape([m]);
-        let pre = critic_pre
-            .clone()
-            .without_autodiff()
-            .reshape([m, self.spec.critic_dim]);
-        let pre_norm = self.critic.normalize(&pre).cast(self.precision);
+        let y_raw = targets.clone().reshape([m]);
+        let y_bad = y_raw.clone().is_finite().bool_not();
+        let y = y_raw.mask_fill(y_bad.clone(), 0.0);
+        let (pre_safe, pre_bad) = sanitize_2d(
+            critic_pre
+                .clone()
+                .without_autodiff()
+                .reshape([m, self.spec.critic_dim]),
+        );
+        let valid_critic = pre_bad.bool_or(y_bad).bool_not().float();
+        let pre_norm = self.critic.normalize(&pre_safe).cast(self.precision);
         let post = critic_post
             .clone()
             .without_autodiff()
             .reshape([m, self.spec.critic_dim]);
         let critic_key = self.key.child(2);
         let mini = m / CRITIC_MINIBATCHES;
-        let divisor = f64::from(rows) / CRITIC_MINIBATCHES as f64;
         let mut losses = Vec::new();
         for epoch in 0..CRITIC_EPOCHS {
             let perm = critic_key.child(epoch).permutation(rows);
             for ids in perm.chunks_exact(mini) {
                 let model = self.critic.trainable(self.precision);
                 let ids_t = indices(ids, device);
+                let mask = valid_critic.clone().select(0, ids_t.clone());
+                let divisor = mask.clone().sum().clamp_min(1.0);
                 let mut gradients = Accumulator::default();
                 for (chunk, subset) in ids.chunks(chunk_rows).enumerate() {
                     let row = chunk * chunk_rows;
                     let ix = ids_t.clone().slice_dim(0, row..row + subset.len());
                     let pred = model
                         .value_normalized(&pre_norm.clone().select(0, ix.clone()), self.precision);
-                    let loss = (pred - y.clone().select(0, ix)).square().sum() / divisor;
+                    let err = (pred - y.clone().select(0, ix)).square();
+                    let loss = (err * mask.clone().slice_dim(0, row..row + subset.len())).sum()
+                        / divisor.clone();
                     gradients.add(&loss, model.net.params())?;
                     losses.push(loss.without_autodiff());
                 }
@@ -978,7 +1069,8 @@ impl Learner {
         }
         let critic_loss =
             mean_loss_tensor(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
-        let (mean, var) = compute_batch_mean_var(&post, rows, chunk_rows, &self.critic.mean);
+        let (mean, var) =
+            compute_batch_mean_var(&post, chunk_rows, &self.critic.mean, &self.critic.var);
         self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
         self.critic.var = ema(&self.critic.var, &var, 0.99);
         let loss_pair = Tensor::cat(vec![actor_loss, critic_loss], 0)
@@ -1040,12 +1132,14 @@ impl Learner {
             &self.lr_schedule,
         )?;
         let reg_weight = self.regression_weight(&scale, &device);
-        let obs_f32 = batch
+        let obs_raw = batch
             .obs
             .clone()
             .without_autodiff()
             .reshape([m, spec.history_dim])
             .cast(DType::F32);
+        let (obs_f32, bad_obs) = sanitize_2d(obs_raw.clone());
+        let live = live.mask_fill(bad_obs, 0.0);
         let obs = if self.spec.obs_norm {
             obs_f32.clone()
         } else {
@@ -1086,7 +1180,7 @@ impl Learner {
         }
         let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
-        self.update_obs_normalizer(&obs_f32, rows, chunk_rows);
+        self.update_obs_normalizer(&obs_raw, chunk_rows);
         self.finish_critic_and_step(
             &batch.critic_pre,
             &batch.critic_post,
@@ -1135,12 +1229,26 @@ impl Learner {
         let target = target.reshape([history, worlds, spec.joints]);
         let live = live.reshape([history, worlds]);
         let reg_weight = self.regression_weight(&scale, &device);
-        let obs = batch.obs.clone().without_autodiff().cast(DType::F32);
-        let initial_hidden = batch
-            .initial_hidden
+        let obs_flat_raw = batch
+            .obs
             .clone()
             .without_autodiff()
+            .reshape([m, spec.history_dim])
             .cast(DType::F32);
+        let (obs_flat_safe, bad_obs) = sanitize_2d(obs_flat_raw.clone());
+        let (initial_hidden, bad_init_h) = sanitize_2d(
+            batch
+                .initial_hidden
+                .clone()
+                .without_autodiff()
+                .cast(DType::F32),
+        );
+        let obs = obs_flat_safe
+            .clone()
+            .reshape([history, worlds, spec.history_dim]);
+        let bad_obs_hw = bad_obs.reshape([history, worlds]);
+        let bad_init_hw = bad_init_h.unsqueeze_dim::<2>(0).expand([history, worlds]);
+        let live = live.mask_fill(bad_obs_hw.bool_or(bad_init_hw), 0.0);
         let done = batch.done.clone().without_autodiff();
         let divisor = live.clone().sum().clamp_min(1.0);
         let world_chunk = chunk_rows.max(1);
@@ -1202,8 +1310,7 @@ impl Learner {
         let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
         if self.spec.obs_norm {
-            let obs_flat = obs.reshape([m, spec.history_dim]);
-            self.update_obs_normalizer(&obs_flat, rows, chunk_rows);
+            self.update_obs_normalizer(&obs_flat_raw, chunk_rows);
         }
         self.finish_critic_and_step(
             &batch.critic_pre,
@@ -1282,17 +1389,21 @@ impl Learner {
             .without_autodiff()
             .reshape([m, hist_w])
             .cast(self.precision);
-        let history = if hist_w == compact_hist {
+        let history_compact = if hist_w == compact_hist {
             history_raw
         } else {
             policy_frames(&history_raw, spec.hist_channels())
         };
-        let goal = batch
-            .goal
-            .clone()
-            .without_autodiff()
-            .reshape([m, spec.goal_dim])
-            .cast(self.precision);
+        let (history, bad_hist) = sanitize_2d(history_compact);
+        let (goal, bad_goal) = sanitize_2d(
+            batch
+                .goal
+                .clone()
+                .without_autodiff()
+                .reshape([m, spec.goal_dim])
+                .cast(self.precision),
+        );
+        let live = live.mask_fill(bad_hist.bool_or(bad_goal), 0.0);
         let reg_key = self.key.child(1).child(2);
         let mut losses = Vec::new();
         for step in 0..ACTOR_STEPS {
@@ -1346,25 +1457,58 @@ impl Learner {
     }
 }
 
+/// Replaces non-finite elements with `0.0` and returns `(sanitized, row_is_bad)`.
+fn sanitize_2d(x: Tensor<2>) -> (Tensor<2>, Tensor<1, Bool>) {
+    let bad_elem = x.clone().is_finite().bool_not();
+    let bad_row = bad_elem.clone().any_dim(1).squeeze_dim::<1>(1);
+    let safe = x.mask_fill(bad_elem, 0.0);
+    (safe, bad_row)
+}
+
+/// Zeroes rows flagged by `bad_row` as well as any non-finite gradient element.
+fn sanitize_grad_2d(grad: Tensor<2>, bad_row: &Tensor<1, Bool>) -> Tensor<2> {
+    let dims = grad.dims();
+    let bad = grad
+        .clone()
+        .is_finite()
+        .bool_not()
+        .bool_or(bad_row.clone().unsqueeze_dim::<2>(1).expand(dims));
+    grad.mask_fill(bad, 0.0)
+}
+
 fn compute_batch_mean_var(
     data: &Tensor<2>,
-    rows: u32,
     chunk_rows: usize,
-    template: &Tensor<1>,
+    prev_mean: &Tensor<1>,
+    prev_var: &Tensor<1>,
 ) -> (Tensor<1>, Tensor<1>) {
-    let m = data.dims()[0];
-    let mut mean = template.zeros_like();
-    let mut square = mean.clone();
+    let [m, cols] = data.dims();
+    let device = prev_mean.device();
+    let mut sum = prev_mean.zeros_like();
+    let mut square = sum.clone();
+    let mut valid_count = Tensor::<1>::zeros([1], &device);
     for offset in (0..m).step_by(chunk_rows) {
-        let values = data
-            .clone()
-            .slice_dim(0, offset..offset + chunk_rows.min(m - offset));
-        mean = mean + values.clone().sum_dim(0).squeeze_dim(0);
-        square = square + values.square().sum_dim(0).squeeze_dim(0);
+        let end = (offset + chunk_rows).min(m);
+        let values = data.clone().slice_dim(0, offset..end);
+        let bad_elem = values.clone().is_finite().bool_not();
+        let valid_row = bad_elem.clone().any_dim(1).bool_not().float();
+        let safe = values.mask_fill(bad_elem, 0.0) * valid_row.clone();
+        sum = sum + safe.clone().sum_dim(0).squeeze_dim(0);
+        square = square + safe.square().sum_dim(0).squeeze_dim(0);
+        valid_count = valid_count + valid_row.sum();
     }
-    let mean = mean / f64::from(rows);
-    let var = (square / f64::from(rows) - mean.clone().square()).clamp_min(1e-6);
-    (mean, var)
+    let has_valid = valid_count.clone().greater_elem(0.5);
+    let denom = valid_count.clamp_min(1.0);
+    let mean = sum / denom.clone();
+    let var = (square / denom - mean.clone().square()).clamp_min(1e-6);
+    let mean_ok = mean
+        .clone()
+        .is_finite()
+        .bool_and(has_valid.clone().expand([cols]));
+    let var_ok = var.clone().is_finite().bool_and(has_valid.expand([cols]));
+    let safe_mean = prev_mean.clone().mask_where(mean_ok, mean);
+    let safe_var = prev_var.clone().mask_where(var_ok, var);
+    (safe_mean, safe_var)
 }
 
 fn mean_loss_tensor(losses: Vec<Tensor<1>>, count: f64) -> Tensor<1> {
