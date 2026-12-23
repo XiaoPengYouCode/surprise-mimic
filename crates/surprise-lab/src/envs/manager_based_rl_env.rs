@@ -561,10 +561,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             });
         }
         env_cfg.validate()?;
-        if !env_cfg.scene.rigid_objects.is_empty() || env_cfg.scene.articulations.len() != 1 {
+        if env_cfg.scene.rigid_objects.iter().any(|o| !o.is_static)
+            || env_cfg.scene.articulations.len() != 1
+        {
             return Err(Error::InvalidConfig {
                 field: "scene",
-                reason: "multi-entity / rigid-object simulation is not yet supported; scene must declare exactly 1 articulation and 0 rigid_objects".into(),
+                reason: "dynamic rigid-object and multi-articulation simulation is not yet supported; scene must declare exactly 1 articulation and only static rigid_objects".into(),
             });
         }
         let active_entity_name = env_cfg
@@ -608,10 +610,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             device,
         )?;
         // 2. Sensors
-        let sensors = SensorManager::compile_for_entity(
+        let sensors = SensorManager::compile_for_entity_with_scene(
             &env_cfg.sensors,
             &model,
             terrain.clone(),
+            generated_terrain.as_ref(),
+            &env_cfg.scene.rigid_objects,
             env_cfg.sim.control_dt,
             active_entity_name,
             device,
@@ -1024,6 +1028,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
     pub fn with_skip_critic_obs(mut self, skip: bool) -> Self {
         self.set_skip_critic_obs(skip);
         self
+    }
+
+    pub fn set_terrain_level_all(&mut self, level: usize) {
+        self.curriculum.set_terrain_level_all(level);
+        self.reset_pool = None;
     }
 
     /// Configures whether reward evaluation is skipped during forward steps (returning zero
@@ -2229,6 +2238,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         // Apply optional interval perturbations (PushRobot & custom interval events).
         let mut state_mutated_by_interval = false;
+        let mut qpos_mutated_by_interval = false;
         if self.mode == Mode::Train && !self.events.interval_pushes().is_empty() {
             let rel_z = self.relative_root_z(&self.state.qpos);
             self.state.qvel = self.events.apply_interval_pushes(
@@ -2247,6 +2257,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.apply_custom_interval_events(&mut next_state_mut, &done, step_key.child(5))?;
             self.state = next_state_mut;
             state_mutated_by_interval = true;
+            qpos_mutated_by_interval = true;
         }
 
         if state_mutated_by_interval {
@@ -2256,6 +2267,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     prev_sensor,
                     &self.state.qpos,
                     &self.state.qvel,
+                    qpos_mutated_by_interval,
                     self.mode,
                     step_key.child(0),
                 )?;
@@ -3494,6 +3506,7 @@ mod tests {
             num_actuators: 8,
             init_root_z: Some(0.22),
             has_closed_chain: true,
+            cameras: Vec::new(),
         }
     }
 

@@ -188,6 +188,7 @@ pub struct UndesiredContactsParams {
 // ---------------------------------------------------------------------------
 
 struct FootTarget {
+    body: usize,
     chain: Vec<ChainStep>,
     mid: Tensor<2>,
     radius: f64,
@@ -204,6 +205,7 @@ fn compile_foot_targets(model: &Model, device: &Device) -> Vec<FootTarget> {
                 (0.5 * (foot.points[0][2] + foot.points[1][2])) as f32,
             ];
             FootTarget {
+                body: foot.body,
                 chain: Kinematics::chain(model, foot.body, device),
                 mid: Tensor::from_data(TensorData::new(mid.to_vec(), [1, 3]), device),
                 radius: foot.radius,
@@ -1235,13 +1237,21 @@ pub(crate) fn register_terms() {
                             resolve_contact_reading(view.sensors, sensor.as_deref(), None)
                                 .filter(|c| c.in_contact.dims() == [n, foot_targets.len()]);
                         let mut slide_sum = Tensor::zeros([n], &view.next.qpos.device());
+                        let mut pose_cache: std::collections::BTreeMap<
+                            usize,
+                            (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>),
+                        > = std::collections::BTreeMap::new();
                         for (i, foot) in foot_targets.iter().enumerate() {
-                            let (pos_next, q_next) =
-                                Kinematics::eval_chain(&view.next.qpos, &foot.chain);
-                            let world_next = pos_next + rotate(&q_next, &foot.mid);
-                            let (pos_prev, q_prev) =
-                                Kinematics::eval_chain(&view.prev.qpos, &foot.chain);
-                            let world_prev = pos_prev + rotate(&q_prev, &foot.mid);
+                            let (pos_next, q_next, pos_prev, q_prev) =
+                                pose_cache.entry(foot.body).or_insert_with(|| {
+                                    let (pn, qn) =
+                                        Kinematics::eval_chain(&view.next.qpos, &foot.chain);
+                                    let (pp, qp) =
+                                        Kinematics::eval_chain(&view.prev.qpos, &foot.chain);
+                                    (pn, qn, pp, qp)
+                                });
+                            let world_next = pos_next.clone() + rotate(q_next, &foot.mid);
+                            let world_prev = pos_prev.clone() + rotate(q_prev, &foot.mid);
                             let v_xy_sq = ((part(&world_next, 0, 2) - part(&world_prev, 0, 2))
                                 / view.dt)
                                 .square()

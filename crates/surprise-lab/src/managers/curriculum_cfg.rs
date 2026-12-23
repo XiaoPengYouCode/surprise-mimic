@@ -135,6 +135,30 @@ impl CurriculumManagerCfg {
         }
     }
 
+    #[must_use]
+    pub fn stairs_locomotion() -> Self {
+        Self {
+            terms: vec![
+                CurriculumTermCfg {
+                    name: "terrain_levels".into(),
+                    term: CurriculumTerm::TerrainLevels {
+                        promote_frac: 0.50,
+                        demote_frac: 0.25,
+                        max_level: None,
+                    },
+                },
+                CurriculumTermCfg {
+                    name: "dr_ramp".into(),
+                    term: CurriculumTerm::DomainRandScale {
+                        initial_scale: 0.25,
+                        start_update: 0,
+                        end_update: 400,
+                    },
+                },
+            ],
+        }
+    }
+
     pub fn upsert(&mut self, entry: CurriculumTermCfg) {
         if let Some(slot) = self.terms.iter_mut().find(|t| t.name == entry.name) {
             *slot = entry;

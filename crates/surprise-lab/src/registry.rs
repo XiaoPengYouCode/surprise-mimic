@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 pub const TASK_VELOCITY_FLAT: &str = "Surprise-Velocity-Flat-v0";
 /// Zero-mocap rough-terrain velocity locomotion for any humanoid (Isaac Lab TerrainGeneratorCfg).
 pub const TASK_VELOCITY_ROUGH: &str = "Surprise-Velocity-Rough-v0";
+pub const TASK_STAIRS_PERCEPTIVE: &str = "Surprise-Stairs-Perceptive-v0";
 /// Zero-mocap wheel-legged velocity command locomotion with 360-degree `sin/cos` wheel encoding.
 pub const TASK_VELOCITY_WHEEL_LEGGED: &str = "Surprise-Velocity-WheelLegged-v0";
 /// Zero-mocap closed-chain SE3 SerialLeg velocity command locomotion (6 motors + 2 gas springs).
@@ -98,6 +99,12 @@ static BUILTIN_TASKS: &[EnvTaskEntry] = &[
         description: "Zero-mocap rough-terrain 2D velocity locomotion (Isaac Lab curriculum heightfield + HeightScan critic)",
         default_robot: "g1",
         build_cfg: ManagerBasedRlEnvCfg::velocity_rough,
+    },
+    EnvTaskEntry {
+        id: TASK_STAIRS_PERCEPTIVE,
+        description: "Perceptive pyramid stairs climbing & descending (forward Depth RayCasterCamera policy + RayCaster terrain scan critic)",
+        default_robot: "g1",
+        build_cfg: ManagerBasedRlEnvCfg::stairs_perceptive,
     },
     EnvTaskEntry {
         id: TASK_VELOCITY_WHEEL_LEGGED,

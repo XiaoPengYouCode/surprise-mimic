@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::managers::action_manager::ActionManager;
 use crate::managers::command_manager::{CommandManager, CommandTerm};
 use crate::managers::observation_manager::TerrainSampler;
+use crate::sensors::ray_caster::{RayCasterCameraData, RayCasterData};
 use crate::sensors::sensor_manager::{ContactReading, ImuReading, SensorReadings};
 use crate::utils::geometry::{ChainStep, Kinematics, cat, cross, gravity, part};
 use burn::tensor::{Device, Int, Tensor, TensorData};
@@ -385,5 +386,15 @@ impl<'a> EnvView<'a> {
     #[must_use]
     pub fn sensor_height_scan(&self, name: Option<&str>) -> Option<&Tensor<2>> {
         self.sensors.and_then(|s| s.height_scan(name))
+    }
+
+    #[must_use]
+    pub fn sensor_ray_caster(&self, name: Option<&str>) -> Option<&RayCasterData> {
+        self.sensors.and_then(|s| s.ray_caster(name))
+    }
+
+    #[must_use]
+    pub fn sensor_ray_caster_camera(&self, name: Option<&str>) -> Option<&RayCasterCameraData> {
+        self.sensors.and_then(|s| s.ray_caster_camera(name))
     }
 }

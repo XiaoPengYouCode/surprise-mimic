@@ -141,6 +141,46 @@ impl TerrainCfg {
         })
     }
 
+    #[must_use]
+    pub fn stairs_locomotion() -> Self {
+        Self::Generator(TerrainGeneratorCfg {
+            seed: 42,
+            num_rows: 5,
+            num_cols: 4,
+            tile_size: [8.0, 8.0],
+            horizontal_scale: 0.08,
+            border_width: 2.0,
+            curriculum: true,
+            sub_terrains: vec![
+                SubTerrainEntry {
+                    name: "stairs_up".into(),
+                    proportion: 0.50,
+                    cfg: SubTerrainCfg::PyramidStairs {
+                        step_height: 0.16,
+                        step_width: 0.32,
+                        platform_width: 2.0,
+                        inverted: true,
+                    },
+                },
+                SubTerrainEntry {
+                    name: "stairs_down".into(),
+                    proportion: 0.35,
+                    cfg: SubTerrainCfg::PyramidStairs {
+                        step_height: 0.16,
+                        step_width: 0.32,
+                        platform_width: 2.0,
+                        inverted: false,
+                    },
+                },
+                SubTerrainEntry {
+                    name: "flat".into(),
+                    proportion: 0.15,
+                    cfg: SubTerrainCfg::Flat,
+                },
+            ],
+        })
+    }
+
     /// Rough terrain mix tuned for SE3 SerialLeg's 6 cm wheels and 22 cm standing height:
     /// pronounced rolling hills, random cobbles, 14° pyramid ramps, and crisp discrete step blocks.
     #[must_use]

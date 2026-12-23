@@ -1,7 +1,10 @@
 use crate::Result;
-use crate::assets::robot::{ClearanceBox, FootCapsule, RobotSpec};
+use crate::assets::robot::{
+    ClearanceBox, FootCapsule, ModelCamera, RobotSpec, resolve_link_by_name,
+};
 use nalgebra::{Quaternion, Unit, UnitQuaternion, Vector3};
 use std::borrow::Cow;
+use surprise_model::{Camera, parse_mjcf_cameras};
 
 pub use crate::assets::robot::{G1_JOINTS as JOINTS, G1_TRACKED_BODIES as BODY_NAMES, Link};
 
@@ -48,6 +51,7 @@ pub struct Model {
     pub init_root_z: Option<f64>,
     /// True when the robot has closed-chain `<equality>` constraints.
     pub has_closed_chain: bool,
+    pub cameras: Vec<ModelCamera>,
 }
 #[derive(Clone, Copy, Default)]
 pub struct Body {
@@ -172,6 +176,17 @@ impl Model {
         let num_actuators = spec
             .num_actuators
             .max(actuator_slots.iter().copied().max().map_or(0, |m| m + 1));
+        for cam in &spec.cameras {
+            if let Some(link_idx) = cam.link
+                && link_idx >= spec.links.len()
+            {
+                return Err(crate::Error::IndexOutOfRange {
+                    context: "Model::from_spec camera link",
+                    index: link_idx,
+                    len: spec.links.len(),
+                });
+            }
+        }
         let mut model = Self {
             id: spec.id.clone(),
             links: spec.links.clone(),
@@ -192,6 +207,7 @@ impl Model {
             num_actuators,
             init_root_z: spec.init_root_z,
             has_closed_chain: spec.has_closed_chain,
+            cameras: spec.cameras.clone(),
         };
         let standing_h = model.nominal_standing_z();
         model.height_scale = (standing_h / 0.70).clamp(0.18, 1.0);
@@ -340,5 +356,80 @@ impl Model {
         q[3] = 1.0;
         q[7..].copy_from_slice(&self.offset);
         (-self.foot_min(&q)).max(0.05)
+    }
+
+    #[must_use]
+    pub fn camera(&self, name: &str) -> Option<&ModelCamera> {
+        self.cameras.iter().find(|c| c.camera.name == name)
+    }
+
+    pub fn mount_camera(&mut self, camera: Camera, link: Option<usize>) -> Result<()> {
+        if let Some(idx) = link
+            && idx >= self.links.len()
+        {
+            return Err(crate::Error::IndexOutOfRange {
+                context: "Model::mount_camera link",
+                index: idx,
+                len: self.links.len(),
+            });
+        }
+        if let Some(existing) = self
+            .cameras
+            .iter_mut()
+            .find(|c| c.camera.name == camera.name)
+        {
+            existing.camera = camera;
+            existing.link = link;
+        } else {
+            self.cameras.push(ModelCamera { camera, link });
+        }
+        Ok(())
+    }
+
+    pub fn attach_mjcf_cameras(&mut self, xml: &str) -> Result<usize> {
+        let parsed = parse_mjcf_cameras(xml).map_err(|e| crate::Error::Backend(Box::new(e)))?;
+        let count = parsed.len();
+        for cam in parsed {
+            let (link, body) = match cam.body_name.as_deref() {
+                None | Some("world") => (None, 0),
+                Some(bname) => resolve_link_by_name(&self.links, bname).ok_or_else(|| {
+                    crate::Error::Invalid(format!(
+                        "camera `{}` references unknown body `{bname}`",
+                        cam.name
+                    ))
+                })?,
+            };
+            let target_body = match cam.target_body_name.as_deref() {
+                None => None,
+                Some(tname) => Some(
+                    resolve_link_by_name(&self.links, tname)
+                        .ok_or_else(|| {
+                            crate::Error::Invalid(format!(
+                                "camera `{}` references unknown target body `{tname}`",
+                                cam.name
+                            ))
+                        })?
+                        .1,
+                ),
+            };
+            self.mount_camera(
+                Camera {
+                    name: cam.name,
+                    body,
+                    mode: cam.mode,
+                    target_body,
+                    pos: cam.pos,
+                    quat: cam.quat,
+                    fovy: cam.fovy,
+                    projection: cam.projection,
+                    resolution: cam.resolution,
+                    sensorsize: cam.sensorsize,
+                    intrinsic: cam.intrinsic,
+                    ipd: cam.ipd,
+                },
+                link,
+            )?;
+        }
+        Ok(count)
     }
 }

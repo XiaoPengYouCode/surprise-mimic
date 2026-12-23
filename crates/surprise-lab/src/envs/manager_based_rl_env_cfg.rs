@@ -15,7 +15,7 @@ use crate::managers::curriculum_cfg::{CurriculumManagerCfg, CurriculumTerm};
 use crate::managers::metrics_cfg::MetricsManagerCfg;
 use crate::managers::term_registry;
 use crate::scene::{InteractiveSceneCfg, SceneEntityCfg};
-use crate::sensors::{ContactBodyFilter, SensorKind, SensorManagerCfg};
+use crate::sensors::{CameraDataType, ContactBodyFilter, SensorKind, SensorManagerCfg};
 use crate::terrains::TerrainCfg;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1397,6 +1397,11 @@ impl ManagerBasedRlEnvCfg {
         LocomotionVelocityEnvCfg::velocity_rough().into_env_cfg()
     }
 
+    #[must_use]
+    pub fn stairs_perceptive() -> Self {
+        LocomotionVelocityEnvCfg::stairs_perceptive().into_env_cfg()
+    }
+
     /// Zero-mocap rough-terrain closed-chain velocity locomotion for SE3 SerialLeg
     /// (`Surprise-Velocity-SerialLeg-Rough-v0`): blind proprioceptive policy +
     /// asymmetric `HeightScan` critic across random cobbles, waves, 14° slopes, and bumps.
@@ -1445,6 +1450,20 @@ impl ManagerBasedRlEnvCfg {
                 && obj.contains_key("mirror_prob")
             {
                 obj.insert("mirror_prob".into(), serde_json::json!(0.0));
+            }
+        }
+        for sensor in &mut self.sensors.sensors {
+            match &mut sensor.kind {
+                SensorKind::RayCaster(cfg) => {
+                    cfg.drift_range = [0.0, 0.0];
+                }
+                SensorKind::RayCasterCamera(cfg) => {
+                    cfg.drift_range = [0.0, 0.0];
+                    cfg.rot_noise_deg = [0.0; 3];
+                    cfg.depth_noise = 0.0;
+                    cfg.dropout_prob = 0.0;
+                }
+                _ => {}
             }
         }
         self
@@ -1617,6 +1636,8 @@ impl ManagerBasedRlEnvCfg {
                 ExpectedSensorKind::Contact { .. } => "contact sensor",
                 ExpectedSensorKind::Imu => "imu sensor",
                 ExpectedSensorKind::HeightScan => "height_scan sensor",
+                ExpectedSensorKind::RayCaster => "ray_caster sensor",
+                ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera sensor",
             };
             return Err(Error::UnknownSensor {
                 kind,
@@ -1638,18 +1659,53 @@ impl ManagerBasedRlEnvCfg {
                 }
                 Ok(())
             }
+            (
+                ExpectedSensorKind::RayCasterCamera {
+                    require_distance_to_camera,
+                },
+                SensorKind::RayCasterCamera(cam_cfg),
+            ) => {
+                let has_depth = if require_distance_to_camera {
+                    cam_cfg
+                        .data_types
+                        .contains(&CameraDataType::DistanceToCamera)
+                } else {
+                    cam_cfg
+                        .data_types
+                        .contains(&CameraDataType::DistanceToImagePlane)
+                        || cam_cfg
+                            .data_types
+                            .contains(&CameraDataType::DistanceToCamera)
+                };
+                if !has_depth {
+                    let modality = if require_distance_to_camera {
+                        "distance_to_camera"
+                    } else {
+                        "distance_to_image_plane or distance_to_camera"
+                    };
+                    return Err(Error::Invalid(format!(
+                        "{consumer_label} requires ray_caster_camera `{sensor_name}` to enable {modality}"
+                    )));
+                }
+                Ok(())
+            }
             (ExpectedSensorKind::Imu, SensorKind::Imu { .. })
-            | (ExpectedSensorKind::HeightScan, SensorKind::HeightScan { .. }) => Ok(()),
+            | (ExpectedSensorKind::HeightScan, SensorKind::HeightScan { .. })
+            | (ExpectedSensorKind::RayCaster, SensorKind::RayCaster(_)) => Ok(()),
             (expected, actual) => {
                 let expected_label = match expected {
                     ExpectedSensorKind::Contact { .. } => "contact",
                     ExpectedSensorKind::Imu => "imu",
                     ExpectedSensorKind::HeightScan => "height_scan",
+                    ExpectedSensorKind::RayCaster => "ray_caster",
+                    ExpectedSensorKind::RayCasterCamera { .. } => "ray_caster_camera",
                 };
                 let actual_label = match actual {
                     SensorKind::Contact { .. } => "contact",
                     SensorKind::Imu { .. } => "imu",
                     SensorKind::HeightScan { .. } => "height_scan",
+                    SensorKind::RayCaster(_) => "ray_caster",
+                    SensorKind::RayCasterCamera(_) => "ray_caster_camera",
                 };
                 Err(Error::InvalidConfig {
                     field: consumer_field,
@@ -1686,6 +1742,20 @@ impl ManagerBasedRlEnvCfg {
                     }
                     mdp::observations::FUNC_SENSOR_HEIGHT_SCAN => {
                         Some(ExpectedSensorKind::HeightScan)
+                    }
+                    mdp::observations::FUNC_RAY_CASTER_DISTANCES
+                    | mdp::observations::FUNC_RAY_CASTER_HEIGHT_SCAN => {
+                        Some(ExpectedSensorKind::RayCaster)
+                    }
+                    mdp::observations::FUNC_RAY_CASTER_CAMERA_DEPTH => {
+                        let require_distance_to_camera = term
+                            .params
+                            .get("use_distance_to_camera")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        Some(ExpectedSensorKind::RayCasterCamera {
+                            require_distance_to_camera,
+                        })
                     }
                     _ => None,
                 };
@@ -1763,6 +1833,8 @@ enum ExpectedSensorKind {
     Contact { require_air_time: bool },
     Imu,
     HeightScan,
+    RayCaster,
+    RayCasterCamera { require_distance_to_camera: bool },
 }
 
 #[cfg(test)]

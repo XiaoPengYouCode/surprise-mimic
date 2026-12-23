@@ -987,6 +987,7 @@ mod tests {
             num_actuators: 8,
             init_root_z: Some(0.22),
             has_closed_chain: true,
+            cameras: Vec::new(),
         };
         Model::from_spec(&spec)
     }

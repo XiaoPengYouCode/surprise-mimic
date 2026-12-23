@@ -324,6 +324,11 @@ impl CurriculumManager {
         &self.terrain_levels
     }
 
+    pub fn set_terrain_level_all(&mut self, level: usize) {
+        let clamped = level.min(self.num_rows.saturating_sub(1));
+        self.terrain_levels.fill(clamped);
+    }
+
     #[must_use]
     pub fn command_vel_scale(&self) -> f32 {
         self.command_vel_scale

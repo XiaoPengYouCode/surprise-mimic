@@ -8,7 +8,10 @@ use crate::Result;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
 use surprise_layout::Layout;
-use surprise_model::{ActuatorMode, EngineModel, GeomType, JointType, RobotProfile};
+use surprise_model::{
+    ActuatorMode, Camera, CameraMode, CameraProjection, EngineModel, GeomType, JointType,
+    RobotProfile,
+};
 
 pub const G1_JOINTS: usize = 29;
 pub const G1_LINKS: usize = 30;
@@ -82,6 +85,12 @@ pub struct ClearanceBox {
     pub radius: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelCamera {
+    pub camera: Camera,
+    pub link: Option<usize>,
+}
+
 #[derive(Deserialize)]
 struct Geometry {
     links: Vec<Link>,
@@ -143,6 +152,7 @@ pub struct RobotSpec {
     /// True when the robot contains `<equality>` closed-chain constraints (e.g. four-bar legs),
     /// so reset randomization preserves consistent closed-chain joint geometry.
     pub has_closed_chain: bool,
+    pub cameras: Vec<ModelCamera>,
 }
 
 impl RobotSpec {
@@ -207,6 +217,23 @@ impl RobotSpec {
             num_actuators: joints,
             init_root_z: None,
             has_closed_chain: false,
+            cameras: vec![ModelCamera {
+                camera: Camera {
+                    name: "d435_depth".into(),
+                    body: torso + 1,
+                    mode: CameraMode::Fixed,
+                    target_body: None,
+                    pos: [0.0576235, 0.01753, 0.42987],
+                    quat: [0.659252482, 0.255707186, -0.255707186, -0.659252482],
+                    fovy: 57.0,
+                    projection: CameraProjection::Perspective,
+                    resolution: [0, 0],
+                    sensorsize: [1.865030, 1.085911],
+                    intrinsic: [1.0, 1.0, 0.0, 0.0],
+                    ipd: 0.068,
+                },
+                link: Some(torso),
+            }],
         })
     }
 
@@ -517,6 +544,14 @@ impl RobotSpec {
             && model.init_qpos[2] > 0.05)
             .then_some(model.init_qpos[2]);
         let has_closed_chain = !model.equalities.is_empty();
+        let mut cameras = Vec::with_capacity(model.cameras.len());
+        for cam in &model.cameras {
+            let link = resolve_engine_camera_link(links.len(), cam.body)?;
+            cameras.push(ModelCamera {
+                camera: cam.clone(),
+                link,
+            });
+        }
 
         Ok(Self {
             id: model.robot.clone(),
@@ -543,6 +578,7 @@ impl RobotSpec {
             num_actuators,
             init_root_z,
             has_closed_chain,
+            cameras,
         })
     }
 
@@ -596,8 +632,87 @@ impl RobotSpec {
         self.position_step_delta = profile.control.position_step_delta;
         self.velocity_step_delta = profile.control.velocity_step_delta;
         self.ctrl_limit_scale_margin = profile.control.ctrl_limit_scale_margin;
+        for cam in &profile.cameras {
+            let (link, body) = resolve_link_by_name(&self.links, &cam.body).ok_or_else(|| {
+                crate::Error::Invalid(format!(
+                    "profile `{}` camera `{}` references unknown body `{}`",
+                    profile.robot.id, cam.name, cam.body
+                ))
+            })?;
+            let target_body = match cam.target_body.as_deref() {
+                None => None,
+                Some(tname) => Some(
+                    resolve_link_by_name(&self.links, tname)
+                        .ok_or_else(|| {
+                            crate::Error::Invalid(format!(
+                                "profile `{}` camera `{}` references unknown target body `{tname}`",
+                                profile.robot.id, cam.name
+                            ))
+                        })?
+                        .1,
+                ),
+            };
+            let quat = cam.resolve_quat().map_err(|err| {
+                crate::Error::Invalid(format!("profile `{}`: {err}", profile.robot.id))
+            })?;
+            let entry = ModelCamera {
+                camera: Camera {
+                    name: cam.name.clone(),
+                    body,
+                    mode: cam.mode,
+                    target_body,
+                    pos: cam.pos,
+                    quat,
+                    fovy: cam.fovy,
+                    projection: cam.projection,
+                    resolution: cam.resolution,
+                    sensorsize: cam.sensorsize,
+                    intrinsic: cam.intrinsic,
+                    ipd: cam.ipd,
+                },
+                link,
+            };
+            if let Some(existing) = self
+                .cameras
+                .iter_mut()
+                .find(|c| c.camera.name == entry.camera.name)
+            {
+                *existing = entry;
+            } else {
+                self.cameras.push(entry);
+            }
+        }
         Ok(self)
     }
+}
+
+fn resolve_engine_camera_link(num_links: usize, body_idx: usize) -> Result<Option<usize>> {
+    if body_idx == 0 {
+        Ok(None)
+    } else if body_idx - 1 < num_links {
+        Ok(Some(body_idx - 1))
+    } else {
+        Err(crate::Error::IndexOutOfRange {
+            context: "RobotSpec::from_engine_model camera body",
+            index: body_idx,
+            len: num_links + 1,
+        })
+    }
+}
+
+pub(crate) fn resolve_link_by_name(links: &[Link], name: &str) -> Option<(Option<usize>, usize)> {
+    if name == "world" {
+        return Some((None, 0));
+    }
+    links
+        .iter()
+        .position(|l| l.name == name)
+        .or_else(|| {
+            links
+                .iter()
+                .position(|l| l.name.split('/').next_back() == Some(name))
+        })
+        .map(|idx| (Some(idx), idx + 1))
 }
 
 #[cfg(test)]

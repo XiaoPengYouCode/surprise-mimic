@@ -54,6 +54,9 @@ pub const FUNC_IMU_ANG_VEL: &str = "lab::imu_ang_vel";
 pub const FUNC_IMU_PROJECTED_GRAVITY: &str = "lab::imu_projected_gravity";
 /// Registry function ID for sensor-backed terrain height scan readout.
 pub const FUNC_SENSOR_HEIGHT_SCAN: &str = "lab::sensor_height_scan";
+pub const FUNC_RAY_CASTER_DISTANCES: &str = "lab::ray_caster_distances";
+pub const FUNC_RAY_CASTER_HEIGHT_SCAN: &str = "lab::ray_caster_height_scan";
+pub const FUNC_RAY_CASTER_CAMERA_DEPTH: &str = "lab::ray_caster_camera_depth";
 
 fn default_one() -> f32 {
     1.0
@@ -123,6 +126,28 @@ pub struct ScaledSensorParams {
     pub scale: f32,
     #[serde(default)]
     pub sensor: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RayCasterDistancesParams {
+    #[serde(default)]
+    pub sensor: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RayCasterHeightScanParams {
+    #[serde(default)]
+    pub sensor: Option<String>,
+    #[serde(default)]
+    pub offset: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RayCasterCameraDepthParams {
+    #[serde(default)]
+    pub sensor: Option<String>,
+    #[serde(default)]
+    pub use_distance_to_camera: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +374,44 @@ pub fn sensor_height_scan(name: impl Into<String>, sensor: Option<String>) -> Ob
         name,
         FUNC_SENSOR_HEIGHT_SCAN,
         serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+#[must_use]
+pub fn ray_caster_distances(name: impl Into<String>, sensor: Option<String>) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RAY_CASTER_DISTANCES,
+        serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+#[must_use]
+pub fn ray_caster_height_scan(
+    name: impl Into<String>,
+    offset: f32,
+    sensor: Option<String>,
+) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RAY_CASTER_HEIGHT_SCAN,
+        serde_json::json!({ "sensor": sensor, "offset": offset }),
+    )
+}
+
+#[must_use]
+pub fn ray_caster_camera_depth(
+    name: impl Into<String>,
+    use_distance_to_camera: bool,
+    sensor: Option<String>,
+) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_RAY_CASTER_CAMERA_DEPTH,
+        serde_json::json!({
+            "sensor": sensor,
+            "use_distance_to_camera": use_distance_to_camera,
+        }),
     )
 }
 
@@ -954,6 +1017,159 @@ pub(crate) fn register_terms() {
                             }
                         })?;
                         Ok(hs.clone())
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_RAY_CASTER_DISTANCES,
+        ObsFactory {
+            validate: |raw| {
+                let p: RayCasterDistancesParams = parse_params(FUNC_RAY_CASTER_DISTANCES, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_RAY_CASTER_DISTANCES,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: RayCasterDistancesParams = parse_params(FUNC_RAY_CASTER_DISTANCES, raw)?;
+                if !ctx.sensors.has_ray_caster(p.sensor.as_deref()) {
+                    return Err(Error::UnknownSensor {
+                        kind: "ray_caster sensor",
+                        name: p.sensor.unwrap_or_else(|| "ray_caster".into()),
+                    });
+                }
+                let dim = ctx.sensors.ray_caster_dim(p.sensor.as_deref());
+                let sensor = p.sensor;
+                Ok((
+                    Arc::new(move |view| {
+                        let rc = view.sensor_ray_caster(sensor.as_deref()).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone().unwrap_or_else(|| "ray_caster".into()),
+                                consumer: FUNC_RAY_CASTER_DISTANCES,
+                            }
+                        })?;
+                        Ok(rc.distances.clone())
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_RAY_CASTER_HEIGHT_SCAN,
+        ObsFactory {
+            validate: |raw| {
+                let p: RayCasterHeightScanParams = parse_params(FUNC_RAY_CASTER_HEIGHT_SCAN, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_RAY_CASTER_HEIGHT_SCAN,
+                )?;
+                if !p.offset.is_finite() {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.groups.terms.offset",
+                        reason: format!("offset must be finite, got {}", p.offset),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: RayCasterHeightScanParams = parse_params(FUNC_RAY_CASTER_HEIGHT_SCAN, raw)?;
+                if !ctx.sensors.has_ray_caster(p.sensor.as_deref()) {
+                    return Err(Error::UnknownSensor {
+                        kind: "ray_caster sensor",
+                        name: p.sensor.unwrap_or_else(|| "ray_caster".into()),
+                    });
+                }
+                let dim = ctx.sensors.ray_caster_dim(p.sensor.as_deref());
+                let sensor = p.sensor;
+                let offset = f64::from(p.offset);
+                Ok((
+                    Arc::new(move |view| {
+                        let rc = view.sensor_ray_caster(sensor.as_deref()).ok_or_else(|| {
+                            Error::MissingSensorReading {
+                                sensor: sensor.clone().unwrap_or_else(|| "ray_caster".into()),
+                                consumer: FUNC_RAY_CASTER_HEIGHT_SCAN,
+                            }
+                        })?;
+                        let pos_z = part(&rc.pos_w, 2, 1);
+                        let hits_z = part(&rc.ray_hits_w, 2, 1).squeeze_dim::<2>(2);
+                        Ok(pos_z - hits_z - offset)
+                    }),
+                    dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_RAY_CASTER_CAMERA_DEPTH,
+        ObsFactory {
+            validate: |raw| {
+                let p: RayCasterCameraDepthParams =
+                    parse_params(FUNC_RAY_CASTER_CAMERA_DEPTH, raw)?;
+                validate_opt_sensor_name(
+                    "observations.groups.terms.sensor",
+                    p.sensor.as_deref(),
+                    FUNC_RAY_CASTER_CAMERA_DEPTH,
+                )
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: RayCasterCameraDepthParams =
+                    parse_params(FUNC_RAY_CASTER_CAMERA_DEPTH, raw)?;
+                if !ctx.sensors.has_ray_caster_camera(p.sensor.as_deref()) {
+                    return Err(Error::UnknownSensor {
+                        kind: "ray_caster_camera sensor",
+                        name: p.sensor.unwrap_or_else(|| "ray_caster_camera".into()),
+                    });
+                }
+                if !ctx
+                    .sensors
+                    .ray_caster_camera_has_depth(p.sensor.as_deref(), p.use_distance_to_camera)
+                {
+                    let modality = if p.use_distance_to_camera {
+                        "distance_to_camera"
+                    } else {
+                        "distance_to_image_plane or distance_to_camera"
+                    };
+                    return Err(Error::Invalid(format!(
+                        "ray_caster_camera `{}` does not enable {modality} required by `{FUNC_RAY_CASTER_CAMERA_DEPTH}`",
+                        p.sensor.as_deref().unwrap_or("ray_caster_camera")
+                    )));
+                }
+                let dim = ctx.sensors.ray_caster_camera_dim(p.sensor.as_deref());
+                let sensor = p.sensor;
+                let use_dist_to_cam = p.use_distance_to_camera;
+                Ok((
+                    Arc::new(move |view| {
+                        let cam = view
+                            .sensor_ray_caster_camera(sensor.as_deref())
+                            .ok_or_else(|| Error::MissingSensorReading {
+                                sensor: sensor
+                                    .clone()
+                                    .unwrap_or_else(|| "ray_caster_camera".into()),
+                                consumer: FUNC_RAY_CASTER_CAMERA_DEPTH,
+                            })?;
+                        let depth = if use_dist_to_cam {
+                            cam.distance_to_camera.as_ref()
+                        } else {
+                            cam.depth()
+                        }
+                        .ok_or_else(|| Error::MissingSensorReading {
+                            sensor: sensor.clone().unwrap_or_else(|| "ray_caster_camera".into()),
+                            consumer: FUNC_RAY_CASTER_CAMERA_DEPTH,
+                        })?;
+                        let [n, h, w] = depth.dims();
+                        Ok(depth.clone().reshape([n, h * w]))
                     }),
                     dim,
                 ))

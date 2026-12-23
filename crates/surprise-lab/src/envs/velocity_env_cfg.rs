@@ -24,7 +24,11 @@ use crate::managers::action_cfg::{ActionDelayCfg, ActionManagerCfg};
 use crate::managers::curriculum_cfg::CurriculumManagerCfg;
 use crate::managers::metrics_cfg::{MetricKind, MetricTermCfg, MetricsManagerCfg};
 use crate::scene::InteractiveSceneCfg;
-use crate::sensors::SensorManagerCfg;
+use crate::sensors::{
+    CameraDataType, CameraOffsetCfg, DepthClippingBehavior, GridOrdering, GridPatternCfg,
+    OffsetCfg, PinholeCameraPatternCfg, RayAlignment, RayCasterCameraCfg, RayCasterCfg,
+    RayCasterTarget, RayPatternCfg, SensorManagerCfg,
+};
 use crate::terrains::TerrainCfg;
 use serde::{Deserialize, Serialize};
 
@@ -650,6 +654,123 @@ impl LocomotionVelocityEnvCfg {
                 0.75,
                 true,
             ));
+        }
+        cfg
+    }
+
+    #[must_use]
+    pub fn stairs_perceptive() -> Self {
+        let mut cfg = Self::velocity_flat();
+        cfg.task_id = crate::registry::TASK_STAIRS_PERCEPTIVE.into();
+        cfg.terrain = TerrainCfg::stairs_locomotion();
+        cfg.curriculum = CurriculumManagerCfg::stairs_locomotion();
+        cfg.commands.base_velocity = Some(VelocityCommandParams {
+            lin_vel_x: [-0.3, 1.0],
+            lin_vel_y: [-0.3, 0.3],
+            ang_vel_z: [-0.8, 0.8],
+            resample_prob: 0.003,
+            standing_prob: 0.10,
+        });
+        cfg.rewards.lin_vel_z = Some(-0.05);
+        cfg.rewards.base_height = Some(WeightedTerm::new(
+            1.0,
+            BaseHeightTargetParams {
+                target_z: 0.0,
+                std: 0.20,
+            },
+        ));
+        cfg.rewards.feet_air_time = Some(WeightedTerm::new(
+            0.4,
+            FeetAirTimeParams {
+                threshold: 0.25,
+                sensor: None,
+            },
+        ));
+        cfg.rewards.undesired_contacts = Some(WeightedTerm::new(
+            -0.5,
+            UndesiredContactsParams {
+                force_threshold: 1.0,
+                sensor: Some("contact_illegal".into()),
+            },
+        ));
+        cfg.rewards
+            .extra
+            .push(mdp::rewards::feet_slide("feet_slide", -0.25, None));
+        cfg.sensors = SensorManagerCfg::standard_locomotion()
+            .with_illegal_contact(1.0)
+            .ray_caster_camera(
+                "depth_front",
+                RayCasterCameraCfg {
+                    body_name: None,
+                    camera_name: Some("d435_depth".into()),
+                    offset: CameraOffsetCfg::default(),
+                    pattern: PinholeCameraPatternCfg {
+                        focal_length: 1.0,
+                        horizontal_aperture: 1.865_03,
+                        vertical_aperture: Some(1.085_911),
+                        horizontal_aperture_offset: 0.0,
+                        vertical_aperture_offset: 0.0,
+                        height: 48,
+                        width: 64,
+                    },
+                    data_types: vec![CameraDataType::DistanceToImagePlane],
+                    min_distance: 0.30,
+                    max_distance: 4.0,
+                    depth_clipping_behavior: DepthClippingBehavior::Max,
+                    drift_range: [-0.02, 0.02],
+                    rot_noise_deg: [1.5, 2.0, 1.5],
+                    depth_noise: 0.015,
+                    dropout_prob: 0.03,
+                    delay_steps: 1,
+                    update_period: 0.04,
+                    exclude_self_body: true,
+                    target: RayCasterTarget::TerrainAndStatic,
+                },
+            )
+            .ray_caster(
+                "terrain_scan",
+                RayCasterCfg {
+                    body_name: None,
+                    camera_name: None,
+                    offset: OffsetCfg {
+                        pos: [0.25, 0.0, 0.0],
+                        rot: [1.0, 0.0, 0.0, 0.0],
+                    },
+                    ray_alignment: RayAlignment::Yaw,
+                    pattern: RayPatternCfg::Grid(GridPatternCfg {
+                        resolution: 0.16,
+                        size: [1.6, 0.96],
+                        direction: [0.0, 0.0, -1.0],
+                        ordering: GridOrdering::Xy,
+                    }),
+                    max_distance: 5.0,
+                    drift_range: [0.0, 0.0],
+                    update_period: 0.0,
+                    exclude_self_body: true,
+                    compute_normals: false,
+                    target: RayCasterTarget::TerrainAndStatic,
+                },
+            );
+        if let Some(policy) = cfg.observations.group_mut("policy") {
+            policy.terms.push(
+                mdp::observations::ray_caster_camera_depth(
+                    "depth_front",
+                    false,
+                    Some("depth_front".into()),
+                )
+                .with_scale(0.25)
+                .with_clip(0.0, 1.0),
+            );
+        }
+        if let Some(critic) = cfg.observations.group_mut("critic") {
+            critic.terms.push(
+                mdp::observations::ray_caster_height_scan(
+                    "terrain_scan",
+                    0.75,
+                    Some("terrain_scan".into()),
+                )
+                .with_clip(-1.5, 1.5),
+            );
         }
         cfg
     }

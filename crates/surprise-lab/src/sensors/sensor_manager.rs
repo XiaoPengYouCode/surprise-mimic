@@ -12,7 +12,14 @@
 use crate::assets::Model;
 use crate::envs::Mode;
 use crate::managers::observation_manager::TerrainSampler;
-use crate::sensors::{ContactBodyFilter, SensorKind, SensorManagerCfg};
+use crate::scene::RigidObjectCfg;
+use crate::sensors::ray_caster::{detach_keep_device, match_device, quat_mul_arr};
+use crate::sensors::{
+    CameraConvention, CameraDataType, CameraOffsetCfg, ContactBodyFilter, OffsetCfg,
+    PinholeCameraPatternCfg, RayCaster, RayCasterCamera, RayCasterCameraData, RayCasterData,
+    RayPatternCfg, SensorKind, SensorManagerCfg, build_scene_render_context,
+};
+use crate::terrains::GeneratedTerrain;
 use crate::utils::geometry::{
     ChainStep, Kinematics, cat, conjugate, cross, gravity, multiply, part, rotate, unit_root, yaw,
 };
@@ -54,6 +61,8 @@ pub struct SensorReadings {
     pub contacts: BTreeMap<String, ContactReading>,
     pub imus: BTreeMap<String, ImuReading>,
     pub height_scans: BTreeMap<String, Tensor<2>>,
+    pub ray_casters: BTreeMap<String, RayCasterData>,
+    pub ray_caster_cameras: BTreeMap<String, RayCasterCameraData>,
 }
 
 impl SensorReadings {
@@ -94,6 +103,16 @@ impl SensorReadings {
                 .height_scans
                 .iter()
                 .map(|(name, hs)| (name.clone(), detach_tensor(hs)))
+                .collect(),
+            ray_casters: self
+                .ray_casters
+                .iter()
+                .map(|(name, rc)| (name.clone(), rc.detached()))
+                .collect(),
+            ray_caster_cameras: self
+                .ray_caster_cameras
+                .iter()
+                .map(|(name, cam)| (name.clone(), cam.detached()))
                 .collect(),
         }
     }
@@ -140,10 +159,34 @@ impl SensorReadings {
                 (name, spliced)
             })
             .collect();
+        let ray_casters = self
+            .ray_casters
+            .into_iter()
+            .map(|(name, c)| {
+                let spliced = match reset.ray_casters.get(&name) {
+                    Some(r) => c.splice(mask, r),
+                    None => c,
+                };
+                (name, spliced)
+            })
+            .collect();
+        let ray_caster_cameras = self
+            .ray_caster_cameras
+            .into_iter()
+            .map(|(name, c)| {
+                let spliced = match reset.ray_caster_cameras.get(&name) {
+                    Some(r) => c.splice(mask, r),
+                    None => c,
+                };
+                (name, spliced)
+            })
+            .collect();
         Self {
             contacts,
             imus,
             height_scans,
+            ray_casters,
+            ray_caster_cameras,
         }
     }
 
@@ -164,6 +207,16 @@ impl SensorReadings {
     pub fn height_scan(&self, name: Option<&str>) -> Option<&Tensor<2>> {
         lookup_or_default(&self.height_scans, name, "height_scan")
     }
+
+    #[must_use]
+    pub fn ray_caster(&self, name: Option<&str>) -> Option<&RayCasterData> {
+        lookup_or_default(&self.ray_casters, name, "ray_caster")
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera(&self, name: Option<&str>) -> Option<&RayCasterCameraData> {
+        lookup_or_default(&self.ray_caster_cameras, name, "ray_caster_camera")
+    }
 }
 
 /// Stateful per-world sensor buffers (contact timers, IMU previous velocity, biases, delay queues).
@@ -175,6 +228,12 @@ pub struct SensorState {
     pub imu_ang_biases: BTreeMap<String, Tensor<2>>,
     pub imu_delay_queues: BTreeMap<String, Vec<ImuReading>>,
     imu_prev_vels: BTreeMap<String, Tensor<2>>,
+    pub ray_caster_drifts: BTreeMap<String, Tensor<2>>,
+    pub ray_caster_camera_drifts: BTreeMap<String, Tensor<2>>,
+    pub ray_caster_camera_rot_offsets: BTreeMap<String, Tensor<2>>,
+    pub ray_caster_camera_delay_queues: BTreeMap<String, Vec<RayCasterCameraData>>,
+    pub ray_caster_steps: BTreeMap<String, u64>,
+    pub ray_caster_camera_steps: BTreeMap<String, u64>,
 }
 
 impl SensorState {
@@ -221,6 +280,33 @@ impl SensorState {
                 .iter()
                 .map(|(k, v)| (k.clone(), detach_tensor(v)))
                 .collect(),
+            ray_caster_drifts: self
+                .ray_caster_drifts
+                .iter()
+                .map(|(k, v)| (k.clone(), detach_keep_device(v)))
+                .collect(),
+            ray_caster_camera_drifts: self
+                .ray_caster_camera_drifts
+                .iter()
+                .map(|(k, v)| (k.clone(), detach_keep_device(v)))
+                .collect(),
+            ray_caster_camera_rot_offsets: self
+                .ray_caster_camera_rot_offsets
+                .iter()
+                .map(|(k, v)| (k.clone(), detach_keep_device(v)))
+                .collect(),
+            ray_caster_camera_delay_queues: self
+                .ray_caster_camera_delay_queues
+                .iter()
+                .map(|(k, q)| {
+                    (
+                        k.clone(),
+                        q.iter().map(RayCasterCameraData::detached).collect(),
+                    )
+                })
+                .collect(),
+            ray_caster_steps: self.ray_caster_steps.clone(),
+            ray_caster_camera_steps: self.ray_caster_camera_steps.clone(),
         }
     }
 }
@@ -335,6 +421,36 @@ impl HeightScanGrid {
     }
 }
 
+#[derive(Clone)]
+enum RayMount {
+    World,
+    Link {
+        chain: Arc<Vec<ChainStep>>,
+        max_qpos_idx: usize,
+    },
+}
+
+#[derive(Clone)]
+struct CompiledRayCaster {
+    sensor: RayCaster,
+    mount: RayMount,
+    bodyexclude: Option<Tensor<1, Int>>,
+    drift_range: [f32; 2],
+    update_period_steps: u64,
+}
+
+#[derive(Clone)]
+struct CompiledRayCasterCamera {
+    sensor: RayCasterCamera,
+    mount: RayMount,
+    bodyexclude: Option<Tensor<1, Int>>,
+    drift_range: [f32; 2],
+    rot_noise_deg: [f32; 3],
+    has_rot_noise: bool,
+    delay_steps: usize,
+    update_period_steps: u64,
+}
+
 /// Compiled physics sensor suite for arbitrary robots.
 #[derive(Clone)]
 pub struct SensorManager {
@@ -342,6 +458,8 @@ pub struct SensorManager {
     contacts: BTreeMap<String, Arc<CompiledContact>>,
     imus: BTreeMap<String, CompiledImu>,
     height_scans: BTreeMap<String, HeightScanGrid>,
+    ray_casters: BTreeMap<String, CompiledRayCaster>,
+    ray_caster_cameras: BTreeMap<String, CompiledRayCasterCamera>,
     terrain: Option<TerrainSampler>,
     control_dt: f64,
     device: Device,
@@ -370,6 +488,29 @@ impl SensorManager {
         active_entity_name: &str,
         device: &Device,
     ) -> Result<Self> {
+        Self::compile_for_entity_with_scene(
+            cfg,
+            model,
+            terrain,
+            None,
+            &[],
+            control_dt,
+            active_entity_name,
+            device,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_for_entity_with_scene(
+        cfg: &SensorManagerCfg,
+        model: &Model,
+        terrain: Option<TerrainSampler>,
+        generated_terrain: Option<&GeneratedTerrain>,
+        rigid_objects: &[RigidObjectCfg],
+        control_dt: f64,
+        active_entity_name: &str,
+        device: &Device,
+    ) -> Result<Self> {
         cfg.validate()?;
         if !control_dt.is_finite() || control_dt <= 0.0 {
             return Err(Error::InvalidConfig {
@@ -381,6 +522,25 @@ impl SensorManager {
         let mut contacts: BTreeMap<String, Arc<CompiledContact>> = BTreeMap::new();
         let mut imus: BTreeMap<String, CompiledImu> = BTreeMap::new();
         let mut height_scans: BTreeMap<String, HeightScanGrid> = BTreeMap::new();
+        let mut ray_casters: BTreeMap<String, CompiledRayCaster> = BTreeMap::new();
+        let mut ray_caster_cameras: BTreeMap<String, CompiledRayCasterCamera> = BTreeMap::new();
+
+        let needs_rc = cfg.sensors.iter().any(|s| {
+            matches!(
+                s.kind,
+                SensorKind::RayCaster(_) | SensorKind::RayCasterCamera(_)
+            )
+        });
+        let shared_rc = if needs_rc {
+            Some(Arc::new(build_scene_render_context(
+                generated_terrain,
+                rigid_objects,
+                &[],
+                device,
+            )?))
+        } else {
+            None
+        };
 
         for entry in &cfg.sensors {
             match &entry.kind {
@@ -471,6 +631,149 @@ impl SensorManager {
                     let compiled = HeightScanGrid::compile(*size, *resolution, *offset, device);
                     height_scans.insert(entry.name.clone(), compiled);
                 }
+                SensorKind::RayCaster(rc_cfg) => {
+                    let rc = shared_rc.as_ref().ok_or_else(|| {
+                        Error::Invalid("missing scene render context for ray_caster".into())
+                    })?;
+                    let mut resolved = rc_cfg.clone();
+                    let mount_link = if let Some(cam_name) = &rc_cfg.camera_name {
+                        let mc = model.camera(cam_name).ok_or_else(|| Error::InvalidConfig {
+                            field: "sensors.ray_caster.camera_name",
+                            reason: format!(
+                                "ray_caster `{}` camera `{cam_name}` not found in `{}`",
+                                entry.name, model.id
+                            ),
+                        })?;
+                        if resolved.offset == OffsetCfg::default() {
+                            let raw_rot = [
+                                mc.camera.quat[0] as f32,
+                                mc.camera.quat[1] as f32,
+                                mc.camera.quat[2] as f32,
+                                mc.camera.quat[3] as f32,
+                            ];
+                            let rot = if matches!(resolved.pattern, RayPatternCfg::PinholeCamera(_))
+                            {
+                                raw_rot
+                            } else {
+                                quat_mul_arr(raw_rot, [0.5, -0.5, 0.5, 0.5])
+                            };
+                            resolved.offset = OffsetCfg {
+                                pos: [
+                                    mc.camera.pos[0] as f32,
+                                    mc.camera.pos[1] as f32,
+                                    mc.camera.pos[2] as f32,
+                                ],
+                                rot,
+                            };
+                        }
+                        if let Some(bname) = &rc_cfg.body_name {
+                            Some(resolve_sensor_body(
+                                model,
+                                bname,
+                                &entry.name,
+                                "sensors.ray_caster.body_name",
+                            )?)
+                        } else {
+                            mc.link
+                        }
+                    } else if let Some(bname) = &rc_cfg.body_name {
+                        Some(resolve_sensor_body(
+                            model,
+                            bname,
+                            &entry.name,
+                            "sensors.ray_caster.body_name",
+                        )?)
+                    } else {
+                        Some(0)
+                    };
+                    let mount = build_ray_mount(model, mount_link, device)?;
+                    let update_period_steps = period_steps(resolved.update_period, control_dt);
+                    let drift_range = resolved.drift_range;
+                    let sensor = RayCaster::new(resolved, Arc::clone(rc), device)?;
+                    ray_casters.insert(
+                        entry.name.clone(),
+                        CompiledRayCaster {
+                            sensor,
+                            mount,
+                            bodyexclude: None,
+                            drift_range,
+                            update_period_steps,
+                        },
+                    );
+                }
+                SensorKind::RayCasterCamera(cam_cfg) => {
+                    let rc = shared_rc.as_ref().ok_or_else(|| {
+                        Error::Invalid("missing scene render context for ray_caster_camera".into())
+                    })?;
+                    let mut resolved = cam_cfg.clone();
+                    let mount_link = if let Some(cam_name) = &cam_cfg.camera_name {
+                        let mc = model.camera(cam_name).ok_or_else(|| Error::InvalidConfig {
+                            field: "sensors.ray_caster_camera.camera_name",
+                            reason: format!(
+                                "ray_caster_camera `{}` camera `{cam_name}` not found in `{}`",
+                                entry.name, model.id
+                            ),
+                        })?;
+                        resolved.offset = CameraOffsetCfg {
+                            pos: [
+                                mc.camera.pos[0] as f32,
+                                mc.camera.pos[1] as f32,
+                                mc.camera.pos[2] as f32,
+                            ],
+                            rot: [
+                                mc.camera.quat[0] as f32,
+                                mc.camera.quat[1] as f32,
+                                mc.camera.quat[2] as f32,
+                                mc.camera.quat[3] as f32,
+                            ],
+                            convention: CameraConvention::OpenGl,
+                        };
+                        resolved.pattern = PinholeCameraPatternCfg::from_model_camera(
+                            &mc.camera,
+                            cam_cfg.pattern.width,
+                            cam_cfg.pattern.height,
+                        )?;
+                        if let Some(bname) = &cam_cfg.body_name {
+                            Some(resolve_sensor_body(
+                                model,
+                                bname,
+                                &entry.name,
+                                "sensors.ray_caster_camera.body_name",
+                            )?)
+                        } else {
+                            mc.link
+                        }
+                    } else if let Some(bname) = &cam_cfg.body_name {
+                        Some(resolve_sensor_body(
+                            model,
+                            bname,
+                            &entry.name,
+                            "sensors.ray_caster_camera.body_name",
+                        )?)
+                    } else {
+                        Some(0)
+                    };
+                    let mount = build_ray_mount(model, mount_link, device)?;
+                    let update_period_steps = period_steps(resolved.update_period, control_dt);
+                    let drift_range = resolved.drift_range;
+                    let rot_noise_deg = resolved.rot_noise_deg;
+                    let has_rot_noise = rot_noise_deg.iter().any(|&v| v > 0.0);
+                    let delay_steps = resolved.delay_steps as usize;
+                    let sensor = RayCasterCamera::new(resolved, Arc::clone(rc), device)?;
+                    ray_caster_cameras.insert(
+                        entry.name.clone(),
+                        CompiledRayCasterCamera {
+                            sensor,
+                            mount,
+                            bodyexclude: None,
+                            drift_range,
+                            rot_noise_deg,
+                            has_rot_noise,
+                            delay_steps,
+                            update_period_steps,
+                        },
+                    );
+                }
             }
         }
 
@@ -479,6 +782,8 @@ impl SensorManager {
             contacts,
             imus,
             height_scans,
+            ray_casters,
+            ray_caster_cameras,
             terrain,
             control_dt,
             device: device.clone(),
@@ -495,6 +800,14 @@ impl SensorManager {
 
     fn height_scan_entry(&self, name: Option<&str>) -> Option<&HeightScanGrid> {
         lookup_or_default(&self.height_scans, name, "height_scan")
+    }
+
+    fn ray_caster_entry(&self, name: Option<&str>) -> Option<&CompiledRayCaster> {
+        lookup_or_default(&self.ray_casters, name, "ray_caster")
+    }
+
+    fn ray_caster_camera_entry(&self, name: Option<&str>) -> Option<&CompiledRayCasterCamera> {
+        lookup_or_default(&self.ray_caster_cameras, name, "ray_caster_camera")
     }
 
     #[must_use]
@@ -549,6 +862,50 @@ impl SensorManager {
     #[must_use]
     pub fn has_height_scan(&self, name: Option<&str>) -> bool {
         self.height_scan_entry(name).is_some()
+    }
+
+    #[must_use]
+    pub fn has_ray_caster(&self, name: Option<&str>) -> bool {
+        self.ray_caster_entry(name).is_some()
+    }
+
+    #[must_use]
+    pub fn ray_caster_dim(&self, name: Option<&str>) -> usize {
+        self.ray_caster_entry(name)
+            .map_or(0, |rc| rc.sensor.num_rays())
+    }
+
+    #[must_use]
+    pub fn has_ray_caster_camera(&self, name: Option<&str>) -> bool {
+        self.ray_caster_camera_entry(name).is_some()
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera_shape(&self, name: Option<&str>) -> Option<[usize; 2]> {
+        self.ray_caster_camera_entry(name)
+            .map(|c| c.sensor.image_shape())
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera_dim(&self, name: Option<&str>) -> usize {
+        self.ray_caster_camera_shape(name).map_or(0, |[h, w]| h * w)
+    }
+
+    #[must_use]
+    pub fn ray_caster_camera_has_depth(
+        &self,
+        name: Option<&str>,
+        use_distance_to_camera: bool,
+    ) -> bool {
+        self.ray_caster_camera_entry(name).is_some_and(|c| {
+            let dts = &c.sensor.cfg().data_types;
+            if use_distance_to_camera {
+                dts.contains(&CameraDataType::DistanceToCamera)
+            } else {
+                dts.contains(&CameraDataType::DistanceToImagePlane)
+                    || dts.contains(&CameraDataType::DistanceToCamera)
+            }
+        })
     }
 
     /// True when at least one differentiable kinematic sensor (`Imu` or `HeightScan`) is compiled.
@@ -702,17 +1059,74 @@ impl SensorManager {
             height_scans.insert(name.clone(), hs.eval(qpos, self.terrain.as_ref()));
         }
 
+        let mut ray_casters = BTreeMap::new();
+        let mut ray_caster_drifts = BTreeMap::new();
+        let mut ray_caster_steps = BTreeMap::new();
+        for (idx, (name, rc)) in self.ray_casters.iter().enumerate() {
+            let drift_key = key.child(0x5243_0000u32.wrapping_add(u32::try_from(idx)?));
+            let drift = sample_drift_xy(n, rc.drift_range, mode, drift_key, &self.device)?;
+            let (pos_w, quat_w) = eval_ray_mount(&rc.mount, qpos, &self.device);
+            let reading = rc.sensor.cast_with_bodyexclude(
+                &pos_w,
+                &quat_w,
+                None,
+                Some(&drift),
+                rc.bodyexclude.as_ref(),
+            )?;
+            ray_casters.insert(name.clone(), reading);
+            ray_caster_drifts.insert(name.clone(), drift);
+            ray_caster_steps.insert(name.clone(), 0);
+        }
+
+        let mut ray_caster_cameras = BTreeMap::new();
+        let mut ray_caster_camera_drifts = BTreeMap::new();
+        let mut ray_caster_camera_rot_offsets = BTreeMap::new();
+        let mut ray_caster_camera_delay_queues = BTreeMap::new();
+        let mut ray_caster_camera_steps = BTreeMap::new();
+        for (idx, (name, cam)) in self.ray_caster_cameras.iter().enumerate() {
+            let cam_key = key.child(0x5244_0000u32.wrapping_add(u32::try_from(idx)?));
+            let drift = sample_drift_xy(n, cam.drift_range, mode, cam_key.child(0), &self.device)?;
+            let rot_offset =
+                sample_rot_offset_quat(n, cam.rot_noise_deg, mode, cam_key.child(1), &self.device)?;
+            let noise_key = (mode == Mode::Train).then(|| cam_key.child(2));
+            let (pos_w, quat_w) = eval_ray_mount(&cam.mount, qpos, &self.device);
+            let reading = cam.sensor.cast_with_bodyexclude(
+                &pos_w,
+                &quat_w,
+                None,
+                Some(&drift),
+                cam.has_rot_noise.then_some(&rot_offset),
+                cam.bodyexclude.as_ref(),
+                noise_key,
+            )?;
+            let queue_len = cam.delay_steps.max(1);
+            let queue = vec![reading.clone(); queue_len];
+            ray_caster_cameras.insert(name.clone(), reading);
+            ray_caster_camera_drifts.insert(name.clone(), drift);
+            ray_caster_camera_rot_offsets.insert(name.clone(), rot_offset);
+            ray_caster_camera_delay_queues.insert(name.clone(), queue);
+            ray_caster_camera_steps.insert(name.clone(), 0);
+        }
+
         Ok(SensorState {
             readings: SensorReadings {
                 contacts,
                 imus,
                 height_scans,
+                ray_casters,
+                ray_caster_cameras,
             },
             prev_root_vel_world,
             imu_lin_biases,
             imu_ang_biases,
             imu_delay_queues,
             imu_prev_vels,
+            ray_caster_drifts,
+            ray_caster_camera_drifts,
+            ray_caster_camera_rot_offsets,
+            ray_caster_camera_delay_queues,
+            ray_caster_steps,
+            ray_caster_camera_steps,
         })
     }
 
@@ -739,6 +1153,33 @@ impl SensorManager {
         let imu_ang_biases =
             splice_tensor_map(&mask_2d, &reset.imu_ang_biases, next.imu_ang_biases);
         let imu_prev_vels = splice_tensor_map(&mask_2d, &reset.imu_prev_vels, next.imu_prev_vels);
+        let ray_caster_drifts =
+            splice_tensor_map(&mask_2d, &reset.ray_caster_drifts, next.ray_caster_drifts);
+        let ray_caster_camera_drifts = splice_tensor_map(
+            &mask_2d,
+            &reset.ray_caster_camera_drifts,
+            next.ray_caster_camera_drifts,
+        );
+        let ray_caster_camera_rot_offsets = splice_tensor_map(
+            &mask_2d,
+            &reset.ray_caster_camera_rot_offsets,
+            next.ray_caster_camera_rot_offsets,
+        );
+        let ray_caster_camera_delay_queues = next
+            .ray_caster_camera_delay_queues
+            .into_iter()
+            .map(|(name, c_queue)| {
+                let spliced = match reset.ray_caster_camera_delay_queues.get(&name) {
+                    Some(r_queue) if r_queue.len() == c_queue.len() => r_queue
+                        .iter()
+                        .zip(c_queue)
+                        .map(|(r, c)| c.splice(done, r))
+                        .collect(),
+                    _ => c_queue,
+                };
+                (name, spliced)
+            })
+            .collect();
         let imu_delay_queues = next
             .imu_delay_queues
             .into_iter()
@@ -766,6 +1207,12 @@ impl SensorManager {
             imu_ang_biases,
             imu_delay_queues,
             imu_prev_vels,
+            ray_caster_drifts,
+            ray_caster_camera_drifts,
+            ray_caster_camera_rot_offsets,
+            ray_caster_camera_delay_queues,
+            ray_caster_steps: next.ray_caster_steps,
+            ray_caster_camera_steps: next.ray_caster_camera_steps,
         })
     }
 
@@ -890,29 +1337,131 @@ impl SensorManager {
             height_scans.insert(name.clone(), hs.eval(qpos, self.terrain.as_ref()));
         }
 
+        let mut ray_casters = BTreeMap::new();
+        let mut ray_caster_steps = BTreeMap::new();
+        for (name, rc) in &self.ray_casters {
+            let next_step = prev
+                .ray_caster_steps
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let should_cast = rc.update_period_steps <= 1
+                || next_step.is_multiple_of(rc.update_period_steps)
+                || !prev.readings.ray_casters.contains_key(name);
+            let reading = if should_cast {
+                let drift = prev.ray_caster_drifts.get(name);
+                let (pos_w, quat_w) = eval_ray_mount(&rc.mount, qpos, &self.device);
+                rc.sensor.cast_with_bodyexclude(
+                    &pos_w,
+                    &quat_w,
+                    None,
+                    drift,
+                    rc.bodyexclude.as_ref(),
+                )?
+            } else {
+                prev.readings.ray_casters[name].clone()
+            };
+            ray_casters.insert(name.clone(), reading);
+            ray_caster_steps.insert(name.clone(), next_step);
+        }
+
+        let mut ray_caster_cameras = BTreeMap::new();
+        let mut ray_caster_camera_delay_queues = BTreeMap::new();
+        let mut ray_caster_camera_steps = BTreeMap::new();
+        for (idx, (name, cam)) in self.ray_caster_cameras.iter().enumerate() {
+            let next_step = prev
+                .ray_caster_camera_steps
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let should_cast = cam.update_period_steps <= 1
+                || next_step.is_multiple_of(cam.update_period_steps)
+                || !prev.readings.ray_caster_cameras.contains_key(name);
+            let current = if should_cast {
+                let drift = prev.ray_caster_camera_drifts.get(name);
+                let rot_offset = cam
+                    .has_rot_noise
+                    .then(|| prev.ray_caster_camera_rot_offsets.get(name))
+                    .flatten();
+                let cam_idx = u32::try_from(idx)?;
+                let noise_key =
+                    (mode == Mode::Train).then(|| key.child(0x5245_0000u32.wrapping_add(cam_idx)));
+                let (pos_w, quat_w) = eval_ray_mount(&cam.mount, qpos, &self.device);
+                cam.sensor.cast_with_bodyexclude(
+                    &pos_w,
+                    &quat_w,
+                    None,
+                    drift,
+                    rot_offset,
+                    cam.bodyexclude.as_ref(),
+                    noise_key,
+                )?
+            } else {
+                prev.ray_caster_camera_delay_queues
+                    .get(name)
+                    .and_then(|q| q.last())
+                    .cloned()
+                    .unwrap_or_else(|| prev.readings.ray_caster_cameras[name].clone())
+            };
+            let (output_reading, next_queue) = if cam.delay_steps > 0 {
+                let prev_queue: &[RayCasterCameraData] = prev
+                    .ray_caster_camera_delay_queues
+                    .get(name)
+                    .map_or(&[], Vec::as_slice);
+                let delayed = prev_queue
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| current.clone());
+                let mut queue: Vec<RayCasterCameraData> =
+                    prev_queue.iter().skip(1).cloned().collect();
+                queue.push(current);
+                while queue.len() < cam.delay_steps {
+                    queue.push(queue.last().cloned().unwrap_or_else(|| delayed.clone()));
+                }
+                (delayed, queue)
+            } else {
+                (current.clone(), vec![current])
+            };
+            ray_caster_cameras.insert(name.clone(), output_reading);
+            ray_caster_camera_delay_queues.insert(name.clone(), next_queue);
+            ray_caster_camera_steps.insert(name.clone(), next_step);
+        }
+
         Ok(SensorState {
             readings: SensorReadings {
                 contacts,
                 imus,
                 height_scans,
+                ray_casters,
+                ray_caster_cameras,
             },
             prev_root_vel_world,
             imu_lin_biases: prev.imu_lin_biases.clone(),
             imu_ang_biases: prev.imu_ang_biases.clone(),
             imu_delay_queues,
             imu_prev_vels,
+            ray_caster_drifts: prev.ray_caster_drifts.clone(),
+            ray_caster_camera_drifts: prev.ray_caster_camera_drifts.clone(),
+            ray_caster_camera_rot_offsets: prev.ray_caster_camera_rot_offsets.clone(),
+            ray_caster_camera_delay_queues,
+            ray_caster_steps,
+            ray_caster_camera_steps,
         })
     }
 
     /// Refreshes kinematic sensor readings (`Imu`, `HeightScan`) and stored IMU previous
     /// velocities in `state` after an in-place state mutation (e.g., an interval velocity push),
     /// keeping `state` synchronized with `prev_state` and subsequent `obs_vjp` recomputation.
+    #[allow(clippy::too_many_arguments)]
     pub fn refresh_kinematics_in_place(
         &self,
         state: &mut SensorState,
         prev_state: &SensorState,
         qpos: &Tensor<2>,
         qvel: &Tensor<2>,
+        qpos_mutated: bool,
         mode: Mode,
         key: Key,
     ) -> Result<()> {
@@ -955,11 +1504,58 @@ impl SensorManager {
                 *last = current;
             }
         }
-        for (name, hs) in &self.height_scans {
-            state
-                .readings
-                .height_scans
-                .insert(name.clone(), hs.eval(qpos, self.terrain.as_ref()));
+        if qpos_mutated {
+            for (name, hs) in &self.height_scans {
+                state
+                    .readings
+                    .height_scans
+                    .insert(name.clone(), hs.eval(qpos, self.terrain.as_ref()));
+            }
+            for (name, rc) in &self.ray_casters {
+                let drift = state.ray_caster_drifts.get(name);
+                let (pos_w, quat_w) = eval_ray_mount(&rc.mount, qpos, &self.device);
+                let reading = rc.sensor.cast_with_bodyexclude(
+                    &pos_w,
+                    &quat_w,
+                    None,
+                    drift,
+                    rc.bodyexclude.as_ref(),
+                )?;
+                state.readings.ray_casters.insert(name.clone(), reading);
+            }
+            for (idx, (name, cam)) in self.ray_caster_cameras.iter().enumerate() {
+                let drift = state.ray_caster_camera_drifts.get(name);
+                let rot_offset = cam
+                    .has_rot_noise
+                    .then(|| state.ray_caster_camera_rot_offsets.get(name))
+                    .flatten();
+                let cam_idx = u32::try_from(idx)?;
+                let noise_key =
+                    (mode == Mode::Train).then(|| key.child(0x5245_0000u32.wrapping_add(cam_idx)));
+                let (pos_w, quat_w) = eval_ray_mount(&cam.mount, qpos, &self.device);
+                let current = cam.sensor.cast_with_bodyexclude(
+                    &pos_w,
+                    &quat_w,
+                    None,
+                    drift,
+                    rot_offset,
+                    cam.bodyexclude.as_ref(),
+                    noise_key,
+                )?;
+                if cam.delay_steps == 0 {
+                    state
+                        .readings
+                        .ray_caster_cameras
+                        .insert(name.clone(), current.clone());
+                    state
+                        .ray_caster_camera_delay_queues
+                        .insert(name.clone(), vec![current]);
+                } else if let Some(queue) = state.ray_caster_camera_delay_queues.get_mut(name)
+                    && let Some(last) = queue.last_mut()
+                {
+                    *last = current;
+                }
+            }
         }
         Ok(())
     }
@@ -1037,6 +1633,8 @@ impl SensorManager {
             contacts,
             imus,
             height_scans,
+            ray_casters: base_readings.ray_casters.clone(),
+            ray_caster_cameras: base_readings.ray_caster_cameras.clone(),
         })
     }
 
@@ -1084,6 +1682,8 @@ impl SensorManager {
             contacts,
             imus,
             height_scans,
+            ray_casters: base_readings.ray_casters.clone(),
+            ray_caster_cameras: base_readings.ray_caster_cameras.clone(),
         })
     }
 
@@ -1122,6 +1722,28 @@ impl SensorManager {
                         imu.max_qpos_idx, imu.max_qvel_idx
                     ),
                     actual: format!("({nq}, {nv})"),
+                });
+            }
+        }
+        for rc in self.ray_casters.values() {
+            if let RayMount::Link { max_qpos_idx, .. } = &rc.mount
+                && nq <= *max_qpos_idx
+            {
+                return Err(Error::ShapeMismatch {
+                    context: "SensorManager ray_caster qpos width",
+                    expected: format!("> {max_qpos_idx}"),
+                    actual: format!("{nq}"),
+                });
+            }
+        }
+        for cam in self.ray_caster_cameras.values() {
+            if let RayMount::Link { max_qpos_idx, .. } = &cam.mount
+                && nq <= *max_qpos_idx
+            {
+                return Err(Error::ShapeMismatch {
+                    context: "SensorManager ray_caster_camera qpos width",
+                    expected: format!("> {max_qpos_idx}"),
+                    actual: format!("{nq}"),
                 });
             }
         }
@@ -1378,6 +2000,126 @@ fn sample_uniform_sym(
     let keys = Keys::root(key, device).split(n)?;
     let u = keys.uniform(width)?;
     Ok((u * 2.0 - 1.0) * f64::from(amplitude))
+}
+
+fn resolve_sensor_body(
+    model: &Model,
+    body_name: &str,
+    sensor_name: &str,
+    field: &'static str,
+) -> Result<usize> {
+    model
+        .links
+        .iter()
+        .position(|l| l.name.eq_ignore_ascii_case(body_name))
+        .ok_or_else(|| Error::InvalidConfig {
+            field,
+            reason: format!(
+                "sensor `{sensor_name}` body `{body_name}` not found in `{}`",
+                model.id
+            ),
+        })
+}
+
+fn build_ray_mount(model: &Model, link: Option<usize>, device: &Device) -> Result<RayMount> {
+    let base_dev = device.clone().without_autodiff();
+    match link {
+        None => Ok(RayMount::World),
+        Some(idx) => {
+            if idx >= model.links.len() {
+                return Err(Error::IndexOutOfRange {
+                    context: "ray sensor link",
+                    index: idx,
+                    len: model.links.len(),
+                });
+            }
+            Ok(RayMount::Link {
+                chain: Arc::new(Kinematics::chain(model, idx, &base_dev)),
+                max_qpos_idx: max_chain_qpos_idx(model, idx),
+            })
+        }
+    }
+}
+
+fn eval_ray_mount(mount: &RayMount, qpos: &Tensor<2>, device: &Device) -> (Tensor<2>, Tensor<2>) {
+    let [n, _] = qpos.dims();
+    let base_dev = device.clone().without_autodiff();
+    match mount {
+        RayMount::World => {
+            let pos = Tensor::zeros([n, 3], device);
+            let quat = Tensor::from_data(
+                TensorData::new(vec![1.0_f32, 0.0, 0.0, 0.0], [1, 4]),
+                device,
+            )
+            .repeat_dim(0, n);
+            (pos, quat)
+        }
+        RayMount::Link { chain, .. } => {
+            let q_inner = match_device(qpos.clone().inner(), &base_dev);
+            let (pos, quat) = Kinematics::eval_chain(&q_inner, chain);
+            (match_device(pos, device), match_device(quat, device))
+        }
+    }
+}
+
+fn period_steps(update_period: f32, control_dt: f64) -> u64 {
+    if update_period <= 0.0 {
+        1
+    } else {
+        ((f64::from(update_period) / control_dt).round() as u64).max(1)
+    }
+}
+
+fn sample_drift_xy(
+    n: usize,
+    drift_range: [f32; 2],
+    mode: Mode,
+    key: Key,
+    device: &Device,
+) -> Result<Tensor<2>> {
+    if n == 0 || mode != Mode::Train || (drift_range[0] == 0.0 && drift_range[1] == 0.0) {
+        return Ok(Tensor::zeros([n, 3], device));
+    }
+    let keys = Keys::root(key, device).split(n)?;
+    let u = keys.uniform(2)?;
+    let xy = u * f64::from(drift_range[1] - drift_range[0]) + f64::from(drift_range[0]);
+    let z = Tensor::zeros([n, 1], device);
+    Ok(cat(vec![xy, z]))
+}
+
+fn sample_rot_offset_quat(
+    n: usize,
+    rot_noise_deg: [f32; 3],
+    mode: Mode,
+    key: Key,
+    device: &Device,
+) -> Result<Tensor<2>> {
+    if n == 0 {
+        return Ok(Tensor::zeros([0, 4], device));
+    }
+    if mode != Mode::Train || rot_noise_deg.iter().all(|&v| v == 0.0) {
+        return Ok(Tensor::from_data(
+            TensorData::new(vec![1.0_f32, 0.0, 0.0, 0.0], [1, 4]),
+            device,
+        )
+        .repeat_dim(0, n));
+    }
+    let keys = Keys::root(key, device).split(n)?;
+    let u = keys.uniform(3)? * 2.0 - 1.0;
+    let rad = Tensor::from_data(
+        TensorData::new(rot_noise_deg.map(f32::to_radians).to_vec(), [1, 3]),
+        &u.device(),
+    );
+    let half = u * rad * 0.5;
+    let (hr, hp, hy) = (part(&half, 0, 1), part(&half, 1, 1), part(&half, 2, 1));
+    let (cr, sr) = (hr.clone().cos(), hr.sin());
+    let (cp, sp) = (hp.clone().cos(), hp.sin());
+    let (cy, sy) = (hy.clone().cos(), hy.sin());
+    let w = cy.clone() * cp.clone() * cr.clone() + sy.clone() * sp.clone() * sr.clone();
+    let x = cy.clone() * cp.clone() * sr.clone() - sy.clone() * sp.clone() * cr.clone();
+    let y = cy.clone() * sp.clone() * cr.clone() + sy.clone() * cp.clone() * sr.clone();
+    let z = sy * cp * cr - cy * sp * sr;
+    Ok(match_device(cat(vec![w, x, y, z]), device))
 }
 
 fn detach_tensor<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
