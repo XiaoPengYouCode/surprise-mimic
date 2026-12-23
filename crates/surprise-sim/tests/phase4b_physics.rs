@@ -128,6 +128,7 @@ fn ball_joint_pendulum_step_and_vjp_match_finite_diff() {
         hfields: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
+        cameras: Vec::new(),
     };
     let layout = Layout::from_model(&model, "pend").unwrap();
     let invw = compute_body_invweight0(&model, &layout);
@@ -220,6 +221,7 @@ fn equality_joint_connect_and_weld_pull_coupled_bodies_together() {
             solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
         }],
         tendons: Vec::new(),
+        cameras: Vec::new(),
     };
     let layout = Layout::from_model(&model, "b1").unwrap();
     let invw = compute_body_invweight0(&model, &layout);
@@ -370,6 +372,7 @@ fn fixed_spatial_tendons_and_hill_muscle_actuators_with_vjp() {
             solref_lim: [0.02, 1.0],
             solimp_lim: [0.9, 0.95, 0.001, 0.5, 2.0],
         }],
+        cameras: Vec::new(),
     };
     let layout = Layout::from_model(&model, "arm").unwrap();
     let invw = compute_body_invweight0(&model, &layout);

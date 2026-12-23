@@ -118,3 +118,12 @@ left_shoulder_roll_joint = 0.2
 right_shoulder_roll_joint = -0.2
 left_shoulder_pitch_joint = 0.2
 right_shoulder_pitch_joint = 0.2
+
+[[cameras]]
+name = "d435_depth"
+body = "torso_link"
+pos = [0.0576235, 0.01753, 0.42987]
+quat = [0.659252482, 0.255707186, -0.255707186, -0.659252482]
+fovy = 57.0
+sensorsize = [1.865030, 1.085911]
+intrinsic = [1.0, 1.0, 0.0, 0.0]

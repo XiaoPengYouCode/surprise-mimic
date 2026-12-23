@@ -133,6 +133,7 @@ fn free_body_model(name: &str, geom_world: Geom, geom_body: Geom) -> EngineModel
         hfields: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
+        cameras: Vec::new(),
     }
 }
 

@@ -376,12 +376,13 @@ impl EngineModel {
     }
 
     /// Apply optional `servo`, `kp`, `damping`, and `timestep` overrides.
-    pub fn apply_export_overrides(&mut self, options: &ExportOptions) {
+    pub fn apply_export_overrides(&mut self, options: &ExportOptions) -> Result<()> {
         if let Some([kp, kv]) = options.servo {
             self.apply_servo(kp, kv);
         }
         if let Some(profile) = &options.profile {
             profile.apply_control_to_model(self);
+            profile.apply_cameras_to_model(self)?;
         }
         if let Some(kp) = options.kp {
             for act in &mut self.actuators {
@@ -431,6 +432,7 @@ impl EngineModel {
         if let Some(max_ls) = options.max_ls_iterations {
             self.options.ls_iterations = self.options.ls_iterations.clamp(1, max_ls.max(1));
         }
+        Ok(())
     }
 
     /// Copy actuator `forcerange` limits onto the target joint's `actfrcrange`,
@@ -482,6 +484,18 @@ impl EngineModel {
                     geom.body = p;
                     geom.pos = [g_pos.x, g_pos.y, g_pos.z];
                     geom.quat = wxyz_from_quat(g_quat);
+                }
+            }
+            for cam in &mut self.cameras {
+                if cam.body == b {
+                    let c_pos = p_cb + q_cb * vec3(cam.pos);
+                    let c_quat = q_cb * quat_from_wxyz(cam.quat);
+                    cam.body = p;
+                    cam.pos = [c_pos.x, c_pos.y, c_pos.z];
+                    cam.quat = wxyz_from_quat(c_quat);
+                }
+                if cam.target_body == Some(b) {
+                    cam.target_body = Some(p);
                 }
             }
             // Reparent any children of `b` (if any remained, though we iterate bottom-up).
@@ -571,6 +585,10 @@ impl EngineModel {
         }
         for geom in &mut self.geoms {
             geom.body = remap[geom.body];
+        }
+        for cam in &mut self.cameras {
+            cam.body = remap[cam.body];
+            cam.target_body = cam.target_body.map(|t| remap[t]);
         }
         self.bodies = kept;
         self.rebuild_body_geom_ranges();
@@ -671,6 +689,9 @@ impl EngineModel {
         let _ = writeln!(out, "  <worldbody>");
         for geom in self.geoms.iter().filter(|g| g.body == 0) {
             write_geom_xml(&mut out, geom, 4);
+        }
+        for cam in self.cameras.iter().filter(|c| c.body == 0) {
+            write_camera_xml(&mut out, self, cam, 4);
         }
         for &root in &children[0] {
             write_body_xml(&mut out, self, &children, root, 4);
@@ -845,6 +866,89 @@ fn write_geom_xml(out: &mut String, geom: &Geom, indent: usize) {
     );
 }
 
+fn camera_mode_xml(mode: CameraMode) -> &'static str {
+    match mode {
+        CameraMode::Fixed => "fixed",
+        CameraMode::Track => "track",
+        CameraMode::TrackCom => "trackcom",
+        CameraMode::TargetBody => "targetbody",
+        CameraMode::TargetBodyCom => "targetbodycom",
+    }
+}
+
+fn write_camera_xml(out: &mut String, model: &EngineModel, cam: &Camera, indent: usize) {
+    let pad = " ".repeat(indent);
+    let has_intrinsics =
+        cam.sensorsize != [0.0, 0.0] || cam.intrinsic[0] != 0.0 || cam.intrinsic[1] != 0.0;
+    let _ = write!(
+        out,
+        "{pad}<camera name=\"{}\" mode=\"{}\" pos=\"{} {} {}\" quat=\"{} {} {} {}\" ipd=\"{}\"",
+        xml_escape(&cam.name),
+        camera_mode_xml(cam.mode),
+        FmtG(cam.pos[0]),
+        FmtG(cam.pos[1]),
+        FmtG(cam.pos[2]),
+        FmtG(cam.quat[0]),
+        FmtG(cam.quat[1]),
+        FmtG(cam.quat[2]),
+        FmtG(cam.quat[3]),
+        FmtG(cam.ipd),
+    );
+    if !has_intrinsics {
+        let _ = write!(out, " fovy=\"{}\"", FmtG(cam.fovy));
+    }
+    if cam.projection == CameraProjection::Orthographic {
+        let _ = write!(out, " orthographic=\"true\"");
+    }
+    if let Some(tb) = cam.target_body
+        && let Some(target) = model.bodies.get(tb)
+    {
+        let _ = write!(out, " target=\"{}\"", xml_escape(&target.name));
+    }
+    if cam.resolution[0] > 0 && cam.resolution[1] > 0 {
+        let _ = write!(
+            out,
+            " resolution=\"{} {}\"",
+            cam.resolution[0], cam.resolution[1]
+        );
+    }
+    if cam.sensorsize != [0.0, 0.0] {
+        let _ = write!(
+            out,
+            " sensorsize=\"{} {}\"",
+            FmtG(cam.sensorsize[0]),
+            FmtG(cam.sensorsize[1]),
+        );
+    }
+    if cam.intrinsic[0] != 0.0 || cam.intrinsic[1] != 0.0 {
+        let attr = if cam.sensorsize != [0.0, 0.0] {
+            "focal"
+        } else {
+            "focalpixel"
+        };
+        let _ = write!(
+            out,
+            " {attr}=\"{} {}\"",
+            FmtG(cam.intrinsic[0]),
+            FmtG(cam.intrinsic[1]),
+        );
+    }
+    if cam.intrinsic[2] != 0.0 || cam.intrinsic[3] != 0.0 {
+        let attr = if cam.sensorsize != [0.0, 0.0] {
+            "principal"
+        } else {
+            "principalpixel"
+        };
+        let _ = write!(
+            out,
+            " {attr}=\"{} {}\"",
+            FmtG(cam.intrinsic[2]),
+            FmtG(cam.intrinsic[3]),
+        );
+    }
+    let _ = writeln!(out, "/>");
+}
+
 fn write_body_xml(
     out: &mut String,
     model: &EngineModel,
@@ -960,6 +1064,9 @@ fn write_body_xml(
     }
     for geom in model.geoms.iter().filter(|g| g.body == b) {
         write_geom_xml(out, geom, indent + 2);
+    }
+    for cam in model.cameras.iter().filter(|c| c.body == b) {
+        write_camera_xml(out, model, cam, indent + 2);
     }
     for &child in &children[b] {
         write_body_xml(out, model, children, child, indent + 2);
@@ -1138,7 +1245,8 @@ fn strip_visual_mesh_tags(xml: &str) -> String {
 mod importer {
     use super::*;
     use mujoco_rs::wrappers::mj_model::{
-        MjModel, MjtEq, MjtGeomBase, MjtJoint as MjtJointRaw, MjtObjBase, MjtWrap,
+        MjModel, MjtCamLight, MjtEq, MjtGeomBase, MjtJoint as MjtJointRaw, MjtObjBase,
+        MjtProjection, MjtWrap,
     };
 
     fn joint_type(raw: MjtJointRaw) -> JointType {
@@ -1548,6 +1656,50 @@ mod importer {
                 });
             }
 
+            let cameras = (0..model.ncam() as usize)
+                .map(|i| {
+                    let mode = match model.cam_mode()[i] {
+                        MjtCamLight::mjCAMLIGHT_FIXED => CameraMode::Fixed,
+                        MjtCamLight::mjCAMLIGHT_TRACK => CameraMode::Track,
+                        MjtCamLight::mjCAMLIGHT_TRACKCOM => CameraMode::TrackCom,
+                        MjtCamLight::mjCAMLIGHT_TARGETBODY => CameraMode::TargetBody,
+                        MjtCamLight::mjCAMLIGHT_TARGETBODYCOM => CameraMode::TargetBodyCom,
+                    };
+                    let projection = match model.cam_projection()[i] {
+                        MjtProjection::mjPROJ_PERSPECTIVE => CameraProjection::Perspective,
+                        MjtProjection::mjPROJ_ORTHOGRAPHIC => CameraProjection::Orthographic,
+                    };
+                    let target_raw = model.cam_targetbodyid()[i];
+                    let target_body = if target_raw < 0 {
+                        None
+                    } else {
+                        Some(target_raw as usize)
+                    };
+                    let res = model.cam_resolution()[i];
+                    let ss = model.cam_sensorsize()[i];
+                    let intr = model.cam_intrinsic()[i];
+                    Camera {
+                        name: name(model, MjtObjBase::mjOBJ_CAMERA, i, format!("camera_{i}")),
+                        body: model.cam_bodyid()[i] as usize,
+                        mode,
+                        target_body,
+                        pos: model.cam_pos()[i],
+                        quat: model.cam_quat()[i],
+                        fovy: model.cam_fovy()[i],
+                        projection,
+                        resolution: [res[0].max(0) as u32, res[1].max(0) as u32],
+                        sensorsize: [f64::from(ss[0]), f64::from(ss[1])],
+                        intrinsic: [
+                            f64::from(intr[0]),
+                            f64::from(intr[1]),
+                            f64::from(intr[2]),
+                            f64::from(intr[3]),
+                        ],
+                        ipd: model.cam_ipd()[i],
+                    }
+                })
+                .collect();
+
             Ok(Self {
                 robot: options.robot.clone(),
                 source,
@@ -1568,6 +1720,7 @@ mod importer {
                 hfields,
                 equalities,
                 tendons,
+                cameras,
             })
         }
     }
@@ -1587,7 +1740,7 @@ fn finalize_exported(mut engine: EngineModel, options: &ExportOptions) -> Result
         geom.conaffinity = 0;
     }
     engine.sort_actuators_by_joint();
-    engine.apply_export_overrides(options);
+    engine.apply_export_overrides(options)?;
     engine.move_force_limits_to_joints();
     engine.record_foot_pairs();
     if options.locomotion {
@@ -1784,6 +1937,7 @@ mod tests {
             hfields: Vec::new(),
             equalities: Vec::new(),
             tendons: Vec::new(),
+            cameras: Vec::new(),
         };
 
         model.fusestatic();

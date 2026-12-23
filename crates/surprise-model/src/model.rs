@@ -232,6 +232,57 @@ pub struct Tendon {
     pub solimp_lim: [f64; 5],
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMode {
+    #[default]
+    Fixed,
+    Track,
+    TrackCom,
+    TargetBody,
+    TargetBodyCom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraProjection {
+    #[default]
+    Perspective,
+    Orthographic,
+}
+
+pub(crate) fn default_cam_fovy() -> f64 {
+    45.0
+}
+
+pub(crate) fn default_cam_ipd() -> f64 {
+    0.068
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    pub name: String,
+    pub body: usize,
+    #[serde(default)]
+    pub mode: CameraMode,
+    #[serde(default)]
+    pub target_body: Option<usize>,
+    pub pos: [f64; 3],
+    pub quat: [f64; 4],
+    #[serde(default = "default_cam_fovy")]
+    pub fovy: f64,
+    #[serde(default)]
+    pub projection: CameraProjection,
+    #[serde(default)]
+    pub resolution: [u32; 2],
+    #[serde(default)]
+    pub sensorsize: [f64; 2],
+    #[serde(default)]
+    pub intrinsic: [f64; 4],
+    #[serde(default = "default_cam_ipd")]
+    pub ipd: f64,
+}
+
 fn default_solref() -> [f64; 2] {
     [0.02, 1.0]
 }
@@ -296,6 +347,8 @@ pub struct EngineModel {
     pub equalities: Vec<Equality>,
     #[serde(default)]
     pub tendons: Vec<Tendon>,
+    #[serde(default)]
+    pub cameras: Vec<Camera>,
 }
 
 impl EngineModel {
@@ -317,5 +370,29 @@ impl EngineModel {
 
     pub fn npair(&self) -> usize {
         self.pairs.len()
+    }
+
+    pub fn ncam(&self) -> usize {
+        self.cameras.len()
+    }
+
+    pub fn camera(&self, name: &str) -> Option<&Camera> {
+        self.cameras.iter().find(|c| c.name == name)
+    }
+
+    pub fn camera_id(&self, name: &str) -> Option<usize> {
+        self.cameras.iter().position(|c| c.name == name)
+    }
+
+    pub fn body_id(&self, name: &str) -> Option<usize> {
+        self.bodies.iter().position(|b| b.name == name)
+    }
+
+    pub fn mount_camera(&mut self, cam: Camera) {
+        if let Some(existing) = self.cameras.iter_mut().find(|c| c.name == cam.name) {
+            *existing = cam;
+        } else {
+            self.cameras.push(cam);
+        }
     }
 }

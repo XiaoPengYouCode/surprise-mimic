@@ -167,6 +167,7 @@ fn free_body_model(name: &str, geom_world: Geom, geom_body: Geom) -> EngineModel
         hfields: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
+        cameras: Vec::new(),
     }
 }
 
@@ -501,6 +502,7 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         hfields: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
+        cameras: Vec::new(),
     };
     let l_ball = Layout::from_model(&m_ball, "pend").unwrap();
     let iw_ball = compute_body_invweight0(&m_ball, &l_ball);
@@ -660,6 +662,7 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
                 solimp_lim: [0.9, 0.95, 0.001, 0.5, 2.0],
             },
         ],
+        cameras: Vec::new(),
     };
     let l_c = Layout::from_model(&m_combo, "b1").unwrap();
     let iw_c = compute_body_invweight0(&m_combo, &l_c);
@@ -784,6 +787,7 @@ fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
         hfields: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
+        cameras: Vec::new(),
     };
     let layout = Layout::from_model(&model, "thigh").unwrap();
     let invw = compute_body_invweight0(&model, &layout);

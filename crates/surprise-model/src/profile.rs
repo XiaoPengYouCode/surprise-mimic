@@ -3,14 +3,17 @@
 //! Replaces hardcoded servo gains, formula-derived `action_scale`, and keyword-guessed
 //! tracked body lists with explicit, version-controlled per-robot profiles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use nalgebra::{UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::export::ExportOptions;
-use crate::model::{EngineModel, JointType};
+use crate::model::{
+    Camera, CameraMode, CameraProjection, EngineModel, JointType, default_cam_fovy, default_cam_ipd,
+};
 
 /// Top-level per-robot configuration parsed from `configs/robots/<id>.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,6 +27,75 @@ pub struct RobotProfile {
     pub joints: Vec<JointRule>,
     #[serde(default)]
     pub tracking: TrackingProfile,
+    #[serde(default)]
+    pub cameras: Vec<CameraProfile>,
+}
+
+const fn default_identity_quat() -> [f64; 4] {
+    [1.0, 0.0, 0.0, 0.0]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraProfile {
+    pub name: String,
+    pub body: String,
+    #[serde(default)]
+    pub mode: CameraMode,
+    #[serde(default)]
+    pub target_body: Option<String>,
+    #[serde(default)]
+    pub pos: [f64; 3],
+    #[serde(default = "default_identity_quat")]
+    pub quat: [f64; 4],
+    #[serde(default)]
+    pub euler_deg: Option<[f64; 3]>,
+    #[serde(default = "default_cam_fovy")]
+    pub fovy: f64,
+    #[serde(default)]
+    pub projection: CameraProjection,
+    #[serde(default)]
+    pub resolution: [u32; 2],
+    #[serde(default)]
+    pub sensorsize: [f64; 2],
+    #[serde(default)]
+    pub intrinsic: [f64; 4],
+    #[serde(default = "default_cam_ipd")]
+    pub ipd: f64,
+}
+
+impl CameraProfile {
+    pub fn resolve_quat(&self) -> Result<[f64; 4]> {
+        if let Some([rx, ry, rz]) = self.euler_deg {
+            if !rx.is_finite() || !ry.is_finite() || !rz.is_finite() {
+                return Err(Error::Invalid(format!(
+                    "camera `{}` has non-finite euler_deg {:?}",
+                    self.name, self.euler_deg
+                )));
+            }
+            let q = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), rx.to_radians())
+                * UnitQuaternion::from_axis_angle(&Vector3::y_axis(), ry.to_radians())
+                * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), rz.to_radians());
+            Ok([q.w, q.i, q.j, q.k])
+        } else {
+            let n = (self.quat[0] * self.quat[0]
+                + self.quat[1] * self.quat[1]
+                + self.quat[2] * self.quat[2]
+                + self.quat[3] * self.quat[3])
+                .sqrt();
+            if !n.is_finite() || n <= 1e-12 {
+                return Err(Error::Invalid(format!(
+                    "camera `{}` has invalid quaternion {:?}",
+                    self.name, self.quat
+                )));
+            }
+            Ok([
+                self.quat[0] / n,
+                self.quat[1] / n,
+                self.quat[2] / n,
+                self.quat[3] / n,
+            ])
+        }
+    }
 }
 
 /// Identity and source asset location for a robot.
@@ -332,6 +404,78 @@ impl RobotProfile {
                 )));
             }
         }
+        let mut seen_cameras = HashSet::new();
+        for (idx, cam) in self.cameras.iter().enumerate() {
+            if cam.name.trim().is_empty() {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].name must not be empty"
+                )));
+            }
+            if !seen_cameras.insert(cam.name.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate camera name `{}` in robot profile",
+                    cam.name
+                )));
+            }
+            if cam.body.trim().is_empty() {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].body must not be empty"
+                )));
+            }
+            if let Some(target) = &cam.target_body
+                && target.trim().is_empty()
+            {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].target_body must not be empty"
+                )));
+            }
+            if !cam.pos.iter().all(|v| v.is_finite()) {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].pos must be finite, got {:?}",
+                    cam.pos
+                )));
+            }
+            if !cam.quat.iter().all(|v| v.is_finite()) {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].quat must be finite, got {:?}",
+                    cam.quat
+                )));
+            }
+            let qnorm = (cam.quat[0] * cam.quat[0]
+                + cam.quat[1] * cam.quat[1]
+                + cam.quat[2] * cam.quat[2]
+                + cam.quat[3] * cam.quat[3])
+                .sqrt();
+            if qnorm <= 1e-12 {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].quat must have non-zero norm"
+                )));
+            }
+            if let Some(euler) = cam.euler_deg
+                && !euler.iter().all(|v| v.is_finite())
+            {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].euler_deg must be finite, got {euler:?}"
+                )));
+            }
+            validate_positive(&format!("cameras[{idx}].fovy"), cam.fovy)?;
+            if cam.projection == CameraProjection::Perspective && cam.fovy >= 180.0 {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].fovy must be < 180 for perspective projection, got {}",
+                    cam.fovy
+                )));
+            }
+            for (k, &s) in cam.sensorsize.iter().enumerate() {
+                validate_non_negative(&format!("cameras[{idx}].sensorsize[{k}]"), s)?;
+            }
+            if !cam.intrinsic.iter().all(|v| v.is_finite()) {
+                return Err(Error::Invalid(format!(
+                    "cameras[{idx}].intrinsic must be finite, got {:?}",
+                    cam.intrinsic
+                )));
+            }
+            validate_non_negative(&format!("cameras[{idx}].ipd"), cam.ipd)?;
+        }
         Ok(())
     }
 
@@ -481,6 +625,50 @@ impl RobotProfile {
                 }
             }
         }
+    }
+
+    pub fn apply_cameras_to_model(&self, model: &mut EngineModel) -> Result<()> {
+        let resolve_body = |model: &EngineModel, name: &str| -> Option<usize> {
+            model.body_id(name).or_else(|| {
+                model
+                    .bodies
+                    .iter()
+                    .position(|b| b.name.split('/').next_back() == Some(name))
+            })
+        };
+        for cam in &self.cameras {
+            let body = resolve_body(model, &cam.body).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "camera `{}` references unknown body `{}`",
+                    cam.name, cam.body
+                ))
+            })?;
+            let target_body = match cam.target_body.as_deref() {
+                None => None,
+                Some(tname) => Some(resolve_body(model, tname).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "camera `{}` references unknown target body `{tname}`",
+                        cam.name
+                    ))
+                })?),
+            };
+            let quat = cam.resolve_quat()?;
+            model.mount_camera(Camera {
+                name: cam.name.clone(),
+                body,
+                mode: cam.mode,
+                target_body,
+                pos: cam.pos,
+                quat,
+                fovy: cam.fovy,
+                projection: cam.projection,
+                resolution: cam.resolution,
+                sensorsize: cam.sensorsize,
+                intrinsic: cam.intrinsic,
+                ipd: cam.ipd,
+            });
+        }
+        Ok(())
     }
 }
 

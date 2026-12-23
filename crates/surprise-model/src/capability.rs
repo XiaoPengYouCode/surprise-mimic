@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::model::{EngineModel, GeomType, JointType};
+use crate::model::{CameraProjection, EngineModel, GeomType, JointType};
 
 /// MuJoCo disable flags relevant to capability checks (`mjtDisableBit`).
 const MJDSBL_CONSTRAINT: i32 = 1 << 0;
@@ -737,6 +737,62 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                     );
                 }
             }
+        }
+    }
+
+    for (i, cam) in model.cameras.iter().enumerate() {
+        if cam.body >= model.bodies.len() {
+            findings.push(
+                Finding::new("H26", Status::Error, "camera body index is out of range")
+                    .with_value(format!("camera {i} ({}): body {}", cam.name, cam.body)),
+            );
+        }
+        if let Some(tb) = cam.target_body
+            && tb >= model.bodies.len()
+        {
+            findings.push(
+                Finding::new(
+                    "H26",
+                    Status::Error,
+                    "camera target_body index is out of range",
+                )
+                .with_value(format!("camera {i} ({}): target_body {tb}", cam.name)),
+            );
+        }
+        if !cam.pos.iter().all(|v| v.is_finite()) {
+            findings.push(
+                Finding::new("H26", Status::Error, "camera pos must be finite")
+                    .with_value(format!("camera {i} ({}): pos={:?}", cam.name, cam.pos)),
+            );
+        }
+        let q_finite = cam.quat.iter().all(|v| v.is_finite());
+        let q_norm = (cam.quat[0] * cam.quat[0]
+            + cam.quat[1] * cam.quat[1]
+            + cam.quat[2] * cam.quat[2]
+            + cam.quat[3] * cam.quat[3])
+            .sqrt();
+        if !q_finite || (q_norm - 1.0).abs() > 1e-3 {
+            findings.push(
+                Finding::new(
+                    "H26",
+                    Status::Error,
+                    "camera quat must be finite and unit length",
+                )
+                .with_value(format!("camera {i} ({}): norm={q_norm:.6}", cam.name)),
+            );
+        }
+        if !cam.fovy.is_finite()
+            || cam.fovy <= 0.0
+            || (cam.projection == CameraProjection::Perspective && cam.fovy >= 180.0)
+        {
+            findings.push(
+                Finding::new(
+                    "H26",
+                    Status::Error,
+                    "camera fovy must be finite, positive, and < 180 for perspective projection",
+                )
+                .with_value(format!("camera {i} ({}): fovy={}", cam.name, cam.fovy)),
+            );
         }
     }
 

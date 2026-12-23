@@ -474,6 +474,7 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
         hfields: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
+        cameras: Vec::new(),
         options: Options {
             timestep: 0.005,
             gravity: [0.0, 0.0, -9.81],
