@@ -228,6 +228,14 @@ fn finalize_depth(
     }
 }
 
+fn merge_subset_tensor<const D: usize>(
+    cur: &Tensor<D>,
+    sub: &Tensor<D>,
+    gather_idx: &Tensor<1, Int>,
+) -> Tensor<D> {
+    Tensor::cat(vec![cur.clone(), sub.clone()], 0).select(0, gather_idx.clone())
+}
+
 #[derive(Clone)]
 pub struct RayCasterData {
     pub pos_w: Tensor<2>,
@@ -260,6 +268,20 @@ impl RayCasterData {
             distances: splice_mask_tensor(&m2, &reset.distances, &self.distances),
             normals_w: match (&self.normals_w, &reset.normals_w) {
                 (Some(cur), Some(res)) => Some(splice_mask_tensor(&m3, res, cur)),
+                (cur, _) => cur.clone(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn merge_subset(&self, sub: &Self, gather_idx: &Tensor<1, Int>) -> Self {
+        Self {
+            pos_w: merge_subset_tensor(&self.pos_w, &sub.pos_w, gather_idx),
+            quat_w: merge_subset_tensor(&self.quat_w, &sub.quat_w, gather_idx),
+            ray_hits_w: merge_subset_tensor(&self.ray_hits_w, &sub.ray_hits_w, gather_idx),
+            distances: merge_subset_tensor(&self.distances, &sub.distances, gather_idx),
+            normals_w: match (&self.normals_w, &sub.normals_w) {
+                (Some(cur), Some(res)) => Some(merge_subset_tensor(cur, res, gather_idx)),
                 (cur, _) => cur.clone(),
             },
         }
@@ -316,6 +338,30 @@ impl RayCasterCameraData {
                 (cur, _) => cur.clone(),
             },
             ray_hits_w: splice_mask_tensor(&m3, &reset.ray_hits_w, &self.ray_hits_w),
+        }
+    }
+
+    #[must_use]
+    pub fn merge_subset(&self, sub: &Self, gather_idx: &Tensor<1, Int>) -> Self {
+        Self {
+            pos_w: merge_subset_tensor(&self.pos_w, &sub.pos_w, gather_idx),
+            quat_w: merge_subset_tensor(&self.quat_w, &sub.quat_w, gather_idx),
+            distance_to_image_plane: match (
+                &self.distance_to_image_plane,
+                &sub.distance_to_image_plane,
+            ) {
+                (Some(cur), Some(res)) => Some(merge_subset_tensor(cur, res, gather_idx)),
+                (cur, _) => cur.clone(),
+            },
+            distance_to_camera: match (&self.distance_to_camera, &sub.distance_to_camera) {
+                (Some(cur), Some(res)) => Some(merge_subset_tensor(cur, res, gather_idx)),
+                (cur, _) => cur.clone(),
+            },
+            normals: match (&self.normals, &sub.normals) {
+                (Some(cur), Some(res)) => Some(merge_subset_tensor(cur, res, gather_idx)),
+                (cur, _) => cur.clone(),
+            },
+            ray_hits_w: merge_subset_tensor(&self.ray_hits_w, &sub.ray_hits_w, gather_idx),
         }
     }
 

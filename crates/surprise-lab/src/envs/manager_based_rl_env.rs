@@ -1920,18 +1920,17 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 )?;
             }
 
-            let fresh_sensor = self.sensors.reset(
-                &self.state.qpos,
-                &self.state.qvel,
-                self.mode,
-                reset_key.child(2),
-            )?;
             self.action_state =
                 self.actions
                     .splice(mask, &fresh_action, self.action_state.clone())?;
-            self.sensor_state =
-                self.sensors
-                    .splice(mask, &fresh_sensor, self.sensor_state.clone())?;
+            self.sensor_state = self.sensors.reset_subset(
+                &self.state.qpos,
+                &self.state.qvel,
+                done_vec,
+                self.mode,
+                reset_key.child(2),
+                self.sensor_state.clone(),
+            )?;
 
             if startup.physics.is_none() {
                 if let Some(fresh_dr) = self.events.sample_reset_physics_dr(

@@ -190,6 +190,77 @@ impl SensorReadings {
         }
     }
 
+    #[must_use]
+    pub fn merge_subset(self, sub: &Self, gather_idx: &Tensor<1, Int>) -> Self {
+        let contacts = self
+            .contacts
+            .into_iter()
+            .map(|(name, c)| {
+                let merged = match sub.contacts.get(&name) {
+                    Some(r) => ContactReading {
+                        forces: merge_subset_2d(c.forces, &r.forces, gather_idx),
+                        in_contact: merge_subset_2d(c.in_contact, &r.in_contact, gather_idx),
+                        air_time: merge_subset_2d(c.air_time, &r.air_time, gather_idx),
+                        contact_time: merge_subset_2d(c.contact_time, &r.contact_time, gather_idx),
+                    },
+                    None => c,
+                };
+                (name, merged)
+            })
+            .collect();
+        let imus = self
+            .imus
+            .into_iter()
+            .map(|(name, c)| {
+                let merged = match sub.imus.get(&name) {
+                    Some(r) => merge_subset_imu(c, r, gather_idx),
+                    None => c,
+                };
+                (name, merged)
+            })
+            .collect();
+        let height_scans = self
+            .height_scans
+            .into_iter()
+            .map(|(name, c)| {
+                let merged = match sub.height_scans.get(&name) {
+                    Some(r) => merge_subset_2d(c, r, gather_idx),
+                    None => c,
+                };
+                (name, merged)
+            })
+            .collect();
+        let ray_casters = self
+            .ray_casters
+            .into_iter()
+            .map(|(name, c)| {
+                let merged = match sub.ray_casters.get(&name) {
+                    Some(r) => c.merge_subset(r, gather_idx),
+                    None => c,
+                };
+                (name, merged)
+            })
+            .collect();
+        let ray_caster_cameras = self
+            .ray_caster_cameras
+            .into_iter()
+            .map(|(name, c)| {
+                let merged = match sub.ray_caster_cameras.get(&name) {
+                    Some(r) => c.merge_subset(r, gather_idx),
+                    None => c,
+                };
+                (name, merged)
+            })
+            .collect();
+        Self {
+            contacts,
+            imus,
+            height_scans,
+            ray_casters,
+            ray_caster_cameras,
+        }
+    }
+
     /// Looks up a named contact reading, or falls back to `"contact_feet"` / the first entry.
     #[must_use]
     pub fn contact(&self, name: Option<&str>) -> Option<&ContactReading> {
@@ -1216,6 +1287,116 @@ impl SensorManager {
         })
     }
 
+    pub fn reset_subset(
+        &self,
+        qpos: &Tensor<2>,
+        qvel: &Tensor<2>,
+        done_vec: &[bool],
+        mode: Mode,
+        key: Key,
+        next: SensorState,
+    ) -> Result<SensorState> {
+        let n = self.validate_kinematics_inputs(qpos, qvel)?;
+        if done_vec.len() != n {
+            return Err(Error::ShapeMismatch {
+                context: "SensorManager::reset_subset",
+                expected: format!("done_vec len {n}"),
+                actual: format!("len {}", done_vec.len()),
+            });
+        }
+        let mut done_ids = Vec::new();
+        let mut gather_idx = Vec::with_capacity(n);
+        for (w, &is_done) in done_vec.iter().enumerate() {
+            if is_done {
+                let slot = n + done_ids.len();
+                done_ids.push(i32::try_from(w)?);
+                gather_idx.push(i32::try_from(slot)?);
+            } else {
+                gather_idx.push(i32::try_from(w)?);
+            }
+        }
+        if done_ids.is_empty() {
+            return Ok(next);
+        }
+        if done_ids.len() == n {
+            return self.reset(qpos, qvel, mode, key);
+        }
+        let k = done_ids.len();
+        let idx_k: Tensor<1, Int> = Tensor::from_data(TensorData::new(done_ids, [k]), &self.device);
+        let qpos_k = qpos.clone().select(0, idx_k.clone());
+        let qvel_k = qvel.clone().select(0, idx_k);
+        let sub = self.reset(&qpos_k, &qvel_k, mode, key)?;
+        let gather_t: Tensor<1, Int> =
+            Tensor::from_data(TensorData::new(gather_idx, [n]), &self.device);
+        let readings = next.readings.merge_subset(&sub.readings, &gather_t);
+        let imu_lin_biases =
+            merge_subset_tensor_map(next.imu_lin_biases, &sub.imu_lin_biases, &gather_t);
+        let imu_ang_biases =
+            merge_subset_tensor_map(next.imu_ang_biases, &sub.imu_ang_biases, &gather_t);
+        let imu_prev_vels =
+            merge_subset_tensor_map(next.imu_prev_vels, &sub.imu_prev_vels, &gather_t);
+        let ray_caster_drifts =
+            merge_subset_tensor_map(next.ray_caster_drifts, &sub.ray_caster_drifts, &gather_t);
+        let ray_caster_camera_drifts = merge_subset_tensor_map(
+            next.ray_caster_camera_drifts,
+            &sub.ray_caster_camera_drifts,
+            &gather_t,
+        );
+        let ray_caster_camera_rot_offsets = merge_subset_tensor_map(
+            next.ray_caster_camera_rot_offsets,
+            &sub.ray_caster_camera_rot_offsets,
+            &gather_t,
+        );
+        let ray_caster_camera_delay_queues = next
+            .ray_caster_camera_delay_queues
+            .into_iter()
+            .map(|(name, c_queue)| {
+                let merged = match sub.ray_caster_camera_delay_queues.get(&name) {
+                    Some(r_queue) if r_queue.len() == c_queue.len() => r_queue
+                        .iter()
+                        .zip(c_queue)
+                        .map(|(r, c)| c.merge_subset(r, &gather_t))
+                        .collect(),
+                    _ => c_queue,
+                };
+                (name, merged)
+            })
+            .collect();
+        let imu_delay_queues = next
+            .imu_delay_queues
+            .into_iter()
+            .map(|(name, c_queue)| {
+                let merged = match sub.imu_delay_queues.get(&name) {
+                    Some(r_queue) if r_queue.len() == c_queue.len() => r_queue
+                        .iter()
+                        .zip(c_queue)
+                        .map(|(r, c)| merge_subset_imu(c, r, &gather_t))
+                        .collect(),
+                    _ => c_queue,
+                };
+                (name, merged)
+            })
+            .collect();
+        Ok(SensorState {
+            readings,
+            prev_root_vel_world: merge_subset_2d(
+                next.prev_root_vel_world,
+                &sub.prev_root_vel_world,
+                &gather_t,
+            ),
+            imu_lin_biases,
+            imu_ang_biases,
+            imu_delay_queues,
+            imu_prev_vels,
+            ray_caster_drifts,
+            ray_caster_camera_drifts,
+            ray_caster_camera_rot_offsets,
+            ray_caster_camera_delay_queues,
+            ray_caster_steps: next.ray_caster_steps,
+            ray_caster_camera_steps: next.ray_caster_camera_steps,
+        })
+    }
+
     /// Updates all sensors after a physics step `(qpos, qvel)` and optional per-body
     /// engine normal contact forces `[N, nb]`.
     pub fn update(
@@ -2124,6 +2305,38 @@ fn sample_rot_offset_quat(
 
 fn detach_tensor<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
     t.clone().inner().autodiff()
+}
+
+fn merge_subset_2d(cur: Tensor<2>, sub: &Tensor<2>, gather_idx: &Tensor<1, Int>) -> Tensor<2> {
+    Tensor::cat(vec![cur, sub.clone()], 0).select(0, gather_idx.clone())
+}
+
+fn merge_subset_imu(cur: ImuReading, sub: &ImuReading, gather_idx: &Tensor<1, Int>) -> ImuReading {
+    ImuReading {
+        lin_acc: merge_subset_2d(cur.lin_acc, &sub.lin_acc, gather_idx),
+        ang_vel: merge_subset_2d(cur.ang_vel, &sub.ang_vel, gather_idx),
+        projected_gravity: merge_subset_2d(
+            cur.projected_gravity,
+            &sub.projected_gravity,
+            gather_idx,
+        ),
+    }
+}
+
+fn merge_subset_tensor_map(
+    cur: BTreeMap<String, Tensor<2>>,
+    sub: &BTreeMap<String, Tensor<2>>,
+    gather_idx: &Tensor<1, Int>,
+) -> BTreeMap<String, Tensor<2>> {
+    cur.into_iter()
+        .map(|(name, c)| {
+            let merged = match sub.get(&name) {
+                Some(r) => merge_subset_2d(c, r, gather_idx),
+                None => c,
+            };
+            (name, merged)
+        })
+        .collect()
 }
 
 fn splice_tensor(mask_2d: &Tensor<2, Bool>, reset: &Tensor<2>, next: Tensor<2>) -> Tensor<2> {
