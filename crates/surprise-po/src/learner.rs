@@ -113,6 +113,13 @@ pub struct CompactActorStep {
     pub decoder_prods: Option<Vec<(Tensor<2>, Option<Tensor<2>>)>>,
 }
 
+/// Per-step recurrent actor outputs with optional cached visual encoder latent.
+pub struct RecurrentActorStep {
+    pub action: Tensor<2>,
+    pub next_hidden: Tensor<2>,
+    pub visual_latent: Option<Tensor<2>>,
+}
+
 /// A time-major rollout consumed by one feed-forward learner update (non-Mimic tasks).
 pub struct FeedForwardBatch {
     pub obs: Tensor<3>,
@@ -446,6 +453,24 @@ impl Learner {
     ) -> Result<(Tensor<2>, Tensor<2>)> {
         Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
         Ok(self.actor.apply_recurrent(obs, hidden, self.precision))
+    }
+
+    /// Training / BPTT forward pass for a [`PolicyArch::Recurrent`] actor returning action,
+    /// next hidden state, and detached visual encoder latent (when depth CNN is enabled).
+    pub fn act_recurrent_with_visual_cache(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+    ) -> Result<RecurrentActorStep> {
+        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        let (action, next_hidden, visual_latent) =
+            self.actor
+                .apply_recurrent_with_visual(obs, hidden, self.precision);
+        Ok(RecurrentActorStep {
+            action,
+            next_hidden,
+            visual_latent: visual_latent.map(Tensor::without_autodiff),
+        })
     }
 
     /// Evaluation FP32 forward pass for a [`PolicyArch::Recurrent`] EMA actor returning `(action, next_hidden)`.
@@ -797,6 +822,109 @@ impl Learner {
         ))
     }
 
+    /// Returns action and next-hidden cotangents projected into `(obs, hidden)` for a
+    /// [`PolicyArch::Recurrent`] actor, reusing a cached detached `visual_latent` to skip CNN
+    /// backprop during BPTT (zeroing the trailing depth gradient slice).
+    pub fn actor_vjp_recurrent_from_visual(
+        &self,
+        obs: &Tensor<2>,
+        visual_latent: Option<&Tensor<2>>,
+        hidden: &Tensor<2>,
+        d_action: &Tensor<2>,
+        d_next_hidden: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>)> {
+        let Some(z) = visual_latent.filter(|_| self.spec.has_depth_cnn()) else {
+            return self.actor_vjp_recurrent(obs, hidden, d_action, d_next_hidden);
+        };
+        Self::check_recurrent_inputs_for(self.spec, obs, hidden)?;
+        let batch = obs.dims()[0];
+        if z.dims() != [batch, self.spec.depth_latent_dim] {
+            return Err(Error::ShapeMismatch {
+                context: "visual_latent",
+                expected: format!("[{batch}, {}]", self.spec.depth_latent_dim),
+                actual: format!("{:?}", z.dims()),
+            });
+        }
+        if d_action.dims() != [batch, self.spec.joints] {
+            return Err(Error::ShapeMismatch {
+                context: "d_action",
+                expected: format!("[{batch}, {}]", self.spec.joints),
+                actual: format!("{:?}", d_action.dims()),
+            });
+        }
+        if d_next_hidden.dims() != [batch, self.spec.recurrent_hidden] {
+            return Err(Error::ShapeMismatch {
+                context: "d_next_hidden",
+                expected: format!("[{batch}, {}]", self.spec.recurrent_hidden),
+                actual: format!("{:?}", d_next_hidden.dims()),
+            });
+        }
+        let (obs_safe, bad_obs) = sanitize_2d(obs.clone().without_autodiff());
+        let (z_safe, bad_z) = sanitize_2d(z.clone().without_autodiff());
+        let (h_safe, bad_h) = sanitize_2d(hidden.clone().without_autodiff());
+        let (da_safe, bad_da) = sanitize_2d(d_action.clone().without_autodiff());
+        let (dh_safe, bad_dh) = sanitize_2d(d_next_hidden.clone().without_autodiff());
+        let p = self.spec.proprio_dim();
+        let proprio = obs_safe.slice_dim(1, 0..p).autodiff().require_grad();
+        let h_ad = h_safe.autodiff().require_grad();
+        let z_ad = z_safe.autodiff();
+        let (action, next_hidden) =
+            self.actor
+                .apply_recurrent_from_visual(&proprio, Some(&z_ad), &h_ad, self.precision);
+        let bad_act = action
+            .clone()
+            .inner()
+            .is_finite()
+            .bool_not()
+            .any_dim(1)
+            .squeeze_dim::<1>(1);
+        let bad_nh = next_hidden
+            .clone()
+            .inner()
+            .is_finite()
+            .bool_not()
+            .any_dim(1)
+            .squeeze_dim::<1>(1);
+        let bad_row = bad_obs
+            .bool_or(bad_z)
+            .bool_or(bad_h)
+            .bool_or(bad_da)
+            .bool_or(bad_dh)
+            .bool_or(bad_act)
+            .bool_or(bad_nh);
+        let act_mask = bad_row
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(action.dims())
+            .autodiff();
+        let nh_mask = bad_row
+            .clone()
+            .unsqueeze_dim::<2>(1)
+            .expand(next_hidden.dims())
+            .autodiff();
+        let loss = (action.mask_fill(act_mask, 0.0) * da_safe.autodiff()).sum()
+            + (next_hidden.mask_fill(nh_mask, 0.0) * dh_safe.autodiff()).sum();
+        let mut grads = loss.backward();
+        let grad_proprio = sanitize_grad_2d(
+            proprio
+                .grad_remove(&mut grads)
+                .ok_or(Error::MissingGradient("actor proprio"))?,
+            &bad_row,
+        );
+        let grad_h = sanitize_grad_2d(
+            h_ad.grad_remove(&mut grads)
+                .ok_or(Error::MissingGradient("actor hidden"))?,
+            &bad_row,
+        );
+        let device = grad_proprio.device();
+        let depth_zeros = Tensor::zeros(
+            [batch, self.spec.depth_dim()],
+            (&device, grad_proprio.dtype()),
+        );
+        let grad_obs = Tensor::cat(vec![grad_proprio, depth_zeros], 1);
+        Ok((grad_obs, grad_h))
+    }
+
     /// Reference autodiff VJP used in unit tests to verify analytical/compact actor VJPs.
     #[cfg(test)]
     fn actor_vjp(
@@ -992,7 +1120,14 @@ impl Learner {
             && let (Some(actor_mean), Some(actor_var)) =
                 (&mut self.actor.obs_mean, &mut self.actor.obs_var)
         {
-            let (mean, var) = compute_batch_mean_var(obs_f32, chunk_rows, actor_mean, actor_var);
+            let proprio;
+            let data = if self.spec.has_depth_cnn() {
+                proprio = obs_f32.clone().slice_dim(1, 0..self.spec.proprio_dim());
+                &proprio
+            } else {
+                obs_f32
+            };
+            let (mean, var) = compute_batch_mean_var(data, chunk_rows, actor_mean, actor_var);
             *actor_mean = ema(actor_mean, &mean, 0.99);
             *actor_var = ema(actor_var, &var, 0.99);
             self.ema.obs_mean = Some(actor_mean.clone());
@@ -1251,7 +1386,12 @@ impl Learner {
         let live = live.mask_fill(bad_obs_hw.bool_or(bad_init_hw), 0.0);
         let done = batch.done.clone().without_autodiff();
         let divisor = live.clone().sum().clamp_min(1.0);
-        let world_chunk = chunk_rows.max(1);
+        let mut world_chunk = chunk_rows.max(1);
+        if spec.has_depth_cnn() {
+            let max_worlds =
+                (20_000_000usize / history.saturating_mul(spec.depth_dim()).max(1)).max(1);
+            world_chunk = world_chunk.min(max_worlds);
+        }
         let mut losses = Vec::new();
         for _step in 0..ACTOR_STEPS {
             let model = self.actor.trainable(self.precision);
@@ -1260,6 +1400,7 @@ impl Learner {
                 let w1 = (w0 + world_chunk).min(worlds);
                 let cw = w1 - w0;
                 let obs_chunk = obs.clone().slice_dim(1, w0..w1);
+                let gru_in_chunk = model.encode_recurrent_sequence(&obs_chunk);
                 let target_chunk = target.clone().slice_dim(1, w0..w1);
                 let live_chunk = live.clone().slice_dim(1, w0..w1);
                 let done_chunk = done.clone().slice_dim(1, w0..w1);
@@ -1274,7 +1415,10 @@ impl Learner {
                             .expand([cw, spec.recurrent_hidden]);
                         h = h.mask_fill(done_prev, 0.0);
                     }
-                    let obs_t = obs_chunk.clone().slice_dim(0, t..t + 1).squeeze_dim::<2>(0);
+                    let gru_in_t = gru_in_chunk
+                        .clone()
+                        .slice_dim(0, t..t + 1)
+                        .squeeze_dim::<2>(0);
                     let target_t = target_chunk
                         .clone()
                         .slice_dim(0, t..t + 1)
@@ -1283,7 +1427,8 @@ impl Learner {
                         .clone()
                         .slice_dim(0, t..t + 1)
                         .squeeze_dim::<1>(0);
-                    let (pred, h_next) = model.apply_recurrent(&obs_t, &h, self.precision);
+                    let (pred, h_next) =
+                        model.step_recurrent_encoded(&gru_in_t, &h, self.precision);
                     let err = ((pred - target_t) * reg_weight.clone().unsqueeze_dim(0))
                         .square()
                         .mean_dim(1)

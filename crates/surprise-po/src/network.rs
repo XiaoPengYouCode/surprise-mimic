@@ -2,7 +2,7 @@ use crate::{
     PolicyArch, PolicySpec, Result,
     random::{Key, Keys},
 };
-use burn::tensor::{DType, Device, Tensor, activation};
+use burn::tensor::{DType, Device, Tensor, activation, module::conv2d, ops::ConvOptions};
 use std::sync::OnceLock;
 
 pub(crate) const LATENT: usize = 32;
@@ -510,10 +510,163 @@ impl GruCell {
 }
 
 #[derive(Clone)]
+pub(crate) struct DepthCnnEncoder {
+    height: usize,
+    width: usize,
+    flat_dim: usize,
+    conv0_w: Parameter,
+    conv0_b: Parameter,
+    conv1_w: Parameter,
+    conv1_b: Parameter,
+    conv2_w: Parameter,
+    conv2_b: Parameter,
+    fc_w: Parameter,
+    fc_b: Parameter,
+    ln_w: Parameter,
+    ln_b: Parameter,
+}
+
+impl DepthCnnEncoder {
+    fn new(
+        height: usize,
+        width: usize,
+        latent_dim: usize,
+        key: Key,
+        device: &Device,
+    ) -> Result<Self> {
+        let h3 = height.div_ceil(2).div_ceil(2).div_ceil(2);
+        let w3 = width.div_ceil(2).div_ceil(2).div_ceil(2);
+        let flat_dim = 32 * h3 * w3;
+        let conv_param = |name: &str, in_c: usize, out_c: usize, child: u32| -> Result<Parameter> {
+            Ok(Parameter {
+                name: name.into(),
+                value: truncated_matrix(in_c * 9, out_c, 2.0, key.child(child), device)?
+                    .transpose(),
+                role: ParameterRole::Adam(1.0),
+                is_matrix: false,
+            })
+        };
+        let bias_param = |name: &str, width: usize| Parameter {
+            name: name.into(),
+            value: Tensor::zeros([1, width], (device, DType::F32)),
+            role: ParameterRole::Adam(1.0),
+            is_matrix: false,
+        };
+        Ok(Self {
+            height,
+            width,
+            flat_dim,
+            conv0_w: conv_param("['depth_cnn'][0][0]", 1, 16, 0)?,
+            conv0_b: bias_param("['depth_cnn'][0][1]", 16),
+            conv1_w: conv_param("['depth_cnn'][1][0]", 16, 32, 1)?,
+            conv1_b: bias_param("['depth_cnn'][1][1]", 32),
+            conv2_w: conv_param("['depth_cnn'][2][0]", 32, 32, 2)?,
+            conv2_b: bias_param("['depth_cnn'][2][1]", 32),
+            fc_w: Parameter {
+                name: "['depth_cnn'][fc][0]".into(),
+                value: truncated_matrix(flat_dim, latent_dim, 2.0, key.child(3), device)?,
+                role: ParameterRole::Adam(1.0),
+                is_matrix: false,
+            },
+            fc_b: bias_param("['depth_cnn'][fc][1]", latent_dim),
+            ln_w: Parameter {
+                name: "['depth_cnn'][fc][2]".into(),
+                value: Tensor::ones([1, latent_dim], (device, DType::F32)),
+                role: ParameterRole::Adam(1.0),
+                is_matrix: false,
+            },
+            ln_b: bias_param("['depth_cnn'][fc][3]", latent_dim),
+        })
+    }
+
+    pub(crate) fn params(&self) -> impl Iterator<Item = &Parameter> {
+        [
+            &self.conv0_w,
+            &self.conv0_b,
+            &self.conv1_w,
+            &self.conv1_b,
+            &self.conv2_w,
+            &self.conv2_b,
+            &self.fc_w,
+            &self.fc_b,
+            &self.ln_w,
+            &self.ln_b,
+        ]
+        .into_iter()
+    }
+
+    pub(crate) fn params_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
+        [
+            &mut self.conv0_w,
+            &mut self.conv0_b,
+            &mut self.conv1_w,
+            &mut self.conv1_b,
+            &mut self.conv2_w,
+            &mut self.conv2_b,
+            &mut self.fc_w,
+            &mut self.fc_b,
+            &mut self.ln_w,
+            &mut self.ln_b,
+        ]
+        .into_iter()
+    }
+
+    pub(crate) fn trainable(&self) -> Self {
+        let mut cnn = self.clone();
+        for param in cnn.params_mut() {
+            param.value = param.value.clone().autodiff().require_grad();
+        }
+        cnn
+    }
+
+    fn forward(&self, depth_flat: &Tensor<2>) -> Tensor<2> {
+        let [batch, _] = depth_flat.dims();
+        let mut x = cast_if_needed(depth_flat.clone(), DType::F32).reshape([
+            batch,
+            1,
+            self.height,
+            self.width,
+        ]);
+        if self.conv0_w.value.is_autodiff() && !x.is_autodiff() {
+            x = x.autodiff();
+        }
+        let opts = ConvOptions::new([2, 2], [1, 1], [1, 1], 1);
+        for (in_c, out_c, weight, bias) in [
+            (1, 16, &self.conv0_w, &self.conv0_b),
+            (16, 32, &self.conv1_w, &self.conv1_b),
+            (32, 32, &self.conv2_w, &self.conv2_b),
+        ] {
+            let w = weight.value.clone().reshape([out_c, in_c, 3, 3]);
+            let b = bias.value.clone().reshape([out_c]);
+            x = activation::silu(conv2d(x, w, Some(b), opts.clone()));
+        }
+        let prod = x
+            .reshape([batch, self.flat_dim])
+            .matmul(self.fc_w.value.clone());
+        normalized_silu_fused(
+            prod,
+            &self.fc_b.value,
+            &self.ln_w.value,
+            &self.ln_b.value,
+            DType::F32,
+        )
+    }
+}
+
+#[derive(Clone)]
 enum ActorCore {
-    DualStream { encoder: Mlp, decoder: Mlp },
-    FeedForward { net: Mlp },
-    Recurrent { gru: Box<GruCell>, head: Mlp },
+    DualStream {
+        encoder: Mlp,
+        decoder: Mlp,
+    },
+    FeedForward {
+        net: Mlp,
+    },
+    Recurrent {
+        depth_cnn: Option<Box<DepthCnnEncoder>>,
+        gru: Box<GruCell>,
+        head: Mlp,
+    },
 }
 
 #[derive(Clone)]
@@ -547,12 +700,22 @@ impl Actor {
                 ActorCore::FeedForward { net }
             }
             PolicyArch::Recurrent => {
-                let gru = GruCell::new(
-                    spec.history_dim,
-                    spec.recurrent_hidden,
-                    key.child(0),
-                    device,
-                )?;
+                let (gru_in_dim, depth_cnn) = if spec.has_depth_cnn() {
+                    let cnn = DepthCnnEncoder::new(
+                        spec.depth_shape[0],
+                        spec.depth_shape[1],
+                        spec.depth_latent_dim,
+                        key.child(2),
+                        device,
+                    )?;
+                    (
+                        spec.proprio_dim() + spec.depth_latent_dim,
+                        Some(Box::new(cnn)),
+                    )
+                } else {
+                    (spec.history_dim, None)
+                };
+                let gru = GruCell::new(gru_in_dim, spec.recurrent_hidden, key.child(0), device)?;
                 let head = Mlp::new(
                     "['head']",
                     &spec.actor_mlp_dims(spec.recurrent_hidden),
@@ -562,15 +725,17 @@ impl Actor {
                     device,
                 )?;
                 ActorCore::Recurrent {
+                    depth_cnn,
                     gru: Box::new(gru),
                     head,
                 }
             }
         };
         let (obs_mean, obs_var) = if spec.obs_norm && spec.arch() != PolicyArch::MimicDualStream {
+            let norm_dim = spec.proprio_dim();
             (
-                Some(Tensor::zeros([spec.history_dim], (device, DType::F32))),
-                Some(Tensor::ones([spec.history_dim], (device, DType::F32))),
+                Some(Tensor::zeros([norm_dim], (device, DType::F32))),
+                Some(Tensor::ones([norm_dim], (device, DType::F32))),
             )
         } else {
             (None, None)
@@ -589,7 +754,17 @@ impl Actor {
                 Box::new(encoder.params().chain(decoder.params()))
             }
             ActorCore::FeedForward { net } => Box::new(net.params()),
-            ActorCore::Recurrent { gru, head } => Box::new(gru.params().chain(head.params())),
+            ActorCore::Recurrent {
+                depth_cnn,
+                gru,
+                head,
+            } => Box::new(
+                depth_cnn
+                    .iter()
+                    .flat_map(|cnn| cnn.params())
+                    .chain(gru.params())
+                    .chain(head.params()),
+            ),
         }
     }
 
@@ -599,9 +774,17 @@ impl Actor {
                 Box::new(encoder.params_mut().chain(decoder.params_mut()))
             }
             ActorCore::FeedForward { net } => Box::new(net.params_mut()),
-            ActorCore::Recurrent { gru, head } => {
-                Box::new(gru.params_mut().chain(head.params_mut()))
-            }
+            ActorCore::Recurrent {
+                depth_cnn,
+                gru,
+                head,
+            } => Box::new(
+                depth_cnn
+                    .iter_mut()
+                    .flat_map(|cnn| cnn.params_mut())
+                    .chain(gru.params_mut())
+                    .chain(head.params_mut()),
+            ),
         }
     }
 
@@ -614,7 +797,12 @@ impl Actor {
             ActorCore::FeedForward { net } => ActorCore::FeedForward {
                 net: net.trainable(precision),
             },
-            ActorCore::Recurrent { gru, head } => ActorCore::Recurrent {
+            ActorCore::Recurrent {
+                depth_cnn,
+                gru,
+                head,
+            } => ActorCore::Recurrent {
+                depth_cnn: depth_cnn.as_ref().map(|cnn| Box::new(cnn.trainable())),
                 gru: Box::new(gru.trainable(precision)),
                 head: head.trainable(precision),
             },
@@ -628,17 +816,17 @@ impl Actor {
     }
 
     pub(crate) fn normalize_obs(&self, obs: &Tensor<2>) -> Tensor<2> {
+        self.normalize_proprio(obs)
+    }
+
+    pub(crate) fn normalize_proprio(&self, proprio: &Tensor<2>) -> Tensor<2> {
         match (&self.obs_mean, &self.obs_var) {
             (Some(mean), Some(var)) => {
-                let x = if obs.dtype() != DType::F32 {
-                    obs.clone().cast(DType::F32)
-                } else {
-                    obs.clone()
-                };
+                let x = cast_if_needed(proprio.clone(), DType::F32);
                 ((x - mean.clone().unsqueeze_dim(0)) / (var.clone().unsqueeze_dim(0) + 1e-5).sqrt())
                     .clamp(-10., 10.)
             }
-            _ => obs.clone(),
+            _ => proprio.clone(),
         }
     }
 
@@ -790,14 +978,105 @@ impl Actor {
         hidden: &Tensor<2>,
         precision: DType,
     ) -> (Tensor<2>, Tensor<2>) {
+        let (action, next_hidden, _) = self.apply_recurrent_with_visual(obs, hidden, precision);
+        (action, next_hidden)
+    }
+
+    pub(crate) fn apply_recurrent_with_visual(
+        &self,
+        obs: &Tensor<2>,
+        hidden: &Tensor<2>,
+        precision: DType,
+    ) -> (Tensor<2>, Tensor<2>, Option<Tensor<2>>) {
         match &self.core {
-            ActorCore::Recurrent { gru, head } => {
+            ActorCore::Recurrent {
+                depth_cnn: Some(cnn),
+                gru,
+                head,
+            } => {
+                let p = self.spec.proprio_dim();
+                let proprio = obs.clone().slice_dim(1, 0..p);
+                let depth = obs.clone().slice_dim(1, p..self.spec.history_dim);
+                let norm_proprio = cast_if_needed(self.normalize_proprio(&proprio), DType::F32);
+                let z = cnn.forward(&depth);
+                let gru_in = Tensor::cat(vec![norm_proprio, z.clone()], 1);
+                let h_next = gru.step(&gru_in, hidden, precision);
+                (head.apply(&h_next, precision), h_next, Some(z))
+            }
+            ActorCore::Recurrent {
+                depth_cnn: None,
+                gru,
+                head,
+            } => {
                 let x = self.normalize_obs(obs);
                 let h_next = gru.step(&x, hidden, precision);
+                (head.apply(&h_next, precision), h_next, None)
+            }
+            ActorCore::DualStream { .. } | ActorCore::FeedForward { .. } => {
+                unreachable!("apply_recurrent_with_visual() is only valid for Recurrent actors")
+            }
+        }
+    }
+
+    pub(crate) fn apply_recurrent_from_visual(
+        &self,
+        proprio: &Tensor<2>,
+        visual_latent: Option<&Tensor<2>>,
+        hidden: &Tensor<2>,
+        precision: DType,
+    ) -> (Tensor<2>, Tensor<2>) {
+        let norm_proprio = self.normalize_proprio(proprio);
+        let gru_in = match visual_latent {
+            Some(z) => Tensor::cat(
+                vec![
+                    cast_if_needed(norm_proprio, DType::F32),
+                    cast_if_needed(z.clone(), DType::F32),
+                ],
+                1,
+            ),
+            None => norm_proprio,
+        };
+        self.step_recurrent_encoded(&gru_in, hidden, precision)
+    }
+
+    pub(crate) fn encode_recurrent_sequence(&self, obs_seq: &Tensor<3>) -> Tensor<3> {
+        let [horizon, batch, obs_dim] = obs_seq.dims();
+        let flat = obs_seq.clone().reshape([horizon * batch, obs_dim]);
+        match &self.core {
+            ActorCore::Recurrent {
+                depth_cnn: Some(cnn),
+                ..
+            } => {
+                let p = self.spec.proprio_dim();
+                let proprio = flat.clone().slice_dim(1, 0..p);
+                let depth = flat.slice_dim(1, p..obs_dim);
+                let norm_proprio = cast_if_needed(self.normalize_proprio(&proprio), DType::F32);
+                let z = cnn.forward(&depth);
+                let out_dim = p + self.spec.depth_latent_dim;
+                Tensor::cat(vec![norm_proprio, z], 1).reshape([horizon, batch, out_dim])
+            }
+            ActorCore::Recurrent {
+                depth_cnn: None, ..
+            } => self.normalize_obs(&flat).reshape([horizon, batch, obs_dim]),
+            ActorCore::DualStream { .. } | ActorCore::FeedForward { .. } => {
+                unreachable!("encode_recurrent_sequence() is only valid for Recurrent actors")
+            }
+        }
+    }
+
+    pub(crate) fn step_recurrent_encoded(
+        &self,
+        gru_in: &Tensor<2>,
+        hidden: &Tensor<2>,
+        precision: DType,
+    ) -> (Tensor<2>, Tensor<2>) {
+        match &self.core {
+            ActorCore::Recurrent { gru, head, .. } => {
+                let h_next = gru.step(gru_in, hidden, precision);
                 (head.apply(&h_next, precision), h_next)
             }
             ActorCore::DualStream { .. } | ActorCore::FeedForward { .. } => {
-                unreachable!("apply_recurrent() is only valid for Recurrent actors")
+                unreachable!("step_recurrent_encoded() is only valid for Recurrent actors")
             }
         }
     }

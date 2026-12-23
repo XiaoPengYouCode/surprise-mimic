@@ -154,6 +154,11 @@ impl Checkpoint {
             read_usize_or("policy.critic_hidden_2", crate::DEFAULT_CRITIC_HIDDEN[2])?,
         ];
         let recurrent_hidden = read_usize_or("policy.recurrent_hidden", 0)?;
+        let depth_shape = [
+            read_usize_or("policy.depth_height", 0)?,
+            read_usize_or("policy.depth_width", 0)?,
+        ];
+        let depth_latent_dim = read_usize_or("policy.depth_latent_dim", 0)?;
         let obs_norm = match self.optional_scalar::<u64>("policy.obs_norm")? {
             Some(0) | None => false,
             Some(1) => true,
@@ -176,6 +181,8 @@ impl Checkpoint {
             critic_hidden,
             recurrent_hidden,
             obs_norm,
+            depth_shape,
+            depth_latent_dim,
         };
         spec.validate()?;
         Ok(spec)
@@ -247,9 +254,9 @@ impl Learner {
     /// Initializes both actors from the EMA in a training checkpoint.
     ///
     /// Actor architecture dimensions (`history_dim`, `goal_dim`, `joints`, `actor_hidden`,
-    /// `recurrent_hidden`, `obs_norm`) and `robot_id` must match, while `critic_dim` and
-    /// `critic_hidden` may differ (allowing flat-ground blind actors to warm-start asymmetric
-    /// rough-terrain critics).
+    /// `recurrent_hidden`, `obs_norm`, `depth_shape`, `depth_latent_dim`) and `robot_id` must
+    /// match, while `critic_dim` and `critic_hidden` may differ (allowing flat-ground blind actors
+    /// to warm-start asymmetric rough-terrain critics).
     pub fn load_policy(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let checkpoint = Checkpoint::open(path)?;
         let ckpt_spec = checkpoint.policy_spec()?;
@@ -259,6 +266,8 @@ impl Learner {
             || ckpt_spec.actor_hidden != self.spec.actor_hidden
             || ckpt_spec.recurrent_hidden != self.spec.recurrent_hidden
             || ckpt_spec.obs_norm != self.spec.obs_norm
+            || ckpt_spec.depth_shape != self.spec.depth_shape
+            || ckpt_spec.depth_latent_dim != self.spec.depth_latent_dim
         {
             return Err(Error::CheckpointMismatch {
                 field: "actor_spec",
@@ -387,6 +396,18 @@ impl Learner {
                 (self.spec.recurrent_hidden as u64).into(),
             )
             .with_scalar("policy.obs_norm", u64::from(self.spec.obs_norm).into())
+            .with_scalar(
+                "policy.depth_height",
+                (self.spec.depth_shape[0] as u64).into(),
+            )
+            .with_scalar(
+                "policy.depth_width",
+                (self.spec.depth_shape[1] as u64).into(),
+            )
+            .with_scalar(
+                "policy.depth_latent_dim",
+                (self.spec.depth_latent_dim as u64).into(),
+            )
     }
 
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {

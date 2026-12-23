@@ -24,6 +24,9 @@ use std::{
 };
 use surprise_engine::ForestEngine;
 use surprise_lab::assets::{Model, RobotSpec};
+use surprise_lab::envs::mdp::observations::{
+    FUNC_RAY_CASTER_CAMERA_DEPTH, RayCasterCameraDepthParams,
+};
 use surprise_lab::envs::{
     EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, PhysicsBackend, VecEnv,
 };
@@ -89,17 +92,89 @@ pub(crate) fn policy_spec_for_env<B: PhysicsBackend>(
             act_dim,
         ))
     } else {
-        let policy_dim = env
-            .obs()
-            .group("policy")
-            .ok_or_else(|| {
-                Error::Invalid(
-                    "environment must define either (`history`, `goal`) or `policy` observation group"
-                        .into(),
-                )
-            })?
-            .total_dim;
-        Ok(runner_cfg.policy_spec(policy_dim, critic_dim, act_dim))
+        let policy_group = env.obs().group("policy").ok_or_else(|| {
+            Error::Invalid(
+                "environment must define either (`history`, `goal`) or `policy` observation group"
+                    .into(),
+            )
+        })?;
+        let policy_dim = policy_group.total_dim;
+        let spec = runner_cfg.policy_spec(policy_dim, critic_dim, act_dim);
+        if let Some(latent_dim) = runner_cfg.depth_latent_dim.filter(|&d| d > 0) {
+            if runner_cfg.recurrent_hidden.unwrap_or(0) == 0 {
+                return Err(Error::Invalid(
+                    "depth_latent_dim requires recurrent_hidden > 0 (pass --depth-latent 0 to disable the depth CNN)".into(),
+                ));
+            }
+            let policy_group_cfg = env.env_cfg().observations.group("policy").ok_or_else(|| {
+                Error::Invalid("environment config missing `policy` observation group".into())
+            })?;
+            if policy_group_cfg.history_len != 1 || policy_group.history_len != 1 {
+                return Err(Error::Invalid(format!(
+                    "depth CNN requires `policy` history_len == 1 (got cfg={}, compiled={})",
+                    policy_group_cfg.history_len, policy_group.history_len
+                )));
+            }
+            let depth_indices: Vec<usize> = policy_group_cfg
+                .terms
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, term)| {
+                    (term.func == FUNC_RAY_CASTER_CAMERA_DEPTH).then_some(idx)
+                })
+                .collect();
+            if depth_indices.len() != 1 {
+                return Err(Error::Invalid(format!(
+                    "depth CNN requires exactly 1 `{FUNC_RAY_CASTER_CAMERA_DEPTH}` term in `policy` (found {})",
+                    depth_indices.len()
+                )));
+            }
+            let depth_idx = depth_indices[0];
+            if depth_idx + 1 != policy_group_cfg.terms.len()
+                || policy_group.terms.len() != policy_group_cfg.terms.len()
+            {
+                return Err(Error::Invalid(format!(
+                    "`{FUNC_RAY_CASTER_CAMERA_DEPTH}` must be the last term in `policy` observation group"
+                )));
+            }
+            let depth_term = &policy_group_cfg.terms[depth_idx];
+            let params: RayCasterCameraDepthParams =
+                serde_json::from_value(depth_term.params.clone()).map_err(|e| {
+                    Error::Invalid(format!(
+                        "invalid `{FUNC_RAY_CASTER_CAMERA_DEPTH}` params: {e}"
+                    ))
+                })?;
+            let [h, w] = env
+                .sensors()
+                .ray_caster_camera_shape(params.sensor.as_deref())
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "missing ray_caster_camera sensor {:?} for depth CNN",
+                        params.sensor
+                    ))
+                })?;
+            if h < 4 || w < 4 {
+                return Err(Error::Invalid(format!(
+                    "invalid depth image shape [{h}, {w}] for depth CNN (expected >= 4x4)"
+                )));
+            }
+            let depth_dim = h
+                .checked_mul(w)
+                .ok_or_else(|| Error::Invalid("depth image dimensions overflow".into()))?;
+            if policy_group.terms.last().map(|t| t.dim) != Some(depth_dim) {
+                return Err(Error::Invalid(format!(
+                    "compiled trailing `policy` obs dim {:?} does not match depth image dim {depth_dim} ({h}x{w})",
+                    policy_group.terms.last().map(|t| t.dim)
+                )));
+            }
+            if depth_dim >= policy_dim {
+                return Err(Error::Invalid(format!(
+                    "depth image dim {depth_dim} ({h}x{w}) must be < policy obs dim {policy_dim}"
+                )));
+            }
+            return Ok(spec.with_depth_cnn(h, w, latent_dim));
+        }
+        Ok(spec)
     }
 }
 
@@ -340,6 +415,9 @@ fn build_shared_runtime(
     normalize_control_substeps(&mut engine_model, env_cfg.sim.control_dt)?;
     if let Some(terrain) = env_cfg.terrain.generate()? {
         inject_hfield_terrain(&mut engine_model, &terrain)?;
+    }
+    if let Some(p) = &profile {
+        p.apply_cameras_to_model(&mut engine_model)?;
     }
     let com_body = if let Some(p) = &profile {
         p.robot.com_body.as_str()

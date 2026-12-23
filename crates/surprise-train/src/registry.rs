@@ -8,9 +8,9 @@ use std::sync::{OnceLock, RwLock};
 use surprise_lab::envs::{EventMode, ManagerBasedRlEnvCfg};
 use surprise_lab::registry::{
     TASK_JUMP_SERIALLEG, TASK_JUMP_SERIALLEG_ROUGH, TASK_LOCOMOTION_SERIALLEG_RMA,
-    TASK_STANDUP_SERIALLEG, TASK_VELOCITY_FLAT, TASK_VELOCITY_ROUGH, TASK_VELOCITY_SERIALLEG,
-    TASK_VELOCITY_SERIALLEG_ROUGH, TASK_VELOCITY_WHEEL_LEGGED, canonical_task_id,
-    find_registered_task, list_all_env_tasks,
+    TASK_STAIRS_PERCEPTIVE, TASK_STANDUP_SERIALLEG, TASK_VELOCITY_FLAT, TASK_VELOCITY_ROUGH,
+    TASK_VELOCITY_SERIALLEG, TASK_VELOCITY_SERIALLEG_ROUGH, TASK_VELOCITY_WHEEL_LEGGED,
+    canonical_task_id, find_registered_task, list_all_env_tasks,
 };
 use surprise_mimic::mdp::commands::FUNC_MOTION;
 use surprise_mimic::tracking_env_cfg::{
@@ -72,6 +72,8 @@ pub struct RunnerCfg {
     /// Optional GRU hidden width; when `Some(h)` with `h > 0`, selects `PolicyArch::Recurrent`.
     #[serde(default)]
     pub recurrent_hidden: Option<usize>,
+    #[serde(default)]
+    pub depth_latent_dim: Option<usize>,
     /// Default experiment directory / tracker run name under `logs/` (mirrors Isaac Lab's
     /// `RslRlOnPolicyRunnerCfg.experiment_name`).
     #[serde(default)]
@@ -95,6 +97,7 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("g1_mimic".into()),
             default_data: Some("datasets/retargeted/unitree_g1".into()),
         }
@@ -122,6 +125,7 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("beni_stunts".into()),
             default_data: None,
         }
@@ -140,6 +144,7 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("g1_velocity_flat".into()),
             default_data: None,
         }
@@ -158,6 +163,7 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("velocity_wheel_legged".into()),
             default_data: None,
         }
@@ -176,6 +182,7 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("serialleg_jump".into()),
             default_data: None,
         }
@@ -194,6 +201,7 @@ impl RunnerCfg {
             actor_hidden: Some([256, 128, 64]),
             critic_hidden: Some([256, 128, 0]),
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("serialleg_standup".into()),
             default_data: None,
         }
@@ -212,6 +220,7 @@ impl RunnerCfg {
             actor_hidden: Some([512, 256, 128]),
             critic_hidden: Some([512, 256, 128]),
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: Some("serialleg_rma".into()),
             default_data: None,
         }
@@ -231,6 +240,7 @@ impl RunnerCfg {
             actor_hidden: None,
             critic_hidden: None,
             recurrent_hidden: None,
+            depth_latent_dim: None,
             experiment_name: None,
             default_data: None,
         }
@@ -292,6 +302,7 @@ impl RunnerCfg {
 pub struct RunnerOverrides {
     /// Override GRU hidden size (`Some(0)` disables recurrence; `Some(h)` enables `PolicyArch::Recurrent`).
     pub recurrent_hidden: Option<usize>,
+    pub depth_latent_dim: Option<usize>,
     /// Override actor EMA `EmpiricalNormalization`.
     pub obs_normalization: Option<bool>,
     /// Override actor MLP hidden layer widths.
@@ -308,6 +319,7 @@ impl RunnerOverrides {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.recurrent_hidden.is_none()
+            && self.depth_latent_dim.is_none()
             && self.obs_normalization.is_none()
             && self.actor_hidden.is_none()
             && self.critic_hidden.is_none()
@@ -317,6 +329,9 @@ impl RunnerOverrides {
     pub fn apply(&self, cfg: &mut RunnerCfg) {
         if let Some(h) = self.recurrent_hidden {
             cfg.recurrent_hidden = (h > 0).then_some(h);
+        }
+        if let Some(d) = self.depth_latent_dim {
+            cfg.depth_latent_dim = (d > 0).then_some(d);
         }
         if let Some(enable) = self.obs_normalization {
             cfg.obs_normalization = enable;
@@ -461,6 +476,15 @@ fn default_runner_for_task(task_id: &str) -> RunnerCfg {
     } else if task_id.eq_ignore_ascii_case(TASK_VELOCITY_ROUGH) {
         RunnerCfg {
             experiment_name: Some("g1_velocity_rough".into()),
+            ..RunnerCfg::velocity_flat()
+        }
+    } else if task_id.eq_ignore_ascii_case(TASK_STAIRS_PERCEPTIVE) {
+        RunnerCfg {
+            updates: 3000,
+            obs_normalization: true,
+            recurrent_hidden: Some(256),
+            depth_latent_dim: Some(64),
+            experiment_name: Some("g1_stairs_perceptive".into()),
             ..RunnerCfg::velocity_flat()
         }
     } else {

@@ -383,8 +383,14 @@ struct DualStreamStepObs {
     decoder_prods: Option<Vec<(Tensor<2>, Option<Tensor<2>>)>>,
 }
 
+struct RecurrentStepObs {
+    obs: Tensor<2>,
+    visual_latent: Option<Tensor<2>>,
+}
+
 enum StepActorObs {
     Single(Box<Tensor<2>>),
+    Recurrent(Box<RecurrentStepObs>),
     DualStream(Box<DualStreamStepObs>),
 }
 
@@ -778,12 +784,15 @@ impl BpttRolloutCollector {
                     let h = hidden
                         .as_ref()
                         .ok_or_else(|| Error::Invalid("missing recurrent hidden state".into()))?;
-                    let (act, next_h) = learner.act_recurrent(&policy_obs, h)?;
+                    let step_out = learner.act_recurrent_with_visual_cache(&policy_obs, h)?;
                     policy_obs_seq.push(policy_obs.clone().cast(storage));
                     (
-                        act.inner(),
-                        Some(next_h.inner()),
-                        StepActorObs::Single(Box::new(policy_obs)),
+                        step_out.action.inner(),
+                        Some(step_out.next_hidden.inner()),
+                        StepActorObs::Recurrent(Box::new(RecurrentStepObs {
+                            obs: policy_obs,
+                            visual_latent: step_out.visual_latent,
+                        })),
                     )
                 }
                 PolicyArch::FeedForward => {
@@ -925,7 +934,7 @@ impl BpttRolloutCollector {
                             BTreeMap::from([("history".into(), d_hist), ("goal".into(), d_goal)]);
                         carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
                     }
-                    (PolicyArch::Recurrent, StepActorObs::Single(policy_obs)) => {
+                    (PolicyArch::Recurrent, StepActorObs::Recurrent(rec)) => {
                         let h_in = step.hidden.as_ref().ok_or_else(|| {
                             Error::Invalid("missing recurrent hidden state in backward".into())
                         })?;
@@ -937,12 +946,14 @@ impl BpttRolloutCollector {
                             }
                             None => h_in.zeros_like(),
                         };
-                        let (d_policy_obs, prev_d_hidden) = learner.actor_vjp_recurrent(
-                            policy_obs,
-                            h_in,
-                            &clipped_ga,
-                            &d_next_h,
-                        )?;
+                        let (d_policy_obs, prev_d_hidden) = learner
+                            .actor_vjp_recurrent_from_visual(
+                                &rec.obs,
+                                rec.visual_latent.as_ref(),
+                                h_in,
+                                &clipped_ga,
+                                &d_next_h,
+                            )?;
                         let feedback = BTreeMap::from([("policy".into(), d_policy_obs)]);
                         carry = Some(env.obs_vjp(&step.tape, &feedback, state_grad)?);
                         d_hidden = Some(prev_d_hidden);
@@ -1624,8 +1635,16 @@ fn train_impl(
     fs::create_dir_all(&checkpoints)?;
     let out = checkpoints.join(started.format("%Y%m%d_%H%M%S").to_string());
     fs::create_dir(&out).map_err(|source| Error::file("creating training run", &out, source))?;
+    let depth_banner = if policy_spec.has_depth_cnn() {
+        format!(
+            ", depth_cnn: {}x{}->{}",
+            policy_spec.depth_shape[0], policy_spec.depth_shape[1], policy_spec.depth_latent_dim
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "Training run: {} (task: {}, commands: {:?}, policy_arch: {}, obs_norm: {}, obs: {}/{}/{}, actions={}/{})",
+        "Training run: {} (task: {}, commands: {:?}, policy_arch: {}, obs_norm: {}, obs: {}/{}/{}, actions={}/{}{})",
         out.display(),
         resolved.task_id,
         cmds,
@@ -1636,6 +1655,7 @@ fn train_impl(
         policy_spec.critic_dim,
         policy_spec.joints,
         num_actuators,
+        depth_banner,
     );
     let groups_json = action_groups_json(&action_layout);
     if action_layout.groups().len() > 1 {
@@ -1682,6 +1702,8 @@ fn train_impl(
         "actor_hidden": policy_spec.actor_hidden,
         "critic_hidden": policy_spec.critic_hidden,
         "recurrent_hidden": policy_spec.recurrent_hidden,
+        "depth_shape": policy_spec.depth_shape,
+        "depth_latent_dim": policy_spec.depth_latent_dim,
         "policy_history_len": policy_history_len,
         "robot_id": robot_meta.robot_id,
         "model_hash": robot_meta.model_hash,
@@ -2327,6 +2349,12 @@ fn evaluate_impl(
         .is_some();
     let has_jump = env.commands().first_of_type::<JumpCommand>().is_some();
 
+    if let TerrainCfg::Generator(gen_cfg) = &env.env_cfg().terrain
+        && gen_cfg.curriculum
+        && gen_cfg.num_rows > 1
+    {
+        env.set_terrain_level_all(gen_cfg.num_rows - 1);
+    }
     let init_obs = if has_vel {
         let flat: Vec<f32> = grid.iter().flat_map(|(_, c)| *c).collect();
         let cmd_tensor = Tensor::from_data(TensorData::new(flat, [n, 3]), &device);
@@ -2983,7 +3011,13 @@ fn record_impl(
                 cmds.extend(std::iter::repeat_n(cmd, len));
             }
             let triggers = vec![None; cmds.len()];
-            sequences.push(("showcase".into(), cmds, Some(13), triggers));
+            let tile_override = match &env.env_cfg().terrain {
+                TerrainCfg::Generator(gen_cfg) => {
+                    Some(gen_cfg.num_rows.saturating_sub(1) * gen_cfg.num_cols)
+                }
+                _ => None,
+            };
+            sequences.push(("showcase".into(), cmds, tile_override, triggers));
         } else if raw.eq_ignore_ascii_case("jump_showcase") {
             let (cmds, triggers) = jump_showcase_schedule();
             sequences.push(("jump_showcase".into(), cmds, None, triggers));
@@ -3569,6 +3603,7 @@ mod tests {
             num_actuators: 8,
             init_root_z: Some(0.22),
             has_closed_chain: true,
+            cameras: Vec::new(),
         };
         Ok(Model::from_spec(&spec)?)
     }
@@ -3721,6 +3756,7 @@ mod tests {
         let mut runner_cfg = RunnerCfg::manager_based();
         RunnerOverrides {
             recurrent_hidden: Some(32),
+            depth_latent_dim: None,
             obs_normalization: Some(true),
             actor_hidden: Some([64, 32, 0]),
             critic_hidden: Some([64, 32, 0]),

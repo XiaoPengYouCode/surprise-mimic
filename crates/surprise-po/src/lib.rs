@@ -18,7 +18,8 @@ pub use surprise_random as random;
 mod window;
 
 pub use learner::{
-    CompactActorStep, FeedForwardBatch, Learner, RecurrentBatch, Update, WindowBatch,
+    CompactActorStep, FeedForwardBatch, Learner, RecurrentActorStep, RecurrentBatch, Update,
+    WindowBatch,
 };
 pub use network::{ACTOR_HIDDEN, DEFAULT_CRITIC_HIDDEN, DEFAULT_FF_ACTOR_HIDDEN};
 pub use optim::LrScheduleCfg;
@@ -63,6 +64,10 @@ pub struct PolicySpec {
     pub recurrent_hidden: usize,
     /// When `true`, enables EMA [`EmpiricalNormalization`] on actor observations (saved in checkpoints).
     pub obs_norm: bool,
+    /// Depth image dimensions `[height, width]` appended after proprioception (`[0, 0]` disables CNN).
+    pub depth_shape: [usize; 2],
+    /// Output latent width of the 2D CNN depth encoder (`0` disables CNN).
+    pub depth_latent_dim: usize,
 }
 
 impl PolicySpec {
@@ -98,6 +103,8 @@ impl PolicySpec {
             critic_hidden: DEFAULT_CRITIC_HIDDEN,
             recurrent_hidden: 0,
             obs_norm: false,
+            depth_shape: [0, 0],
+            depth_latent_dim: 0,
         }
     }
 
@@ -114,6 +121,8 @@ impl PolicySpec {
             critic_hidden: DEFAULT_CRITIC_HIDDEN,
             recurrent_hidden: 0,
             obs_norm: false,
+            depth_shape: [0, 0],
+            depth_latent_dim: 0,
         }
     }
 
@@ -134,6 +143,8 @@ impl PolicySpec {
             critic_hidden: DEFAULT_CRITIC_HIDDEN,
             recurrent_hidden,
             obs_norm: false,
+            depth_shape: [0, 0],
+            depth_latent_dim: 0,
         }
     }
 
@@ -156,6 +167,32 @@ impl PolicySpec {
     pub const fn with_obs_norm(mut self, obs_norm: bool) -> Self {
         self.obs_norm = obs_norm;
         self
+    }
+
+    /// Configures a 2D CNN depth encoder over the trailing `height * width` observation slice.
+    #[must_use]
+    pub const fn with_depth_cnn(mut self, height: usize, width: usize, latent_dim: usize) -> Self {
+        self.depth_shape = [height, width];
+        self.depth_latent_dim = latent_dim;
+        self
+    }
+
+    /// Returns whether the 2D CNN depth encoder is enabled.
+    #[must_use]
+    pub const fn has_depth_cnn(self) -> bool {
+        self.depth_shape[0] > 0 && self.depth_shape[1] > 0 && self.depth_latent_dim > 0
+    }
+
+    /// Number of flattened depth pixels at the tail of the actor observation vector.
+    #[must_use]
+    pub const fn depth_dim(self) -> usize {
+        self.depth_shape[0] * self.depth_shape[1]
+    }
+
+    /// Width of the proprioceptive prefix before any trailing depth pixels.
+    #[must_use]
+    pub const fn proprio_dim(self) -> usize {
+        self.history_dim.saturating_sub(self.depth_dim())
     }
 
     /// Returns the policy topology implied by this specification.
@@ -223,6 +260,27 @@ impl PolicySpec {
             return Err(Error::Invalid(
                 "critic_hidden must contain at least one positive width".into(),
             ));
+        }
+        if self.depth_shape[0] > 0 || self.depth_shape[1] > 0 || self.depth_latent_dim > 0 {
+            if self.arch() != PolicyArch::Recurrent {
+                return Err(Error::UnsupportedArch {
+                    expected: "Recurrent",
+                    actual: format!("{:?} with depth_cnn", self.arch()),
+                });
+            }
+            let depth_dim = self.depth_shape[0]
+                .checked_mul(self.depth_shape[1])
+                .ok_or_else(|| Error::Invalid("depth_shape dimensions overflow".into()))?;
+            if self.depth_shape[0] < 4
+                || self.depth_shape[1] < 4
+                || self.depth_latent_dim == 0
+                || depth_dim >= self.history_dim
+            {
+                return Err(Error::Invalid(format!(
+                    "invalid depth CNN spec: depth_shape={:?}, depth_latent_dim={}, history_dim={}",
+                    self.depth_shape, self.depth_latent_dim, self.history_dim
+                )));
+            }
         }
         match self.arch() {
             PolicyArch::FeedForward => {
