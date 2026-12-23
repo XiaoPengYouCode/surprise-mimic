@@ -6,7 +6,7 @@ use crate::sensors::sensor_cfg::{
     CameraDataType, DepthClippingBehavior, RayAlignment, RayCasterCameraCfg, RayCasterCfg,
     RayCasterTarget,
 };
-use crate::terrains::GeneratedTerrain;
+use crate::terrains::{GeneratedTerrain, TerrainGeometry};
 use crate::utils::geometry::{multiply, rotate, yaw};
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use surprise_engine::{
     RayFilter, RayGeom, RayPose, RenderContext, RenderContextCfg, rays, transform_rays,
 };
-use surprise_model::{GeomType, HFieldData};
+use surprise_model::{GeomType, HFieldData, MeshData};
 use surprise_random::{Key, Keys};
 
 fn normalize_quat_arr(q: [f32; 4]) -> [f32; 4] {
@@ -380,28 +380,96 @@ pub fn build_scene_render_context(
     device: &Device,
 ) -> Result<RenderContext> {
     let base_dev = device.clone().without_autodiff();
-    let mut geoms = Vec::with_capacity(1 + rigid_objects.len() + extra_geoms.len());
+    let mut geoms = Vec::with_capacity(2 + rigid_objects.len() + extra_geoms.len());
+    let mut meshes = Vec::new();
     let mut hfields = Vec::new();
     match terrain {
-        Some(t) => {
-            hfields.push(HFieldData {
-                name: "terrain".into(),
-                nrow: t.nrow,
-                ncol: t.ncol,
-                size: t.size,
-                data: t.data.iter().map(|&v| f64::from(v)).collect(),
-            });
-            geoms.push(RayGeom {
-                kind: GeomType::Hfield,
-                body: 0,
-                pos: [t.pos[0] as f32, t.pos[1] as f32, t.pos[2] as f32],
-                quat: [1.0, 0.0, 0.0, 0.0],
-                size: [t.size[0] as f32, t.size[1] as f32, t.size[2] as f32],
-                rbound: 0.0,
-                group: 0,
-                dataid: 0,
-            });
-        }
+        Some(t) => match &t.geometry {
+            TerrainGeometry::HeightField {
+                nrow,
+                ncol,
+                size,
+                pos,
+                data,
+            } => {
+                hfields.push(HFieldData {
+                    name: "terrain".into(),
+                    nrow: *nrow,
+                    ncol: *ncol,
+                    size: *size,
+                    data: data.iter().map(|&v| f64::from(v)).collect(),
+                });
+                geoms.push(RayGeom {
+                    kind: GeomType::Hfield,
+                    body: 0,
+                    pos: [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    size: [size[0] as f32, size[1] as f32, size[2] as f32],
+                    rbound: 0.0,
+                    group: 0,
+                    dataid: 0,
+                });
+            }
+            TerrainGeometry::Boxes { boxes, min_z, .. } => {
+                if !boxes.is_empty() {
+                    let mut vert = Vec::with_capacity(boxes.len() * 8);
+                    let mut face = Vec::with_capacity(boxes.len() * 12);
+                    for b in boxes {
+                        let [x0, y0, z0, x1, y1, z1] = b.to_aabb();
+                        let base = vert.len();
+                        vert.extend_from_slice(&[
+                            [x0, y0, z0],
+                            [x1, y0, z0],
+                            [x1, y1, z0],
+                            [x0, y1, z0],
+                            [x0, y0, z1],
+                            [x1, y0, z1],
+                            [x1, y1, z1],
+                            [x0, y1, z1],
+                        ]);
+                        face.extend_from_slice(&[
+                            [base + 4, base + 5, base + 6],
+                            [base + 4, base + 6, base + 7],
+                            [base, base + 3, base + 2],
+                            [base, base + 2, base + 1],
+                            [base, base + 1, base + 5],
+                            [base, base + 5, base + 4],
+                            [base + 3, base + 7, base + 6],
+                            [base + 3, base + 6, base + 2],
+                            [base, base + 4, base + 7],
+                            [base, base + 7, base + 3],
+                            [base + 1, base + 2, base + 6],
+                            [base + 1, base + 6, base + 5],
+                        ]);
+                    }
+                    meshes.push(MeshData {
+                        name: "terrain_boxes".into(),
+                        vert,
+                        face,
+                    });
+                    geoms.push(RayGeom {
+                        kind: GeomType::Mesh,
+                        body: 0,
+                        pos: [0.0; 3],
+                        quat: [1.0, 0.0, 0.0, 0.0],
+                        size: [1.0; 3],
+                        rbound: 0.0,
+                        group: 0,
+                        dataid: 0,
+                    });
+                }
+                geoms.push(RayGeom {
+                    kind: GeomType::Plane,
+                    body: 0,
+                    pos: [0.0, 0.0, (*min_z - 0.5) as f32],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    size: [0.0, 0.0, 1.0],
+                    rbound: 0.0,
+                    group: 0,
+                    dataid: -1,
+                });
+            }
+        },
         None => {
             geoms.push(RayGeom {
                 kind: GeomType::Plane,
@@ -441,7 +509,7 @@ pub fn build_scene_render_context(
     geoms.extend_from_slice(extra_geoms);
     RenderContext::from_parts(
         geoms,
-        Vec::new(),
+        meshes,
         hfields,
         Vec::new(),
         RenderContextCfg::default(),
@@ -890,5 +958,125 @@ impl RayCasterCamera {
     #[must_use]
     pub fn cfg(&self) -> &RayCasterCameraCfg {
         &self.cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sensors::patterns::{GridOrdering, GridPatternCfg};
+    use crate::sensors::sensor_cfg::OffsetCfg;
+    use crate::terrains::TerrainCfg;
+
+    #[test]
+    fn box_stairs_render_context_raycasts_top_and_vertical_riser() -> Result<()> {
+        let dev = Device::flex();
+        let terrain = TerrainCfg::stairs_locomotion()
+            .generate()?
+            .ok_or_else(|| Error::Invalid("expected stairs terrain".into()))?;
+        let rc = Arc::new(build_scene_render_context(Some(&terrain), &[], &[], &dev)?);
+
+        // Downward ray over row 4, col 2 (stairs_down top platform at z = 7 * 0.16 = 1.12).
+        let sp_down = terrain.spawns[4 * 4 + 2];
+        let caster_down = RayCaster::new(
+            RayCasterCfg {
+                body_name: None,
+                camera_name: None,
+                offset: OffsetCfg::default(),
+                ray_alignment: RayAlignment::World,
+                pattern: RayPatternCfg::Grid(GridPatternCfg {
+                    resolution: 1.0,
+                    size: [0.01, 0.01],
+                    direction: [0.0, 0.0, -1.0],
+                    ordering: GridOrdering::Xy,
+                }),
+                max_distance: 10.0,
+                drift_range: [0.0; 2],
+                update_period: 0.0,
+                exclude_self_body: false,
+                compute_normals: true,
+                target: RayCasterTarget::TerrainAndStatic,
+            },
+            Arc::clone(&rc),
+            &dev,
+        )?;
+        let pos_down = Tensor::from_data(
+            TensorData::new(vec![sp_down[0] as f32, sp_down[1] as f32, 3.0], [1, 3]),
+            &dev,
+        );
+        let quat_id = Tensor::from_data(TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0], [1, 4]), &dev);
+        let hit_down = caster_down.cast(&pos_down, &quat_id, None, None, None)?;
+        let d_down: Vec<f32> = hit_down.distances.into_data().try_to_vec::<f32>().unwrap();
+        let n_down: Vec<f32> = hit_down
+            .normals_w
+            .expect("normals")
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let expected_d = 3.0 - (7.0 * 0.16) as f32;
+        assert!(
+            (d_down[0] - expected_d).abs() < 1e-4,
+            "downward dist mismatch: got={}, exp={expected_d}",
+            d_down[0]
+        );
+        assert!(
+            (n_down[2] - 1.0).abs() < 1e-4,
+            "expected +Z normal, got {n_down:?}"
+        );
+
+        // Horizontal ray along -X aimed at the 90° vertical riser at x = sp_down[0] + 1.08, z = 6.5 * 0.16.
+        // Grid size [0.02, 0.02] at resolution 0.01 gives 3x3 rays with center ray [4] at exact (0, 0).
+        let caster_horiz = RayCaster::new(
+            RayCasterCfg {
+                body_name: None,
+                camera_name: None,
+                offset: OffsetCfg::default(),
+                ray_alignment: RayAlignment::World,
+                pattern: RayPatternCfg::Grid(GridPatternCfg {
+                    resolution: 0.01,
+                    size: [0.02, 0.02],
+                    direction: [-1.0, 0.0, 0.0],
+                    ordering: GridOrdering::Xy,
+                }),
+                max_distance: 10.0,
+                drift_range: [0.0; 2],
+                update_period: 0.0,
+                exclude_self_body: false,
+                compute_normals: true,
+                target: RayCasterTarget::TerrainAndStatic,
+            },
+            rc,
+            &dev,
+        )?;
+        let pos_horiz = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    (sp_down[0] + 1.28) as f32,
+                    sp_down[1] as f32,
+                    (6.5 * 0.16) as f32,
+                ],
+                [1, 3],
+            ),
+            &dev,
+        );
+        let hit_horiz = caster_horiz.cast(&pos_horiz, &quat_id, None, None, None)?;
+        let d_horiz: Vec<f32> = hit_horiz.distances.into_data().try_to_vec::<f32>().unwrap();
+        let n_horiz: Vec<f32> = hit_horiz
+            .normals_w
+            .expect("normals")
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(
+            (d_horiz[4] - 0.20).abs() < 1e-4,
+            "riser dist mismatch: got={}, exp=0.20",
+            d_horiz[4]
+        );
+        assert!(
+            (n_horiz[4 * 3] - 1.0).abs() < 1e-4 && n_horiz[4 * 3 + 2].abs() < 1e-4,
+            "expected +X vertical riser normal, got {:?}",
+            &n_horiz[4 * 3..4 * 3 + 3]
+        );
+        Ok(())
     }
 }

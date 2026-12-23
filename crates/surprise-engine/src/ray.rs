@@ -359,10 +359,75 @@ fn build_camera_rays(
 
 impl RenderContext {
     pub fn from_model(model: &EngineModel, cfg: RenderContextCfg, device: &Device) -> Result<Self> {
-        let geoms = model
-            .geoms
-            .iter()
-            .map(|g| RayGeom {
+        let mut meshes = model.meshes.clone();
+        let mut geoms = Vec::with_capacity(model.geoms.len());
+        for g in &model.geoms {
+            if g.kind == GeomType::BoxTerrain
+                && let Ok(bt_id) = usize::try_from(g.dataid)
+                && let Some(bt) = model.box_terrains.get(bt_id)
+            {
+                if !bt.boxes.is_empty() {
+                    let mut vert = Vec::with_capacity(bt.boxes.len() * 8);
+                    let mut face = Vec::with_capacity(bt.boxes.len() * 12);
+                    for aabb in &bt.boxes {
+                        let [x0, y0, z0, x1, y1, z1] = *aabb;
+                        let base = vert.len();
+                        vert.extend_from_slice(&[
+                            [x0, y0, z0],
+                            [x1, y0, z0],
+                            [x1, y1, z0],
+                            [x0, y1, z0],
+                            [x0, y0, z1],
+                            [x1, y0, z1],
+                            [x1, y1, z1],
+                            [x0, y1, z1],
+                        ]);
+                        face.extend_from_slice(&[
+                            [base + 4, base + 5, base + 6],
+                            [base + 4, base + 6, base + 7],
+                            [base, base + 2, base + 1],
+                            [base, base + 3, base + 2],
+                            [base, base + 1, base + 5],
+                            [base, base + 5, base + 4],
+                            [base + 2, base + 3, base + 7],
+                            [base + 2, base + 7, base + 6],
+                            [base, base + 4, base + 7],
+                            [base, base + 7, base + 3],
+                            [base + 1, base + 2, base + 6],
+                            [base + 1, base + 6, base + 5],
+                        ]);
+                    }
+                    let mesh_id = i32::try_from(meshes.len())
+                        .map_err(|_| Error::Invalid("too many meshes for i32 dataid".into()))?;
+                    meshes.push(MeshData {
+                        name: bt.name.clone(),
+                        vert,
+                        face,
+                    });
+                    geoms.push(RayGeom {
+                        kind: GeomType::Mesh,
+                        body: g.body,
+                        pos: [0.0; 3],
+                        quat: [1.0, 0.0, 0.0, 0.0],
+                        size: [1.0; 3],
+                        rbound: 0.0,
+                        group: g.group,
+                        dataid: mesh_id,
+                    });
+                }
+                geoms.push(RayGeom {
+                    kind: GeomType::Plane,
+                    body: g.body,
+                    pos: [0.0, 0.0, bt.base_z as f32],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    size: [0.0, 0.0, 1.0],
+                    rbound: 0.0,
+                    group: g.group,
+                    dataid: -1,
+                });
+                continue;
+            }
+            geoms.push(RayGeom {
                 kind: g.kind,
                 body: g.body,
                 pos: [g.pos[0] as f32, g.pos[1] as f32, g.pos[2] as f32],
@@ -376,11 +441,11 @@ impl RenderContext {
                 rbound: g.rbound as f32,
                 group: g.group,
                 dataid: g.dataid,
-            })
-            .collect();
+            });
+        }
         Self::from_parts(
             geoms,
-            model.meshes.clone(),
+            meshes,
             model.hfields.clone(),
             model.cameras.clone(),
             cfg,
@@ -578,7 +643,7 @@ impl RenderContext {
                 }
             } else if g.rbound <= 0.0 {
                 g.rbound = match g.kind {
-                    GeomType::Plane | GeomType::Sdf => 0.0,
+                    GeomType::Plane | GeomType::Sdf | GeomType::BoxTerrain => 0.0,
                     GeomType::Sphere => g.size[0].max(0.0),
                     GeomType::Capsule => (g.size[0] + g.size[1]).max(0.0),
                     GeomType::Cylinder => (g.size[0] * g.size[0] + g.size[1] * g.size[1]).sqrt(),

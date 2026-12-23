@@ -22,6 +22,7 @@ pub enum GeomType {
     Box,
     Mesh,
     Sdf,
+    BoxTerrain,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,6 +171,135 @@ pub struct HFieldData {
     /// MuJoCo `hfield_size = [radius_x, radius_y, elevation_z, base_z]`.
     pub size: [f64; 4],
     pub data: Vec<f64>,
+}
+
+/// Spatially-indexed static axis-aligned box terrain (`GeomType::BoxTerrain`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoxTerrainData {
+    pub name: String,
+    pub origin_xy: [f64; 2],
+    pub cell_size: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub base_z: f64,
+    /// Packed world-frame AABBs `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub boxes: Vec<[f64; 6]>,
+    /// CSR 2D grid: `cell_ptr` len `nx * ny + 1`, `cell_boxes` holds box indices.
+    pub cell_ptr: Vec<u32>,
+    pub cell_boxes: Vec<u32>,
+}
+
+impl BoxTerrainData {
+    /// Build a spatially-indexed `BoxTerrainData` from world-frame AABBs
+    /// `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub fn from_aabbs(
+        name: impl Into<String>,
+        mut boxes: Vec<[f64; 6]>,
+        cell_size: f64,
+        base_z: f64,
+    ) -> Self {
+        let cell_size = if cell_size.is_finite() && cell_size > 1e-6 {
+            cell_size
+        } else {
+            0.5
+        };
+        if boxes.is_empty() {
+            return Self {
+                name: name.into(),
+                origin_xy: [0.0, 0.0],
+                cell_size,
+                nx: 1,
+                ny: 1,
+                base_z,
+                boxes,
+                cell_ptr: vec![0, 0],
+                cell_boxes: Vec::new(),
+            };
+        }
+
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for b in &mut boxes {
+            let x0 = b[0].min(b[3]);
+            let y0 = b[1].min(b[4]);
+            let z0 = b[2].min(b[5]);
+            let x1 = b[0].max(b[3]);
+            let y1 = b[1].max(b[4]);
+            let z1 = b[2].max(b[5]);
+            *b = [x0, y0, z0, x1, y1, z1];
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+
+        let pad = cell_size;
+        let origin_x = min_x - pad;
+        let origin_y = min_y - pad;
+        let inv_cs = 1.0 / cell_size;
+        let nx = (((max_x + pad) - origin_x) * inv_cs).ceil().max(1.0) as usize;
+        let ny = (((max_y + pad) - origin_y) * inv_cs).ceil().max(1.0) as usize;
+        let ncells = nx * ny;
+        let max_cx = (nx - 1) as isize;
+        let max_cy = (ny - 1) as isize;
+
+        let cell_range = |b: &[f64; 6]| -> (usize, usize, usize, usize) {
+            let cx0 = (((b[0] - origin_x) * inv_cs).floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = (((b[3] - origin_x) * inv_cs).floor() as isize).clamp(0, max_cx) as usize;
+            let cy0 = (((b[1] - origin_y) * inv_cs).floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = (((b[4] - origin_y) * inv_cs).floor() as isize).clamp(0, max_cy) as usize;
+            (cx0, cx1, cy0, cy1)
+        };
+
+        let mut counts = vec![0u32; ncells];
+        for b in &boxes {
+            let (cx0, cx1, cy0, cy1) = cell_range(b);
+            for cy in cy0..=cy1 {
+                let row = cy * nx;
+                for cx in cx0..=cx1 {
+                    counts[row + cx] += 1;
+                }
+            }
+        }
+
+        let mut cell_ptr = Vec::with_capacity(ncells + 1);
+        let mut total = 0u32;
+        cell_ptr.push(0);
+        for &c in &counts {
+            total += c;
+            cell_ptr.push(total);
+        }
+
+        let mut cursor = cell_ptr[..ncells].to_vec();
+        let mut cell_boxes = vec![0u32; total as usize];
+        for (bi, b) in boxes.iter().enumerate() {
+            let bi_u32 = u32::try_from(bi).expect("box terrain box count fits in u32");
+            let (cx0, cx1, cy0, cy1) = cell_range(b);
+            for cy in cy0..=cy1 {
+                let row = cy * nx;
+                for cx in cx0..=cx1 {
+                    let idx = row + cx;
+                    let slot = cursor[idx] as usize;
+                    cell_boxes[slot] = bi_u32;
+                    cursor[idx] += 1;
+                }
+            }
+        }
+
+        Self {
+            name: name.into(),
+            origin_xy: [origin_x, origin_y],
+            cell_size,
+            nx,
+            ny,
+            base_z,
+            boxes,
+            cell_ptr,
+            cell_boxes,
+        }
+    }
 }
 
 /// Equality constraint classes supported by `forest_engine`.
@@ -344,6 +474,8 @@ pub struct EngineModel {
     #[serde(default)]
     pub hfields: Vec<HFieldData>,
     #[serde(default)]
+    pub box_terrains: Vec<BoxTerrainData>,
+    #[serde(default)]
     pub equalities: Vec<Equality>,
     #[serde(default)]
     pub tendons: Vec<Tendon>,
@@ -394,5 +526,41 @@ impl EngineModel {
         } else {
             self.cameras.push(cam);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_terrain_from_aabbs_empty_and_grid_csr() {
+        let empty = BoxTerrainData::from_aabbs("empty", Vec::new(), 0.25, -0.5);
+        assert_eq!(empty.nx, 1);
+        assert_eq!(empty.ny, 1);
+        assert_eq!(empty.cell_ptr, vec![0, 0]);
+        assert!(empty.cell_boxes.is_empty());
+        assert_eq!(empty.base_z, -0.5);
+
+        let boxes = vec![
+            [0.0, -0.5, 0.0, 0.3, 0.5, 0.15],
+            [0.3, -0.5, 0.0, 0.6, 0.5, 0.30],
+        ];
+        let bt = BoxTerrainData::from_aabbs("stairs", boxes, 0.2, 0.0);
+        assert_eq!(bt.cell_ptr.len(), bt.nx * bt.ny + 1);
+        assert_eq!(*bt.cell_ptr.last().unwrap() as usize, bt.cell_boxes.len());
+
+        // Query cell containing (0.15, 0.0) -> must include box 0.
+        let cx0 = ((0.15 - bt.origin_xy[0]) / bt.cell_size).floor() as usize;
+        let cy0 = ((0.0 - bt.origin_xy[1]) / bt.cell_size).floor() as usize;
+        let cell0 = cy0 * bt.nx + cx0;
+        let slice0 = &bt.cell_boxes[bt.cell_ptr[cell0] as usize..bt.cell_ptr[cell0 + 1] as usize];
+        assert!(slice0.contains(&0));
+
+        // Query cell containing (0.45, 0.0) -> must include box 1.
+        let cx1 = ((0.45 - bt.origin_xy[0]) / bt.cell_size).floor() as usize;
+        let cell1 = cy0 * bt.nx + cx1;
+        let slice1 = &bt.cell_boxes[bt.cell_ptr[cell1] as usize..bt.cell_ptr[cell1 + 1] as usize];
+        assert!(slice1.contains(&1));
     }
 }

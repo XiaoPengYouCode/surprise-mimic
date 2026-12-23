@@ -39,7 +39,7 @@ fn geom_tag(kind: GeomType) -> i32 {
         GeomType::Ellipsoid => TAG_ELLIPSOID,
         GeomType::Mesh => TAG_MESH,
         GeomType::Hfield => TAG_HFIELD,
-        GeomType::Sdf => TAG_SKIP,
+        GeomType::Sdf | GeomType::BoxTerrain => TAG_SKIP,
     }
 }
 

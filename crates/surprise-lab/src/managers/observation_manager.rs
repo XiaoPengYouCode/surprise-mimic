@@ -13,7 +13,7 @@ use crate::envs::manager_based_rl_env_cfg::{
 use crate::envs::vec_env::{Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec};
 use crate::error::{Error, Result};
 use crate::managers::term_registry::{CompileContext, ObsFn, ObsVjpDotFn, TermRegistry};
-use crate::terrains::GeneratedTerrain;
+use crate::terrains::{GeneratedTerrain, TerrainGeometry};
 use crate::utils::geometry::{cat, part};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,44 +34,123 @@ pub struct TerrainSampler {
 
 impl TerrainSampler {
     pub fn from_generated(terrain: &GeneratedTerrain, device: &Device) -> Result<Self> {
-        if terrain.nrow < 2 || terrain.ncol < 2 {
-            return Err(Error::InvalidConfig {
-                field: "terrain.grid",
-                reason: format!(
-                    "TerrainSampler requires nrow >= 2 and ncol >= 2, got {}x{}",
-                    terrain.nrow, terrain.ncol
-                ),
-            });
+        match &terrain.geometry {
+            TerrainGeometry::HeightField {
+                nrow,
+                ncol,
+                size,
+                pos,
+                data,
+            } => {
+                if *nrow < 2 || *ncol < 2 {
+                    return Err(Error::InvalidConfig {
+                        field: "terrain.grid",
+                        reason: format!(
+                            "TerrainSampler requires nrow >= 2 and ncol >= 2, got {}x{}",
+                            nrow, ncol
+                        ),
+                    });
+                }
+                let expected_len = nrow.saturating_mul(*ncol);
+                if data.len() != expected_len {
+                    return Err(Error::ShapeMismatch {
+                        context: "TerrainSampler::from_generated",
+                        expected: format!("len {expected_len} ({nrow}x{ncol})"),
+                        actual: format!("len {}", data.len()),
+                    });
+                }
+                let min_z = pos[2];
+                let elev_z = size[2];
+                let world_z: Vec<f32> = data
+                    .iter()
+                    .map(|&v| (min_z + f64::from(v) * elev_z) as f32)
+                    .collect();
+                let rx = size[0].max(1e-12);
+                let ry = size[1].max(1e-12);
+                let inv_dx = ((*ncol - 1) as f64) / (2.0 * rx);
+                let inv_dy = ((*nrow - 1) as f64) / (2.0 * ry);
+                let len = world_z.len();
+                Ok(Self {
+                    flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
+                    nrow: *nrow,
+                    ncol: *ncol,
+                    rx,
+                    ry,
+                    inv_dx,
+                    inv_dy,
+                })
+            }
+            TerrainGeometry::Boxes {
+                boxes,
+                half_extents_xy,
+                min_z,
+                sampler_resolution,
+                ..
+            } => {
+                let rx = half_extents_xy[0];
+                let ry = half_extents_xy[1];
+                if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "terrain.half_extents_xy",
+                        reason: format!(
+                            "TerrainSampler requires finite positive half_extents_xy, got {half_extents_xy:?}"
+                        ),
+                    });
+                }
+                if !sampler_resolution.is_finite() || *sampler_resolution <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "terrain.sampler_resolution",
+                        reason: format!(
+                            "TerrainSampler requires finite positive sampler_resolution, got {sampler_resolution}"
+                        ),
+                    });
+                }
+                let res = sampler_resolution.max(0.01);
+                let ncol = ((2.0 * rx / res).round() as usize + 1).max(2);
+                let nrow = ((2.0 * ry / res).round() as usize + 1).max(2);
+                let inv_dx = ((ncol - 1) as f64) / (2.0 * rx);
+                let inv_dy = ((nrow - 1) as f64) / (2.0 * ry);
+                let mut world_z = vec![*min_z as f32; nrow * ncol];
+                const EPS: f64 = 1e-9;
+                for b in boxes {
+                    let [x0, y0, _, x1, y1, z_top] = b.to_aabb();
+                    let c_lo_f = ((x0 + rx) * inv_dx - EPS).ceil();
+                    let c_hi_f = ((x1 + rx) * inv_dx + EPS).floor();
+                    let r_lo_f = ((y0 + ry) * inv_dy - EPS).ceil();
+                    let r_hi_f = ((y1 + ry) * inv_dy + EPS).floor();
+                    if c_hi_f < 0.0 || r_hi_f < 0.0 {
+                        continue;
+                    }
+                    let c_lo = (c_lo_f.max(0.0) as usize).min(ncol);
+                    let c_hi = (c_hi_f.max(0.0) as usize).min(ncol - 1);
+                    let r_lo = (r_lo_f.max(0.0) as usize).min(nrow);
+                    let r_hi = (r_hi_f.max(0.0) as usize).min(nrow - 1);
+                    if c_lo > c_hi || r_lo > r_hi {
+                        continue;
+                    }
+                    let z_top_f32 = z_top as f32;
+                    for r in r_lo..=r_hi {
+                        let row_off = r * ncol;
+                        for c in c_lo..=c_hi {
+                            let cell = &mut world_z[row_off + c];
+                            if z_top_f32 > *cell {
+                                *cell = z_top_f32;
+                            }
+                        }
+                    }
+                }
+                let len = world_z.len();
+                Ok(Self {
+                    flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
+                    nrow,
+                    ncol,
+                    rx,
+                    ry,
+                    inv_dx,
+                    inv_dy,
+                })
+            }
         }
-        let expected_len = terrain.nrow.saturating_mul(terrain.ncol);
-        if terrain.data.len() != expected_len {
-            return Err(Error::ShapeMismatch {
-                context: "TerrainSampler::from_generated",
-                expected: format!("len {expected_len} ({}x{})", terrain.nrow, terrain.ncol),
-                actual: format!("len {}", terrain.data.len()),
-            });
-        }
-        let min_z = terrain.pos[2];
-        let elev_z = terrain.size[2];
-        let world_z: Vec<f32> = terrain
-            .data
-            .iter()
-            .map(|&v| (min_z + f64::from(v) * elev_z) as f32)
-            .collect();
-        let rx = terrain.size[0].max(1e-12);
-        let ry = terrain.size[1].max(1e-12);
-        let inv_dx = ((terrain.ncol - 1) as f64) / (2.0 * rx);
-        let inv_dy = ((terrain.nrow - 1) as f64) / (2.0 * ry);
-        let len = world_z.len();
-        Ok(Self {
-            flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
-            nrow: terrain.nrow,
-            ncol: terrain.ncol,
-            rx,
-            ry,
-            inv_dx,
-            inv_dy,
-        })
     }
 
     /// Samples world surface Z at batched `(x, y)` coordinates of shape `[N, P]` on-device.
@@ -1328,6 +1407,51 @@ mod tests {
             assert!(
                 (a - b).abs() < 1e-6,
                 "vjp_dot grad[{i}] mismatch: fast={a} full={b}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terrain_sampler_rasterizes_box_stairs_accurately() -> Result<()> {
+        use crate::terrains::TerrainCfg;
+
+        let dev = Device::flex();
+        let terrain = TerrainCfg::stairs_locomotion()
+            .generate()?
+            .ok_or_else(|| Error::Invalid("expected stairs terrain".into()))?;
+        let sampler = TerrainSampler::from_generated(&terrain, &dev)?;
+        assert_eq!(sampler.ncol, 1801);
+        assert_eq!(sampler.nrow, 2201);
+
+        let n = terrain.spawns.len();
+        let xs: Vec<f32> = terrain.spawns.iter().map(|s| s[0] as f32).collect();
+        let ys: Vec<f32> = terrain.spawns.iter().map(|s| s[1] as f32).collect();
+        let x_t = Tensor::from_data(TensorData::new(xs, [n, 1]), &dev);
+        let y_t = Tensor::from_data(TensorData::new(ys, [n, 1]), &dev);
+        let sampled = floats_2d(sampler.sample_xy(x_t, y_t))?;
+        for (i, (got, sp)) in sampled.iter().zip(&terrain.spawns).enumerate() {
+            assert!(
+                (f64::from(*got) - sp[2]).abs() < 1e-5,
+                "spawn[{i}] mismatch: sampled={got}, exact={}",
+                sp[2]
+            );
+        }
+
+        // Verify step tread interiors on row 4, col 2 (stairs_down, sh=0.16, top half-width=1.08, step_width=0.32).
+        let sp_down = terrain.spawns[4 * 4 + 2];
+        let offsets = [0.0f64, 1.00, 1.24, 1.56, 3.50];
+        let expected = [7.0 * 0.16, 7.0 * 0.16, 6.0 * 0.16, 5.0 * 0.16, 0.0];
+        let ox: Vec<f32> = offsets.iter().map(|d| (sp_down[0] + d) as f32).collect();
+        let oy = vec![sp_down[1] as f32; offsets.len()];
+        let got_steps = floats_2d(sampler.sample_xy(
+            Tensor::from_data(TensorData::new(ox, [1, offsets.len()]), &dev),
+            Tensor::from_data(TensorData::new(oy, [1, offsets.len()]), &dev),
+        ))?;
+        for (k, (got, exp)) in got_steps.iter().zip(expected).enumerate() {
+            assert!(
+                (f64::from(*got) - exp).abs() < 1e-4,
+                "step sample {k}: got={got}, exp={exp}"
             );
         }
         Ok(())

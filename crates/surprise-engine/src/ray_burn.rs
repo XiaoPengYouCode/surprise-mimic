@@ -934,7 +934,7 @@ pub(crate) fn rays_burn(
             if !group_included(geom.group, filter.geomgroup) {
                 continue;
             }
-            if geom.kind == GeomType::Sdf {
+            if matches!(geom.kind, GeomType::Sdf | GeomType::BoxTerrain) {
                 continue;
             }
 
@@ -1028,7 +1028,7 @@ pub(crate) fn rays_burn(
                         filter.compute_normal,
                     )
                 }
-                GeomType::Sdf => continue,
+                GeomType::Sdf | GeomType::BoxTerrain => continue,
             };
 
             let mut accept = valid_ray

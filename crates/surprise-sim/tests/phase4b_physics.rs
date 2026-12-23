@@ -126,6 +126,7 @@ fn ball_joint_pendulum_step_and_vjp_match_finite_diff() {
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),
@@ -210,6 +211,7 @@ fn equality_joint_connect_and_weld_pull_coupled_bodies_together() {
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: vec![Equality {
             name: "couple".into(),
             kind: EqualityType::Joint,
@@ -357,6 +359,7 @@ fn fixed_spatial_tendons_and_hill_muscle_actuators_with_vjp() {
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: vec![Tendon {
             name: "spatial_t".into(),

@@ -15,8 +15,8 @@ use burn::tensor::{Device, Tensor, TensorData};
 use surprise_engine::{Domain, ForestEngine, State};
 use surprise_layout::Layout;
 use surprise_model::{
-    Actuator, Body, ContactPair, Dof, EngineModel, Equality, EqualityType, Geom, GeomType,
-    HFieldData, Joint, JointType, MeshData, Options, Tendon, TendonType,
+    Actuator, Body, BoxTerrainData, ContactPair, Dof, EngineModel, Equality, EqualityType, Geom,
+    GeomType, HFieldData, Joint, JointType, MeshData, Options, Tendon, TendonType,
 };
 use surprise_sim::{
     DomainParams, SimState, compute_body_invweight0, step_substep, step_substep_vjp,
@@ -165,6 +165,7 @@ fn free_body_model(name: &str, geom_world: Geom, geom_body: Geom) -> EngineModel
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),
@@ -500,6 +501,7 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),
@@ -622,6 +624,7 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: vec![Equality {
             name: "couple".into(),
             kind: EqualityType::Joint,
@@ -785,6 +788,7 @@ fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),
@@ -868,5 +872,241 @@ fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
         "jpos+floss dctrl[0] mismatch: gpu={}, cpu={}",
         gdu[0],
         cpu_g.dctrl[0]
+    );
+}
+
+#[test]
+fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
+    let device = ForestEngine::default_device().expect("Metal device");
+
+    let stairs = BoxTerrainData::from_aabbs(
+        "stairs",
+        vec![
+            [0.0, -1.0, 0.0, 0.35, 1.0, 0.20],
+            [0.35, -1.0, 0.0, 0.70, 1.0, 0.40],
+        ],
+        0.20,
+        -0.05,
+    );
+
+    let check_fwd = |name: &str,
+                     terrain_first: bool,
+                     geom: Geom,
+                     q: [f64; 7],
+                     v: [f64; 6],
+                     expect_vz_push: bool| {
+        let bt_g = mk_geom("terrain", GeomType::BoxTerrain, 0, [0.0; 3], 0);
+        let mut model = if terrain_first {
+            free_body_model(name, bt_g, geom)
+        } else {
+            let mut m = free_body_model(name, geom, bt_g);
+            m.geoms[0].body = 1;
+            m.geoms[1].body = 0;
+            m
+        };
+        model.box_terrains.push(stairs.clone());
+        let layout = Layout::from_model(&model, "obj").unwrap();
+        let invw = compute_body_invweight0(&model, &layout);
+        let (gpu_q, gpu_v, eng, tape) = run_gpu_step(&device, &model, "obj", &q, &v, &[]);
+        let (cpu_out, _) = step_substep(
+            &model,
+            &layout,
+            &invw,
+            &SimState {
+                qpos: q.to_vec(),
+                qvel: v.to_vec(),
+                warm: vec![0.0; 6],
+            },
+            &[],
+            DomainParams::default(),
+        );
+        if expect_vz_push {
+            assert!(
+                gpu_v[2] > v[2] as f32,
+                "{name}: expected upward push, vz_in={}, vz_out={}",
+                v[2],
+                gpu_v[2]
+            );
+        }
+        for i in 0..7 {
+            assert!(
+                (gpu_q[i] as f64 - cpu_out.qpos[i]).abs() < 1e-4,
+                "{name} qpos[{i}] mismatch: gpu={}, cpu={}",
+                gpu_q[i],
+                cpu_out.qpos[i]
+            );
+        }
+        for i in 0..6 {
+            assert!(
+                (gpu_v[i] as f64 - cpu_out.qvel[i]).abs() < 5e-4,
+                "{name} qvel[{i}] mismatch: gpu={}, cpu={}",
+                gpu_v[i],
+                cpu_out.qvel[i]
+            );
+        }
+        (model, eng, tape)
+    };
+
+    // 1. Sphere landing on first stair tread (both pair orderings).
+    let sph = mk_geom("ball", GeomType::Sphere, 1, [0.05, 0.0, 0.0], -1);
+    let q_sph = [0.15, 0.0, 0.24, 1.0, 0.0, 0.0, 0.0];
+    let v_sph = [0.3, -0.1, -0.4, 0.0, 0.0, 0.0];
+    let (m_a, eng_a, tape_a) = check_fwd("bt_sph_a", true, sph.clone(), q_sph, v_sph, true);
+    let (_, eng_b, tape_b) = check_fwd("bt_sph_b", false, sph.clone(), q_sph, v_sph, true);
+
+    // Verify analytical Metal VJP matches central finite differences AND is pair-order invariant.
+    let domain = Domain {
+        friction: Tensor::ones([1], &device),
+        com: Tensor::zeros([1, 3], &device),
+    };
+    let bq = [0.5, -0.3, 1.2, 0.0, 0.0, 0.0, 0.0];
+    let bv = [0.7, 0.4, -0.9, 0.2, -0.3, 0.1];
+    let (dq_a, dv_a, _) = eng_a
+        .vjp(
+            &tape_a,
+            &domain,
+            &tensor_1x(&bq, &device),
+            &tensor_1x(&bv, &device),
+        )
+        .unwrap();
+    let (dq_b, dv_b, _) = eng_b
+        .vjp(
+            &tape_b,
+            &domain,
+            &tensor_1x(&bq, &device),
+            &tensor_1x(&bv, &device),
+        )
+        .unwrap();
+    let dq_a = read_vec(dq_a);
+    let dv_a = read_vec(dv_a);
+    let dq_b = read_vec(dq_b);
+    let dv_b = read_vec(dv_b);
+    for i in 0..3 {
+        assert!(
+            (dq_a[i] - dq_b[i]).abs() < 1e-4,
+            "pair-order dq[{i}] mismatch: a={}, b={}",
+            dq_a[i],
+            dq_b[i]
+        );
+    }
+    for i in 0..6 {
+        assert!(
+            (dv_a[i] - dv_b[i]).abs() < 1e-4,
+            "pair-order dv[{i}] mismatch: a={}, b={}",
+            dv_a[i],
+            dv_b[i]
+        );
+    }
+    let eps = 1e-3f64;
+    for i in 0..3 {
+        let mut qp = q_sph;
+        let mut qm = q_sph;
+        qp[i] += eps;
+        qm[i] -= eps;
+        let (gq_p, gv_p, _, _) = run_gpu_step(&device, &m_a, "obj", &qp, &v_sph, &[]);
+        let (gq_m, gv_m, _, _) = run_gpu_step(&device, &m_a, "obj", &qm, &v_sph, &[]);
+        let loss = |qq: &[f32], vv: &[f32]| -> f64 {
+            qq.iter()
+                .zip(bq.iter())
+                .map(|(&x, &w)| x as f64 * w)
+                .sum::<f64>()
+                + vv.iter()
+                    .zip(bv.iter())
+                    .map(|(&x, &w)| x as f64 * w)
+                    .sum::<f64>()
+        };
+        let fd = (loss(&gq_p, &gv_p) - loss(&gq_m, &gv_m)) / (2.0 * eps);
+        assert!(
+            (dq_a[i] as f64 - fd).abs() < 5e-2 * fd.abs().max(1.0),
+            "BoxTerrain VJP dq[{i}] mismatch vs FD: vjp={}, fd={}",
+            dq_a[i],
+            fd
+        );
+    }
+
+    // 2. Capsule horizontal on stair tread (2-point stability) and tilted over 90 deg nosing.
+    let cap = mk_geom("foot", GeomType::Capsule, 1, [0.03, 0.08, 0.0], -1);
+    let q_tread = [0.18, 0.0, 0.225, (0.5f64).sqrt(), 0.0, (0.5f64).sqrt(), 0.0];
+    check_fwd(
+        "bt_cap_tread",
+        true,
+        cap.clone(),
+        q_tread,
+        [0.2, 0.0, -0.3, 0.0, 0.1, 0.0],
+        true,
+    );
+
+    let ang = std::f64::consts::FRAC_PI_4;
+    let q_nosing = [
+        0.0,
+        0.0,
+        0.21,
+        (ang * 0.5).cos(),
+        0.0,
+        (ang * 0.5).sin(),
+        0.0,
+    ];
+    check_fwd(
+        "bt_cap_nosing",
+        false,
+        cap.clone(),
+        q_nosing,
+        [0.4, 0.0, -0.3, 0.0, 0.0, 0.0],
+        true,
+    );
+
+    // 3. High-speed interior push-out against vertical riser at x = 0.35.
+    let q_riser = [0.365, 0.0, 0.30, 1.0, 0.0, 0.0, 0.0];
+    check_fwd(
+        "bt_sph_riser",
+        true,
+        sph.clone(),
+        q_riser,
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        false,
+    );
+
+    // 4. Box (8 corners) on step 2.
+    let bx = mk_geom("crate", GeomType::Box, 1, [0.06, 0.06, 0.06], -1);
+    let q_box = [0.50, 0.0, 0.45, 0.99, 0.0, 0.1410673598, 0.0];
+    check_fwd(
+        "bt_box",
+        true,
+        bx,
+        q_box,
+        [0.1, 0.0, -0.3, 0.0, 0.0, 0.0],
+        true,
+    );
+
+    // 5. Cylinder (upright cap + rolling wheel).
+    let cyl = mk_geom("wheel", GeomType::Cylinder, 1, [0.08, 0.04, 0.0], -1);
+    let q_cyl_up = [0.18, 0.0, 0.235, 1.0, 0.0, 0.0, 0.0];
+    check_fwd(
+        "bt_cyl_up",
+        true,
+        cyl.clone(),
+        q_cyl_up,
+        [0.1, 0.0, -0.2, 0.0, 0.0, 0.0],
+        true,
+    );
+    let q_cyl_roll = [0.18, 0.0, 0.275, (0.5f64).sqrt(), (0.5f64).sqrt(), 0.0, 0.0];
+    check_fwd(
+        "bt_cyl_roll",
+        false,
+        cyl,
+        q_cyl_roll,
+        [0.4, 0.0, -0.2, 0.0, 2.0, 0.0],
+        true,
+    );
+
+    // 6. Fallback safety ground plane z = base_z (-0.05) far outside the box grid.
+    let q_far = [-5.0, 4.0, -0.01, 1.0, 0.0, 0.0, 0.0];
+    check_fwd(
+        "bt_base_z",
+        true,
+        sph,
+        q_far,
+        [0.0, 0.0, -0.5, 0.0, 0.0, 0.0],
+        true,
     );
 }

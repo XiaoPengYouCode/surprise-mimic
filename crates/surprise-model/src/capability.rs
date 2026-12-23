@@ -175,6 +175,10 @@ fn pair_supported(a: GeomType, b: GeomType) -> bool {
             | (GeomType::Box, GeomType::Box)
             | (GeomType::Box, GeomType::Mesh)
             | (GeomType::Mesh, GeomType::Mesh)
+            | (GeomType::Sphere, GeomType::BoxTerrain)
+            | (GeomType::Capsule, GeomType::BoxTerrain)
+            | (GeomType::Cylinder, GeomType::BoxTerrain)
+            | (GeomType::Box, GeomType::BoxTerrain)
     )
 }
 
@@ -355,12 +359,56 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                 | GeomType::Box
                 | GeomType::Cylinder
                 | GeomType::Mesh
+                | GeomType::BoxTerrain
         );
         if !supported && !geom.is_visual() {
             findings.push(
                 Finding::new("H14a", Status::Error, "unsupported collision geom type")
                     .with_value(format!("geom {i}: {:?}", geom.kind)),
             );
+        }
+        if geom.kind == GeomType::BoxTerrain && !geom.is_visual() {
+            if geom.body != 0 {
+                findings.push(
+                    Finding::new(
+                        "H14a",
+                        Status::Error,
+                        "box_terrain geom must be attached to static world body 0",
+                    )
+                    .with_value(format!("geom {i}: body={}", geom.body)),
+                );
+            }
+            match usize::try_from(geom.dataid)
+                .ok()
+                .and_then(|id| model.box_terrains.get(id))
+            {
+                None => {
+                    findings.push(
+                        Finding::new(
+                            "H14a",
+                            Status::Error,
+                            "box_terrain geom references an invalid box_terrains dataid",
+                        )
+                        .with_value(format!("geom {i}: dataid={}", geom.dataid)),
+                    );
+                }
+                Some(bt) => {
+                    let expected_ptr = bt.nx.saturating_mul(bt.ny).saturating_add(1);
+                    if bt.cell_ptr.len() != expected_ptr {
+                        findings.push(
+                            Finding::new(
+                                "H14a",
+                                Status::Error,
+                                "box_terrain CSR cell_ptr length must equal nx * ny + 1",
+                            )
+                            .with_value(format!(
+                                "geom {i}: cell_ptr.len()={} expected={expected_ptr}",
+                                bt.cell_ptr.len()
+                            )),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -385,6 +433,22 @@ pub fn check(model: &EngineModel, scope: Scope) -> Report {
                     )
                     .with_value(format!("pair {i}: {:?} vs {:?}", g1.kind, g2.kind)),
                 );
+            }
+            for &(gi, g) in &[(pair.geom1, g1), (pair.geom2, g2)] {
+                if g.kind == GeomType::BoxTerrain
+                    && usize::try_from(g.dataid)
+                        .map(|id| id >= model.box_terrains.len())
+                        .unwrap_or(true)
+                {
+                    findings.push(
+                        Finding::new(
+                            "H14a",
+                            Status::Error,
+                            "box_terrain geom references an invalid box_terrains dataid",
+                        )
+                        .with_value(format!("pair {i} geom {gi}: dataid={}", g.dataid)),
+                    );
+                }
             }
             if !matches!(pair.dim, 1 | 3 | 4 | 6) {
                 findings.push(

@@ -1,15 +1,49 @@
-//! Isaac Lab-aligned procedural heightfield terrain generator (`TerrainCfg`,
-//! `TerrainGeneratorCfg`, `SubTerrainCfg`).
+//! Isaac Lab-aligned procedural terrain generator (`TerrainCfg`, `TerrainGeneratorCfg`,
+//! `SubTerrainCfg`).
 //!
-//! Generates multi-tile curriculum heightfields (`Flat`, `RandomUniform`, `Wave`,
-//! `PyramidSloped`, `DiscreteObstacles`, `PyramidStairs`) that plug directly into
-//! `surprise_model::EngineModel::hfields` (Metal `ForestEngine` + CPU `surprise-sim`) and
-//! `ManagerBasedTask`'s terrain-aware reset, relative-height reward, and `HeightScan` sensor.
+//! Generates either multi-tile curriculum heightfields (`Flat`, `RandomUniform`, `Wave`,
+//! `PyramidSloped`, `DiscreteObstacles`) or exact 90° box-based stair terrains
+//! (`MeshPyramidStairs`, `MeshInvertedPyramidStairs`, `Flat`) that plug into physics engines,
+//! differentiable `TerrainSampler`, and BVH ray casting.
 
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// Individual procedural sub-terrain blueprint (mirrors Isaac Lab `Hf*TerrainCfg`).
+const DEFAULT_BASE_THICKNESS: f64 = 0.25;
+
+fn default_platform_width() -> f32 {
+    1.0
+}
+
+/// Exact 90° concentric box pyramid stairs rising to a central landing
+/// (`MeshPyramidStairsTerrainCfg`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshPyramidStairsTerrainCfg {
+    #[serde(default)]
+    pub border_width: f32,
+    pub step_height_range: [f32; 2],
+    pub step_width: f32,
+    #[serde(default = "default_platform_width")]
+    pub platform_width: f32,
+    #[serde(default)]
+    pub holes: bool,
+}
+
+/// Exact 90° concentric box inverted pyramid stairs descending to a central pit
+/// (`MeshInvertedPyramidStairsTerrainCfg`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshInvertedPyramidStairsTerrainCfg {
+    #[serde(default)]
+    pub border_width: f32,
+    pub step_height_range: [f32; 2],
+    pub step_width: f32,
+    #[serde(default = "default_platform_width")]
+    pub platform_width: f32,
+    #[serde(default)]
+    pub holes: bool,
+}
+
+/// Individual procedural sub-terrain blueprint (mirrors Isaac Lab `Hf*` / `Mesh*` terrain configs).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -39,13 +73,31 @@ pub enum SubTerrainCfg {
         num_obstacles: usize,
         platform_width: f32,
     },
-    /// Stepped pyramid stairs with a flat central landing (`HfPyramidStairsTerrainCfg`).
-    PyramidStairs {
-        step_height: f32,
-        step_width: f32,
-        platform_width: f32,
-        inverted: bool,
-    },
+    /// Exact 90° concentric box pyramid stairs (`MeshPyramidStairsTerrainCfg`).
+    MeshPyramidStairs(MeshPyramidStairsTerrainCfg),
+    /// Exact 90° concentric box inverted pyramid stairs (`MeshInvertedPyramidStairsTerrainCfg`).
+    MeshInvertedPyramidStairs(MeshInvertedPyramidStairsTerrainCfg),
+}
+
+impl SubTerrainCfg {
+    #[must_use]
+    pub fn is_mesh(&self) -> bool {
+        matches!(
+            self,
+            Self::MeshPyramidStairs(_) | Self::MeshInvertedPyramidStairs(_)
+        )
+    }
+
+    #[must_use]
+    pub fn is_hfield_only(&self) -> bool {
+        matches!(
+            self,
+            Self::RandomUniform { .. }
+                | Self::Wave { .. }
+                | Self::PyramidSloped { .. }
+                | Self::DiscreteObstacles { .. }
+        )
+    }
 }
 
 /// Named sub-terrain entry with sampling proportion inside [`TerrainGeneratorCfg`].
@@ -56,7 +108,7 @@ pub struct SubTerrainEntry {
     pub cfg: SubTerrainCfg,
 }
 
-/// Multi-tile curriculum heightfield generator configuration (`TerrainGeneratorCfg`).
+/// Multi-tile curriculum terrain generator configuration (`TerrainGeneratorCfg`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerrainGeneratorCfg {
     pub seed: u64,
@@ -66,7 +118,7 @@ pub struct TerrainGeneratorCfg {
     pub num_cols: usize,
     /// Physical `[size_x, size_y]` meters of each sub-terrain tile.
     pub tile_size: [f32; 2],
-    /// Grid cell spacing in meters (e.g., `0.08`–`0.10` m).
+    /// Grid cell spacing in meters (hfield resolution or box sampler raster resolution).
     pub horizontal_scale: f32,
     /// Flat safety border width in meters around the entire terrain grid.
     pub border_width: f32,
@@ -80,10 +132,10 @@ pub struct TerrainGeneratorCfg {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TerrainCfg {
-    /// Infinite flat ground plane at `z = 0` (zero heightfield overhead).
+    /// Infinite flat ground plane at `z = 0` (zero terrain overhead).
     #[default]
     Plane,
-    /// Procedurally generated multi-tile heightfield grid (`HField`).
+    /// Procedurally generated multi-tile terrain grid (`HeightField` or `Boxes`).
     Generator(TerrainGeneratorCfg),
 }
 
@@ -141,6 +193,7 @@ impl TerrainCfg {
         })
     }
 
+    /// Isaac Lab-aligned 90° box-based curriculum stairs mix (`stairs_up`, `stairs_down`, `flat`).
     #[must_use]
     pub fn stairs_locomotion() -> Self {
         Self::Generator(TerrainGeneratorCfg {
@@ -148,29 +201,33 @@ impl TerrainCfg {
             num_rows: 5,
             num_cols: 4,
             tile_size: [8.0, 8.0],
-            horizontal_scale: 0.08,
+            horizontal_scale: 0.02,
             border_width: 2.0,
             curriculum: true,
             sub_terrains: vec![
                 SubTerrainEntry {
                     name: "stairs_up".into(),
                     proportion: 0.50,
-                    cfg: SubTerrainCfg::PyramidStairs {
-                        step_height: 0.16,
-                        step_width: 0.32,
-                        platform_width: 2.0,
-                        inverted: true,
-                    },
+                    cfg: SubTerrainCfg::MeshInvertedPyramidStairs(
+                        MeshInvertedPyramidStairsTerrainCfg {
+                            border_width: 1.0,
+                            step_height_range: [0.00, 0.16],
+                            step_width: 0.32,
+                            platform_width: 2.0,
+                            holes: false,
+                        },
+                    ),
                 },
                 SubTerrainEntry {
                     name: "stairs_down".into(),
                     proportion: 0.35,
-                    cfg: SubTerrainCfg::PyramidStairs {
-                        step_height: 0.16,
+                    cfg: SubTerrainCfg::MeshPyramidStairs(MeshPyramidStairsTerrainCfg {
+                        border_width: 1.0,
+                        step_height_range: [0.00, 0.16],
                         step_width: 0.32,
                         platform_width: 2.0,
-                        inverted: false,
-                    },
+                        holes: false,
+                    }),
                 },
                 SubTerrainEntry {
                     name: "flat".into(),
@@ -284,6 +341,9 @@ impl TerrainCfg {
                 reason: "must specify at least one SubTerrainEntry".into(),
             });
         }
+        let min_tile = cfg.tile_size[0].min(cfg.tile_size[1]);
+        let mut has_hf = false;
+        let mut has_mesh = false;
         let mut prop_sum = 0.0f32;
         for entry in &cfg.sub_terrains {
             if entry.name.trim().is_empty() {
@@ -298,7 +358,47 @@ impl TerrainCfg {
                     reason: format!("proportion must be > 0 for `{}`", entry.name),
                 });
             }
+            match entry.cfg {
+                SubTerrainCfg::Flat => {}
+                SubTerrainCfg::RandomUniform { .. }
+                | SubTerrainCfg::Wave { .. }
+                | SubTerrainCfg::PyramidSloped { .. }
+                | SubTerrainCfg::DiscreteObstacles { .. } => {
+                    has_hf = true;
+                }
+                SubTerrainCfg::MeshPyramidStairs(m) => {
+                    has_mesh = true;
+                    validate_mesh_stairs(
+                        &entry.name,
+                        m.border_width,
+                        m.step_height_range,
+                        m.step_width,
+                        m.platform_width,
+                        min_tile,
+                        false,
+                    )?;
+                }
+                SubTerrainCfg::MeshInvertedPyramidStairs(m) => {
+                    has_mesh = true;
+                    validate_mesh_stairs(
+                        &entry.name,
+                        m.border_width,
+                        m.step_height_range,
+                        m.step_width,
+                        m.platform_width,
+                        min_tile,
+                        true,
+                    )?;
+                }
+            }
             prop_sum += entry.proportion;
+        }
+        if has_hf && has_mesh {
+            return Err(Error::InvalidConfig {
+                field: "terrain.sub_terrains",
+                reason: "cannot mix heightfield (Hf*) and box-mesh (Mesh*) sub-terrains in one generator"
+                    .into(),
+            });
         }
         if prop_sum <= 0.0 {
             return Err(Error::InvalidConfig {
@@ -309,7 +409,7 @@ impl TerrainCfg {
         Ok(())
     }
 
-    /// Generates a materialized [`GeneratedTerrain`] heightfield (`None` for [`TerrainCfg::Plane`]).
+    /// Generates a materialized [`GeneratedTerrain`] (`None` for [`TerrainCfg::Plane`]).
     pub fn generate(&self) -> Result<Option<GeneratedTerrain>> {
         self.validate()?;
         match self {
@@ -319,18 +419,116 @@ impl TerrainCfg {
     }
 }
 
-/// Materialized heightfield grid ready for both MuJoCo/`ForestEngine` (`HFieldData`)
-/// and differentiable `ManagerBasedTask` / `ObsManager` queries.
+fn validate_mesh_stairs(
+    name: &str,
+    border_width: f32,
+    step_height_range: [f32; 2],
+    step_width: f32,
+    platform_width: f32,
+    min_tile: f32,
+    inverted: bool,
+) -> Result<()> {
+    if !border_width.is_finite() || border_width < 0.0 {
+        return Err(Error::InvalidConfig {
+            field: "terrain.sub_terrains.border_width",
+            reason: format!("expected finite border_width >= 0 for `{name}`, got {border_width}"),
+        });
+    }
+    let [min_h, max_h] = step_height_range;
+    if !min_h.is_finite() || !max_h.is_finite() || min_h < 0.0 || min_h > max_h || max_h <= 0.0 {
+        return Err(Error::InvalidConfig {
+            field: "terrain.sub_terrains.step_height_range",
+            reason: format!(
+                "expected 0 <= min_h <= max_h and max_h > 0 for `{name}`, got {step_height_range:?}"
+            ),
+        });
+    }
+    if !step_width.is_finite() || step_width <= 0.0 {
+        return Err(Error::InvalidConfig {
+            field: "terrain.sub_terrains.step_width",
+            reason: format!("expected finite step_width > 0 for `{name}`, got {step_width}"),
+        });
+    }
+    if !platform_width.is_finite() || platform_width <= 0.0 {
+        return Err(Error::InvalidConfig {
+            field: "terrain.sub_terrains.platform_width",
+            reason: format!(
+                "expected finite platform_width > 0 for `{name}`, got {platform_width}"
+            ),
+        });
+    }
+    if 2.0 * border_width + platform_width >= min_tile {
+        return Err(Error::InvalidConfig {
+            field: "terrain.sub_terrains.platform_width",
+            reason: format!(
+                "expected 2*border_width + platform_width < min(tile_size) for `{name}`, got {} >= {}",
+                2.0 * border_width + platform_width,
+                min_tile
+            ),
+        });
+    }
+    if inverted && border_width <= 1e-6 && platform_width + 2.0 * step_width > min_tile {
+        return Err(Error::InvalidConfig {
+            field: "terrain.sub_terrains.step_width",
+            reason: format!(
+                "inverted mesh stairs with border_width == 0 require platform_width + 2*step_width <= min(tile_size) for `{name}`, got {} > {}",
+                platform_width + 2.0 * step_width,
+                min_tile
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Axis-aligned world-space box primitive (`pos` = center, `half_extents` = half-widths).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerrainBox {
+    pub pos: [f64; 3],
+    pub half_extents: [f64; 3],
+}
+
+impl TerrainBox {
+    /// Returns `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    #[must_use]
+    pub fn to_aabb(&self) -> [f64; 6] {
+        [
+            self.pos[0] - self.half_extents[0],
+            self.pos[1] - self.half_extents[1],
+            self.pos[2] - self.half_extents[2],
+            self.pos[0] + self.half_extents[0],
+            self.pos[1] + self.half_extents[1],
+            self.pos[2] + self.half_extents[2],
+        ]
+    }
+}
+
+/// Materialized terrain geometry representation.
+#[derive(Clone, Debug)]
+pub enum TerrainGeometry {
+    HeightField {
+        nrow: usize,
+        ncol: usize,
+        /// MuJoCo `hfield_size = [radius_x, radius_y, elevation_z, base_z]`.
+        size: [f64; 4],
+        /// World origin `[0, 0, min_z]` (`z_world = pos[2] + data[r,c] * size[2]`).
+        pos: [f64; 3],
+        /// Row-major (`nrow * ncol`) normalized elevations in `[0.0, 1.0]`.
+        data: Vec<f32>,
+    },
+    Boxes {
+        boxes: Vec<TerrainBox>,
+        half_extents_xy: [f64; 2],
+        min_z: f64,
+        max_z: f64,
+        sampler_resolution: f64,
+    },
+}
+
+/// Materialized terrain ready for physics engines, differentiable `TerrainSampler`,
+/// and BVH ray casting.
 #[derive(Clone, Debug)]
 pub struct GeneratedTerrain {
-    pub nrow: usize,
-    pub ncol: usize,
-    /// MuJoCo `hfield_size = [radius_x, radius_y, elevation_z, base_z]`.
-    pub size: [f64; 4],
-    /// World origin `[0, 0, min_z]` of the hfield geom (`z_world = pos[2] + data[r,c] * size[2]`).
-    pub pos: [f64; 3],
-    /// Row-major (`nrow * ncol`) normalized elevations in `[0.0, 1.0]`.
-    pub data: Vec<f32>,
+    pub geometry: TerrainGeometry,
     /// Tile-center spawn locations `[x, y, z_ground]` in world meters (`num_rows * num_cols`).
     pub spawns: Vec<[f64; 3]>,
 }
@@ -360,9 +558,415 @@ impl Rng {
     }
 }
 
+fn assign_col_types(cfg: &TerrainGeneratorCfg) -> Vec<usize> {
+    let total_prop: f32 = cfg.sub_terrains.iter().map(|s| s.proportion).sum();
+    let mut col_types = Vec::with_capacity(cfg.num_cols);
+    for c in 0..cfg.num_cols {
+        let frac = (c as f32 + 0.5) / (cfg.num_cols as f32);
+        let mut acc = 0.0f32;
+        let mut picked = 0usize;
+        for (idx, entry) in cfg.sub_terrains.iter().enumerate() {
+            acc += entry.proportion / total_prop;
+            if frac <= acc + 1e-6 {
+                picked = idx;
+                break;
+            }
+        }
+        col_types.push(picked);
+    }
+    col_types
+}
+
+fn box_from_bounds(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Option<TerrainBox> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dz = z1 - z0;
+    if dx <= 1e-9 || dy <= 1e-9 || dz <= 1e-9 {
+        return None;
+    }
+    Some(TerrainBox {
+        pos: [0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)],
+        half_extents: [0.5 * dx, 0.5 * dy, 0.5 * dz],
+    })
+}
+
+fn push_box(boxes: &mut Vec<TerrainBox>, x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) {
+    if let Some(b) = box_from_bounds(x0, x1, y0, y1, z0, z1) {
+        boxes.push(b);
+    }
+}
+
+fn compute_num_steps(sx: f64, sy: f64, bw: f64, pw: f64, sw: f64) -> usize {
+    let steps_x = ((sx - 2.0 * bw - pw) / (2.0 * sw)).floor().max(0.0) as usize;
+    let steps_y = ((sy - 2.0 * bw - pw) / (2.0 * sw)).floor().max(0.0) as usize;
+    steps_x.min(steps_y) + 1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hollow_ring(
+    boxes: &mut Vec<TerrainBox>,
+    ox0: f64,
+    ox1: f64,
+    oy0: f64,
+    oy1: f64,
+    ix0: f64,
+    ix1: f64,
+    iy0: f64,
+    iy1: f64,
+    z0: f64,
+    z1: f64,
+) {
+    push_box(boxes, ox0, ox1, iy1, oy1, z0, z1);
+    push_box(boxes, ox0, ox1, oy0, iy0, z0, z1);
+    push_box(boxes, ox0, ix0, iy0, iy1, z0, z1);
+    push_box(boxes, ix1, ox1, iy0, iy1, z0, z1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_pyramid_stairs_boxes(
+    boxes: &mut Vec<TerrainBox>,
+    m: MeshPyramidStairsTerrainCfg,
+    tx0: f64,
+    tx1: f64,
+    ty0: f64,
+    ty1: f64,
+    difficulty: f64,
+    z_bot_global: f64,
+) -> [f64; 3] {
+    let sx = tx1 - tx0;
+    let sy = ty1 - ty0;
+    let cx = 0.5 * (tx0 + tx1);
+    let cy = 0.5 * (ty0 + ty1);
+    let bw = f64::from(m.border_width);
+    let sw = f64::from(m.step_width);
+    let pw = f64::from(m.platform_width);
+    let sh = f64::from(m.step_height_range[0])
+        + difficulty * (f64::from(m.step_height_range[1]) - f64::from(m.step_height_range[0]));
+
+    push_box(boxes, tx0, tx1, ty0, ty1, z_bot_global, 0.0);
+    if sh <= 1e-6 {
+        return [cx, cy, 0.0];
+    }
+
+    let num_steps = compute_num_steps(sx, sy, bw, pw, sw);
+    for k in 0..num_steps {
+        let lx = sx - 2.0 * bw - 2.0 * (k as f64) * sw;
+        let ly = sy - 2.0 * bw - 2.0 * (k as f64) * sw;
+        let z0 = (k as f64) * sh;
+        let z1 = ((k + 1) as f64) * sh;
+        if m.holes {
+            let arm_x = pw.min(lx);
+            let arm_y = pw.min(ly);
+            push_box(
+                boxes,
+                cx - 0.5 * lx,
+                cx + 0.5 * lx,
+                cy - 0.5 * arm_y,
+                cy + 0.5 * arm_y,
+                z0,
+                z1,
+            );
+            push_box(
+                boxes,
+                cx - 0.5 * arm_x,
+                cx + 0.5 * arm_x,
+                cy + 0.5 * arm_y,
+                cy + 0.5 * ly,
+                z0,
+                z1,
+            );
+            push_box(
+                boxes,
+                cx - 0.5 * arm_x,
+                cx + 0.5 * arm_x,
+                cy - 0.5 * ly,
+                cy - 0.5 * arm_y,
+                z0,
+                z1,
+            );
+        } else {
+            push_box(
+                boxes,
+                cx - 0.5 * lx,
+                cx + 0.5 * lx,
+                cy - 0.5 * ly,
+                cy + 0.5 * ly,
+                z0,
+                z1,
+            );
+        }
+    }
+
+    [cx, cy, (num_steps as f64) * sh]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_inverted_pyramid_stairs_boxes(
+    boxes: &mut Vec<TerrainBox>,
+    m: MeshInvertedPyramidStairsTerrainCfg,
+    tx0: f64,
+    tx1: f64,
+    ty0: f64,
+    ty1: f64,
+    difficulty: f64,
+    z_bot_flat: f64,
+) -> [f64; 3] {
+    let sx = tx1 - tx0;
+    let sy = ty1 - ty0;
+    let cx = 0.5 * (tx0 + tx1);
+    let cy = 0.5 * (ty0 + ty1);
+    let bw = f64::from(m.border_width);
+    let sw = f64::from(m.step_width);
+    let pw = f64::from(m.platform_width);
+    let sh = f64::from(m.step_height_range[0])
+        + difficulty * (f64::from(m.step_height_range[1]) - f64::from(m.step_height_range[0]));
+
+    if sh <= 1e-6 {
+        push_box(boxes, tx0, tx1, ty0, ty1, z_bot_flat, 0.0);
+        return [cx, cy, 0.0];
+    }
+
+    let num_steps = compute_num_steps(sx, sy, bw, pw, sw);
+    let z_bot = z_bot_flat;
+    let has_border = bw > 1e-9;
+
+    if has_border {
+        push_hollow_ring(
+            boxes,
+            tx0,
+            tx1,
+            ty0,
+            ty1,
+            tx0 + bw,
+            tx1 - bw,
+            ty0 + bw,
+            ty1 - bw,
+            z_bot,
+            0.0,
+        );
+    }
+
+    for k in 0..num_steps.saturating_sub(1) {
+        let ox0 = tx0 + bw + (k as f64) * sw;
+        let ox1 = tx1 - bw - (k as f64) * sw;
+        let oy0 = ty0 + bw + (k as f64) * sw;
+        let oy1 = ty1 - bw - (k as f64) * sw;
+        let ix0 = ox0 + sw;
+        let ix1 = ox1 - sw;
+        let iy0 = oy0 + sw;
+        let iy1 = oy1 - sw;
+        let z_top = if has_border {
+            -((k + 1) as f64) * sh
+        } else {
+            -(k as f64) * sh
+        };
+        if m.holes {
+            let arm_x = pw.min(ix1 - ix0);
+            let arm_y = pw.min(iy1 - iy0);
+            push_box(
+                boxes,
+                cx - 0.5 * arm_x,
+                cx + 0.5 * arm_x,
+                iy1,
+                oy1,
+                z_bot,
+                z_top,
+            );
+            push_box(
+                boxes,
+                cx - 0.5 * arm_x,
+                cx + 0.5 * arm_x,
+                oy0,
+                iy0,
+                z_bot,
+                z_top,
+            );
+            push_box(
+                boxes,
+                ox0,
+                ix0,
+                cy - 0.5 * arm_y,
+                cy + 0.5 * arm_y,
+                z_bot,
+                z_top,
+            );
+            push_box(
+                boxes,
+                ix1,
+                ox1,
+                cy - 0.5 * arm_y,
+                cy + 0.5 * arm_y,
+                z_bot,
+                z_top,
+            );
+        } else {
+            push_hollow_ring(boxes, ox0, ox1, oy0, oy1, ix0, ix1, iy0, iy1, z_bot, z_top);
+        }
+    }
+
+    let inset = bw + ((num_steps - 1) as f64) * sw;
+    let center_z = if has_border {
+        -(num_steps as f64) * sh
+    } else {
+        -((num_steps - 1) as f64) * sh
+    };
+    push_box(
+        boxes,
+        tx0 + inset,
+        tx1 - inset,
+        ty0 + inset,
+        ty1 - inset,
+        z_bot,
+        center_z,
+    );
+
+    [cx, cy, center_z]
+}
+
 impl GeneratedTerrain {
     #[must_use]
     pub fn generate(cfg: &TerrainGeneratorCfg) -> Self {
+        if cfg.sub_terrains.iter().any(|entry| entry.cfg.is_mesh()) {
+            Self::generate_boxes(cfg)
+        } else {
+            Self::generate_heightfield(cfg)
+        }
+    }
+
+    fn generate_boxes(cfg: &TerrainGeneratorCfg) -> Self {
+        let sx = f64::from(cfg.tile_size[0]);
+        let sy = f64::from(cfg.tile_size[1]);
+        let grid_bw = f64::from(cfg.border_width);
+        let grid_x = (cfg.num_cols as f64) * sx;
+        let grid_y = (cfg.num_rows as f64) * sy;
+        let half_gx = 0.5 * grid_x;
+        let half_gy = 0.5 * grid_y;
+        let rx = half_gx + grid_bw;
+        let ry = half_gy + grid_bw;
+
+        let col_types = assign_col_types(cfg);
+
+        let mut z_bot_global = -DEFAULT_BASE_THICKNESS;
+        for tr in 0..cfg.num_rows {
+            let difficulty = if cfg.curriculum {
+                (tr as f64 + 1.0) / (cfg.num_rows as f64)
+            } else {
+                1.0
+            };
+            for &col_idx in &col_types {
+                if let SubTerrainCfg::MeshInvertedPyramidStairs(m) = cfg.sub_terrains[col_idx].cfg {
+                    let sh = f64::from(m.step_height_range[0])
+                        + difficulty
+                            * (f64::from(m.step_height_range[1])
+                                - f64::from(m.step_height_range[0]));
+                    if sh > 1e-6 {
+                        let num_steps = compute_num_steps(
+                            sx,
+                            sy,
+                            f64::from(m.border_width),
+                            f64::from(m.platform_width),
+                            f64::from(m.step_width),
+                        );
+                        let z_bot = -(num_steps as f64) * sh - DEFAULT_BASE_THICKNESS;
+                        z_bot_global = z_bot_global.min(z_bot);
+                    }
+                }
+            }
+        }
+
+        let mut boxes = Vec::new();
+        let mut spawns = Vec::with_capacity(cfg.num_rows * cfg.num_cols);
+
+        for tr in 0..cfg.num_rows {
+            let difficulty = if cfg.curriculum {
+                (tr as f64 + 1.0) / (cfg.num_rows as f64)
+            } else {
+                1.0
+            };
+            let ty0 = -half_gy + (tr as f64) * sy;
+            let ty1 = ty0 + sy;
+            for (tc, &col_idx) in col_types.iter().enumerate() {
+                let tx0 = -half_gx + (tc as f64) * sx;
+                let tx1 = tx0 + sx;
+                let spawn = match cfg.sub_terrains[col_idx].cfg {
+                    SubTerrainCfg::MeshPyramidStairs(m) => generate_pyramid_stairs_boxes(
+                        &mut boxes,
+                        m,
+                        tx0,
+                        tx1,
+                        ty0,
+                        ty1,
+                        difficulty,
+                        z_bot_global,
+                    ),
+                    SubTerrainCfg::MeshInvertedPyramidStairs(m) => {
+                        generate_inverted_pyramid_stairs_boxes(
+                            &mut boxes,
+                            m,
+                            tx0,
+                            tx1,
+                            ty0,
+                            ty1,
+                            difficulty,
+                            z_bot_global,
+                        )
+                    }
+                    SubTerrainCfg::Flat => {
+                        push_box(&mut boxes, tx0, tx1, ty0, ty1, z_bot_global, 0.0);
+                        [0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1), 0.0]
+                    }
+                    SubTerrainCfg::RandomUniform { .. }
+                    | SubTerrainCfg::Wave { .. }
+                    | SubTerrainCfg::PyramidSloped { .. }
+                    | SubTerrainCfg::DiscreteObstacles { .. } => {
+                        push_box(&mut boxes, tx0, tx1, ty0, ty1, z_bot_global, 0.0);
+                        [0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1), 0.0]
+                    }
+                };
+                spawns.push(spawn);
+            }
+        }
+
+        if grid_bw > 1e-9 {
+            push_hollow_ring(
+                &mut boxes,
+                -rx,
+                rx,
+                -ry,
+                ry,
+                -half_gx,
+                half_gx,
+                -half_gy,
+                half_gy,
+                z_bot_global,
+                0.0,
+            );
+        }
+
+        let min_z = boxes
+            .iter()
+            .map(|b| b.pos[2] - b.half_extents[2])
+            .fold(f64::INFINITY, f64::min)
+            .min(0.0);
+        let max_z = boxes
+            .iter()
+            .map(|b| b.pos[2] + b.half_extents[2])
+            .fold(f64::NEG_INFINITY, f64::max)
+            .max(0.0);
+
+        Self {
+            geometry: TerrainGeometry::Boxes {
+                boxes,
+                half_extents_xy: [rx, ry],
+                min_z,
+                max_z,
+                sampler_resolution: f64::from(cfg.horizontal_scale),
+            },
+            spawns,
+        }
+    }
+
+    fn generate_heightfield(cfg: &TerrainGeneratorCfg) -> Self {
         let hs = f64::from(cfg.horizontal_scale);
         let tile_nx = ((f64::from(cfg.tile_size[0]) / hs).round() as usize).max(4);
         let tile_ny = ((f64::from(cfg.tile_size[1]) / hs).round() as usize).max(4);
@@ -374,21 +978,7 @@ impl GeneratedTerrain {
         let ry = 0.5 * ((nrow - 1) as f64) * hs;
 
         let mut heights = vec![0.0f64; nrow * ncol];
-        let total_prop: f32 = cfg.sub_terrains.iter().map(|s| s.proportion).sum();
-        let mut col_types = Vec::with_capacity(cfg.num_cols);
-        for c in 0..cfg.num_cols {
-            let frac = (c as f32 + 0.5) / (cfg.num_cols as f32);
-            let mut acc = 0.0f32;
-            let mut picked = 0usize;
-            for (idx, entry) in cfg.sub_terrains.iter().enumerate() {
-                acc += entry.proportion / total_prop;
-                if frac <= acc + 1e-6 {
-                    picked = idx;
-                    break;
-                }
-            }
-            col_types.push(picked);
-        }
+        let col_types = assign_col_types(cfg);
 
         let mut rng = Rng::new(cfg.seed);
         let mut spawns = Vec::with_capacity(cfg.num_rows * cfg.num_cols);
@@ -400,12 +990,11 @@ impl GeneratedTerrain {
                 1.0
             };
             let r0 = border_cells + tr * tile_ny;
-            for tc in 0..cfg.num_cols {
+            for (tc, &col_idx) in col_types.iter().enumerate() {
                 let c0 = border_cells + tc * tile_nx;
-                let sub = cfg.sub_terrains[col_types[tc]].cfg;
+                let sub = cfg.sub_terrains[col_idx].cfg;
                 let tile =
                     generate_sub_terrain(sub, tile_ny, tile_nx, hs as f32, difficulty, &mut rng);
-                // Smoothly blend 2 cells at tile boundaries to prevent sharp cliff seams between tiles.
                 for dr in 0..tile_ny {
                     for dc in 0..tile_nx {
                         let edge_r = dr.min(tile_ny - 1 - dr);
@@ -439,11 +1028,13 @@ impl GeneratedTerrain {
             .collect();
 
         let mut terrain = Self {
-            nrow,
-            ncol,
-            size: [rx, ry, elev_z, 0.25],
-            pos: [0.0, 0.0, min_z],
-            data,
+            geometry: TerrainGeometry::HeightField {
+                nrow,
+                ncol,
+                size: [rx, ry, elev_z, DEFAULT_BASE_THICKNESS],
+                pos: [0.0, 0.0, min_z],
+                data,
+            },
             spawns,
         };
         for i in 0..terrain.spawns.len() {
@@ -453,36 +1044,81 @@ impl GeneratedTerrain {
         terrain
     }
 
-    /// Exact triangle-interpolated world surface height at `(x, y)`, matching
-    /// `surprise-sim::collision::sample_hfield` and Metal `sample_hfield_gpu`.
+    /// Returns borrowed heightfield components if this terrain is a heightfield.
+    #[must_use]
+    pub fn as_hfield(&self) -> Option<(usize, usize, [f64; 4], [f64; 3], &[f32])> {
+        match &self.geometry {
+            TerrainGeometry::HeightField {
+                nrow,
+                ncol,
+                size,
+                pos,
+                data,
+            } => Some((*nrow, *ncol, *size, *pos, data.as_slice())),
+            TerrainGeometry::Boxes { .. } => None,
+        }
+    }
+
+    /// Returns the world-space boxes if this terrain is box-based.
+    #[must_use]
+    pub fn as_boxes(&self) -> Option<&[TerrainBox]> {
+        match &self.geometry {
+            TerrainGeometry::Boxes { boxes, .. } => Some(boxes.as_slice()),
+            TerrainGeometry::HeightField { .. } => None,
+        }
+    }
+
+    /// Exact world surface height at `(x, y)`:
+    /// triangle-interpolated for heightfields (matching `sample_hfield` / `sample_hfield_gpu`),
+    /// or maximum top face among boxes covering `(x, y)` for box terrains.
     #[must_use]
     pub fn sample_height(&self, x: f64, y: f64) -> f64 {
-        let rx = self.size[0].max(1e-12);
-        let ry = self.size[1].max(1e-12);
-        let elev_z = self.size[2];
-        if self.nrow < 2 || self.ncol < 2 {
-            return self.pos[2];
+        match &self.geometry {
+            TerrainGeometry::HeightField {
+                nrow,
+                ncol,
+                size,
+                pos,
+                data,
+            } => {
+                let rx = size[0].max(1e-12);
+                let ry = size[1].max(1e-12);
+                let elev_z = size[2];
+                if *nrow < 2 || *ncol < 2 {
+                    return pos[2];
+                }
+                let lx = x.clamp(-rx, rx);
+                let ly = y.clamp(-ry, ry);
+                let dx = (2.0 * rx) / ((*ncol - 1) as f64);
+                let dy = (2.0 * ry) / ((*nrow - 1) as f64);
+                let fx = ((lx + rx) / dx).clamp(0.0, (*ncol - 1) as f64 - 1e-9);
+                let fy = ((ly + ry) / dy).clamp(0.0, (*nrow - 1) as f64 - 1e-9);
+                let c = (fx as usize).min(*ncol - 2);
+                let r = (fy as usize).min(*nrow - 2);
+                let u = fx - (c as f64);
+                let v = fy - (r as f64);
+                let z00 = f64::from(data[r * *ncol + c]) * elev_z;
+                let z10 = f64::from(data[r * *ncol + c + 1]) * elev_z;
+                let z01 = f64::from(data[(r + 1) * *ncol + c]) * elev_z;
+                let z11 = f64::from(data[(r + 1) * *ncol + c + 1]) * elev_z;
+                let z_loc = if u >= v {
+                    z00 + u * (z10 - z00) + v * (z11 - z10)
+                } else {
+                    z00 + u * (z11 - z01) + v * (z01 - z00)
+                };
+                pos[2] + z_loc
+            }
+            TerrainGeometry::Boxes { boxes, min_z, .. } => {
+                let mut best: Option<f64> = None;
+                for b in boxes {
+                    let [x0, y0, _, x1, y1, z1] = b.to_aabb();
+                    if x >= x0 && x <= x1 && y >= y0 && y <= y1 {
+                        best = Some(best.map_or(z1, |cur| cur.max(z1)));
+                    }
+                }
+                best.unwrap_or(*min_z)
+            }
         }
-        let lx = x.clamp(-rx, rx);
-        let ly = y.clamp(-ry, ry);
-        let dx = (2.0 * rx) / ((self.ncol - 1) as f64);
-        let dy = (2.0 * ry) / ((self.nrow - 1) as f64);
-        let fx = ((lx + rx) / dx).clamp(0.0, (self.ncol - 1) as f64 - 1e-9);
-        let fy = ((ly + ry) / dy).clamp(0.0, (self.nrow - 1) as f64 - 1e-9);
-        let c = (fx as usize).min(self.ncol - 2);
-        let r = (fy as usize).min(self.nrow - 2);
-        let u = fx - (c as f64);
-        let v = fy - (r as f64);
-        let z00 = f64::from(self.data[r * self.ncol + c]) * elev_z;
-        let z10 = f64::from(self.data[r * self.ncol + c + 1]) * elev_z;
-        let z01 = f64::from(self.data[(r + 1) * self.ncol + c]) * elev_z;
-        let z11 = f64::from(self.data[(r + 1) * self.ncol + c + 1]) * elev_z;
-        let z_loc = if u >= v {
-            z00 + u * (z10 - z00) + v * (z11 - z10)
-        } else {
-            z00 + u * (z11 - z01) + v * (z01 - z00)
-        };
-        self.pos[2] + z_loc
     }
 }
 
@@ -498,7 +1134,9 @@ fn generate_sub_terrain(
     let sx = (nx as f32) * hs;
     let sy = (ny as f32) * hs;
     match cfg {
-        SubTerrainCfg::Flat => {}
+        SubTerrainCfg::Flat
+        | SubTerrainCfg::MeshPyramidStairs(_)
+        | SubTerrainCfg::MeshInvertedPyramidStairs(_) => {}
         SubTerrainCfg::RandomUniform {
             min_height,
             max_height,
@@ -604,29 +1242,6 @@ fn generate_sub_terrain(
                 }
             }
         }
-        SubTerrainCfg::PyramidStairs {
-            step_height,
-            step_width,
-            platform_width,
-            inverted,
-        } => {
-            let sh = step_height * difficulty;
-            let sw = step_width.max(hs);
-            let sign = if inverted { -1.0 } else { 1.0 };
-            let half_p = 0.5 * platform_width;
-            let half_x = 0.5 * sx;
-            let half_y = 0.5 * sy;
-            let max_steps = (((half_x.min(half_y) - half_p).max(0.0)) / sw).floor();
-            for r in 0..ny {
-                let y = ((r as f32) * hs - half_y).abs();
-                for c in 0..nx {
-                    let x = ((c as f32) * hs - half_x).abs();
-                    let dist = (x.max(y) - half_p).max(0.0);
-                    let step_idx = (dist / sw).floor().min(max_steps);
-                    out[r * nx + c] = (max_steps - step_idx) * sh * sign;
-                }
-            }
-        }
     }
     out
 }
@@ -634,6 +1249,30 @@ fn generate_sub_terrain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_boxes_non_overlapping(boxes: &[TerrainBox]) {
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(
+                a.half_extents.iter().all(|&h| h.is_finite() && h > 0.0),
+                "invalid half_extents on box {i}: {a:?}"
+            );
+            assert!(
+                a.pos.iter().all(|&p| p.is_finite()),
+                "invalid pos on box {i}: {a:?}"
+            );
+            let aa = a.to_aabb();
+            for (j, b) in boxes.iter().enumerate().skip(i + 1) {
+                let bb = b.to_aabb();
+                let ox = aa[3].min(bb[3]) - aa[0].max(bb[0]);
+                let oy = aa[4].min(bb[4]) - aa[1].max(bb[1]);
+                let oz = aa[5].min(bb[5]) - aa[2].max(bb[2]);
+                assert!(
+                    ox <= 1e-9 || oy <= 1e-9 || oz <= 1e-9,
+                    "boxes {i} and {j} overlap: a={aa:?}, b={bb:?}, overlap=({ox}, {oy}, {oz})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn rough_terrain_presets_generate_valid_reproducible_heightfields() -> Result<()> {
@@ -643,21 +1282,183 @@ mod tests {
         ] {
             let t1 = preset.generate()?.expect("generator produces heightfield");
             let t2 = preset.generate()?.expect("generator produces heightfield");
-            assert_eq!(t1.nrow, t2.nrow);
-            assert_eq!(t1.ncol, t2.ncol);
-            assert_eq!(t1.data, t2.data);
+            let (nr1, nc1, s1, _, d1) = t1.as_hfield().expect("expected heightfield");
+            let (nr2, nc2, _, _, d2) = t2.as_hfield().expect("expected heightfield");
+            assert_eq!(nr1, nr2);
+            assert_eq!(nc1, nc2);
+            assert_eq!(d1, d2);
             assert_eq!(t1.spawns.len(), 16);
-            assert!(t1.size[2] > 0.05, "expected non-trivial elevation range");
-            assert!(
-                t1.data
-                    .iter()
-                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            );
+            assert!(s1[2] > 0.05, "expected non-trivial elevation range");
+            assert!(d1.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
             for sp in &t1.spawns {
                 let sampled = t1.sample_height(sp[0], sp[1]);
                 assert!((sampled - sp[2]).abs() < 1e-12);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stairs_locomotion_generates_watertight_non_overlapping_boxes() -> Result<()> {
+        let terrain = TerrainCfg::stairs_locomotion()
+            .generate()?
+            .expect("stairs_locomotion produces boxes");
+        let TerrainGeometry::Boxes {
+            ref boxes,
+            half_extents_xy,
+            min_z,
+            max_z,
+            sampler_resolution,
+        } = terrain.geometry
+        else {
+            panic!("expected TerrainGeometry::Boxes");
+        };
+        // 10 stairs_up * 29 + 5 stairs_down * 8 + 5 flat * 1 + 4 outer border = 339
+        assert_eq!(boxes.len(), 339);
+        assert_eq!(terrain.spawns.len(), 20);
+        assert_eq!(half_extents_xy, [18.0, 22.0]);
+        assert!((sampler_resolution - 0.02).abs() < 1e-9);
+        let max_sh = f64::from(0.16f32);
+        assert!((max_z - 7.0 * max_sh).abs() < 1e-9);
+        assert!((min_z - (-7.0 * max_sh - DEFAULT_BASE_THICKNESS)).abs() < 1e-9);
+
+        assert_boxes_non_overlapping(boxes);
+
+        for (idx, sp) in terrain.spawns.iter().enumerate() {
+            let tr = idx / 4;
+            let tc = idx % 4;
+            let diff = (tr as f64 + 1.0) / 5.0;
+            let sh = diff * max_sh;
+            let expected_z = match tc {
+                0 | 1 => -7.0 * sh,
+                2 => 7.0 * sh,
+                3 => 0.0,
+                _ => unreachable!(),
+            };
+            assert!(
+                (sp[2] - expected_z).abs() < 1e-12,
+                "row={tr} col={tc}: spawn z {} != expected {expected_z}",
+                sp[2]
+            );
+            let sampled = terrain.sample_height(sp[0], sp[1]);
+            assert!(
+                (sampled - sp[2]).abs() < 1e-12,
+                "row={tr} col={tc}: sampled {sampled} != spawn {}",
+                sp[2]
+            );
+        }
+
+        // Verify sharp 90° step drop on row 4, col 2 (stairs_down, sh = 0.16, top half-width = 1.08).
+        let sp_down = terrain.spawns[4 * 4 + 2];
+        let z_inner = terrain.sample_height(sp_down[0] + 1.07, sp_down[1]);
+        let z_outer = terrain.sample_height(sp_down[0] + 1.09, sp_down[1]);
+        assert!((z_inner - 7.0 * max_sh).abs() < 1e-12);
+        assert!((z_outer - 6.0 * max_sh).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_stairs_variants_holes_zero_border_and_validation() -> Result<()> {
+        // Zero border inverted stairs + holes enabled for both types.
+        let cfg = TerrainCfg::Generator(TerrainGeneratorCfg {
+            seed: 7,
+            num_rows: 1,
+            num_cols: 2,
+            tile_size: [6.0, 6.0],
+            horizontal_scale: 0.02,
+            border_width: 0.0,
+            curriculum: false,
+            sub_terrains: vec![
+                SubTerrainEntry {
+                    name: "up_holes".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::MeshInvertedPyramidStairs(
+                        MeshInvertedPyramidStairsTerrainCfg {
+                            border_width: 0.0,
+                            step_height_range: [0.10, 0.15],
+                            step_width: 0.40,
+                            platform_width: 1.6,
+                            holes: true,
+                        },
+                    ),
+                },
+                SubTerrainEntry {
+                    name: "down_holes".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::MeshPyramidStairs(MeshPyramidStairsTerrainCfg {
+                        border_width: 0.5,
+                        step_height_range: [0.10, 0.15],
+                        step_width: 0.40,
+                        platform_width: 1.6,
+                        holes: true,
+                    }),
+                },
+            ],
+        });
+        let terrain = cfg.generate()?.expect("boxes");
+        let boxes = terrain.as_boxes().expect("expected boxes");
+        assert_boxes_non_overlapping(boxes);
+        for sp in &terrain.spawns {
+            assert!((terrain.sample_height(sp[0], sp[1]) - sp[2]).abs() < 1e-12);
+        }
+        // With border_width = 0.0, outer edge of inverted stairs tile (col 0: x in [-6, 0]) is at z = 0.
+        assert!((terrain.sample_height(-5.9, 0.0) - 0.0).abs() < 1e-12);
+
+        // Mixing Hf* and Mesh* must be rejected.
+        let mixed = TerrainCfg::Generator(TerrainGeneratorCfg {
+            seed: 1,
+            num_rows: 1,
+            num_cols: 2,
+            tile_size: [8.0, 8.0],
+            horizontal_scale: 0.05,
+            border_width: 1.0,
+            curriculum: false,
+            sub_terrains: vec![
+                SubTerrainEntry {
+                    name: "wave".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::Wave {
+                        amplitude: 0.05,
+                        num_waves: 2.0,
+                    },
+                },
+                SubTerrainEntry {
+                    name: "stairs".into(),
+                    proportion: 0.5,
+                    cfg: SubTerrainCfg::MeshPyramidStairs(MeshPyramidStairsTerrainCfg {
+                        border_width: 1.0,
+                        step_height_range: [0.05, 0.15],
+                        step_width: 0.30,
+                        platform_width: 2.0,
+                        holes: false,
+                    }),
+                },
+            ],
+        });
+        assert!(mixed.validate().is_err());
+
+        // Invalid platform + border exceeding tile_size must be rejected.
+        let bad_width = TerrainCfg::Generator(TerrainGeneratorCfg {
+            seed: 1,
+            num_rows: 1,
+            num_cols: 1,
+            tile_size: [4.0, 4.0],
+            horizontal_scale: 0.05,
+            border_width: 1.0,
+            curriculum: false,
+            sub_terrains: vec![SubTerrainEntry {
+                name: "too_wide".into(),
+                proportion: 1.0,
+                cfg: SubTerrainCfg::MeshPyramidStairs(MeshPyramidStairsTerrainCfg {
+                    border_width: 1.0,
+                    step_height_range: [0.05, 0.15],
+                    step_width: 0.30,
+                    platform_width: 2.0,
+                    holes: false,
+                }),
+            }],
+        });
+        assert!(bad_width.validate().is_err());
         Ok(())
     }
 }

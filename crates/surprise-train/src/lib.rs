@@ -31,12 +31,12 @@ use surprise_lab::envs::{
     EnvBuildOptions, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, PhysicsBackend, VecEnv,
 };
 use surprise_lab::managers::CustomTerms;
-use surprise_lab::terrains::GeneratedTerrain;
+use surprise_lab::terrains::{GeneratedTerrain, TerrainGeometry};
 use surprise_layout::Layout;
 use surprise_mimic::base_policy::BeniOnnxBase;
 use surprise_mimic::motion::MotionLibrary;
 use surprise_mimic::tracking_env_cfg::build_mimic_env_options;
-use surprise_model::{EngineModel, GeomType, HFieldData, RobotProfile};
+use surprise_model::{BoxTerrainData, EngineModel, GeomType, HFieldData, RobotProfile};
 use surprise_po::{ActionKind, ActionLayout, PolicySpec};
 
 /// Robot and task selection for training, evaluation, and recording.
@@ -414,7 +414,7 @@ fn build_shared_runtime(
     robot.runner_overrides.apply_env(&mut env_cfg)?;
     normalize_control_substeps(&mut engine_model, env_cfg.sim.control_dt)?;
     if let Some(terrain) = env_cfg.terrain.generate()? {
-        inject_hfield_terrain(&mut engine_model, &terrain)?;
+        inject_terrain(&mut engine_model, &terrain)?;
     }
     if let Some(p) = &profile {
         p.apply_cameras_to_model(&mut engine_model)?;
@@ -600,28 +600,61 @@ pub(crate) fn build_env_runtime(
     Ok((device, env))
 }
 
-fn inject_hfield_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Result<()> {
+fn inject_terrain(model: &mut EngineModel, terrain: &GeneratedTerrain) -> Result<()> {
     let floor = model
         .geoms
         .iter_mut()
         .find(|g| g.body == 0 && g.kind == GeomType::Plane)
         .ok_or_else(|| {
-            Error::Invalid(
-                "cannot inject heightfield terrain: model has no world Plane floor".into(),
-            )
+            Error::Invalid("cannot inject terrain: model has no world Plane floor".into())
         })?;
-    let hf_id = model.hfields.len();
-    model.hfields.push(HFieldData {
-        name: "terrain_hfield".into(),
-        nrow: terrain.nrow,
-        ncol: terrain.ncol,
-        size: terrain.size,
-        data: terrain.data.iter().map(|&v| f64::from(v)).collect(),
-    });
-    floor.kind = GeomType::Hfield;
-    floor.dataid = i32::try_from(hf_id)?;
-    floor.pos = terrain.pos;
-    floor.quat = [1.0, 0.0, 0.0, 0.0];
-    floor.size = [terrain.size[0], terrain.size[1], terrain.size[2]];
+    match &terrain.geometry {
+        TerrainGeometry::HeightField {
+            nrow,
+            ncol,
+            size,
+            pos,
+            data,
+        } => {
+            let hf_id = model.hfields.len();
+            model.hfields.push(HFieldData {
+                name: "terrain_hfield".into(),
+                nrow: *nrow,
+                ncol: *ncol,
+                size: *size,
+                data: data.iter().map(|&v| f64::from(v)).collect(),
+            });
+            floor.kind = GeomType::Hfield;
+            floor.dataid = i32::try_from(hf_id)?;
+            floor.pos = *pos;
+            floor.quat = [1.0, 0.0, 0.0, 0.0];
+            floor.size = [size[0], size[1], size[2]];
+        }
+        TerrainGeometry::Boxes {
+            boxes,
+            half_extents_xy,
+            min_z,
+            max_z,
+            ..
+        } => {
+            let bt_id = model.box_terrains.len();
+            let aabbs: Vec<[f64; 6]> = boxes.iter().map(|b| b.to_aabb()).collect();
+            model.box_terrains.push(BoxTerrainData::from_aabbs(
+                "terrain_boxes",
+                aabbs,
+                0.5,
+                min_z - 0.5,
+            ));
+            floor.kind = GeomType::BoxTerrain;
+            floor.dataid = i32::try_from(bt_id)?;
+            floor.pos = [0.0, 0.0, 0.0];
+            floor.quat = [1.0, 0.0, 0.0, 0.0];
+            floor.size = [
+                half_extents_xy[0],
+                half_extents_xy[1],
+                (max_z - min_z).max(1.0),
+            ];
+        }
+    }
     Ok(())
 }

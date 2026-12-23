@@ -154,6 +154,7 @@ fn build_minimal_engine_model() -> Result<EngineModel, Box<dyn std::error::Error
         mujoco_version: "3.0".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),

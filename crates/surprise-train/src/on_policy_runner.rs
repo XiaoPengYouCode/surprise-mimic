@@ -3065,17 +3065,54 @@ fn record_impl(
     }
 
     if let Some(terrain) = env.generated_terrain() {
-        put_json(
-            &output.join("terrain.json"),
-            &json!({
-                "nrow": terrain.nrow,
-                "ncol": terrain.ncol,
-                "size": terrain.size,
-                "pos": terrain.pos,
+        let terrain_json = match &terrain.geometry {
+            surprise_lab::terrains::TerrainGeometry::HeightField {
+                nrow,
+                ncol,
+                size,
+                pos,
+                data,
+            } => json!({
+                "kind": "hfield",
+                "nrow": nrow,
+                "ncol": ncol,
+                "size": size,
+                "pos": pos,
                 "spawns": terrain.spawns,
-                "data": terrain.data,
+                "data": data,
             }),
-        )?;
+            surprise_lab::terrains::TerrainGeometry::Boxes {
+                boxes,
+                half_extents_xy,
+                min_z,
+                max_z,
+                ..
+            } => {
+                let packed: Vec<[f64; 6]> = boxes
+                    .iter()
+                    .map(|b| {
+                        [
+                            b.pos[0],
+                            b.pos[1],
+                            b.pos[2],
+                            b.half_extents[0],
+                            b.half_extents[1],
+                            b.half_extents[2],
+                        ]
+                    })
+                    .collect();
+                json!({
+                    "kind": "boxes",
+                    "boxes": packed,
+                    "half_extents_xy": half_extents_xy,
+                    "base_z": min_z - 0.5,
+                    "min_z": min_z,
+                    "max_z": max_z,
+                    "spawns": terrain.spawns,
+                })
+            }
+        };
+        put_json(&output.join("terrain.json"), &terrain_json)?;
     }
 
     for (clip_name, cmds, tile_override, triggers) in sequences {

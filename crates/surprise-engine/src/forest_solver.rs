@@ -39,6 +39,7 @@ const GEOM_CYLINDER: u32 = 4;
 const GEOM_ELLIPSOID: u32 = 5;
 const GEOM_MESH: u32 = 6;
 const GEOM_HFIELD: u32 = 7;
+const GEOM_BOX_TERRAIN: u32 = 8;
 
 fn geom_kind_tag(kind: GeomType) -> u32 {
     match kind {
@@ -51,6 +52,7 @@ fn geom_kind_tag(kind: GeomType) -> u32 {
         GeomType::Mesh => GEOM_MESH,
         GeomType::Hfield => GEOM_HFIELD,
         GeomType::Sdf => GEOM_MESH,
+        GeomType::BoxTerrain => GEOM_BOX_TERRAIN,
     }
 }
 
@@ -100,6 +102,7 @@ pub(crate) struct ForestDims {
     pub has_ellipsoid: bool,
     pub has_mesh: bool,
     pub has_hfield: bool,
+    pub has_box_terrain: bool,
     pub has_elliptic_cone: bool,
     pub has_noslip: bool,
     pub has_equality: bool,
@@ -162,6 +165,9 @@ pub(crate) struct ForestDims {
     pub u_mesh_vadr: usize,
     pub u_mesh_vnum: usize,
     pub u_hf_meta: usize,
+    pub u_bt_meta: usize,
+    pub u_bt_cell_ptr: usize,
+    pub u_bt_cell_boxes: usize,
     pub u_eq_meta: usize,
     pub u_tendon_meta: usize,
     pub u_tendon_item_id: usize,
@@ -207,6 +213,8 @@ pub(crate) struct ForestDims {
     pub f_mesh_verts: usize,
     pub f_hf_size: usize,
     pub f_hf_data: usize,
+    pub f_bt_hdr: usize,
+    pub f_bt_boxes: usize,
     pub f_eq_data: usize,
     pub f_eq_solref: usize,
     pub f_eq_solimp: usize,
@@ -336,6 +344,7 @@ impl PackedForestModel {
         let has_ellipsoid = flags.has_plane_ellipsoid || flags.has_ellipsoid_pair;
         let has_mesh = flags.has_plane_mesh || flags.has_convex_pair;
         let has_hfield = flags.has_hfield;
+        let has_box_terrain = flags.has_box_terrain;
         let has_elliptic_cone = flags.has_elliptic_cone;
         let has_noslip = flags.has_noslip;
         let has_equality = flags.has_equality;
@@ -619,6 +628,7 @@ impl PackedForestModel {
             GeomType::Ellipsoid => GEOM_ELLIPSOID,
             GeomType::Mesh => GEOM_MESH,
             GeomType::Hfield => GEOM_HFIELD,
+            GeomType::BoxTerrain => GEOM_BOX_TERRAIN,
             _ => 99,
         }));
         let u_geom_dataid = u.len();
@@ -702,6 +712,62 @@ impl PackedForestModel {
         }
         let u_hf_meta = u.len();
         u.extend_from_slice(&hf_meta);
+
+        let mut bt_meta: Vec<u32> = Vec::new();
+        let mut bt_cell_ptr: Vec<u32> = Vec::new();
+        let mut bt_cell_boxes: Vec<u32> = Vec::new();
+        let mut bt_hdr: Vec<f32> = Vec::new();
+        let mut bt_boxes: Vec<f32> = Vec::new();
+        for bt in &model.box_terrains {
+            let cell_ptr_off = bt_cell_ptr.len() as u32;
+            let cell_boxes_off = bt_cell_boxes.len() as u32;
+            let boxes_f32_off = bt_boxes.len() as u32;
+            bt_meta.extend_from_slice(&[
+                bt.nx as u32,
+                bt.ny as u32,
+                cell_ptr_off,
+                cell_boxes_off,
+                boxes_f32_off,
+                bt.boxes.len() as u32,
+            ]);
+            bt_cell_ptr.extend_from_slice(&bt.cell_ptr);
+            bt_cell_boxes.extend_from_slice(&bt.cell_boxes);
+            let inv_cs = if bt.cell_size.is_finite() && bt.cell_size > 1e-6 {
+                1.0 / bt.cell_size
+            } else {
+                2.0
+            };
+            bt_hdr.extend_from_slice(&[
+                bt.origin_xy[0] as f32,
+                bt.origin_xy[1] as f32,
+                inv_cs as f32,
+                bt.base_z as f32,
+            ]);
+            for b in &bt.boxes {
+                for &v in b {
+                    bt_boxes.push(v as f32);
+                }
+            }
+        }
+        if bt_meta.is_empty() {
+            bt_meta.extend_from_slice(&[0; 6]);
+            bt_hdr.extend_from_slice(&[0.0, 0.0, 1.0, 0.0]);
+        }
+        if bt_cell_ptr.is_empty() {
+            bt_cell_ptr.extend_from_slice(&[0, 0]);
+        }
+        if bt_cell_boxes.is_empty() {
+            bt_cell_boxes.push(0);
+        }
+        if bt_boxes.is_empty() {
+            bt_boxes.extend_from_slice(&[0.0; 6]);
+        }
+        let u_bt_meta = u.len();
+        u.extend_from_slice(&bt_meta);
+        let u_bt_cell_ptr = u.len();
+        u.extend_from_slice(&bt_cell_ptr);
+        let u_bt_cell_boxes = u.len();
+        u.extend_from_slice(&bt_cell_boxes);
 
         let mut eq_meta: Vec<u32> = Vec::new();
         let mut eq_data: Vec<f32> = Vec::new();
@@ -1005,6 +1071,10 @@ impl PackedForestModel {
         f.extend_from_slice(&hf_size);
         let f_hf_data = f.len();
         f.extend_from_slice(&hf_data);
+        let f_bt_hdr = f.len();
+        f.extend_from_slice(&bt_hdr);
+        let f_bt_boxes = f.len();
+        f.extend_from_slice(&bt_boxes);
         let f_eq_data = f.len();
         f.extend_from_slice(&eq_data);
         let f_eq_solref = f.len();
@@ -1221,6 +1291,7 @@ impl PackedForestModel {
             has_ellipsoid,
             has_mesh,
             has_hfield,
+            has_box_terrain,
             has_elliptic_cone,
             has_noslip,
             has_equality,
@@ -1281,6 +1352,9 @@ impl PackedForestModel {
             u_mesh_vadr,
             u_mesh_vnum,
             u_hf_meta,
+            u_bt_meta,
+            u_bt_cell_ptr,
+            u_bt_cell_boxes,
             u_eq_meta,
             u_tendon_meta,
             u_tendon_item_id,
@@ -1324,6 +1398,8 @@ impl PackedForestModel {
             f_mesh_verts,
             f_hf_size,
             f_hf_data,
+            f_bt_hdr,
+            f_bt_boxes,
             f_eq_data,
             f_eq_solref,
             f_eq_solimp,
@@ -2672,6 +2748,758 @@ fn sample_hfield_gpu(
     out
 }
 
+#[derive(CubeType, Clone, Copy)]
+#[expand(derive(Clone, Copy))]
+struct AabbHit {
+    dist: f32,
+    pos: Vec3,
+    n_out: Vec3,
+}
+
+impl Assign for AabbHitExpand {
+    fn __expand_assign_method(&mut self, scope: &Scope, value: Self) {
+        self.dist.__expand_assign_method(scope, value.dist);
+        self.pos.__expand_assign_method(scope, value.pos);
+        self.n_out.__expand_assign_method(scope, value.n_out);
+    }
+}
+
+#[derive(CubeType, Clone, Copy)]
+#[expand(derive(Clone, Copy))]
+struct Top4Contacts {
+    d0: f32,
+    d1: f32,
+    d2: f32,
+    d3: f32,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    n0: Vec3,
+    n1: Vec3,
+    n2: Vec3,
+    n3: Vec3,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+}
+
+impl Assign for Top4ContactsExpand {
+    fn __expand_assign_method(&mut self, scope: &Scope, value: Self) {
+        self.d0.__expand_assign_method(scope, value.d0);
+        self.d1.__expand_assign_method(scope, value.d1);
+        self.d2.__expand_assign_method(scope, value.d2);
+        self.d3.__expand_assign_method(scope, value.d3);
+        self.p0.__expand_assign_method(scope, value.p0);
+        self.p1.__expand_assign_method(scope, value.p1);
+        self.p2.__expand_assign_method(scope, value.p2);
+        self.p3.__expand_assign_method(scope, value.p3);
+        self.n0.__expand_assign_method(scope, value.n0);
+        self.n1.__expand_assign_method(scope, value.n1);
+        self.n2.__expand_assign_method(scope, value.n2);
+        self.n3.__expand_assign_method(scope, value.n3);
+        self.k0.__expand_assign_method(scope, value.k0);
+        self.k1.__expand_assign_method(scope, value.k1);
+        self.k2.__expand_assign_method(scope, value.k2);
+        self.k3.__expand_assign_method(scope, value.k3);
+    }
+}
+
+#[cube]
+fn top4_empty() -> Top4Contacts {
+    Top4Contacts {
+        d0: 1e30f32,
+        d1: 1e30f32,
+        d2: 1e30f32,
+        d3: 1e30f32,
+        p0: Vec3::zero(),
+        p1: Vec3::zero(),
+        p2: Vec3::zero(),
+        p3: Vec3::zero(),
+        n0: Vec3::new(0.0f32, 0.0f32, 1.0f32),
+        n1: Vec3::new(0.0f32, 0.0f32, 1.0f32),
+        n2: Vec3::new(0.0f32, 0.0f32, 1.0f32),
+        n3: Vec3::new(0.0f32, 0.0f32, 1.0f32),
+        k0: NONE_U32,
+        k1: NONE_U32,
+        k2: NONE_U32,
+        k3: NONE_U32,
+    }
+}
+
+#[cube]
+fn top4_push(
+    cur: Top4Contacts,
+    dist: f32,
+    pos: Vec3,
+    n_out: Vec3,
+    key: u32,
+    margin: f32,
+) -> Top4Contacts {
+    let mut d0 = cur.d0;
+    let mut d1 = cur.d1;
+    let mut d2 = cur.d2;
+    let mut d3 = cur.d3;
+    let mut p0 = cur.p0;
+    let mut p1 = cur.p1;
+    let mut p2 = cur.p2;
+    let mut p3 = cur.p3;
+    let mut n0 = cur.n0;
+    let mut n1 = cur.n1;
+    let mut n2 = cur.n2;
+    let mut n3 = cur.n3;
+    let mut k0 = cur.k0;
+    let mut k1 = cur.k1;
+    let mut k2 = cur.k2;
+    let mut k3 = cur.k3;
+
+    if dist < margin && dist < d3 && key != k0 && key != k1 && key != k2 && key != k3 {
+        if dist < d0 {
+            d3 = d2;
+            p3 = p2;
+            n3 = n2;
+            k3 = k2;
+            d2 = d1;
+            p2 = p1;
+            n2 = n1;
+            k2 = k1;
+            d1 = d0;
+            p1 = p0;
+            n1 = n0;
+            k1 = k0;
+            d0 = dist;
+            p0 = pos;
+            n0 = n_out;
+            k0 = key;
+        } else if dist < d1 {
+            d3 = d2;
+            p3 = p2;
+            n3 = n2;
+            k3 = k2;
+            d2 = d1;
+            p2 = p1;
+            n2 = n1;
+            k2 = k1;
+            d1 = dist;
+            p1 = pos;
+            n1 = n_out;
+            k1 = key;
+        } else if dist < d2 {
+            d3 = d2;
+            p3 = p2;
+            n3 = n2;
+            k3 = k2;
+            d2 = dist;
+            p2 = pos;
+            n2 = n_out;
+            k2 = key;
+        } else {
+            d3 = dist;
+            p3 = pos;
+            n3 = n_out;
+            k3 = key;
+        }
+    }
+
+    Top4Contacts {
+        d0,
+        d1,
+        d2,
+        d3,
+        p0,
+        p1,
+        p2,
+        p3,
+        n0,
+        n1,
+        n2,
+        n3,
+        k0,
+        k1,
+        k2,
+        k3,
+    }
+}
+
+/// Sphere-vs-AABB returning `(dist, cpos, n_out)` where `n_out` points outward from the box.
+#[cube]
+fn sphere_vs_aabb_gpu(p: Vec3, r: f32, bmin: Vec3, bmax: Vec3) -> AabbHit {
+    let qx = min(max(p.x, bmin.x), bmax.x);
+    let qy = min(max(p.y, bmin.y), bmax.y);
+    let qz = min(max(p.z, bmin.z), bmax.z);
+    let delta = Vec3::new(p.x - qx, p.y - qy, p.z - qz);
+    let d_sq = delta.dot(delta);
+
+    let mut dist = 0.0f32;
+    let mut n_out = Vec3::new(0.0f32, 0.0f32, 1.0f32);
+    if d_sq > 1e-14f32 {
+        let d_c = d_sq.sqrt();
+        n_out = delta.div(d_c);
+        dist = d_c - r;
+    } else {
+        let dx_lo = p.x - bmin.x;
+        let dx_hi = bmax.x - p.x;
+        let dy_lo = p.y - bmin.y;
+        let dy_hi = bmax.y - p.y;
+        let dz_lo = p.z - bmin.z;
+        let dz_hi = bmax.z - p.z;
+        let mut best_gap = dz_hi;
+        if dx_lo < best_gap {
+            best_gap = dx_lo;
+            n_out = Vec3::new(-1.0f32, 0.0f32, 0.0f32);
+        }
+        if dx_hi < best_gap {
+            best_gap = dx_hi;
+            n_out = Vec3::new(1.0f32, 0.0f32, 0.0f32);
+        }
+        if dy_lo < best_gap {
+            best_gap = dy_lo;
+            n_out = Vec3::new(0.0f32, -1.0f32, 0.0f32);
+        }
+        if dy_hi < best_gap {
+            best_gap = dy_hi;
+            n_out = Vec3::new(0.0f32, 1.0f32, 0.0f32);
+        }
+        if dz_lo < best_gap {
+            best_gap = dz_lo;
+            n_out = Vec3::new(0.0f32, 0.0f32, -1.0f32);
+        }
+        let min_gap = max(best_gap, 0.0f32);
+        dist = -(min_gap + r);
+    }
+    let pos = p.sub(n_out.scale(r + 0.5f32 * dist));
+    AabbHit { dist, pos, n_out }
+}
+
+/// Closest parameter `t* ∈ [0, 1]` on segment `e0 + t*(e1 - e0)` to world-frame AABB `[bmin, bmax]`.
+#[cube]
+fn segment_aabb_closest_t_gpu(e0: Vec3, e1: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
+    let seg = e1.sub(e0);
+    let mut t_enter = 0.0f32;
+    let mut t_exit = 1.0f32;
+    let mut hit = true;
+
+    if f32::abs(seg.x) < 1e-8f32 {
+        if e0.x < bmin.x || e0.x > bmax.x {
+            hit = false;
+        }
+    } else {
+        let inv_d = 1.0f32 / seg.x;
+        let t0 = (bmin.x - e0.x) * inv_d;
+        let t1 = (bmax.x - e0.x) * inv_d;
+        t_enter = max(t_enter, min(t0, t1));
+        t_exit = min(t_exit, max(t0, t1));
+    }
+    if f32::abs(seg.y) < 1e-8f32 {
+        if e0.y < bmin.y || e0.y > bmax.y {
+            hit = false;
+        }
+    } else {
+        let inv_d = 1.0f32 / seg.y;
+        let t0 = (bmin.y - e0.y) * inv_d;
+        let t1 = (bmax.y - e0.y) * inv_d;
+        t_enter = max(t_enter, min(t0, t1));
+        t_exit = min(t_exit, max(t0, t1));
+    }
+    if f32::abs(seg.z) < 1e-8f32 {
+        if e0.z < bmin.z || e0.z > bmax.z {
+            hit = false;
+        }
+    } else {
+        let inv_d = 1.0f32 / seg.z;
+        let t0 = (bmin.z - e0.z) * inv_d;
+        let t1 = (bmax.z - e0.z) * inv_d;
+        t_enter = max(t_enter, min(t0, t1));
+        t_exit = min(t_exit, max(t0, t1));
+    }
+
+    let mut t = 0.5f32;
+    if hit && t_enter <= t_exit {
+        t = 0.5f32 * (t_enter + t_exit);
+    } else {
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        let mut it = 0usize;
+        while it < 6 {
+            let pt = e0.add(seg.scale(t));
+            let mut g = 0.0f32;
+            let mut h = 0.0f32;
+            if pt.x < bmin.x {
+                g += (pt.x - bmin.x) * seg.x;
+                h += seg.x * seg.x;
+            } else if pt.x > bmax.x {
+                g += (pt.x - bmax.x) * seg.x;
+                h += seg.x * seg.x;
+            }
+            if pt.y < bmin.y {
+                g += (pt.y - bmin.y) * seg.y;
+                h += seg.y * seg.y;
+            } else if pt.y > bmax.y {
+                g += (pt.y - bmax.y) * seg.y;
+                h += seg.y * seg.y;
+            }
+            if pt.z < bmin.z {
+                g += (pt.z - bmin.z) * seg.z;
+                h += seg.z * seg.z;
+            } else if pt.z > bmax.z {
+                g += (pt.z - bmax.z) * seg.z;
+                h += seg.z * seg.z;
+            }
+            if f32::abs(g) > 1e-12f32 {
+                if g > 0.0f32 {
+                    hi = t;
+                } else {
+                    lo = t;
+                }
+                let mut next_t = 0.5f32 * (lo + hi);
+                if h > 1e-12f32 {
+                    let tn = t - g / h;
+                    if tn > lo && tn < hi {
+                        next_t = tn;
+                    }
+                }
+                t = next_t;
+            }
+            it += 1;
+        }
+    }
+    t
+}
+
+#[cube]
+fn capsule_vs_aabb_gpu(
+    cur: Top4Contacts,
+    e0: Vec3,
+    e1: Vec3,
+    r: f32,
+    bmin: Vec3,
+    bmax: Vec3,
+    key_base: u32,
+    margin: f32,
+) -> Top4Contacts {
+    let mut top4 = cur;
+    let h0 = sphere_vs_aabb_gpu(e0, r, bmin, bmax);
+    top4 = top4_push(top4, h0.dist, h0.pos, h0.n_out, key_base, margin);
+    let h1 = sphere_vs_aabb_gpu(e1, r, bmin, bmax);
+    top4 = top4_push(top4, h1.dist, h1.pos, h1.n_out, key_base | 1u32, margin);
+    let t_star = segment_aabb_closest_t_gpu(e0, e1, bmin, bmax);
+    if t_star > 0.02f32 && t_star < 0.98f32 {
+        let pm = e0.add(e1.sub(e0).scale(t_star));
+        let hm = sphere_vs_aabb_gpu(pm, r, bmin, bmax);
+        if hm.dist < min(h0.dist, h1.dist) - 1e-5f32
+            || (max(h0.dist, h1.dist) >= margin && hm.dist < margin)
+        {
+            top4 = top4_push(top4, hm.dist, hm.pos, hm.n_out, key_base | 2u32, margin);
+        }
+    }
+    top4
+}
+
+/// Narrowphase collision between robot geom `k1` and static `GEOM_BOX_TERRAIN` `bt_id`.
+#[cube]
+fn collide_box_terrain_gpu(
+    model_u: &[u32],
+    model_f: &[f32],
+    work: &mut [f32],
+    base: usize,
+    ncon_in: usize,
+    pair_idx: usize,
+    out_b1: usize,
+    out_b2: usize,
+    n_sign: f32,
+    k1: u32,
+    p1: Vec3,
+    m1_at: usize,
+    s1: Vec3,
+    bt_id: usize,
+    margin: f32,
+    #[comptime] d: ForestDims,
+) -> usize {
+    let mut ncon = ncon_in;
+    let mut rb = 0.0f32;
+    let mut supported = true;
+    if k1 == GEOM_SPHERE {
+        rb = s1.x;
+    } else if k1 == GEOM_CAPSULE {
+        rb = s1.x + s1.y;
+    } else if k1 == GEOM_BOX {
+        rb = (s1.x * s1.x + s1.y * s1.y + s1.z * s1.z).sqrt();
+    } else if k1 == GEOM_CYLINDER {
+        rb = (s1.x * s1.x + s1.y * s1.y).sqrt();
+    } else {
+        supported = false;
+    }
+
+    if supported {
+        let reach = rb + max(margin, 0.0f32) + 0.02f32;
+        let nx = model_u[d.u_bt_meta + bt_id * 6] as usize;
+        let ny = model_u[d.u_bt_meta + bt_id * 6 + 1] as usize;
+        let cell_ptr_off = model_u[d.u_bt_meta + bt_id * 6 + 2] as usize;
+        let cell_boxes_off = model_u[d.u_bt_meta + bt_id * 6 + 3] as usize;
+        let boxes_f32_off = model_u[d.u_bt_meta + bt_id * 6 + 4] as usize;
+        let nboxes = model_u[d.u_bt_meta + bt_id * 6 + 5] as usize;
+        let origin_x = model_f[d.f_bt_hdr + bt_id * 4];
+        let origin_y = model_f[d.f_bt_hdr + bt_id * 4 + 1];
+        let inv_cs = model_f[d.f_bt_hdr + bt_id * 4 + 2];
+        let base_z = model_f[d.f_bt_hdr + bt_id * 4 + 3];
+
+        let mut top4 = top4_empty();
+        let axis = mat3_col(work, m1_at, 2);
+
+        if nboxes > 0 && nx > 0 && ny > 0 {
+            let fx0 = (p1.x - reach - origin_x) * inv_cs;
+            let fx1 = (p1.x + reach - origin_x) * inv_cs;
+            let fy0 = (p1.y - reach - origin_y) * inv_cs;
+            let fy1 = (p1.y + reach - origin_y) * inv_cs;
+            if fx1 >= 0.0f32 && fy1 >= 0.0f32 && fx0 < (nx as f32) && fy0 < (ny as f32) {
+                let cx0 = min(max(f32::floor(fx0), 0.0f32), (nx - 1) as f32) as usize;
+                let mut cx1 = min(max(f32::floor(fx1), 0.0f32), (nx - 1) as f32) as usize;
+                let cy0 = min(max(f32::floor(fy0), 0.0f32), (ny - 1) as f32) as usize;
+                let mut cy1 = min(max(f32::floor(fy1), 0.0f32), (ny - 1) as f32) as usize;
+                if cx1 > cx0 + 16 {
+                    cx1 = cx0 + 16;
+                }
+                if cy1 > cy0 + 16 {
+                    cy1 = cy0 + 16;
+                }
+
+                let mut cy = cy0;
+                while cy <= cy1 {
+                    let row = cy * nx;
+                    let mut cx = cx0;
+                    while cx <= cx1 {
+                        let cell = row + cx;
+                        let start = model_u[d.u_bt_cell_ptr + cell_ptr_off + cell] as usize;
+                        let end = model_u[d.u_bt_cell_ptr + cell_ptr_off + cell + 1] as usize;
+                        let mut k = start;
+                        while k < end {
+                            let bi_u32 = model_u[d.u_bt_cell_boxes + cell_boxes_off + k];
+                            let bi = bi_u32 as usize;
+                            let bo = d.f_bt_boxes + boxes_f32_off + bi * 6;
+                            let bmin = Vec3::new(model_f[bo], model_f[bo + 1], model_f[bo + 2]);
+                            let bmax = Vec3::new(model_f[bo + 3], model_f[bo + 4], model_f[bo + 5]);
+                            if p1.x + reach >= bmin.x
+                                && p1.x - reach <= bmax.x
+                                && p1.y + reach >= bmin.y
+                                && p1.y - reach <= bmax.y
+                                && p1.z + reach >= bmin.z
+                                && p1.z - reach <= bmax.z
+                            {
+                                let key_base = bi_u32 << 4u32;
+                                if k1 == GEOM_SPHERE {
+                                    let h = sphere_vs_aabb_gpu(p1, s1.x, bmin, bmax);
+                                    top4 =
+                                        top4_push(top4, h.dist, h.pos, h.n_out, key_base, margin);
+                                } else if k1 == GEOM_CAPSULE {
+                                    if s1.y <= 1e-9f32 {
+                                        let h = sphere_vs_aabb_gpu(p1, s1.x, bmin, bmax);
+                                        top4 = top4_push(
+                                            top4, h.dist, h.pos, h.n_out, key_base, margin,
+                                        );
+                                    } else {
+                                        let seg = axis.scale(s1.y);
+                                        top4 = capsule_vs_aabb_gpu(
+                                            top4,
+                                            p1.sub(seg),
+                                            p1.add(seg),
+                                            s1.x,
+                                            bmin,
+                                            bmax,
+                                            key_base,
+                                            margin,
+                                        );
+                                    }
+                                } else if k1 == GEOM_BOX {
+                                    let mut ci = 0usize;
+                                    while ci < 8 {
+                                        let sx = if (ci & 1usize) == 0 { -1.0f32 } else { 1.0f32 };
+                                        let sy = if (ci & 2usize) == 0 { -1.0f32 } else { 1.0f32 };
+                                        let sz = if (ci & 4usize) == 0 { -1.0f32 } else { 1.0f32 };
+                                        let pt = p1.add(mat3_mul_vec(
+                                            work,
+                                            m1_at,
+                                            Vec3::new(sx * s1.x, sy * s1.y, sz * s1.z),
+                                        ));
+                                        let h = sphere_vs_aabb_gpu(pt, 0.0f32, bmin, bmax);
+                                        top4 = top4_push(
+                                            top4,
+                                            h.dist,
+                                            h.pos,
+                                            h.n_out,
+                                            key_base | (ci as u32),
+                                            margin,
+                                        );
+                                        ci += 1;
+                                    }
+                                } else if k1 == GEOM_CYLINDER {
+                                    let hc = sphere_vs_aabb_gpu(p1, 0.0f32, bmin, bmax);
+                                    let n_box = hc.n_out;
+                                    let radial = n_box.sub(axis.scale(n_box.dot(axis)));
+                                    let r_norm = radial.dot(radial).sqrt();
+                                    if r_norm < 1e-5f32 {
+                                        let sign = if axis.dot(n_box) >= 0.0f32 {
+                                            -1.0f32
+                                        } else {
+                                            1.0f32
+                                        };
+                                        let cap = p1.add(axis.scale(sign * s1.y));
+                                        let u_rad = mat3_col(work, m1_at, 0).scale(s1.x);
+                                        let v_rad = mat3_col(work, m1_at, 1).scale(s1.x);
+                                        let h0 =
+                                            sphere_vs_aabb_gpu(cap.add(u_rad), 0.0f32, bmin, bmax);
+                                        top4 = top4_push(
+                                            top4, h0.dist, h0.pos, h0.n_out, key_base, margin,
+                                        );
+                                        let h1 =
+                                            sphere_vs_aabb_gpu(cap.sub(u_rad), 0.0f32, bmin, bmax);
+                                        top4 = top4_push(
+                                            top4,
+                                            h1.dist,
+                                            h1.pos,
+                                            h1.n_out,
+                                            key_base | 1u32,
+                                            margin,
+                                        );
+                                        let h2 =
+                                            sphere_vs_aabb_gpu(cap.add(v_rad), 0.0f32, bmin, bmax);
+                                        top4 = top4_push(
+                                            top4,
+                                            h2.dist,
+                                            h2.pos,
+                                            h2.n_out,
+                                            key_base | 2u32,
+                                            margin,
+                                        );
+                                        let h3 =
+                                            sphere_vs_aabb_gpu(cap.sub(v_rad), 0.0f32, bmin, bmax);
+                                        top4 = top4_push(
+                                            top4,
+                                            h3.dist,
+                                            h3.pos,
+                                            h3.n_out,
+                                            key_base | 3u32,
+                                            margin,
+                                        );
+                                    } else {
+                                        let down_dir = radial.scale(-1.0f32 / r_norm);
+                                        let rim = down_dir.scale(s1.x);
+                                        let seg = axis.scale(s1.y);
+                                        top4 = capsule_vs_aabb_gpu(
+                                            top4,
+                                            p1.sub(seg).add(rim),
+                                            p1.add(seg).add(rim),
+                                            0.0f32,
+                                            bmin,
+                                            bmax,
+                                            key_base,
+                                            margin,
+                                        );
+                                    }
+                                }
+                            }
+                            k += 1;
+                        }
+                        cx += 1;
+                    }
+                    cy += 1;
+                }
+            }
+        }
+
+        // Fallback safety ground plane `z = base_z` (outward normal `+Z`).
+        let n_up = Vec3::new(0.0f32, 0.0f32, 1.0f32);
+        let base_key = 0xffff_ff00u32;
+        if k1 == GEOM_SPHERE {
+            let dist = (p1.z - base_z) - s1.x;
+            let pos = p1.sub(n_up.scale(s1.x + 0.5f32 * dist));
+            top4 = top4_push(top4, dist, pos, n_up, base_key, margin);
+        } else if k1 == GEOM_CAPSULE {
+            if s1.y <= 1e-9f32 {
+                let dist = (p1.z - base_z) - s1.x;
+                let pos = p1.sub(n_up.scale(s1.x + 0.5f32 * dist));
+                top4 = top4_push(top4, dist, pos, n_up, base_key, margin);
+            } else {
+                let seg = axis.scale(s1.y);
+                let e0 = p1.sub(seg);
+                let e1 = p1.add(seg);
+                let d0 = (e0.z - base_z) - s1.x;
+                let d1 = (e1.z - base_z) - s1.x;
+                top4 = top4_push(
+                    top4,
+                    d0,
+                    e0.sub(n_up.scale(s1.x + 0.5f32 * d0)),
+                    n_up,
+                    base_key,
+                    margin,
+                );
+                top4 = top4_push(
+                    top4,
+                    d1,
+                    e1.sub(n_up.scale(s1.x + 0.5f32 * d1)),
+                    n_up,
+                    base_key | 1u32,
+                    margin,
+                );
+            }
+        } else if k1 == GEOM_BOX {
+            let mut ci = 0usize;
+            while ci < 8 {
+                let sx = if (ci & 1usize) == 0 { -1.0f32 } else { 1.0f32 };
+                let sy = if (ci & 2usize) == 0 { -1.0f32 } else { 1.0f32 };
+                let sz = if (ci & 4usize) == 0 { -1.0f32 } else { 1.0f32 };
+                let pt = p1.add(mat3_mul_vec(
+                    work,
+                    m1_at,
+                    Vec3::new(sx * s1.x, sy * s1.y, sz * s1.z),
+                ));
+                let dist = pt.z - base_z;
+                top4 = top4_push(
+                    top4,
+                    dist,
+                    pt.sub(n_up.scale(0.5f32 * dist)),
+                    n_up,
+                    base_key | (ci as u32),
+                    margin,
+                );
+                ci += 1;
+            }
+        } else if k1 == GEOM_CYLINDER {
+            let cos_a = axis.z;
+            let radial = Vec3::new(axis.x * cos_a, axis.y * cos_a, axis.z * cos_a - 1.0f32);
+            let rad_norm = radial.dot(radial).sqrt();
+            if rad_norm < 1e-6f32 {
+                let sign = if cos_a >= 0.0f32 { -1.0f32 } else { 1.0f32 };
+                let cap = p1.add(axis.scale(sign * s1.y));
+                let u_rad = mat3_col(work, m1_at, 0).scale(s1.x);
+                let v_rad = mat3_col(work, m1_at, 1).scale(s1.x);
+                let q0 = cap.add(u_rad);
+                let q1 = cap.sub(u_rad);
+                let q2 = cap.add(v_rad);
+                let q3 = cap.sub(v_rad);
+                let dd0 = q0.z - base_z;
+                let dd1 = q1.z - base_z;
+                let dd2 = q2.z - base_z;
+                let dd3 = q3.z - base_z;
+                top4 = top4_push(
+                    top4,
+                    dd0,
+                    q0.sub(n_up.scale(0.5f32 * dd0)),
+                    n_up,
+                    base_key,
+                    margin,
+                );
+                top4 = top4_push(
+                    top4,
+                    dd1,
+                    q1.sub(n_up.scale(0.5f32 * dd1)),
+                    n_up,
+                    base_key | 1u32,
+                    margin,
+                );
+                top4 = top4_push(
+                    top4,
+                    dd2,
+                    q2.sub(n_up.scale(0.5f32 * dd2)),
+                    n_up,
+                    base_key | 2u32,
+                    margin,
+                );
+                top4 = top4_push(
+                    top4,
+                    dd3,
+                    q3.sub(n_up.scale(0.5f32 * dd3)),
+                    n_up,
+                    base_key | 3u32,
+                    margin,
+                );
+            } else {
+                let rim = radial.scale(s1.x / rad_norm);
+                let seg = axis.scale(s1.y);
+                let q0 = p1.sub(seg).add(rim);
+                let q1 = p1.add(seg).add(rim);
+                let dd0 = q0.z - base_z;
+                let dd1 = q1.z - base_z;
+                top4 = top4_push(
+                    top4,
+                    dd0,
+                    q0.sub(n_up.scale(0.5f32 * dd0)),
+                    n_up,
+                    base_key,
+                    margin,
+                );
+                top4 = top4_push(
+                    top4,
+                    dd1,
+                    q1.sub(n_up.scale(0.5f32 * dd1)),
+                    n_up,
+                    base_key | 1u32,
+                    margin,
+                );
+            }
+        }
+
+        // Normal from k1 (robot geom) -> k2 (BoxTerrain) is `-n_out`; `n_sign` flips if original order was (BoxTerrain, robot).
+        if top4.d0 < margin {
+            ncon = emit_contact(
+                work,
+                base,
+                ncon,
+                pair_idx,
+                out_b1,
+                out_b2,
+                top4.p0,
+                top4.n0.scale(-n_sign),
+                top4.d0,
+                d,
+            );
+        }
+        if top4.d1 < margin {
+            ncon = emit_contact(
+                work,
+                base,
+                ncon,
+                pair_idx,
+                out_b1,
+                out_b2,
+                top4.p1,
+                top4.n1.scale(-n_sign),
+                top4.d1,
+                d,
+            );
+        }
+        if top4.d2 < margin {
+            ncon = emit_contact(
+                work,
+                base,
+                ncon,
+                pair_idx,
+                out_b1,
+                out_b2,
+                top4.p2,
+                top4.n2.scale(-n_sign),
+                top4.d2,
+                d,
+            );
+        }
+        if top4.d3 < margin {
+            ncon = emit_contact(
+                work,
+                base,
+                ncon,
+                pair_idx,
+                out_b1,
+                out_b2,
+                top4.p3,
+                top4.n3.scale(-n_sign),
+                top4.d3,
+                d,
+            );
+        }
+    }
+    ncon
+}
+
 /// World-space convex support mapping for Sphere/Capsule/Box/Cylinder/Ellipsoid/Mesh.
 #[cube]
 fn support_world_gpu(
@@ -3873,7 +4701,9 @@ fn detect_and_build_constraints(
                     if (!d.has_mesh || k2 != GEOM_MESH) && p2.sub(p1).dot(n) - rb2 >= margin {
                         may_touch = false;
                     }
-                } else if !d.has_hfield || (k1 != GEOM_HFIELD && k2 != GEOM_HFIELD) {
+                } else if (!d.has_hfield || (k1 != GEOM_HFIELD && k2 != GEOM_HFIELD))
+                    && (!d.has_box_terrain || (k1 != GEOM_BOX_TERRAIN && k2 != GEOM_BOX_TERRAIN))
+                {
                     let diff = p2.sub(p1);
                     let lim = rb1 + rb2 + margin;
                     if diff.dot(diff) >= lim * lim {
@@ -4606,9 +5436,33 @@ fn detect_and_build_constraints(
                                 }
                             }
                         }
+                    } else if d.has_box_terrain && k2 == GEOM_BOX_TERRAIN && k1 != GEOM_PLANE {
+                        // Since GEOM_BOX_TERRAIN == 8 is highest tag, normalized pair always has k2 == GEOM_BOX_TERRAIN.
+                        let bt_u = model_u[d.u_geom_dataid + g2];
+                        if bt_u != NONE_U32 {
+                            ncon = collide_box_terrain_gpu(
+                                model_u,
+                                model_f,
+                                work,
+                                base,
+                                ncon,
+                                p,
+                                out_b1,
+                                out_b2,
+                                n_sign,
+                                k1,
+                                p1,
+                                m1_at,
+                                s1,
+                                bt_u as usize,
+                                margin,
+                                d,
+                            );
+                        }
                     } else if (d.has_ellipsoid || d.has_mesh)
                         && k1 != GEOM_PLANE
                         && k2 != GEOM_HFIELD
+                        && k2 != GEOM_BOX_TERRAIN
                         && (k1 == GEOM_ELLIPSOID
                             || k2 == GEOM_ELLIPSOID
                             || k1 == GEOM_MESH
@@ -9917,7 +10771,13 @@ fn run_forest_substep_vjp_rnea(
                         f_pt2 = cn
                             .scale(bar_dist)
                             .add(bar_cpos.sub(cn.scale(0.5f32 * bar_cpos.dot(cn))));
-                        f_pt1 = cn.scale(-bar_dist).add(bar_cpos.scale(0.5f32));
+                        if b2 == 0 {
+                            f_pt1 = cn
+                                .scale(-bar_dist)
+                                .add(bar_cpos.sub(cn.scale(0.5f32 * bar_cpos.dot(cn))));
+                        } else {
+                            f_pt1 = cn.scale(-bar_dist).add(bar_cpos.scale(0.5f32));
+                        }
                         if d.has_sphere_cylinder && b1 > 0 && b2 > 0 {
                             let g1 = model_u[d.u_pair_g1 + p] as usize;
                             let g2 = model_u[d.u_pair_g2 + p] as usize;
@@ -9989,12 +10849,19 @@ fn run_forest_substep_vjp_rnea(
                         if b2 > 0 {
                             let xb2 = Vec3::load_mut(work, base + d.w_xpos + b2 * 3);
                             let mut lever2 = cpos.sub(xb2);
-                            if d.has_plane_cylinder || d.has_sphere_cylinder || d.has_hfield {
+                            if d.has_plane_cylinder
+                                || d.has_sphere_cylinder
+                                || d.has_hfield
+                                || d.has_box_terrain
+                            {
                                 let g1 = model_u[d.u_pair_g1 + p] as usize;
                                 let g2 = model_u[d.u_pair_g2 + p] as usize;
                                 let k1 = model_u[d.u_geom_kind + g1];
                                 let k2 = model_u[d.u_geom_kind + g2];
-                                if (k1 == GEOM_PLANE || k1 == GEOM_SPHERE || k1 == GEOM_HFIELD)
+                                if (k1 == GEOM_PLANE
+                                    || k1 == GEOM_SPHERE
+                                    || k1 == GEOM_HFIELD
+                                    || k1 == GEOM_BOX_TERRAIN)
                                     && k2 == GEOM_CYLINDER
                                 {
                                     let p2 = Vec3::load_mut(work, base + d.w_gpos + g2 * 3);
@@ -10012,7 +10879,7 @@ fn run_forest_substep_vjp_rnea(
                         if b1 > 0 {
                             let xb1 = Vec3::load_mut(work, base + d.w_xpos + b1 * 3);
                             let mut lever1 = cpos.sub(xb1);
-                            if d.has_sphere_cylinder || d.has_hfield {
+                            if d.has_sphere_cylinder || d.has_hfield || d.has_box_terrain {
                                 let g1 = model_u[d.u_pair_g1 + p] as usize;
                                 let g2 = model_u[d.u_pair_g2 + p] as usize;
                                 let k1 = model_u[d.u_geom_kind + g1];
@@ -10021,7 +10888,9 @@ fn run_forest_substep_vjp_rnea(
                                     let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                     lever1 = p1.sub(xb1);
                                 } else if k1 == GEOM_CYLINDER
-                                    && (k2 == GEOM_SPHERE || k2 == GEOM_HFIELD)
+                                    && (k2 == GEOM_SPHERE
+                                        || k2 == GEOM_HFIELD
+                                        || k2 == GEOM_BOX_TERRAIN)
                                 {
                                     let p1 = Vec3::load_mut(work, base + d.w_gpos + g1 * 3);
                                     let cyl_ax = mat3_col(work, base + d.w_gmat + g1 * 9, 2);

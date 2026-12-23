@@ -36,6 +36,7 @@ pub struct ModelFeatureFlags {
     pub has_plane_ellipsoid: bool,
     pub has_plane_mesh: bool,
     pub has_hfield: bool,
+    pub has_box_terrain: bool,
     pub has_sphere_sphere: bool,
     pub has_sphere_capsule: bool,
     pub has_capsule_capsule: bool,
@@ -62,6 +63,7 @@ pub fn deduce_feature_flags(model: &EngineModel) -> ModelFeatureFlags {
         has_plane_ellipsoid: false,
         has_plane_mesh: false,
         has_hfield: false,
+        has_box_terrain: false,
         has_sphere_sphere: false,
         has_sphere_capsule: false,
         has_capsule_capsule: false,
@@ -115,6 +117,10 @@ pub fn deduce_feature_flags(model: &EngineModel) -> ModelFeatureFlags {
     f.has_hfield = model.pairs.iter().any(|p| {
         model.geoms[p.geom1].kind == GeomType::Hfield
             || model.geoms[p.geom2].kind == GeomType::Hfield
+    });
+    f.has_box_terrain = model.pairs.iter().any(|p| {
+        model.geoms[p.geom1].kind == GeomType::BoxTerrain
+            || model.geoms[p.geom2].kind == GeomType::BoxTerrain
     });
     f.has_ellipsoid_pair = model.pairs.iter().any(|p| {
         model.geoms[p.geom1].kind == GeomType::Ellipsoid
@@ -378,6 +384,11 @@ pub fn emit_cubecl_solver_module(model: &EngineModel, layout: &Layout) -> String
         flags.has_plane_mesh
     );
     let _ = writeln!(out, "pub const HAS_HFIELD: bool = {};", flags.has_hfield);
+    let _ = writeln!(
+        out,
+        "pub const HAS_BOX_TERRAIN: bool = {};",
+        flags.has_box_terrain
+    );
     let _ = writeln!(
         out,
         "pub const HAS_SPHERE_SPHERE: bool = {};",

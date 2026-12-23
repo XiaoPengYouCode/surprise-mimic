@@ -131,6 +131,7 @@ fn free_body_model(name: &str, geom_world: Geom, geom_body: Geom) -> EngineModel
         mujoco_version: "test".into(),
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),

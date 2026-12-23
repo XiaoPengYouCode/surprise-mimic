@@ -2638,13 +2638,16 @@ mod tests {
     fn height_scan_sensor_evaluates_exact_terrain_differences() -> TestResult {
         let device = Device::flex();
         let model = Model::new()?;
+        use crate::terrains::TerrainGeometry;
         // 3x3 heightfield over x in [-2, 2], y in [-2, 2], z(x, y) = 0.5 + 0.25 * x
         let terrain_cfg = GeneratedTerrain {
-            nrow: 3,
-            ncol: 3,
-            size: [2.0, 2.0, 1.0, 0.1],
-            pos: [0.0, 0.0, 0.0],
-            data: vec![0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0],
+            geometry: TerrainGeometry::HeightField {
+                nrow: 3,
+                ncol: 3,
+                size: [2.0, 2.0, 1.0, 0.1],
+                pos: [0.0, 0.0, 0.0],
+                data: vec![0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0],
+            },
             spawns: vec![[0.0, 0.0, 0.5]],
         };
         let sampler = TerrainSampler::from_generated(&terrain_cfg, &device)?;
@@ -2804,15 +2807,18 @@ mod tests {
     #[test]
     fn contact_entity_filter_and_recompute_kinematic_readings_differentiate() -> TestResult {
         use crate::scene::SceneEntityCfg;
+        use crate::terrains::TerrainGeometry;
 
         let device = Device::flex();
         let model = Model::new()?;
         let terrain_cfg = GeneratedTerrain {
-            nrow: 3,
-            ncol: 3,
-            size: [2.0, 2.0, 1.0, 0.1],
-            pos: [0.0, 0.0, 0.0],
-            data: vec![0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0],
+            geometry: TerrainGeometry::HeightField {
+                nrow: 3,
+                ncol: 3,
+                size: [2.0, 2.0, 1.0, 0.1],
+                pos: [0.0, 0.0, 0.0],
+                data: vec![0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0],
+            },
             spawns: vec![[0.0, 0.0, 0.5]],
         };
         let sampler = TerrainSampler::from_generated(&terrain_cfg, &device)?;

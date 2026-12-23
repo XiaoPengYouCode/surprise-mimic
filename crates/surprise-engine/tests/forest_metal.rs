@@ -472,6 +472,7 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
         }],
         meshes: Vec::new(),
         hfields: Vec::new(),
+        box_terrains: Vec::new(),
         equalities: Vec::new(),
         tendons: Vec::new(),
         cameras: Vec::new(),

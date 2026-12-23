@@ -833,6 +833,7 @@ fn geom_type_xml(kind: GeomType) -> &'static str {
         GeomType::Box => "box",
         GeomType::Mesh => "mesh",
         GeomType::Sdf => "sdf",
+        GeomType::BoxTerrain => "box",
     }
 }
 
@@ -1718,6 +1719,7 @@ mod importer {
                 mujoco_version: "3.17.0".into(),
                 meshes,
                 hfields,
+                box_terrains: Vec::new(),
                 equalities,
                 tendons,
                 cameras,
@@ -1935,6 +1937,7 @@ mod tests {
             mujoco_version: "3.17.0".into(),
             meshes: Vec::new(),
             hfields: Vec::new(),
+            box_terrains: Vec::new(),
             equalities: Vec::new(),
             tendons: Vec::new(),
             cameras: Vec::new(),

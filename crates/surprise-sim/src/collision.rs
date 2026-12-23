@@ -147,8 +147,18 @@ fn collide_pair(
         (GeomType::Plane, GeomType::Mesh) => {
             plane_mesh(model, p1, r1, g2, p2, r2, margin, out);
         }
-        (GeomType::Hfield, _) if g2.kind != GeomType::Plane && g2.kind != GeomType::Hfield => {
+        (GeomType::Hfield, _)
+            if g2.kind != GeomType::Plane
+                && g2.kind != GeomType::Hfield
+                && g2.kind != GeomType::BoxTerrain =>
+        {
             hfield_geom(model, g1, p1, r1, g2, p2, r2, margin, out);
+        }
+        (
+            GeomType::Sphere | GeomType::Capsule | GeomType::Box | GeomType::Cylinder,
+            GeomType::BoxTerrain,
+        ) => {
+            geom_box_terrain(model, g1, p1, r1, g2, margin, out);
         }
         (GeomType::Sphere, GeomType::Sphere) => {
             sphere_sphere(p1, g1.size[0], p2, g2.size[0], margin, out);
@@ -824,6 +834,455 @@ fn hfield_geom(
     }
 }
 
+/// Sphere-vs-AABB returning `(dist, cpos, n_out)` where `n_out` points outward from the box.
+fn sphere_vs_aabb(
+    p: Vector3<f64>,
+    r: f64,
+    bmin: Vector3<f64>,
+    bmax: Vector3<f64>,
+) -> (f64, Vector3<f64>, Vector3<f64>) {
+    let q = Vector3::new(
+        p.x.clamp(bmin.x, bmax.x),
+        p.y.clamp(bmin.y, bmax.y),
+        p.z.clamp(bmin.z, bmax.z),
+    );
+    let delta = p - q;
+    let d_sq = delta.norm_squared();
+    if d_sq > 1e-14 {
+        let d_c = d_sq.sqrt();
+        let n_out = delta / d_c;
+        let dist = d_c - r;
+        let cpos = p - n_out * (r + 0.5 * dist);
+        (dist, cpos, n_out)
+    } else {
+        let dx_lo = p.x - bmin.x;
+        let dx_hi = bmax.x - p.x;
+        let dy_lo = p.y - bmin.y;
+        let dy_hi = bmax.y - p.y;
+        let dz_lo = p.z - bmin.z;
+        let dz_hi = bmax.z - p.z;
+        let mut best_gap = dz_hi;
+        let mut n_out = Vector3::new(0.0, 0.0, 1.0);
+        if dx_lo < best_gap {
+            best_gap = dx_lo;
+            n_out = Vector3::new(-1.0, 0.0, 0.0);
+        }
+        if dx_hi < best_gap {
+            best_gap = dx_hi;
+            n_out = Vector3::new(1.0, 0.0, 0.0);
+        }
+        if dy_lo < best_gap {
+            best_gap = dy_lo;
+            n_out = Vector3::new(0.0, -1.0, 0.0);
+        }
+        if dy_hi < best_gap {
+            best_gap = dy_hi;
+            n_out = Vector3::new(0.0, 1.0, 0.0);
+        }
+        if dz_lo < best_gap {
+            best_gap = dz_lo;
+            n_out = Vector3::new(0.0, 0.0, -1.0);
+        }
+        let min_gap = best_gap.max(0.0);
+        let dist = -(min_gap + r);
+        let cpos = p - n_out * (r + 0.5 * dist);
+        (dist, cpos, n_out)
+    }
+}
+
+/// Closest parameter `t* ∈ [0, 1]` on segment `e0 + t*(e1 - e0)` to world-frame AABB `[bmin, bmax]`.
+fn segment_aabb_closest_t(
+    e0: Vector3<f64>,
+    e1: Vector3<f64>,
+    bmin: Vector3<f64>,
+    bmax: Vector3<f64>,
+) -> f64 {
+    let seg = e1 - e0;
+    let mut t_enter = 0.0f64;
+    let mut t_exit = 1.0f64;
+    let mut hit = true;
+    for a in 0..3 {
+        if seg[a].abs() < 1e-8 {
+            if e0[a] < bmin[a] || e0[a] > bmax[a] {
+                hit = false;
+            }
+        } else {
+            let inv_d = 1.0 / seg[a];
+            let t0 = (bmin[a] - e0[a]) * inv_d;
+            let t1 = (bmax[a] - e0[a]) * inv_d;
+            t_enter = t_enter.max(t0.min(t1));
+            t_exit = t_exit.min(t0.max(t1));
+        }
+    }
+    if hit && t_enter <= t_exit {
+        return 0.5 * (t_enter + t_exit);
+    }
+
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let mut t = 0.5f64;
+    for _ in 0..6 {
+        let pt = e0 + seg * t;
+        let mut g = 0.0f64;
+        let mut h = 0.0f64;
+        for a in 0..3 {
+            if pt[a] < bmin[a] {
+                g += (pt[a] - bmin[a]) * seg[a];
+                h += seg[a] * seg[a];
+            } else if pt[a] > bmax[a] {
+                g += (pt[a] - bmax[a]) * seg[a];
+                h += seg[a] * seg[a];
+            }
+        }
+        if g.abs() > 1e-12 {
+            if g > 0.0 {
+                hi = t;
+            } else {
+                lo = t;
+            }
+            let mut next_t = 0.5 * (lo + hi);
+            if h > 1e-12 {
+                let tn = t - g / h;
+                if tn > lo && tn < hi {
+                    next_t = tn;
+                }
+            }
+            t = next_t;
+        }
+    }
+    t
+}
+
+struct Top4BoxContacts {
+    d: [f64; 4],
+    p: [Vector3<f64>; 4],
+    n: [Vector3<f64>; 4],
+    k: [u32; 4],
+}
+
+impl Top4BoxContacts {
+    fn new() -> Self {
+        Self {
+            d: [f64::INFINITY; 4],
+            p: [Vector3::zeros(); 4],
+            n: [Vector3::z(); 4],
+            k: [u32::MAX; 4],
+        }
+    }
+
+    fn push(&mut self, dist: f64, pos: Vector3<f64>, n_out: Vector3<f64>, key: u32, margin: f64) {
+        if dist >= margin || dist >= self.d[3] {
+            return;
+        }
+        if key == self.k[0] || key == self.k[1] || key == self.k[2] || key == self.k[3] {
+            return;
+        }
+        if dist < self.d[0] {
+            self.d[3] = self.d[2];
+            self.p[3] = self.p[2];
+            self.n[3] = self.n[2];
+            self.k[3] = self.k[2];
+            self.d[2] = self.d[1];
+            self.p[2] = self.p[1];
+            self.n[2] = self.n[1];
+            self.k[2] = self.k[1];
+            self.d[1] = self.d[0];
+            self.p[1] = self.p[0];
+            self.n[1] = self.n[0];
+            self.k[1] = self.k[0];
+            self.d[0] = dist;
+            self.p[0] = pos;
+            self.n[0] = n_out;
+            self.k[0] = key;
+        } else if dist < self.d[1] {
+            self.d[3] = self.d[2];
+            self.p[3] = self.p[2];
+            self.n[3] = self.n[2];
+            self.k[3] = self.k[2];
+            self.d[2] = self.d[1];
+            self.p[2] = self.p[1];
+            self.n[2] = self.n[1];
+            self.k[2] = self.k[1];
+            self.d[1] = dist;
+            self.p[1] = pos;
+            self.n[1] = n_out;
+            self.k[1] = key;
+        } else if dist < self.d[2] {
+            self.d[3] = self.d[2];
+            self.p[3] = self.p[2];
+            self.n[3] = self.n[2];
+            self.k[3] = self.k[2];
+            self.d[2] = dist;
+            self.p[2] = pos;
+            self.n[2] = n_out;
+            self.k[2] = key;
+        } else {
+            self.d[3] = dist;
+            self.p[3] = pos;
+            self.n[3] = n_out;
+            self.k[3] = key;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capsule_vs_aabb_push(
+    e0: Vector3<f64>,
+    e1: Vector3<f64>,
+    r: f64,
+    bmin: Vector3<f64>,
+    bmax: Vector3<f64>,
+    key_base: u32,
+    margin: f64,
+    top4: &mut Top4BoxContacts,
+) {
+    let (d0, p0, n0) = sphere_vs_aabb(e0, r, bmin, bmax);
+    top4.push(d0, p0, n0, key_base, margin);
+    let (d1, p1, n1) = sphere_vs_aabb(e1, r, bmin, bmax);
+    top4.push(d1, p1, n1, key_base | 1, margin);
+    let t_star = segment_aabb_closest_t(e0, e1, bmin, bmax);
+    if t_star > 0.02 && t_star < 0.98 {
+        let pm = e0 + (e1 - e0) * t_star;
+        let (dm, cm, nm) = sphere_vs_aabb(pm, r, bmin, bmax);
+        if dm < d0.min(d1) - 1e-5 || (d0.max(d1) >= margin && dm < margin) {
+            top4.push(dm, cm, nm, key_base | 2, margin);
+        }
+    }
+}
+
+/// Collide a robot geom (`g1`, world pose `(p1, r1)`) against static `GeomType::BoxTerrain` (`g2`).
+/// Emits normals pointing from `g1` toward `g2` (`-n_out`).
+#[allow(clippy::too_many_arguments)]
+fn geom_box_terrain(
+    model: &EngineModel,
+    g1: &Geom,
+    p1: Vector3<f64>,
+    r1: Matrix3<f64>,
+    g2: &Geom,
+    margin: f64,
+    out: &mut Vec<RawContact>,
+) {
+    let Ok(bt_id) = usize::try_from(g2.dataid) else {
+        return;
+    };
+    let Some(bt) = model.box_terrains.get(bt_id) else {
+        return;
+    };
+
+    let rb = match g1.kind {
+        GeomType::Sphere => g1.size[0],
+        GeomType::Capsule => g1.size[0] + g1.size[1],
+        GeomType::Box => {
+            (g1.size[0] * g1.size[0] + g1.size[1] * g1.size[1] + g1.size[2] * g1.size[2]).sqrt()
+        }
+        GeomType::Cylinder => (g1.size[0] * g1.size[0] + g1.size[1] * g1.size[1]).sqrt(),
+        _ => return,
+    };
+    let reach = rb + margin.max(0.0) + 0.02;
+    let mut top4 = Top4BoxContacts::new();
+
+    if !bt.boxes.is_empty() && bt.nx > 0 && bt.ny > 0 && bt.cell_size > 1e-9 {
+        let inv_cs = 1.0 / bt.cell_size;
+        let fx0 = (p1.x - reach - bt.origin_xy[0]) * inv_cs;
+        let fx1 = (p1.x + reach - bt.origin_xy[0]) * inv_cs;
+        let fy0 = (p1.y - reach - bt.origin_xy[1]) * inv_cs;
+        let fy1 = (p1.y + reach - bt.origin_xy[1]) * inv_cs;
+        if fx1 >= 0.0 && fy1 >= 0.0 && fx0 < bt.nx as f64 && fy0 < bt.ny as f64 {
+            let max_cx = (bt.nx - 1) as isize;
+            let max_cy = (bt.ny - 1) as isize;
+            let cx0 = (fx0.floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = ((fx1.floor() as isize).clamp(0, max_cx) as usize).min(cx0 + 16);
+            let cy0 = (fy0.floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = ((fy1.floor() as isize).clamp(0, max_cy) as usize).min(cy0 + 16);
+
+            let axis = r1.column(2).into_owned();
+            let u_rad = r1.column(0).into_owned() * g1.size[0];
+            let v_rad = r1.column(1).into_owned() * g1.size[0];
+
+            for cy in cy0..=cy1 {
+                let row = cy * bt.nx;
+                for cx in cx0..=cx1 {
+                    let cell = row + cx;
+                    let start = bt.cell_ptr[cell] as usize;
+                    let end = bt.cell_ptr[cell + 1] as usize;
+                    for &bi_u32 in &bt.cell_boxes[start..end] {
+                        let bi = bi_u32 as usize;
+                        let b = bt.boxes[bi];
+                        let bmin = Vector3::new(b[0], b[1], b[2]);
+                        let bmax = Vector3::new(b[3], b[4], b[5]);
+                        if p1.x + reach < bmin.x
+                            || p1.x - reach > bmax.x
+                            || p1.y + reach < bmin.y
+                            || p1.y - reach > bmax.y
+                            || p1.z + reach < bmin.z
+                            || p1.z - reach > bmax.z
+                        {
+                            continue;
+                        }
+                        let key_base = bi_u32 << 4;
+                        match g1.kind {
+                            GeomType::Sphere => {
+                                let (dist, pos, n_out) = sphere_vs_aabb(p1, g1.size[0], bmin, bmax);
+                                top4.push(dist, pos, n_out, key_base, margin);
+                            }
+                            GeomType::Capsule => {
+                                let r = g1.size[0];
+                                let h = g1.size[1];
+                                if h <= 1e-9 {
+                                    let (dist, pos, n_out) = sphere_vs_aabb(p1, r, bmin, bmax);
+                                    top4.push(dist, pos, n_out, key_base, margin);
+                                } else {
+                                    let seg = axis * h;
+                                    capsule_vs_aabb_push(
+                                        p1 - seg,
+                                        p1 + seg,
+                                        r,
+                                        bmin,
+                                        bmax,
+                                        key_base,
+                                        margin,
+                                        &mut top4,
+                                    );
+                                }
+                            }
+                            GeomType::Box => {
+                                for ci in 0..8usize {
+                                    let sx = if (ci & 1) == 0 { -1.0 } else { 1.0 };
+                                    let sy = if (ci & 2) == 0 { -1.0 } else { 1.0 };
+                                    let sz = if (ci & 4) == 0 { -1.0 } else { 1.0 };
+                                    let pt = p1
+                                        + r1 * Vector3::new(
+                                            sx * g1.size[0],
+                                            sy * g1.size[1],
+                                            sz * g1.size[2],
+                                        );
+                                    let (dist, pos, n_out) = sphere_vs_aabb(pt, 0.0, bmin, bmax);
+                                    top4.push(dist, pos, n_out, key_base | (ci as u32), margin);
+                                }
+                            }
+                            GeomType::Cylinder => {
+                                let r = g1.size[0];
+                                let h = g1.size[1];
+                                let (_, _, n_box) = sphere_vs_aabb(p1, 0.0, bmin, bmax);
+                                let radial = n_box - axis * n_box.dot(&axis);
+                                let r_norm = radial.norm();
+                                if r_norm < 1e-5 {
+                                    let sign = if axis.dot(&n_box) >= 0.0 { -1.0 } else { 1.0 };
+                                    let cap = p1 + axis * (sign * h);
+                                    let pts = [cap + u_rad, cap - u_rad, cap + v_rad, cap - v_rad];
+                                    for (ci, pt) in pts.into_iter().enumerate() {
+                                        let (dist, pos, n_out) =
+                                            sphere_vs_aabb(pt, 0.0, bmin, bmax);
+                                        top4.push(dist, pos, n_out, key_base | (ci as u32), margin);
+                                    }
+                                } else {
+                                    let down_dir = -radial / r_norm;
+                                    let e0 = p1 - axis * h + down_dir * r;
+                                    let e1 = p1 + axis * h + down_dir * r;
+                                    capsule_vs_aabb_push(
+                                        e0, e1, 0.0, bmin, bmax, key_base, margin, &mut top4,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback safety ground plane at `z = bt.base_z` (outward normal `+Z`).
+    let n_up = Vector3::new(0.0, 0.0, 1.0);
+    let base_key = 0xffff_ff00u32;
+    let base_z = bt.base_z;
+    match g1.kind {
+        GeomType::Sphere => {
+            let r = g1.size[0];
+            let dist = (p1.z - base_z) - r;
+            let pos = p1 - n_up * (r + 0.5 * dist);
+            top4.push(dist, pos, n_up, base_key, margin);
+        }
+        GeomType::Capsule => {
+            let r = g1.size[0];
+            let h = g1.size[1];
+            let axis = r1.column(2).into_owned();
+            if h <= 1e-9 {
+                let dist = (p1.z - base_z) - r;
+                let pos = p1 - n_up * (r + 0.5 * dist);
+                top4.push(dist, pos, n_up, base_key, margin);
+            } else {
+                let e0 = p1 - axis * h;
+                let e1 = p1 + axis * h;
+                let d0 = (e0.z - base_z) - r;
+                let d1 = (e1.z - base_z) - r;
+                top4.push(d0, e0 - n_up * (r + 0.5 * d0), n_up, base_key, margin);
+                top4.push(d1, e1 - n_up * (r + 0.5 * d1), n_up, base_key | 1, margin);
+            }
+        }
+        GeomType::Box => {
+            for ci in 0..8usize {
+                let sx = if (ci & 1) == 0 { -1.0 } else { 1.0 };
+                let sy = if (ci & 2) == 0 { -1.0 } else { 1.0 };
+                let sz = if (ci & 4) == 0 { -1.0 } else { 1.0 };
+                let pt = p1 + r1 * Vector3::new(sx * g1.size[0], sy * g1.size[1], sz * g1.size[2]);
+                let dist = pt.z - base_z;
+                let pos = pt - n_up * (0.5 * dist);
+                top4.push(dist, pos, n_up, base_key | (ci as u32), margin);
+            }
+        }
+        GeomType::Cylinder => {
+            let r = g1.size[0];
+            let h = g1.size[1];
+            let axis = r1.column(2).into_owned();
+            let cos_a = axis.z;
+            let radial = -n_up + axis * cos_a;
+            let rad_norm = radial.norm();
+            if rad_norm < 1e-6 {
+                let sign = if cos_a >= 0.0 { -1.0 } else { 1.0 };
+                let cap = p1 + axis * (sign * h);
+                let u = r1.column(0).into_owned() * r;
+                let v = r1.column(1).into_owned() * r;
+                for (ci, pt) in [cap + u, cap - u, cap + v, cap - v].into_iter().enumerate() {
+                    let dist = pt.z - base_z;
+                    top4.push(
+                        dist,
+                        pt - n_up * (0.5 * dist),
+                        n_up,
+                        base_key | (ci as u32),
+                        margin,
+                    );
+                }
+            } else {
+                let dir = radial / rad_norm;
+                for (ci, sign) in [-1.0, 1.0].into_iter().enumerate() {
+                    let pt = p1 + axis * (sign * h) + dir * r;
+                    let dist = pt.z - base_z;
+                    top4.push(
+                        dist,
+                        pt - n_up * (0.5 * dist),
+                        n_up,
+                        base_key | (ci as u32),
+                        margin,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for i in 0..4 {
+        if top4.d[i] < margin {
+            // Normal points from g1 (robot geom) toward g2 (BoxTerrain), so `-n_out`.
+            out.push(RawContact {
+                pos: top4.p[i],
+                normal: -top4.n[i],
+                dist: top4.d[i],
+            });
+        }
+    }
+}
+
 /// World-space convex support mapping `argmax_{x in geom} x · dir`.
 fn support_world(
     model: &EngineModel,
@@ -1294,5 +1753,50 @@ fn update_simplex(simplex: &mut Vec<SupportVert>, dir: &mut Vector3<f64>) -> boo
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_vs_aabb_exterior_and_interior_pushout() {
+        let bmin = Vector3::new(0.0, -1.0, 0.0);
+        let bmax = Vector3::new(1.0, 1.0, 0.2);
+
+        // Exterior above top tread.
+        let (d, pos, n) = sphere_vs_aabb(Vector3::new(0.5, 0.0, 0.24), 0.05, bmin, bmax);
+        assert!((d - (-0.01)).abs() < 1e-12);
+        assert!((n - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        assert!((pos - Vector3::new(0.5, 0.0, 0.195)).norm() < 1e-12);
+
+        // Interior near vertical riser at x = 0 -> pushes out along -X.
+        let (d_in, _, n_in) = sphere_vs_aabb(Vector3::new(0.02, 0.0, 0.10), 0.05, bmin, bmax);
+        assert!((d_in - (-0.07)).abs() < 1e-12);
+        assert!((n_in - Vector3::new(-1.0, 0.0, 0.0)).norm() < 1e-12);
+
+        // Interior near top face z = 0.2 -> pushes out along +Z.
+        let (d_top, _, n_top) = sphere_vs_aabb(Vector3::new(0.5, 0.0, 0.18), 0.05, bmin, bmax);
+        assert!((d_top - (-0.07)).abs() < 1e-12);
+        assert!((n_top - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn segment_aabb_closest_t_catches_stair_nosing() {
+        let bmin = Vector3::new(0.0, -1.0, 0.0);
+        let bmax = Vector3::new(1.0, 1.0, 0.2);
+
+        // Capsule tilted 45 deg over nosing edge (0, 0, 0.2): closest point at t* = 0.45.
+        let e0 = Vector3::new(-0.1, 0.0, 0.12);
+        let e1 = Vector3::new(0.1, 0.0, 0.32);
+        let t = segment_aabb_closest_t(e0, e1, bmin, bmax);
+        assert!((t - 0.45).abs() < 1e-6, "expected t*=0.45, got {t}");
+
+        // Penetrating segment: slab intersection midpoint.
+        let p0 = Vector3::new(-0.1, 0.0, 0.1);
+        let p1 = Vector3::new(0.1, 0.0, 0.1);
+        let t_pen = segment_aabb_closest_t(p0, p1, bmin, bmax);
+        assert!((t_pen - 0.75).abs() < 1e-6, "expected t*=0.75, got {t_pen}");
     }
 }
