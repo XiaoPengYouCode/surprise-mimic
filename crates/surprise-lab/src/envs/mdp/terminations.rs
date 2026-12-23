@@ -10,7 +10,7 @@ use crate::envs::mdp::{
 };
 use crate::error::{Error, Result};
 use crate::managers::term_registry::{TerminationFactory, parse_params, register_termination_term};
-use crate::utils::geometry::{cat, gravity, part, unit_root};
+use crate::utils::geometry::{cat, gravity_z, unit_root};
 use burn::tensor::{Bool, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -312,8 +312,7 @@ pub(crate) fn register_terms() {
                 let p: BaseTiltExceedsParams = parse_params(FUNC_BASE_TILT_EXCEEDS, raw)?;
                 let min_up_z = 1.0 - p.max_cos_drop;
                 Ok(Arc::new(move |view| {
-                    let up_z =
-                        -part(&gravity(&unit_root(&view.next.qpos)), 2, 1).squeeze_dim::<1>(1);
+                    let up_z = -gravity_z(&unit_root(&view.next.qpos)).squeeze_dim::<1>(1);
                     Ok(up_z.lower_elem(min_up_z))
                 }))
             }),

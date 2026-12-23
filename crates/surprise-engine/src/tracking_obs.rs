@@ -1037,7 +1037,7 @@ mod metal {
         {
             (1u32, nk_c.handle, n * 2)
         } else {
-            (0u32, client.empty(4), 1usize)
+            (0u32, fr_c.handle.clone(), 1usize)
         };
 
         let (
@@ -1084,13 +1084,13 @@ mod metal {
         } else {
             (
                 0u32,
-                client.empty(4),
+                fr_c.handle.clone(),
                 1usize,
-                client.empty(4),
+                fr_c.handle.clone(),
                 1usize,
-                client.empty(4),
+                qpos_c.handle.clone(),
                 1usize,
-                client.empty(4),
+                qpos_c.handle.clone(),
                 1usize,
             )
         };
@@ -1215,7 +1215,7 @@ mod metal {
             let c = to_f32(dh)?;
             (c.handle, n * proprio_dim)
         } else {
-            (client.empty(4), 1usize)
+            (qpos_c.handle.clone(), 1usize)
         };
 
         let (
@@ -1253,13 +1253,13 @@ mod metal {
                     return None;
                 }
                 if cl == 0 {
-                    (0usize, client.empty(4), 1usize)
+                    (0usize, qpos_c.handle.clone(), 1usize)
                 } else {
                     let tc_c = to_f32(tc)?;
                     (cl, tc_c.handle, cl * 8)
                 }
             } else {
-                (0usize, client.empty(4), 1usize)
+                (0usize, qpos_c.handle.clone(), 1usize)
             };
             let rb_c = to_f32(inputs.ref_bodies_lib)?;
             let fr_c = to_i32(inputs.frames)?;
@@ -1284,13 +1284,13 @@ mod metal {
                 1usize,
                 1usize,
                 6usize,
-                client.empty(4),
+                qpos_c.handle.clone(),
                 1usize,
-                client.empty(4),
+                qpos_c.handle.clone(),
                 1usize,
-                client.empty(4),
+                qpos_c.handle.clone(),
                 1usize,
-                client.empty(4),
+                qpos_c.handle.clone(),
                 1usize,
             )
         };
@@ -1306,7 +1306,7 @@ mod metal {
             let mir_c = to_i32(mir)?;
             (1u32, mir_c.handle, n)
         } else {
-            (0u32, client.empty(4), 1usize)
+            (0u32, qpos_c.handle.clone(), 1usize)
         };
 
         let dq_elems = n.checked_mul(nq)?;
@@ -1446,15 +1446,17 @@ mod metal {
             }
             None => None,
         };
-        let client = inc_cube.as_ref().or(pend_cube.as_ref())?.client.clone();
+        let ref_cube = inc_cube.as_ref().or(pend_cube.as_ref())?;
+        let client = ref_cube.client.clone();
+        let dummy_ro = ref_cube.handle.clone();
 
         let (has_inc, inc_handle, inc_elems) = match inc_cube {
             Some(c) => (1u32, c.handle, num_envs * inc_cols),
-            None => (0u32, client.empty(4), 1usize),
+            None => (0u32, dummy_ro.clone(), 1usize),
         };
         let (has_pend, pend_handle, pend_elems) = match pend_cube {
             Some(c) => (1u32, c.handle, num_envs * pend_cols),
-            None => (0u32, client.empty(4), 1usize),
+            None => (0u32, dummy_ro.clone(), 1usize),
         };
 
         let (has_reset, reset_is_u32, reset_handle, reset_elems) = match was_reset {
@@ -1470,7 +1472,7 @@ mod metal {
                 let c = into_contiguous(m.clone().try_into_primitive::<Wgpu>().ok()?);
                 (1u32, is_u32, c.handle, num_envs)
             }
-            None => (0u32, true, client.empty(4), 1usize),
+            None => (0u32, true, dummy_ro, 1usize),
         };
 
         let df_elems = num_envs.checked_mul(frame_dim)?;

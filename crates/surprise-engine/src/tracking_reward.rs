@@ -1351,6 +1351,7 @@ mod metal {
 
         let xpos = to_f32(inputs.xpos)?;
         let client = xpos.client.clone();
+        let frames = to_i32_1(inputs.frames)?;
         let (use_mirror, mirrored_handle, mirrored_len) = if let Some(mir) = inputs.mirrored {
             if mir.dims() != [n]
                 || mir.dtype() != DType::I32
@@ -1361,7 +1362,7 @@ mod metal {
             let mir_c = to_i32_1(mir)?;
             (1u32, mir_c.handle, n)
         } else {
-            (0u32, client.empty(4), 1usize)
+            (0u32, frames.handle.clone(), 1usize)
         };
         Some(ValidatedBuffers {
             client,
@@ -1382,7 +1383,7 @@ mod metal {
             prev_action: to_f32_2(inputs.prev_action)?,
             ref_bodies_lib: to_f32(inputs.ref_bodies_lib)?,
             ref_qpos_lib: to_f32_2(inputs.ref_qpos_lib)?,
-            frames: to_i32_1(inputs.frames)?,
+            frames,
             clip_end: to_i32_1(inputs.clip_end)?,
             mirrored_handle,
             mirrored_len,

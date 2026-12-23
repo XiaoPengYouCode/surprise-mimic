@@ -13,7 +13,7 @@ use crate::envs::{
     ResetRandomizationParams, StartupRandomizationParams,
 };
 use crate::utils::PhysicsDrBatch;
-use crate::utils::geometry::{cat, gravity, part, unit_root};
+use crate::utils::geometry::{cat, gravity_z, part, unit_root};
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
 use surprise_random::{Key, Keys};
@@ -187,7 +187,7 @@ impl EventManager {
                     min_z,
                     max_z,
                 } => {
-                    let up_z = -part(&gravity(&unit_root(qpos)), 2, 1).squeeze_dim::<1>(1);
+                    let up_z = -gravity_z(&unit_root(qpos)).squeeze_dim::<1>(1);
                     let height = match rel_z {
                         Some(z) => z.clone(),
                         None => part(qpos, 2, 1).squeeze_dim::<1>(1),

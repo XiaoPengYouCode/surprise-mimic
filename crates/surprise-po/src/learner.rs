@@ -1086,7 +1086,7 @@ impl Learner {
         m: usize,
         chunk_rows: usize,
         env_steps: u64,
-        actor_loss: f32,
+        actor_loss: Tensor<1>,
         device: &Device,
     ) -> Result<Update> {
         let targets = td_lambda(
@@ -1132,17 +1132,28 @@ impl Learner {
                 )?;
             }
         }
-        let critic_loss = mean_loss(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
+        let critic_loss =
+            mean_loss_tensor(losses, f64::from(CRITIC_EPOCHS) * CRITIC_MINIBATCHES as f64);
         let (mean, var) = compute_batch_mean_var(&post, rows, chunk_rows, &self.critic.mean);
         self.critic.mean = ema(&self.critic.mean, &mean, 0.99);
         self.critic.var = ema(&self.critic.var, &var, 0.99);
+        let loss_pair = Tensor::cat(vec![actor_loss, critic_loss], 0)
+            .try_into_data()?
+            .try_into_vec::<f32>()
+            .map_err(|err| Error::Invalid(format!("failed to read learner losses: {err:?}")))?;
+        let [actor_loss, critic_loss] = loss_pair.as_slice() else {
+            return Err(Error::Invalid(format!(
+                "expected 2 scalar losses, got {}",
+                loss_pair.len()
+            )));
+        };
         self.key = self.key.child(0);
         self.iteration += 1;
         self.env_steps = env_steps;
         Ok(Update {
             targets,
-            actor_loss,
-            critic_loss,
+            actor_loss: *actor_loss,
+            critic_loss: *critic_loss,
         })
     }
 
@@ -1229,7 +1240,7 @@ impl Learner {
                 self.precision,
             )?;
         }
-        let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
+        let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
         self.update_obs_normalizer(&obs_f32, rows, chunk_rows);
         self.finish_critic_and_step(
@@ -1344,7 +1355,7 @@ impl Learner {
                 self.precision,
             )?;
         }
-        let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
+        let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
         if self.spec.obs_norm {
             let obs_flat = obs.reshape([m, spec.history_dim]);
@@ -1472,7 +1483,7 @@ impl Learner {
                 self.precision,
             )?;
         }
-        let actor_loss = mean_loss(losses, f64::from(ACTOR_STEPS));
+        let actor_loss = mean_loss_tensor(losses, f64::from(ACTOR_STEPS));
         self.update_actor_ema();
         self.finish_critic_and_step(
             &batch.critic_pre,
@@ -1512,8 +1523,8 @@ fn compute_batch_mean_var(
     (mean, var)
 }
 
-fn mean_loss(losses: Vec<Tensor<1>>, count: f64) -> f32 {
-    (Tensor::cat(losses, 0).sum() / count).into_scalar()
+fn mean_loss_tensor(losses: Vec<Tensor<1>>, count: f64) -> Tensor<1> {
+    Tensor::cat(losses, 0).sum() / count
 }
 
 #[cfg(test)]

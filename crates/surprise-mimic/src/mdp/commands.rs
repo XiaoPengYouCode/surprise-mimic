@@ -14,7 +14,7 @@ use surprise_lab::managers::{
     DeferredMetrics, MetricsManager, masked_mean_rows, parse_params, register_command_term,
 };
 use surprise_lab::utils::geometry::{
-    angle_squared, cat, columns, conjugate, gravity, multiply, part, rotate, yaw,
+    angle_squared, cat, columns, conjugate, gravity_z, multiply, part, rotate, yaw,
 };
 use surprise_lab::{Error as LabError, Result as LabResult};
 use surprise_random::{Key, Keys};
@@ -1496,10 +1496,9 @@ impl MotionCommand {
         let z = (part(&view.next.qpos, 2, 1) - part(&reference, 2, 1))
             .abs()
             .squeeze_dim(1);
-        let tilt = (part(&gravity(&part(&view.next.qpos, 3, 4)), 2, 1)
-            - part(&gravity(&part(&reference, 3, 4)), 2, 1))
-        .abs()
-        .squeeze_dim(1);
+        let tilt = (gravity_z(&part(&view.next.qpos, 3, 4)) - gravity_z(&part(&reference, 3, 4)))
+            .abs()
+            .squeeze_dim(1);
         Ok((z, tilt))
     }
 

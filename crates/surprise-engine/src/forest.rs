@@ -164,7 +164,7 @@ impl ForestEngine {
             .lock()
             .map_err(|_| Error::Kernel("nominal_dr_cache lock poisoned".into()))?;
         if let Some((cached_n, handle)) = cache.as_ref()
-            && *cached_n == n
+            && *cached_n >= n
         {
             return Ok(handle.clone());
         }
@@ -188,7 +188,7 @@ impl ForestEngine {
             .lock()
             .map_err(|_| Error::Kernel(format!("{label} lock poisoned")))?;
         if let Some((cached_n, handle)) = cache.as_ref()
-            && *cached_n == n
+            && *cached_n >= n
         {
             return Ok(handle.clone());
         }

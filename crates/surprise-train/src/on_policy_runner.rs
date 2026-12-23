@@ -850,7 +850,22 @@ impl BpttRolloutCollector {
             Error::Invalid("BPTT rollout horizon must execute at least one step".into())
         })?;
         let tail_term = (discount * last_value).mask_fill(last_done, 0.0);
-        let loss = (returns + tail_term).mean().neg().into_scalar::<f32>();
+        let loss_t = (returns + tail_term).mean().neg();
+        let trunc_t: Tensor<2, Bool> =
+            Tensor::stack(steps.iter().map(|s| s.truncated.clone()).collect(), 0);
+        let any_trunc_f32: Tensor<1> = trunc_t.any_dim(1).squeeze_dim::<1>(1).float();
+        let fwd_summary = Tensor::cat(vec![loss_t, any_trunc_f32], 0)
+            .try_into_data()?
+            .try_into_vec::<f32>()?;
+        if fwd_summary.len() != horizon + 1 {
+            return Err(Error::Invalid(format!(
+                "forward summary readback length mismatch: expected {}, got {}",
+                horizon + 1,
+                fwd_summary.len()
+            )));
+        }
+        let loss = fwd_summary[0];
+        let any_trunc_per_step: Vec<bool> = fwd_summary[1..].iter().map(|&v| v > 0.5).collect();
         let forward_s = timer.elapsed().as_secs_f64();
 
         // Exact reverse-mode multi-step BPTT through `DiffVecEnv`.
@@ -861,13 +876,6 @@ impl BpttRolloutCollector {
         let mut d_hidden: Option<Tensor<2>> = None;
         let d_static_zeros = is_dual_stream.then(|| Tensor::<2>::zeros([n, static_dim], &d));
         let hist_gap_zeros = is_dual_stream.then(|| learner.history_gap_zeros(n, &d));
-        let trunc_t: Tensor<2, Bool> =
-            Tensor::stack(steps.iter().map(|s| s.truncated.clone()).collect(), 0);
-        let any_trunc_per_step: Vec<bool> = trunc_t
-            .any_dim(1)
-            .squeeze_dim::<1>(1)
-            .try_into_data_as::<bool>()?
-            .try_into_vec::<bool>()?;
 
         for (t, step) in steps.into_iter().enumerate().rev() {
             crate::signal::check_interrupted()?;
@@ -961,7 +969,7 @@ impl BpttRolloutCollector {
         let reward_t = Tensor::stack(rewards, 0);
         let terminal_t = Tensor::stack(terminals, 0);
         let done_t: Tensor<2, Bool> = Tensor::stack(dones, 0);
-        let done_frac = done_t.clone().float().mean().into_scalar::<f32>();
+        let done_frac_t = done_t.clone().float().mean();
         let next_value_t = Tensor::stack(next_values, 0);
 
         let batch = match arch {
@@ -1012,7 +1020,7 @@ impl BpttRolloutCollector {
             }
         };
         let metrics = env.drain_metrics();
-        d.sync()?;
+        let done_frac = done_frac_t.into_scalar::<f32>();
         Ok(BpttRollout {
             loss,
             forward_s,
@@ -1797,7 +1805,7 @@ fn train_impl(
                 };
 
             let opt_start = Instant::now();
-            let rewards = rollout.batch.reward().clone();
+            let reward_mean_t = rollout.batch.reward().clone().mean();
             let update = match rollout.batch {
                 RolloutBatch::FeedForward(batch) => active.learner_mut().update_feedforward(
                     &batch,
@@ -1820,9 +1828,8 @@ fn train_impl(
                     )?
                 }
             };
-            device.sync()?;
+            let reward = reward_mean_t.into_scalar::<f32>();
             let optimizer_s = opt_start.elapsed().as_secs_f64();
-            let reward = rewards.mean().into_scalar::<f32>();
 
             for (metric, value) in [
                 ("rollout_loss", rollout.loss),

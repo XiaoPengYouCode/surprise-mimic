@@ -46,13 +46,38 @@ fn vector<const D: usize, const N: usize>(v: [f32; N], device: &Device) -> Tenso
 }
 
 pub fn gravity<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
-    rotate(&conjugate(q), &vector([0., 0., -1.], &q.device()))
+    let (w, x, y, z) = (part(q, 0, 1), part(q, 1, 1), part(q, 2, 1), part(q, 3, 1));
+    cat(vec![
+        (w.clone() * y.clone() - x.clone() * z.clone()) * 2.,
+        (w * x.clone() + y.clone() * z) * -2.,
+        (x.square() + y.square()).mul_scalar(2.).add_scalar(-1.),
+    ])
+}
+
+/// Z-component of projected gravity `R(q)^T [0, 0, -1]`, equal to `2(x^2 + y^2) - 1`.
+pub fn gravity_z<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
+    let (x, y) = (part(q, 1, 1), part(q, 2, 1));
+    (x.square() + y.square()).mul_scalar(2.).add_scalar(-1.)
 }
 
 pub fn columns<const D: usize>(q: &Tensor<D>) -> Tensor<D> {
+    let (w, x, y, z) = (part(q, 0, 1), part(q, 1, 1), part(q, 2, 1), part(q, 3, 1));
+    let xx = x.clone().square();
+    let yy = y.clone().square();
+    let zz = z.clone().square();
+    let xy = x.clone() * y.clone();
+    let xz = x.clone() * z.clone();
+    let yz = y.clone() * z.clone();
+    let wx = w.clone() * x;
+    let wy = w.clone() * y;
+    let wz = w * z;
     cat(vec![
-        rotate(q, &vector([1., 0., 0.], &q.device())),
-        rotate(q, &vector([0., 1., 0.], &q.device())),
+        (yy + zz.clone()).mul_scalar(-2.).add_scalar(1.),
+        (xy.clone() + wz.clone()) * 2.,
+        (xz - wy) * 2.,
+        (xy - wz) * 2.,
+        (xx + zz).mul_scalar(-2.).add_scalar(1.),
+        (yz + wx) * 2.,
     ])
 }
 
