@@ -435,11 +435,11 @@ fn motion_tracking_env_reset_step_metrics_and_multistep_bptt_match_fd() -> TestR
             .frames_vec()?,
         vec![3, 6]
     );
-    assert_eq!(
+    assert!(
         env.commands_mut()
             .get_mut::<MotionCommand>("motion")?
-            .drain_window_frames(),
-        vec![2, 5]
+            .drain_window_frames()
+            .is_empty()
     );
 
     let expected_reward_keys: Vec<String> = env
@@ -950,13 +950,8 @@ fn motion_command_gpu_splice_and_reset_pool_parity() -> TestResult<()> {
         }
     }
 
-    // Step again and confirm batched GPU `drain_window_frames` returns pre-step frames across steps.
+    // Step again and confirm `Mode::Eval` does not accumulate GPU window-frame tensors.
     let _ = env_pooled.step(&actions)?;
-    let drained = env_pooled
-        .commands_mut()
-        .get_mut::<MotionCommand>("motion")?
-        .drain_window_frames();
-    assert_eq!(drained, vec![2, 5, 1, 6]);
     assert!(
         env_pooled
             .commands_mut()

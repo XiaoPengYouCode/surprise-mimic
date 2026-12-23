@@ -1596,6 +1596,8 @@ impl CommandTerm for MotionCommand {
         };
         self.frames_gpu = starts_tensor;
         self.mirrored_gpu = mirrored_tensor;
+        self.window_frame_tensors.clear();
+        self.window_mirrored_tensors.clear();
         self.cached_static_goal = OnceLock::new();
         self.num_envs = num_envs;
         self.noise_keys = Keys::root(key.child(5), device).split(num_envs)?;
@@ -1710,14 +1712,16 @@ impl CommandTerm for MotionCommand {
     fn step(
         &mut self,
         _done: &Tensor<1, Bool>,
-        _mode: Mode,
+        mode: Mode,
         _scale: f32,
         _key: Key,
         _device: &Device,
     ) -> LabResult<()> {
-        self.window_frame_tensors.push(self.frames_gpu.clone());
-        if let Some(mir) = &self.mirrored_gpu {
-            self.window_mirrored_tensors.push(mir.clone());
+        if mode == Mode::Train {
+            self.window_frame_tensors.push(self.frames_gpu.clone());
+            if let Some(mir) = &self.mirrored_gpu {
+                self.window_mirrored_tensors.push(mir.clone());
+            }
         }
         self.frames_gpu = self.next_frames_tensor();
         self.cached_static_goal = OnceLock::new();
