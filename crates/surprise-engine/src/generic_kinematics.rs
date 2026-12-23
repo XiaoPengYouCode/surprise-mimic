@@ -283,7 +283,9 @@ fn k_gen_kin_fwd(
     if lane < dims.nq {
         let mut idx = lane;
         while idx < dims.nq {
-            qpos_norm[q + idx] = qpos[q + idx];
+            if idx < VECTOR || idx >= VECTOR + QUATERNION {
+                qpos_norm[q + idx] = qpos[q + idx];
+            }
             idx += dims.cube_lanes as usize;
         }
     }
