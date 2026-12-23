@@ -12,10 +12,19 @@ mod forest_solver;
 mod generic_kinematics;
 #[cfg(target_os = "macos")]
 mod math;
+mod ray;
+mod ray_burn;
+#[cfg(target_os = "macos")]
+mod ray_metal;
 #[cfg(target_os = "macos")]
 mod tracking_dsl;
 mod tracking_obs;
 mod tracking_reward;
+
+pub use ray::{
+    RayFilter, RayGeom, RayOutput, RayPose, RenderContext, RenderContextCfg, SingleRayOutput,
+    create_render_context, geom_poses, get_depth, ray, rays, refit_bvh, render, transform_rays,
+};
 
 pub use tracking_obs::{
     TrackingObsConfig, TrackingObsForwardOut, TrackingObsInputs, TrackingObsVjpInputs,
