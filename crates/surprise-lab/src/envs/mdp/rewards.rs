@@ -16,9 +16,12 @@ use crate::error::{Error, Result};
 use crate::managers::observation_manager::JointSelection;
 use crate::managers::term_registry::{RewardFactory, parse_params, register_reward_term};
 use crate::utils::geometry::{
-    ChainStep, Kinematics, conjugate, gravity, part, rotate, unit_root, yaw,
+    ChainStep, Kinematics, conjugate, cross, gravity, part, rotate, unit_root, yaw,
 };
-use burn::tensor::{Device, Int, Tensor, TensorData, activation::relu};
+use burn::tensor::{
+    Device, Int, Tensor, TensorData,
+    activation::{relu, sigmoid},
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -50,6 +53,7 @@ pub const FUNC_JOINT_ACC_L2: &str = "lab::joint_acc_l2";
 pub const FUNC_JOINT_POS_LIMITS: &str = "lab::joint_pos_limits";
 /// Registry function ID for mean-squared deviation from default joint pose.
 pub const FUNC_JOINT_POS_DEFAULT_L2: &str = "lab::joint_pos_default_l2";
+pub const FUNC_JOINT_DEVIATION_L1: &str = "lab::joint_deviation_l1";
 /// Registry function ID for actuator PD torque L2 penalty (differentiating through `view.ctrl`).
 pub const FUNC_TORQUE_L2: &str = "lab::torque_l2";
 /// Registry function ID for constant alive survival bonus.
@@ -62,6 +66,9 @@ pub const FUNC_JUMP_APEX_HEIGHT: &str = "lab::jump_apex_height";
 pub const FUNC_FEET_AIR_TIME: &str = "lab::feet_air_time";
 /// Registry function ID for grounded foot sliding penalty.
 pub const FUNC_FEET_SLIDE: &str = "lab::feet_slide";
+pub const FUNC_FOOT_CLEARANCE: &str = "lab::foot_clearance";
+pub const FUNC_FOOT_UNSAFE_EDGE: &str = "lab::foot_unsafe_edge";
+pub const FUNC_FOOT_ALTERNATION: &str = "lab::foot_alternation";
 /// Registry function ID for undesired body contact force penalty.
 pub const FUNC_UNDESIRED_CONTACTS: &str = "lab::undesired_contacts";
 
@@ -71,6 +78,26 @@ fn default_true() -> bool {
 
 fn default_height_std() -> f64 {
     0.15
+}
+
+fn default_foot_clearance_max_vel() -> f64 {
+    1.0
+}
+
+fn default_edge_sample_radius() -> f64 {
+    0.08
+}
+
+fn default_edge_height_scale() -> f64 {
+    0.03
+}
+
+fn default_alt_ground_scale() -> f64 {
+    0.04
+}
+
+fn default_alt_air_weight() -> f64 {
+    5.0
 }
 
 #[derive(Default, Deserialize)]
@@ -183,12 +210,258 @@ pub struct UndesiredContactsParams {
     pub sensor: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FootClearanceParams {
+    pub target_height: f64,
+    #[serde(default = "default_foot_clearance_max_vel")]
+    pub max_vel: f64,
+    #[serde(default = "default_true")]
+    pub one_sided: bool,
+    #[serde(default)]
+    pub command_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FootUnsafeEdgeParams {
+    #[serde(default = "default_edge_sample_radius")]
+    pub sample_radius: f64,
+    #[serde(default = "default_edge_height_scale")]
+    pub height_scale: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FootAlternationParams {
+    #[serde(default = "default_alt_ground_scale")]
+    pub ground_scale: f64,
+    #[serde(default = "default_alt_air_weight")]
+    pub air_weight: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Internal compiled helpers
 // ---------------------------------------------------------------------------
 
+struct FootBodySpec {
+    chain: Vec<ChainStep>,
+    sole_center: Tensor<2>,
+    capsule_indices: Vec<usize>,
+    endpoint_range: std::ops::Range<usize>,
+    endpoints: Vec<(Tensor<2>, f64)>,
+}
+
+struct FootBodies {
+    feet: Vec<FootBodySpec>,
+    body_ids: Tensor<1, Int>,
+    sole_centers: Tensor<3>,
+    endpoint_foot_ids: Tensor<1, Int>,
+    endpoint_offsets: Tensor<3>,
+    endpoint_radii: Tensor<2>,
+    num_capsules: usize,
+}
+
+#[derive(Clone)]
+struct FootKinematicsCache {
+    sole_xy: Tensor<3>,
+    sole_v_xy: Tensor<3>,
+    z_terrain: Tensor<2>,
+    clearance: Tensor<2>,
+}
+
+fn compile_foot_bodies(model: &Model, device: &Device) -> Option<FootBodies> {
+    let raw_feet = model.feet();
+    if raw_feet.is_empty() {
+        return None;
+    }
+    let mut grouped: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, cap) in raw_feet.iter().enumerate() {
+        grouped.entry(cap.body).or_default().push(idx);
+    }
+    let mut feet = Vec::with_capacity(grouped.len());
+    let mut body_ids_data = Vec::with_capacity(grouped.len());
+    let mut sole_centers_data = Vec::with_capacity(grouped.len() * 3);
+    let mut ep_foot_ids_data = Vec::new();
+    let mut ep_offsets_data = Vec::new();
+    let mut ep_radii_data = Vec::new();
+
+    for (foot_idx, (body, cap_indices)) in grouped.into_iter().enumerate() {
+        let mut x_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        let mut y_min = f64::INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+        let mut z_bot = f64::INFINITY;
+        let ep_start = ep_foot_ids_data.len();
+        let mut endpoints = Vec::new();
+        for &ci in &cap_indices {
+            let cap = &raw_feet[ci];
+            for pt in cap.points {
+                x_min = x_min.min(pt[0] - cap.radius);
+                x_max = x_max.max(pt[0] + cap.radius);
+                y_min = y_min.min(pt[1] - cap.radius);
+                y_max = y_max.max(pt[1] + cap.radius);
+                z_bot = z_bot.min(pt[2] - cap.radius);
+            }
+            let p0 = [
+                cap.points[0][0] as f32,
+                cap.points[0][1] as f32,
+                cap.points[0][2] as f32,
+            ];
+            let p1 = [
+                cap.points[1][0] as f32,
+                cap.points[1][1] as f32,
+                cap.points[1][2] as f32,
+            ];
+            let r = cap.radius as f32;
+            ep_foot_ids_data.push(foot_idx as i64);
+            ep_offsets_data.extend_from_slice(&p0);
+            ep_radii_data.push(r);
+            endpoints.push((
+                Tensor::from_data(TensorData::new(p0.to_vec(), [1, 3]), device),
+                cap.radius,
+            ));
+            if (p0[0] - p1[0]).abs() + (p0[1] - p1[1]).abs() + (p0[2] - p1[2]).abs() > 1e-6 {
+                ep_foot_ids_data.push(foot_idx as i64);
+                ep_offsets_data.extend_from_slice(&p1);
+                ep_radii_data.push(r);
+                endpoints.push((
+                    Tensor::from_data(TensorData::new(p1.to_vec(), [1, 3]), device),
+                    cap.radius,
+                ));
+            }
+        }
+        let ep_end = ep_foot_ids_data.len();
+        let sole = [
+            (0.5 * (x_min + x_max)) as f32,
+            (0.5 * (y_min + y_max)) as f32,
+            z_bot as f32,
+        ];
+        body_ids_data.push((body + 1) as i64);
+        sole_centers_data.extend_from_slice(&sole);
+        feet.push(FootBodySpec {
+            chain: Kinematics::chain(model, body, device),
+            sole_center: Tensor::from_data(TensorData::new(sole.to_vec(), [1, 3]), device),
+            capsule_indices: cap_indices,
+            endpoint_range: ep_start..ep_end,
+            endpoints,
+        });
+    }
+
+    let f_count = feet.len();
+    let p_count = ep_foot_ids_data.len();
+    Some(FootBodies {
+        feet,
+        body_ids: Tensor::from_data(TensorData::new(body_ids_data, [f_count]), device),
+        sole_centers: Tensor::from_data(
+            TensorData::new(sole_centers_data, [1, f_count, 3]),
+            device,
+        ),
+        endpoint_foot_ids: Tensor::from_data(TensorData::new(ep_foot_ids_data, [p_count]), device),
+        endpoint_offsets: Tensor::from_data(
+            TensorData::new(ep_offsets_data, [1, p_count, 3]),
+            device,
+        ),
+        endpoint_radii: Tensor::from_data(TensorData::new(ep_radii_data, [1, p_count]), device),
+        num_capsules: raw_feet.len(),
+    })
+}
+
+fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKinematicsCache> {
+    view.get_or_try_cache::<FootKinematicsCache, _>(|| {
+        let f_count = spec.feet.len();
+        let (sole_xy, sole_v_xy, z_min) = if let Some(fk) = view.kinematics_leaves()? {
+            let root_com = fk.subtree_com.clone().slice_dim(1, 1..2);
+            let pos = fk.xpos.clone().select(1, spec.body_ids.clone());
+            let q = fk.xquat.clone().select(1, spec.body_ids.clone());
+            let cvel = fk.cvel.clone().select(1, spec.body_ids.clone());
+            let w = part(&cvel, 0, 3);
+            let v_com = part(&cvel, 3, 3);
+            let world_sole = pos.clone() + rotate(&q, &spec.sole_centers);
+            let v_sole = v_com - cross(&(world_sole.clone() - root_com), &w);
+            let ep_pos = pos.select(1, spec.endpoint_foot_ids.clone());
+            let ep_q = q.select(1, spec.endpoint_foot_ids.clone());
+            let ep_world = ep_pos + rotate(&ep_q, &spec.endpoint_offsets);
+            let ep_z = part(&ep_world, 2, 1).squeeze_dim::<2>(2) - spec.endpoint_radii.clone();
+            let mut per_foot_z = Vec::with_capacity(f_count);
+            for foot in &spec.feet {
+                let mut cur = ep_z
+                    .clone()
+                    .slice_dim(1, foot.endpoint_range.start..foot.endpoint_range.start + 1);
+                for k in (foot.endpoint_range.start + 1)..foot.endpoint_range.end {
+                    cur = cur.min_pair(ep_z.clone().slice_dim(1, k..k + 1));
+                }
+                per_foot_z.push(cur);
+            }
+            (
+                part(&world_sole, 0, 2),
+                part(&v_sole, 0, 2),
+                Tensor::cat(per_foot_z, 1),
+            )
+        } else {
+            let mut xy_list = Vec::with_capacity(f_count);
+            let mut v_xy_list = Vec::with_capacity(f_count);
+            let mut z_list = Vec::with_capacity(f_count);
+            for foot in &spec.feet {
+                let (pos_next, q_next) = Kinematics::eval_chain(&view.next.qpos, &foot.chain);
+                let (pos_prev, q_prev) = Kinematics::eval_chain(&view.prev.qpos, &foot.chain);
+                let world_next = pos_next.clone() + rotate(&q_next, &foot.sole_center);
+                let world_prev = pos_prev + rotate(&q_prev, &foot.sole_center);
+                let v_xy = (part(&world_next, 0, 2) - part(&world_prev, 0, 2)) / view.dt;
+                let mut min_z: Option<Tensor<2>> = None;
+                for (offset, radius) in &foot.endpoints {
+                    let pt_world = pos_next.clone() + rotate(&q_next, offset);
+                    let pz = part(&pt_world, 2, 1) - *radius;
+                    min_z = Some(match min_z {
+                        Some(prev) => prev.min_pair(pz),
+                        None => pz,
+                    });
+                }
+                xy_list.push(part(&world_next, 0, 2).unsqueeze_dim::<3>(1));
+                v_xy_list.push(v_xy.unsqueeze_dim::<3>(1));
+                z_list.push(min_z.unwrap_or_else(|| part(&world_next, 2, 1)));
+            }
+            (
+                Tensor::cat(xy_list, 1),
+                Tensor::cat(v_xy_list, 1),
+                Tensor::cat(z_list, 1),
+            )
+        };
+        let z_terrain = match view.terrain {
+            Some(t) => {
+                let sx = part(&sole_xy, 0, 1).squeeze_dim::<2>(2);
+                let sy = part(&sole_xy, 1, 1).squeeze_dim::<2>(2);
+                t.sample_xy(sx, sy)
+            }
+            None => z_min.zeros_like(),
+        };
+        let clearance = z_min - z_terrain.clone();
+        Ok(FootKinematicsCache {
+            sole_xy,
+            sole_v_xy,
+            z_terrain,
+            clearance,
+        })
+    })
+}
+
+fn velocity_moving_mask(
+    view: &EnvView<'_>,
+    command_name: Option<&str>,
+) -> Result<Option<Tensor<1>>> {
+    let vel_cmd = match command_name {
+        Some(name) => Some(view.command::<UniformVelocityCommand>(name)?),
+        None => view.first_command::<UniformVelocityCommand>(),
+    };
+    Ok(vel_cmd.map(|c| {
+        let cmd = c.commands();
+        let lin_sq = part(cmd, 0, 2).square().sum_dim(1).squeeze_dim::<1>(1);
+        let ang_sq = part(cmd, 2, 1).square().squeeze_dim::<1>(1);
+        (lin_sq + ang_sq * 0.25).greater_elem(0.01).float()
+    }))
+}
+
 struct FootTarget {
-    body: usize,
     chain: Vec<ChainStep>,
     mid: Tensor<2>,
     radius: f64,
@@ -205,7 +478,6 @@ fn compile_foot_targets(model: &Model, device: &Device) -> Vec<FootTarget> {
                 (0.5 * (foot.points[0][2] + foot.points[1][2])) as f32,
             ];
             FootTarget {
-                body: foot.body,
                 chain: Kinematics::chain(model, foot.body, device),
                 mid: Tensor::from_data(TensorData::new(mid.to_vec(), [1, 3]), device),
                 radius: foot.radius,
@@ -474,6 +746,16 @@ pub fn joint_pos_default_l2(
     )
 }
 
+#[must_use]
+pub fn joint_deviation_l1(name: impl Into<String>, weight: f64, mask: JointMask) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_JOINT_DEVIATION_L1,
+        serde_json::json!({ "mask": mask }),
+    )
+}
+
 /// Builds a [`RewardTermCfg`] for `"lab::torque_l2"`.
 #[must_use]
 pub fn torque_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
@@ -552,6 +834,48 @@ pub fn feet_slide(name: impl Into<String>, weight: f64, sensor: Option<String>) 
         weight,
         FUNC_FEET_SLIDE,
         serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+#[must_use]
+pub fn foot_clearance(
+    name: impl Into<String>,
+    weight: f64,
+    params: FootClearanceParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_FOOT_CLEARANCE,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn foot_unsafe_edge(
+    name: impl Into<String>,
+    weight: f64,
+    params: FootUnsafeEdgeParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_FOOT_UNSAFE_EDGE,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn foot_alternation(
+    name: impl Into<String>,
+    weight: f64,
+    params: FootAlternationParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_FOOT_ALTERNATION,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
     )
 }
 
@@ -978,6 +1302,50 @@ pub(crate) fn register_terms() {
     );
 
     register_reward_term(
+        FUNC_JOINT_DEVIATION_L1,
+        RewardFactory {
+            validate: |raw| {
+                let p: JointMaskParams = parse_params(FUNC_JOINT_DEVIATION_L1, raw)?;
+                if let JointMask::Entity(entity) = &p.mask {
+                    entity.validate()?;
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: JointMaskParams = parse_params(FUNC_JOINT_DEVIATION_L1, raw)?;
+                let sel = JointSelection::compile_for_entity(
+                    &p.mask,
+                    ctx.model,
+                    ctx.active_entity_name,
+                    ctx.device,
+                )?;
+                let nj = ctx.model.joints();
+                let offset = param_row(&ctx.model.offset, ctx.device);
+                Ok((
+                    Arc::new(move |view| {
+                        let diff = part(&view.next.qpos, 7, nj) - offset.clone();
+                        let Some(selected) = sel.apply(&diff) else {
+                            return Ok(Tensor::zeros([view.num_envs()], &view.next.qpos.device()));
+                        };
+                        let raw = selected
+                            .square()
+                            .add_scalar(1.0e-6)
+                            .sqrt()
+                            .sum_dim(1)
+                            .squeeze_dim::<1>(1);
+                        Ok(match jump_loco_mask(view) {
+                            Some(mask) => raw * mask,
+                            None => raw,
+                        })
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_reward_term(
         FUNC_TORQUE_L2,
         RewardFactory {
             validate: |raw| {
@@ -1225,65 +1593,271 @@ pub(crate) fn register_terms() {
             compile: Arc::new(|ctx, raw| {
                 let p: SensorRefParams = parse_params(FUNC_FEET_SLIDE, raw)?;
                 validate_contact_sensor(ctx.sensors, p.sensor.as_deref(), None)?;
-                let foot_targets = compile_foot_targets(ctx.model, ctx.device);
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
                 let sensor = p.sensor;
                 Ok((
                     Arc::new(move |view| {
                         let n = view.num_envs();
-                        if foot_targets.is_empty() {
+                        let Some(spec) = foot_bodies.as_ref() else {
                             return Ok(Tensor::zeros([n], &view.next.qpos.device()));
-                        }
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let v_xy_sq = cache.sole_v_xy.square().sum_dim(2).squeeze_dim::<2>(2);
                         let contact_in =
                             resolve_contact_reading(view.sensors, sensor.as_deref(), None)
-                                .filter(|c| c.in_contact.dims() == [n, foot_targets.len()]);
-                        let mut slide_sum = Tensor::zeros([n], &view.next.qpos.device());
-                        let mut pose_cache: std::collections::BTreeMap<
-                            usize,
-                            (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>),
-                        > = std::collections::BTreeMap::new();
-                        for (i, foot) in foot_targets.iter().enumerate() {
-                            let (pos_next, q_next, pos_prev, q_prev) =
-                                pose_cache.entry(foot.body).or_insert_with(|| {
-                                    let (pn, qn) =
-                                        Kinematics::eval_chain(&view.next.qpos, &foot.chain);
-                                    let (pp, qp) =
-                                        Kinematics::eval_chain(&view.prev.qpos, &foot.chain);
-                                    (pn, qn, pp, qp)
-                                });
-                            let world_next = pos_next.clone() + rotate(q_next, &foot.mid);
-                            let world_prev = pos_prev.clone() + rotate(q_prev, &foot.mid);
-                            let v_xy_sq = ((part(&world_next, 0, 2) - part(&world_prev, 0, 2))
-                                / view.dt)
-                                .square()
-                                .sum_dim(1)
-                                .squeeze_dim::<1>(1);
-                            let in_contact = match contact_in {
-                                Some(c) => part(&c.in_contact, i, 1).squeeze_dim::<1>(1),
-                                None => {
-                                    let wz = part(&world_next, 2, 1);
-                                    let clear = match view.terrain {
-                                        Some(t) => {
-                                            let wx = part(&world_next, 0, 1);
-                                            let wy = part(&world_next, 1, 1);
-                                            wz - t.sample_xy(wx, wy) - foot.radius
-                                        }
-                                        None => wz - foot.radius,
-                                    };
-                                    relu(
-                                        clear.squeeze_dim::<1>(1).mul_scalar(-1.0).add_scalar(0.02)
-                                            / 0.02,
-                                    )
+                                .filter(|c| c.in_contact.dims() == [n, spec.num_capsules]);
+                        let in_contact = match contact_in {
+                            Some(c) => {
+                                let mut cols = Vec::with_capacity(spec.feet.len());
+                                for foot in &spec.feet {
+                                    let mut cur = part(&c.in_contact, foot.capsule_indices[0], 1);
+                                    for &ci in &foot.capsule_indices[1..] {
+                                        cur = cur.max_pair(part(&c.in_contact, ci, 1));
+                                    }
+                                    cols.push(cur);
                                 }
-                            };
-                            slide_sum = slide_sum + v_xy_sq * in_contact;
-                        }
-                        let num_feet = foot_targets.len() as f64;
-                        Ok(slide_sum / num_feet)
+                                Tensor::cat(cols, 1)
+                            }
+                            None => relu(cache.clearance.mul_scalar(-1.0).add_scalar(0.02) / 0.02),
+                        };
+                        Ok((v_xy_sq * in_contact).mean_dim(1).squeeze_dim::<1>(1))
                     }),
                     true,
                 ))
             }),
-            needs_kinematics: false,
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_FOOT_CLEARANCE,
+        RewardFactory {
+            validate: |raw| {
+                let p: FootClearanceParams = parse_params(FUNC_FOOT_CLEARANCE, raw)?;
+                if !p.target_height.is_finite() || p.target_height <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_clearance.target_height",
+                        reason: format!(
+                            "target_height must be finite and > 0, got {}",
+                            p.target_height
+                        ),
+                    });
+                }
+                if !p.max_vel.is_finite() || p.max_vel <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_clearance.max_vel",
+                        reason: format!("max_vel must be finite and > 0, got {}", p.max_vel),
+                    });
+                }
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_clearance.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: FootClearanceParams = parse_params(FUNC_FOOT_CLEARANCE, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let target_height = p.target_height;
+                let max_vel = p.max_vel;
+                let one_sided = p.one_sided;
+                let cmd_name = p.command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let Some(spec) = foot_bodies.as_ref() else {
+                            return Ok(Tensor::zeros([n], &view.next.qpos.device()));
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let speed = (cache.sole_v_xy.square().sum_dim(2).squeeze_dim::<2>(2)
+                            + 1e-4)
+                            .sqrt()
+                            .detach()
+                            .clamp_max(max_vel);
+                        let err = if one_sided {
+                            relu(cache.clearance.mul_scalar(-1.0).add_scalar(target_height))
+                        } else {
+                            cache.clearance.sub_scalar(target_height)
+                        };
+                        let cost = (err.square() * speed).sum_dim(1).squeeze_dim::<1>(1);
+                        Ok(match velocity_moving_mask(view, cmd_name.as_deref())? {
+                            Some(moving) => cost * moving,
+                            None => cost,
+                        })
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_FOOT_UNSAFE_EDGE,
+        RewardFactory {
+            validate: |raw| {
+                let p: FootUnsafeEdgeParams = parse_params(FUNC_FOOT_UNSAFE_EDGE, raw)?;
+                if !p.sample_radius.is_finite() || p.sample_radius <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_unsafe_edge.sample_radius",
+                        reason: format!(
+                            "sample_radius must be finite and > 0, got {}",
+                            p.sample_radius
+                        ),
+                    });
+                }
+                if !p.height_scale.is_finite() || p.height_scale <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_unsafe_edge.height_scale",
+                        reason: format!(
+                            "height_scale must be finite and > 0, got {}",
+                            p.height_scale
+                        ),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: FootUnsafeEdgeParams = parse_params(FUNC_FOOT_UNSAFE_EDGE, raw)?;
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let radius = p.sample_radius;
+                let height_scale = p.height_scale;
+                let inv_temp = 2.0 / p.height_scale;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let (Some(spec), Some(terrain)) = (foot_bodies.as_ref(), view.terrain)
+                        else {
+                            return Ok(Tensor::zeros([n], &view.next.qpos.device()));
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let f_count = spec.feet.len();
+                        let sx = part(&cache.sole_xy, 0, 1).squeeze_dim::<2>(2);
+                        let sy = part(&cache.sole_xy, 1, 1).squeeze_dim::<2>(2);
+                        let xs = Tensor::cat(
+                            vec![
+                                sx.clone().add_scalar(radius),
+                                sx.clone().sub_scalar(radius),
+                                sx.clone(),
+                                sx,
+                            ],
+                            1,
+                        );
+                        let ys = Tensor::cat(
+                            vec![
+                                sy.clone(),
+                                sy.clone(),
+                                sy.clone().add_scalar(radius),
+                                sy.sub_scalar(radius),
+                            ],
+                            1,
+                        );
+                        let z_nb = terrain.sample_xy(xs, ys).reshape([n, 4, f_count]);
+                        let z_c = cache.z_terrain.unsqueeze_dim::<3>(1);
+                        let diff = z_nb - z_c;
+                        let delta_z = ((diff.square() + 1e-6).sqrt() - 1e-3)
+                            .clamp_min(0.0)
+                            .mean_dim(1)
+                            .squeeze_dim::<2>(1);
+                        let w_low = sigmoid(
+                            (cache.clearance.mul_scalar(-1.0).add_scalar(height_scale)) * inv_temp,
+                        );
+                        Ok((w_low * delta_z).sum_dim(1).squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_FOOT_ALTERNATION,
+        RewardFactory {
+            validate: |raw| {
+                let p: FootAlternationParams = parse_params(FUNC_FOOT_ALTERNATION, raw)?;
+                if !p.ground_scale.is_finite() || p.ground_scale <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_alternation.ground_scale",
+                        reason: format!(
+                            "ground_scale must be finite and > 0, got {}",
+                            p.ground_scale
+                        ),
+                    });
+                }
+                if !p.air_weight.is_finite() || p.air_weight < 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_alternation.air_weight",
+                        reason: format!("air_weight must be finite and >= 0, got {}", p.air_weight),
+                    });
+                }
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_alternation.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: FootAlternationParams = parse_params(FUNC_FOOT_ALTERNATION, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let ground_mid = 0.5 * p.ground_scale;
+                let inv_ground_temp = 1.0 / (0.375 * p.ground_scale);
+                let air_weight = p.air_weight;
+                let cmd_name = p.command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let Some(spec) = foot_bodies.as_ref().filter(|s| s.feet.len() >= 2) else {
+                            return Ok(Tensor::zeros([n], &view.next.qpos.device()));
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let f_count = spec.feet.len();
+                        let grounded_prob = sigmoid(
+                            (cache
+                                .clearance
+                                .clone()
+                                .mul_scalar(-1.0)
+                                .add_scalar(ground_mid))
+                                * inv_ground_temp,
+                        );
+                        let mut both_grounded = part(&grounded_prob, 0, 1).squeeze_dim::<1>(1);
+                        for k in 1..f_count {
+                            both_grounded =
+                                both_grounded * part(&grounded_prob, k, 1).squeeze_dim::<1>(1);
+                        }
+                        let h_pos = relu(cache.clearance);
+                        let mut h_min = part(&h_pos, 0, 1).squeeze_dim::<1>(1);
+                        for k in 1..f_count {
+                            let h_k = part(&h_pos, k, 1).squeeze_dim::<1>(1);
+                            h_min = ((h_min.clone() + h_k.clone())
+                                - ((h_min - h_k).square() + 1e-4).sqrt())
+                            .mul_scalar(0.5)
+                            .clamp_min(0.0);
+                        }
+                        let cost = both_grounded + h_min * air_weight;
+                        Ok(match velocity_moving_mask(view, cmd_name.as_deref())? {
+                            Some(moving) => cost * moving,
+                            None => cost,
+                        })
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
         },
     );
 

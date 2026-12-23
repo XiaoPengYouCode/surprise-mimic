@@ -16,14 +16,15 @@ use crate::envs::manager_based_rl_env_cfg::{
 use crate::envs::mdp;
 use crate::envs::mdp::commands::{JumpCommandParams, VelocityCommandParams};
 use crate::envs::mdp::rewards::{
-    BaseHeightTargetParams, FeetAirTimeParams, JumpApexHeightParams, TorsoClearanceParams,
-    TrackVelParams, UndesiredContactsParams,
+    BaseHeightTargetParams, FeetAirTimeParams, FootAlternationParams, FootClearanceParams,
+    FootUnsafeEdgeParams, JumpApexHeightParams, TorsoClearanceParams, TrackVelParams,
+    UndesiredContactsParams,
 };
 use crate::envs::mdp::terminations::IllegalContactParams;
 use crate::managers::action_cfg::{ActionDelayCfg, ActionManagerCfg};
 use crate::managers::curriculum_cfg::CurriculumManagerCfg;
 use crate::managers::metrics_cfg::{MetricKind, MetricTermCfg, MetricsManagerCfg};
-use crate::scene::InteractiveSceneCfg;
+use crate::scene::{InteractiveSceneCfg, SceneEntityCfg};
 use crate::sensors::{
     CameraDataType, CameraOffsetCfg, DepthClippingBehavior, GridOrdering, GridPatternCfg,
     OffsetCfg, PinholeCameraPatternCfg, RayAlignment, RayCasterCameraCfg, RayCasterCfg,
@@ -671,7 +672,26 @@ impl LocomotionVelocityEnvCfg {
             resample_prob: 0.003,
             standing_prob: 0.10,
         });
-        cfg.rewards.lin_vel_z = Some(-0.05);
+        cfg.rewards.track_lin_vel_xy = Some(WeightedTerm::new(
+            2.5,
+            TrackVelParams {
+                std: 0.50,
+                command_name: None,
+            },
+        ));
+        cfg.rewards.track_ang_vel_z = Some(WeightedTerm::new(
+            1.5,
+            TrackVelParams {
+                std: 0.45,
+                command_name: None,
+            },
+        ));
+        cfg.rewards.flat_orientation = Some(-1.5);
+        cfg.rewards.lin_vel_z = None;
+        cfg.rewards.joint_posture = None;
+        cfg.rewards.action_smoothness = Some(-0.15);
+        cfg.rewards.torque_l2 = Some(-1.5e-4);
+        cfg.rewards.joint_acc_l2 = Some(-5.0e-6);
         cfg.rewards.base_height = Some(WeightedTerm::new(
             1.0,
             BaseHeightTargetParams {
@@ -679,23 +699,66 @@ impl LocomotionVelocityEnvCfg {
                 std: 0.20,
             },
         ));
-        cfg.rewards.feet_air_time = Some(WeightedTerm::new(
-            0.4,
-            FeetAirTimeParams {
-                threshold: 0.25,
-                sensor: None,
-            },
-        ));
+        cfg.rewards.feet_air_time = None;
         cfg.rewards.undesired_contacts = Some(WeightedTerm::new(
-            -0.5,
+            -0.3,
             UndesiredContactsParams {
                 force_threshold: 1.0,
                 sensor: Some("contact_illegal".into()),
             },
         ));
-        cfg.rewards
-            .extra
-            .push(mdp::rewards::feet_slide("feet_slide", -0.25, None));
+        cfg.rewards.extra.extend([
+            mdp::rewards::feet_slide("feet_slide", -0.25, None),
+            mdp::rewards::foot_clearance(
+                "foot_clearance",
+                -20.0,
+                FootClearanceParams {
+                    target_height: 0.15,
+                    max_vel: 1.0,
+                    one_sided: true,
+                    command_name: None,
+                },
+            ),
+            mdp::rewards::foot_unsafe_edge(
+                "foot_unsafe_edge",
+                -10.0,
+                FootUnsafeEdgeParams {
+                    sample_radius: 0.08,
+                    height_scale: 0.03,
+                },
+            ),
+            mdp::rewards::foot_alternation(
+                "foot_alternation",
+                -0.8,
+                FootAlternationParams {
+                    ground_scale: 0.04,
+                    air_weight: 5.0,
+                    command_name: None,
+                },
+            ),
+            mdp::rewards::joint_deviation_l1(
+                "joint_deviation_hip",
+                -0.25,
+                JointMask::Entity(
+                    SceneEntityCfg::robot()
+                        .with_joint_names([".*_hip_yaw_joint", ".*_hip_roll_joint"]),
+                ),
+            ),
+            mdp::rewards::joint_deviation_l1(
+                "joint_deviation_torso",
+                -0.25,
+                JointMask::Entity(SceneEntityCfg::robot().with_joint_names(["waist_.*"])),
+            ),
+            mdp::rewards::joint_deviation_l1(
+                "joint_deviation_arms",
+                -0.15,
+                JointMask::Entity(SceneEntityCfg::robot().with_joint_names([
+                    ".*_shoulder_.*",
+                    ".*_elbow_.*",
+                    ".*_wrist_.*",
+                ])),
+            ),
+        ]);
         cfg.sensors = SensorManagerCfg::standard_locomotion()
             .with_illegal_contact(1.0)
             .ray_caster_camera(

@@ -48,6 +48,28 @@ impl LrScheduleCfg {
         }
     }
 
+    #[must_use]
+    pub fn from_scratch_for(total_updates: usize) -> Self {
+        let total = (total_updates.max(100)) as f64;
+        let warmup = (total * 0.05).clamp(20.0, 100.0);
+        let boost_hold = (total * 0.25).clamp(50.0, 500.0);
+        let boost_ramp = (total * 0.10).clamp(30.0, 300.0);
+        let decay_start = (boost_hold + boost_ramp).min(total * 0.5);
+        Self {
+            actor_lr: 6e-4,
+            critic_lr: 2e-4,
+            warmup_updates: warmup,
+            boost_factor: 3.0,
+            boost_hold,
+            boost_ramp,
+            decay_start,
+            decay_end: total,
+            lr_floor: 0.1,
+            late_drop: None,
+            trust_step_floor: 0.3,
+        }
+    }
+
     /// Fine-tuning schedule matched to `total_updates` (mild `1.5x` early boost + smooth cosine
     /// decay across the final ~73% of updates so high-precision landing/tracking polishes cleanly).
     #[must_use]
