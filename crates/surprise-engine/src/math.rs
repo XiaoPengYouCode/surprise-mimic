@@ -40,6 +40,12 @@ impl Vec3 {
         data[at + 2] = self.z;
     }
 
+    pub(crate) fn add_to(self, data: &mut [f32], at: usize) {
+        data[at] += self.x;
+        data[at + 1] += self.y;
+        data[at + 2] += self.z;
+    }
+
     pub(crate) fn add(self, rhs: Self) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
     }
@@ -62,6 +68,10 @@ impl Vec3 {
 
     pub(crate) fn dot(self, rhs: Self) -> f32 {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+    }
+
+    pub(crate) fn norm_sq(self) -> f32 {
+        self.dot(self)
     }
 
     pub(crate) fn cross(self, rhs: Self) -> Self {
@@ -130,6 +140,13 @@ impl Quat {
         data[at + 1] = self.x;
         data[at + 2] = self.y;
         data[at + 3] = self.z;
+    }
+
+    pub(crate) fn add_to(self, data: &mut [f32], at: usize) {
+        data[at] += self.w;
+        data[at + 1] += self.x;
+        data[at + 2] += self.y;
+        data[at + 3] += self.z;
     }
 
     pub(crate) fn normalized(self) -> Self {
@@ -237,6 +254,49 @@ impl Quat {
         )
     }
 
+    pub(crate) fn mul_conj(self, r: Self) -> Self {
+        self.mul(r.conjugate())
+    }
+
+    pub(crate) fn mul_conj_vjp_q(g_e: Self, r: Self) -> Self {
+        // d/dq <g_e, q * conj(r)>
+        let gv = g_e.vector();
+        let rv = r.vector();
+        Self::from_vector(
+            g_e.w * r.w - gv.dot(rv),
+            rv.scale(g_e.w).add(gv.scale(r.w)).sub(rv.cross(gv)),
+        )
+    }
+
+    pub(crate) fn geodesic_angle_sq(self, r: Self) -> f32 {
+        let e = self.mul_conj(r);
+        let ev = e.vector();
+        let b = f32::sqrt(ev.dot(ev) + 1e-12);
+        let theta = 2.0 * f32::atan2(b, f32::abs(e.w));
+        theta * theta
+    }
+
+    pub(crate) fn geodesic_angle_sq_bwd(self, r: Self, grad: f32) -> AngleGradPair {
+        let e = self.mul_conj(r);
+        let ev = e.vector();
+        let b = f32::sqrt(ev.dot(ev) + 1e-12);
+        let a = f32::abs(e.w);
+        let scale = grad * 8.0 * f32::atan2(b, a) / (a * a + b * b);
+        let w = scale * (-b) * select(e.w >= 0.0, 1.0, -1.0);
+        let v = ev.scale(scale * a / b);
+        let rv = r.vector();
+        let qv = self.vector();
+        let dq = Self::from_vector(
+            w * r.w - v.dot(rv),
+            rv.scale(w).add(v.scale(r.w)).sub(rv.cross(v)),
+        );
+        let dr = Self::from_vector(
+            w * self.w + v.dot(qv),
+            qv.scale(w).sub(v.scale(self.w)).sub(v.cross(qv)),
+        );
+        AngleGradPair { dq, dr }
+    }
+
     pub(crate) fn tangent_cotangent(self, grad: Self) -> Vec3 {
         Vec3::new(
             -grad.w * self.x + grad.x * self.w - grad.y * self.z + grad.z * self.y,
@@ -245,4 +305,11 @@ impl Quat {
         )
         .scale(0.5)
     }
+}
+
+#[derive(CubeType, Clone, Copy)]
+#[expand(derive(Clone, Copy))]
+pub(crate) struct AngleGradPair {
+    pub(crate) dq: Quat,
+    pub(crate) dr: Quat,
 }

@@ -123,93 +123,7 @@ pub struct TrackingRewardVjpOut {
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
-
-    #[derive(CubeType, Clone, Copy)]
-    #[expand(derive(Clone, Copy))]
-    struct V3 {
-        x: f32,
-        y: f32,
-        z: f32,
-    }
-
-    #[cube]
-    impl V3 {
-        fn new(x: f32, y: f32, z: f32) -> Self {
-            V3 { x, y, z }
-        }
-
-        fn load(buf: &[f32], i: usize) -> Self {
-            V3::new(buf[i], buf[i + 1], buf[i + 2])
-        }
-
-        fn add_to(self, buf: &mut [f32], i: usize) {
-            buf[i] += self.x;
-            buf[i + 1] += self.y;
-            buf[i + 2] += self.z;
-        }
-
-        fn add(self, b: Self) -> Self {
-            V3::new(self.x + b.x, self.y + b.y, self.z + b.z)
-        }
-
-        fn sub(self, b: Self) -> Self {
-            V3::new(self.x - b.x, self.y - b.y, self.z - b.z)
-        }
-
-        fn scale(self, s: f32) -> Self {
-            V3::new(self.x * s, self.y * s, self.z * s)
-        }
-
-        fn dot(self, b: Self) -> f32 {
-            self.x * b.x + self.y * b.y + self.z * b.z
-        }
-
-        fn norm_sq(self) -> f32 {
-            self.dot(self)
-        }
-
-        fn cross(self, b: Self) -> Self {
-            V3::new(
-                self.y * b.z - self.z * b.y,
-                self.z * b.x - self.x * b.z,
-                self.x * b.y - self.y * b.x,
-            )
-        }
-    }
-
-    #[derive(CubeType, Clone, Copy)]
-    #[expand(derive(Clone, Copy))]
-    struct Q4 {
-        w: f32,
-        v: V3,
-    }
-
-    #[cube]
-    impl Q4 {
-        fn new(w: f32, v: V3) -> Self {
-            Q4 { w, v }
-        }
-
-        fn load(buf: &[f32], i: usize) -> Self {
-            Q4::new(buf[i], V3::load(buf, i + 1))
-        }
-
-        fn add_to(self, buf: &mut [f32], i: usize) {
-            buf[i] += self.w;
-            self.v.add_to(buf, i + 1);
-        }
-
-        fn mul_conj(self, r: Self) -> Self {
-            // q * conj(r), where conj(r) = (r.w, -r.v)
-            let rv = r.v.scale(-1.0);
-            Q4::new(
-                self.w * r.w - self.v.dot(rv),
-                rv.scale(self.w)
-                    .add(self.v.scale(r.w))
-                    .add(self.v.cross(rv)),
-            )
-        }
-    }
+    use crate::math::{Quat, Vec3};
 
     #[derive(CubeType, Clone, Copy)]
     #[expand(derive(Clone, Copy))]
@@ -219,9 +133,9 @@ mod metal {
     }
 
     #[cube]
-    fn yaw_from_quat(q: Q4) -> YawDelta {
-        let a = (q.w * q.v.z + q.v.x * q.v.y) * 2.0;
-        let b = 1.0 - 2.0 * (q.v.y * q.v.y + q.v.z * q.v.z);
+    fn yaw_from_quat(q: Quat) -> YawDelta {
+        let a = (q.w * q.z + q.x * q.y) * 2.0;
+        let b = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
         let n2 = a * a + b * b;
         let n = f32::sqrt(select(n2 > 1e-30, n2, 1e-30));
         let pos = b >= 0.0;
@@ -236,9 +150,9 @@ mod metal {
     }
 
     #[cube]
-    fn yaw_vjp(q: Q4, g_dw: f32, g_dz: f32) -> Q4 {
-        let a = (q.w * q.v.z + q.v.x * q.v.y) * 2.0;
-        let b = 1.0 - 2.0 * (q.v.y * q.v.y + q.v.z * q.v.z);
+    fn yaw_vjp(q: Quat, g_dw: f32, g_dz: f32) -> Quat {
+        let a = (q.w * q.z + q.x * q.y) * 2.0;
+        let b = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
         let n2 = a * a + b * b;
         let n_active = n2 > 1e-30;
         let n = f32::sqrt(select(n_active, n2, 1e-30));
@@ -262,76 +176,29 @@ mod metal {
         let g_a = g_a0 + select(n_active, g_n * (a / n), 0.0);
         let g_b = g_b0 + select(n_active, g_n * (b / n), 0.0);
 
-        Q4::new(
-            2.0 * g_a * q.v.z,
-            V3::new(
-                2.0 * g_a * q.v.y,
-                2.0 * g_a * q.v.x - 4.0 * g_b * q.v.y,
-                2.0 * g_a * q.w - 4.0 * g_b * q.v.z,
-            ),
+        Quat::new(
+            2.0 * g_a * q.z,
+            2.0 * g_a * q.y,
+            2.0 * g_a * q.x - 4.0 * g_b * q.y,
+            2.0 * g_a * q.w - 4.0 * g_b * q.z,
         )
     }
 
     #[cube]
-    fn mul_conj_vjp_q(g_e: Q4, r: Q4) -> Q4 {
-        // d/dq <g_e, q * conj(r)>
-        Q4::new(
-            g_e.w * r.w - g_e.v.dot(r.v),
-            r.v.scale(g_e.w).add(g_e.v.scale(r.w)).sub(r.v.cross(g_e.v)),
-        )
-    }
-
-    #[cube]
-    fn rotate_yaw(d: YawDelta, x: V3) -> V3 {
+    fn rotate_yaw(d: YawDelta, x: Vec3) -> Vec3 {
         let c = 1.0 - 2.0 * d.z * d.z;
         let s = 2.0 * d.w * d.z;
-        V3::new(c * x.x - s * x.y, s * x.x + c * x.y, x.z)
+        Vec3::new(c * x.x - s * x.y, s * x.x + c * x.y, x.z)
     }
 
     #[cube]
-    fn mul_yaw_quat(d: YawDelta, q: Q4) -> Q4 {
-        Q4::new(
-            d.w * q.w - d.z * q.v.z,
-            V3::new(
-                d.w * q.v.x - d.z * q.v.y,
-                d.w * q.v.y + d.z * q.v.x,
-                d.w * q.v.z + d.z * q.w,
-            ),
+    fn mul_yaw_quat(d: YawDelta, q: Quat) -> Quat {
+        Quat::new(
+            d.w * q.w - d.z * q.z,
+            d.w * q.x - d.z * q.y,
+            d.w * q.y + d.z * q.x,
+            d.w * q.z + d.z * q.w,
         )
-    }
-
-    #[cube]
-    fn angle_sq_fwd(q: Q4, r: Q4) -> f32 {
-        let e = q.mul_conj(r);
-        let b = f32::sqrt(e.v.dot(e.v) + 1e-12);
-        let theta = 2.0 * f32::atan2(b, f32::abs(e.w));
-        theta * theta
-    }
-
-    #[derive(CubeType, Clone, Copy)]
-    #[expand(derive(Clone, Copy))]
-    struct AngleGradPair {
-        dq: Q4,
-        dr: Q4,
-    }
-
-    #[cube]
-    fn angle_sq_bwd(q: Q4, r: Q4, grad: f32) -> AngleGradPair {
-        let e = q.mul_conj(r);
-        let b = f32::sqrt(e.v.dot(e.v) + 1e-12);
-        let a = f32::abs(e.w);
-        let scale = grad * 8.0 * f32::atan2(b, a) / (a * a + b * b);
-        let w = scale * (-b) * select(e.w >= 0.0, 1.0, -1.0);
-        let v = e.v.scale(scale * a / b);
-        let dq = Q4::new(
-            w * r.w - v.dot(r.v),
-            r.v.scale(w).add(v.scale(r.w)).sub(r.v.cross(v)),
-        );
-        let dr = Q4::new(
-            w * q.w + v.dot(q.v),
-            q.v.scale(w).sub(v.scale(q.w)).sub(v.cross(q.v)),
-        );
-        AngleGradPair { dq, dr }
     }
 
     #[cube]
@@ -366,13 +233,13 @@ mod metal {
     }
 
     #[cube]
-    fn mirror_v3(v: V3, mir: bool) -> V3 {
-        V3::new(v.x, select(mir, 0.0f32 - v.y, v.y), v.z)
+    fn mirror_v3(v: Vec3, mir: bool) -> Vec3 {
+        Vec3::new(v.x, select(mir, 0.0f32 - v.y, v.y), v.z)
     }
 
     #[cube]
-    fn mirror_av(v: V3, mir: bool) -> V3 {
-        V3::new(
+    fn mirror_av(v: Vec3, mir: bool) -> Vec3 {
+        Vec3::new(
             select(mir, 0.0f32 - v.x, v.x),
             v.y,
             select(mir, 0.0f32 - v.z, v.z),
@@ -380,14 +247,12 @@ mod metal {
     }
 
     #[cube]
-    fn mirror_q4(q: Q4, mir: bool) -> Q4 {
-        Q4::new(
+    fn mirror_q4(q: Quat, mir: bool) -> Quat {
+        Quat::new(
             q.w,
-            V3::new(
-                select(mir, 0.0f32 - q.v.x, q.v.x),
-                q.v.y,
-                select(mir, 0.0f32 - q.v.z, q.v.z),
-            ),
+            select(mir, 0.0f32 - q.x, q.x),
+            q.y,
+            select(mir, 0.0f32 - q.z, q.z),
         )
     }
 
@@ -457,20 +322,20 @@ mod metal {
         let xpos_base = w * nb_u * 3;
         let xquat_base = w * nb_u * 4;
         let cvel_base = w * nb_u * 6;
-        let root_com = V3::load(subtree_com, (w * nb_u + 1) * 3);
+        let root_com = Vec3::load(subtree_com, (w * nb_u + 1) * 3);
 
         // Torso actual & reference pose -> yaw alignment delta and origin.
         let torso_id = meta_i32[ti_u] as usize;
-        let pa = V3::load(xpos, xpos_base + torso_id * 3);
-        let qa = Q4::load(xquat, xquat_base + torso_id * 4);
+        let pa = Vec3::load(xpos, xpos_base + torso_id * 3);
+        let qa = Quat::load(xquat, xquat_base + torso_id * 4);
         let src_ti = resolve_ref_body(ti_u, b_u, k_u, meta_i32, mir);
-        let pr = mirror_v3(V3::load(ref_bodies_lib, ref_body_base + src_ti * 13), mir);
+        let pr = mirror_v3(Vec3::load(ref_bodies_lib, ref_body_base + src_ti * 13), mir);
         let qr = mirror_q4(
-            Q4::load(ref_bodies_lib, ref_body_base + src_ti * 13 + 3),
+            Quat::load(ref_bodies_lib, ref_body_base + src_ti * 13 + 3),
             mir,
         );
         let delta = yaw_from_quat(qa.mul_conj(qr));
-        let origin = V3::new(pa.x, pa.y, pr.z);
+        let origin = Vec3::new(pa.x, pa.y, pr.z);
 
         let mut sum_pos = 0.0f32;
         let mut sum_ori = 0.0f32;
@@ -480,24 +345,24 @@ mod metal {
 
         for b in 0..b_u {
             let id = meta_i32[b] as usize;
-            let ap = V3::load(xpos, xpos_base + id * 3);
-            let aq = Q4::load(xquat, xquat_base + id * 4);
-            let aw = V3::load(cvel, cvel_base + id * 6);
-            let cv = V3::load(cvel, cvel_base + id * 6 + 3);
+            let ap = Vec3::load(xpos, xpos_base + id * 3);
+            let aq = Quat::load(xquat, xquat_base + id * 4);
+            let aw = Vec3::load(cvel, cvel_base + id * 6);
+            let cv = Vec3::load(cvel, cvel_base + id * 6 + 3);
             let av = cv.sub(ap.sub(root_com).cross(aw));
 
             let src_b = resolve_ref_body(b, b_u, k_u, meta_i32, mir);
             let rb_off = ref_body_base + src_b * 13;
-            let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
-            let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
-            let rv = mirror_v3(V3::load(ref_bodies_lib, rb_off + 7), mir);
-            let rw = mirror_av(V3::load(ref_bodies_lib, rb_off + 10), mir);
+            let rp = mirror_v3(Vec3::load(ref_bodies_lib, rb_off), mir);
+            let rq = mirror_q4(Quat::load(ref_bodies_lib, rb_off + 3), mir);
+            let rv = mirror_v3(Vec3::load(ref_bodies_lib, rb_off + 7), mir);
+            let rw = mirror_av(Vec3::load(ref_bodies_lib, rb_off + 10), mir);
 
             let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
             let rot_b = mul_yaw_quat(delta, rq);
 
             sum_pos += ap.sub(pos_b).norm_sq();
-            let ori_e = angle_sq_fwd(rot_b, aq);
+            let ori_e = rot_b.geodesic_angle_sq(aq);
             sum_ori += ori_e;
             if b as u32 == pelvis_pi {
                 pel_ori_err = ori_e;
@@ -557,7 +422,7 @@ mod metal {
         // 5: root_ori
         let fac5 = meta_f32[5];
         let c5 = if fac5 != 0.0 {
-            fac5 * f32::exp(-meta_f32[18] * angle_sq_fwd(qa, qr))
+            fac5 * f32::exp(-meta_f32[18] * qa.geodesic_angle_sq(qr))
         } else {
             0.0f32
         };
@@ -589,12 +454,12 @@ mod metal {
             for k in 0..k_u {
                 let fb = meta_i32[b_u + k] as usize;
                 let id = meta_i32[fb] as usize;
-                let ap = V3::load(xpos, xpos_base + id * 3);
-                let aq = Q4::load(xquat, xquat_base + id * 4);
+                let ap = Vec3::load(xpos, xpos_base + id * 3);
+                let aq = Quat::load(xquat, xquat_base + id * 4);
                 let src_fb = resolve_ref_body(fb, b_u, k_u, meta_i32, mir);
                 let rb_off = ref_body_base + src_fb * 13;
-                let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
-                let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
+                let rp = mirror_v3(Vec3::load(ref_bodies_lib, rb_off), mir);
+                let rq = mirror_q4(Quat::load(ref_bodies_lib, rb_off + 3), mir);
 
                 if fac7 != 0.0 {
                     let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
@@ -602,11 +467,11 @@ mod metal {
                 }
                 if fac8 != 0.0 {
                     let rot_b = mul_yaw_quat(delta, rq);
-                    sum_fori += angle_sq_fwd(rot_b, aq);
+                    sum_fori += rot_b.geodesic_angle_sq(aq);
                 }
                 if fac9 != 0.0 {
-                    let aw = V3::load(cvel, cvel_base + id * 6);
-                    let cv = V3::load(cvel, cvel_base + id * 6 + 3);
+                    let aw = Vec3::load(cvel, cvel_base + id * 6);
+                    let cv = Vec3::load(cvel, cvel_base + id * 6 + 3);
                     let av = cv.sub(ap.sub(root_com).cross(aw));
                     let rv_z = ref_bodies_lib[rb_off + 9];
                     let sole_off = meta_f32[32 + k];
@@ -785,21 +650,21 @@ mod metal {
         let f = resolve_target_frame(frames, clip_end, w, is_post_step);
         let ref_body_base = f * b_u * 13;
         let ref_qpos_base = f * nq_u;
-        let root_com = V3::load(subtree_com, (w * nb_u + 1) * 3);
+        let root_com = Vec3::load(subtree_com, (w * nb_u + 1) * 3);
 
         // Pass 1: Forward evaluation of scalar reductions + total finite check (matches `sanitize`).
         let torso_id = meta_i32[ti_u] as usize;
-        let pa = V3::load(xpos, xpos_base + torso_id * 3);
-        let qa = Q4::load(xquat, xquat_base + torso_id * 4);
+        let pa = Vec3::load(xpos, xpos_base + torso_id * 3);
+        let qa = Quat::load(xquat, xquat_base + torso_id * 4);
         let src_ti = resolve_ref_body(ti_u, b_u, k_u, meta_i32, mir);
-        let pr = mirror_v3(V3::load(ref_bodies_lib, ref_body_base + src_ti * 13), mir);
+        let pr = mirror_v3(Vec3::load(ref_bodies_lib, ref_body_base + src_ti * 13), mir);
         let qr = mirror_q4(
-            Q4::load(ref_bodies_lib, ref_body_base + src_ti * 13 + 3),
+            Quat::load(ref_bodies_lib, ref_body_base + src_ti * 13 + 3),
             mir,
         );
         let q_rel = qa.mul_conj(qr);
         let delta = yaw_from_quat(q_rel);
-        let origin = V3::new(pa.x, pa.y, pr.z);
+        let origin = Vec3::new(pa.x, pa.y, pr.z);
 
         let mut sum_pos = 0.0f32;
         let mut sum_ori = 0.0f32;
@@ -809,24 +674,24 @@ mod metal {
 
         for b in 0..b_u {
             let id = meta_i32[b] as usize;
-            let ap = V3::load(xpos, xpos_base + id * 3);
-            let aq = Q4::load(xquat, xquat_base + id * 4);
-            let aw = V3::load(cvel, cvel_base + id * 6);
-            let cv = V3::load(cvel, cvel_base + id * 6 + 3);
+            let ap = Vec3::load(xpos, xpos_base + id * 3);
+            let aq = Quat::load(xquat, xquat_base + id * 4);
+            let aw = Vec3::load(cvel, cvel_base + id * 6);
+            let cv = Vec3::load(cvel, cvel_base + id * 6 + 3);
             let av = cv.sub(ap.sub(root_com).cross(aw));
 
             let src_b = resolve_ref_body(b, b_u, k_u, meta_i32, mir);
             let rb_off = ref_body_base + src_b * 13;
-            let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
-            let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
-            let rv = mirror_v3(V3::load(ref_bodies_lib, rb_off + 7), mir);
-            let rw = mirror_av(V3::load(ref_bodies_lib, rb_off + 10), mir);
+            let rp = mirror_v3(Vec3::load(ref_bodies_lib, rb_off), mir);
+            let rq = mirror_q4(Quat::load(ref_bodies_lib, rb_off + 3), mir);
+            let rv = mirror_v3(Vec3::load(ref_bodies_lib, rb_off + 7), mir);
+            let rw = mirror_av(Vec3::load(ref_bodies_lib, rb_off + 10), mir);
 
             let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
             let rot_b = mul_yaw_quat(delta, rq);
 
             sum_pos += ap.sub(pos_b).norm_sq();
-            let ori_e = angle_sq_fwd(rot_b, aq);
+            let ori_e = rot_b.geodesic_angle_sq(aq);
             sum_ori += ori_e;
             if b as u32 == pelvis_pi {
                 pel_ori_err = ori_e;
@@ -876,7 +741,7 @@ mod metal {
             0.0f32
         };
         let c5 = if fac5 != 0.0 {
-            fac5 * f32::exp(-meta_f32[18] * angle_sq_fwd(qa, qr))
+            fac5 * f32::exp(-meta_f32[18] * qa.geodesic_angle_sq(qr))
         } else {
             0.0f32
         };
@@ -901,12 +766,12 @@ mod metal {
             for k in 0..k_u {
                 let fb = meta_i32[b_u + k] as usize;
                 let id = meta_i32[fb] as usize;
-                let ap = V3::load(xpos, xpos_base + id * 3);
-                let aq = Q4::load(xquat, xquat_base + id * 4);
+                let ap = Vec3::load(xpos, xpos_base + id * 3);
+                let aq = Quat::load(xquat, xquat_base + id * 4);
                 let src_fb = resolve_ref_body(fb, b_u, k_u, meta_i32, mir);
                 let rb_off = ref_body_base + src_fb * 13;
-                let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
-                let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
+                let rp = mirror_v3(Vec3::load(ref_bodies_lib, rb_off), mir);
+                let rq = mirror_q4(Quat::load(ref_bodies_lib, rb_off + 3), mir);
 
                 if fac7 != 0.0 {
                     let pos_b = rotate_yaw(delta, rp.sub(pr)).add(origin);
@@ -914,11 +779,11 @@ mod metal {
                 }
                 if fac8 != 0.0 {
                     let rot_b = mul_yaw_quat(delta, rq);
-                    sum_fori += angle_sq_fwd(rot_b, aq);
+                    sum_fori += rot_b.geodesic_angle_sq(aq);
                 }
                 if fac9 != 0.0 {
-                    let aw = V3::load(cvel, cvel_base + id * 6);
-                    let cv = V3::load(cvel, cvel_base + id * 6 + 3);
+                    let aw = Vec3::load(cvel, cvel_base + id * 6);
+                    let cv = Vec3::load(cvel, cvel_base + id * 6 + 3);
                     let av = cv.sub(ap.sub(root_com).cross(aw));
                     let rv_z = ref_bodies_lib[rb_off + 9];
                     let z_sole = ap.z - meta_f32[32 + k];
@@ -1024,19 +889,19 @@ mod metal {
 
         for b in 0..b_u {
             let id = meta_i32[b] as usize;
-            let ap = V3::load(xpos, xpos_base + id * 3);
-            let aq = Q4::load(xquat, xquat_base + id * 4);
-            let aw = V3::load(cvel, cvel_base + id * 6);
-            let cv = V3::load(cvel, cvel_base + id * 6 + 3);
+            let ap = Vec3::load(xpos, xpos_base + id * 3);
+            let aq = Quat::load(xquat, xquat_base + id * 4);
+            let aw = Vec3::load(cvel, cvel_base + id * 6);
+            let cv = Vec3::load(cvel, cvel_base + id * 6 + 3);
             let rel_com = ap.sub(root_com);
             let av = cv.sub(rel_com.cross(aw));
 
             let src_b = resolve_ref_body(b, b_u, k_u, meta_i32, mir);
             let rb_off = ref_body_base + src_b * 13;
-            let rp = mirror_v3(V3::load(ref_bodies_lib, rb_off), mir);
-            let rq = mirror_q4(Q4::load(ref_bodies_lib, rb_off + 3), mir);
-            let rv = mirror_v3(V3::load(ref_bodies_lib, rb_off + 7), mir);
-            let rw = mirror_av(V3::load(ref_bodies_lib, rb_off + 10), mir);
+            let rp = mirror_v3(Vec3::load(ref_bodies_lib, rb_off), mir);
+            let rq = mirror_q4(Quat::load(ref_bodies_lib, rb_off + 3), mir);
+            let rv = mirror_v3(Vec3::load(ref_bodies_lib, rb_off + 7), mir);
+            let rw = mirror_av(Vec3::load(ref_bodies_lib, rb_off + 10), mir);
 
             let mut s_pos_b = s_body_pos;
             let mut s_ori_b = s_body_ori + select(b as u32 == pelvis_pi, s_pel, 0.0f32);
@@ -1106,23 +971,22 @@ mod metal {
             // Orientation tracking gradient (body_ori + pelvis_ori + foot_ori) through `rot_b = mul_yaw_quat(delta, rq)`.
             if s_ori_b != 0.0 {
                 let rot_b = mul_yaw_quat(delta, rq);
-                let pair = angle_sq_bwd(rot_b, aq, s_ori_b);
+                let pair = rot_b.geodesic_angle_sq_bwd(aq, s_ori_b);
                 let gr = pair.dq;
-                g_dw += gr.w * rq.w + gr.v.x * rq.v.x + gr.v.y * rq.v.y + gr.v.z * rq.v.z;
-                g_dz +=
-                    (0.0f32 - gr.w * rq.v.z) - gr.v.x * rq.v.y + gr.v.y * rq.v.x + gr.v.z * rq.w;
+                g_dw += gr.w * rq.w + gr.x * rq.x + gr.y * rq.y + gr.z * rq.z;
+                g_dz += (0.0f32 - gr.w * rq.z) - gr.x * rq.y + gr.y * rq.x + gr.z * rq.w;
                 pair.dr.add_to(d_xquat, xquat_base + id * 4);
             }
 
             // Linear velocity spatial conversion VJP: `av = cv - (ap - root_com) x aw`.
-            let g_av_v = V3::new(g_av_x, g_av_y, g_av_z);
+            let g_av_v = Vec3::new(g_av_x, g_av_y, g_av_z);
             let g_r = g_av_v.cross(aw);
-            let g_ap_final = V3::new(g_ap_x + g_r.x, g_ap_y + g_r.y, g_ap_z + g_r.z);
+            let g_ap_final = Vec3::new(g_ap_x + g_r.x, g_ap_y + g_r.y, g_ap_z + g_r.z);
             g_rc_x -= g_r.x;
             g_rc_y -= g_r.y;
             g_rc_z -= g_r.z;
             let g_aw_c = rel_com.cross(g_av_v);
-            let g_aw_final = V3::new(g_aw_x + g_aw_c.x, g_aw_y + g_aw_c.y, g_aw_z + g_aw_c.z);
+            let g_aw_final = Vec3::new(g_aw_x + g_aw_c.x, g_aw_y + g_aw_c.y, g_aw_z + g_aw_c.z);
 
             g_ap_final.add_to(d_xpos, xpos_base + id * 3);
             g_aw_final.add_to(d_cvel, cvel_base + id * 6);
@@ -1130,7 +994,7 @@ mod metal {
         }
 
         // Accumulate `root_com` gradient into `d_subtree_com[w, 1]`.
-        V3::new(g_rc_x, g_rc_y, g_rc_z).add_to(d_subtree_com, (w * nb_u + 1) * 3);
+        Vec3::new(g_rc_x, g_rc_y, g_rc_z).add_to(d_subtree_com, (w * nb_u + 1) * 3);
 
         // Torso anchor origin + root_pos gradient into `d_xpos[w, torso_id]`.
         let mut g_pa_z = 0.0f32;
@@ -1140,7 +1004,7 @@ mod metal {
             g_pa_y += d.y;
             g_pa_z += d.z;
         }
-        V3::new(g_pa_x, g_pa_y, g_pa_z).add_to(d_xpos, xpos_base + torso_id * 3);
+        Vec3::new(g_pa_x, g_pa_y, g_pa_z).add_to(d_xpos, xpos_base + torso_id * 3);
 
         // Torso anchor yaw(qa * conj(qr)) + root_ori gradient into `d_xquat[w, torso_id]`.
         let mut g_qa_w = 0.0f32;
@@ -1149,20 +1013,20 @@ mod metal {
         let mut g_qa_z = 0.0f32;
         if g_dw != 0.0 || g_dz != 0.0 {
             let g_q_rel = yaw_vjp(q_rel, g_dw, g_dz);
-            let gq = mul_conj_vjp_q(g_q_rel, qr);
+            let gq = Quat::mul_conj_vjp_q(g_q_rel, qr);
             g_qa_w += gq.w;
-            g_qa_x += gq.v.x;
-            g_qa_y += gq.v.y;
-            g_qa_z += gq.v.z;
+            g_qa_x += gq.x;
+            g_qa_y += gq.y;
+            g_qa_z += gq.z;
         }
         if s_ro != 0.0 {
-            let pair = angle_sq_bwd(qa, qr, s_ro);
+            let pair = qa.geodesic_angle_sq_bwd(qr, s_ro);
             g_qa_w += pair.dq.w;
-            g_qa_x += pair.dq.v.x;
-            g_qa_y += pair.dq.v.y;
-            g_qa_z += pair.dq.v.z;
+            g_qa_x += pair.dq.x;
+            g_qa_y += pair.dq.y;
+            g_qa_z += pair.dq.z;
         }
-        Q4::new(g_qa_w, V3::new(g_qa_x, g_qa_y, g_qa_z)).add_to(d_xquat, xquat_base + torso_id * 4);
+        Quat::new(g_qa_w, g_qa_x, g_qa_y, g_qa_z).add_to(d_xquat, xquat_base + torso_id * 4);
 
         // 10: term_barrier -> d_qpos[w, 2], d_qpos[w, 4], d_qpos[w, 5]
         if fac10 != 0.0 {
