@@ -434,22 +434,159 @@ impl BpttRolloutCollector {
         F: FnMut(&ObsBatch) -> Result<Tensor<2>>,
     {
         let initial_obs = env.reset(None)?;
-        self.eval_from_obs_with_hook(env, initial_obs, policy, |_, _| Ok(()))
+        self.eval_from_obs(env, initial_obs, policy)
     }
 
     /// Evaluates a policy closure starting from an already-reset `initial_obs` batch (e.g., after
     /// [`ManagerBasedRlEnv::reset_with_velocity_commands`]).
+    ///
+    /// Keeps per-world survival and return accumulators GPU-resident to avoid per-step Metal→CPU
+    /// sync stalls, checking all-done early exit only every 64 steps and reading back once at the
+    /// end.
     pub fn eval_from_obs<E, F>(
         &self,
         env: &mut E,
-        initial_obs: ObsBatch,
-        policy: F,
+        mut obs: ObsBatch,
+        mut policy: F,
     ) -> Result<VecEvalSummary>
     where
         E: VecEnv,
         F: FnMut(&ObsBatch) -> Result<Tensor<2>>,
     {
-        self.eval_from_obs_with_hook(env, initial_obs, policy, |_, _| Ok(()))
+        struct GpuEvalState {
+            live: Tensor<1, Bool>,
+            steps: Tensor<1>,
+            returns: Tensor<1>,
+            terminated: Tensor<1, Bool>,
+            truncated: Tensor<1, Bool>,
+        }
+
+        let n = env.num_envs();
+        if n == 0 {
+            return Err(Error::Invalid(
+                "VecEnv must have at least 1 environment".into(),
+            ));
+        }
+        let _ = u32::try_from(self.horizon)?;
+        let _ = env.drain_metrics();
+
+        let mut state: Option<GpuEvalState> = None;
+        let mut steps_executed = 0usize;
+
+        for step in 0..self.horizon {
+            crate::signal::check_interrupted()?;
+            let actions = policy(&obs)?;
+            let out = env.step(&actions)?;
+            steps_executed += 1;
+            if out.reward.dims() != [n]
+                || out.terminated.dims() != [n]
+                || out.truncated.dims() != [n]
+            {
+                return Err(Error::Invalid(format!(
+                    "VecEnv step output length mismatch for {n} envs"
+                )));
+            }
+            let cur = state.take().unwrap_or_else(|| {
+                let device = out.reward.device();
+                GpuEvalState {
+                    live: Tensor::<1, Bool>::from_data(
+                        TensorData::new(vec![true; n], [n]),
+                        &device,
+                    ),
+                    steps: Tensor::<1>::zeros([n], &device),
+                    returns: Tensor::<1>::zeros([n], &device),
+                    terminated: Tensor::<1, Bool>::from_data(
+                        TensorData::new(vec![false; n], [n]),
+                        &device,
+                    ),
+                    truncated: Tensor::<1, Bool>::from_data(
+                        TensorData::new(vec![false; n], [n]),
+                        &device,
+                    ),
+                }
+            });
+
+            let not_live = cur.live.clone().bool_not();
+            let steps = cur.steps + cur.live.clone().float();
+            let returns = cur.returns + out.reward.mask_fill(not_live, 0.0);
+            let newly_term = cur.live.clone().bool_and(out.terminated.clone());
+            let newly_trunc = cur
+                .live
+                .clone()
+                .bool_and(out.terminated.clone().bool_not())
+                .bool_and(out.truncated.clone());
+            let terminated = cur.terminated.bool_or(newly_term);
+            let truncated = cur.truncated.bool_or(newly_trunc);
+            let done_step = out.terminated.bool_or(out.truncated);
+            let live = cur.live.bool_and(done_step.bool_not());
+
+            let should_break = (step + 1).is_multiple_of(64)
+                && step + 1 < self.horizon
+                && !live.clone().any().into_scalar::<bool>();
+
+            state = Some(GpuEvalState {
+                live,
+                steps,
+                returns,
+                terminated,
+                truncated,
+            });
+            obs = out.obs;
+
+            if should_break {
+                break;
+            }
+        }
+
+        let final_state = state
+            .ok_or_else(|| Error::Invalid("eval horizon must execute at least one step".into()))?;
+        let packed = Tensor::cat(
+            vec![
+                final_state.steps.unsqueeze_dim::<2>(1),
+                final_state.returns.unsqueeze_dim::<2>(1),
+                final_state.terminated.float().unsqueeze_dim::<2>(1),
+                final_state.truncated.float().unsqueeze_dim::<2>(1),
+            ],
+            1,
+        )
+        .try_into_data()?
+        .try_into_vec::<f32>()?;
+        if packed.len() != n * 4 {
+            return Err(Error::Invalid(format!(
+                "VecEnv step output length mismatch for {n} envs"
+            )));
+        }
+
+        let mut world_steps = Vec::with_capacity(n);
+        let mut world_returns = Vec::with_capacity(n);
+        let mut terminated_flags = Vec::with_capacity(n);
+        let mut truncated_flags = Vec::with_capacity(n);
+        for i in 0..n {
+            world_steps.push(packed[4 * i].round() as u32);
+            world_returns.push(f64::from(packed[4 * i + 1]));
+            terminated_flags.push(packed[4 * i + 2] > 0.5);
+            truncated_flags.push(packed[4 * i + 3] > 0.5);
+        }
+
+        let terminated_count = terminated_flags.iter().filter(|&&f| f).count();
+        let truncated_count = truncated_flags.iter().filter(|&&f| f).count();
+        let survived = n.saturating_sub(terminated_count);
+        let total_return: f64 = world_returns.iter().sum();
+        let total_steps: u64 = world_steps.iter().map(|&s| u64::from(s)).sum();
+
+        Ok(VecEvalSummary {
+            num_envs: n,
+            steps_executed,
+            mean_episode_return: total_return / n as f64,
+            mean_step_reward: total_return / total_steps.max(1) as f64,
+            survival_rate: survived as f64 / n as f64,
+            terminated_count,
+            truncated_count,
+            world_steps,
+            world_terminated: terminated_flags,
+            world_returns,
+            metrics: env.drain_metrics(),
+        })
     }
 
     fn eval_from_obs_with_hook<E, F, H>(
