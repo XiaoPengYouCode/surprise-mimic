@@ -24,6 +24,12 @@ impl Key {
         self.0
     }
 
+    /// Reconstructs a key from its raw two-word Threefry state `[k0, k1]`.
+    #[must_use]
+    pub const fn from_words(words: [u32; 2]) -> Self {
+        Self(words)
+    }
+
     /// Derives the child at this index.
     pub fn child(self, index: u32) -> Self {
         let [k, l] = self.0;

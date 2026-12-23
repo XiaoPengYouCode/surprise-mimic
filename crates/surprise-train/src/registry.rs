@@ -573,7 +573,7 @@ pub fn resolve_task(
     let default_robot = entry.default_robot;
     let mut runner_cfg = runner_for_task(&task_id);
     if is_finetune {
-        let horizon_updates = until_update.unwrap_or(1000);
+        let horizon_updates = until_update.unwrap_or(runner_cfg.updates);
         runner_cfg.lr_schedule = LrScheduleCfg::finetune(horizon_updates);
     }
     Ok(ResolvedTask {

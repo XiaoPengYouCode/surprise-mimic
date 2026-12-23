@@ -371,8 +371,11 @@ impl Learner {
         if let Some(meta) = &self.robot {
             tensors.push(pack_robot_metadata(meta));
         }
+        let [key_0, key_1] = self.key.words();
         Checkpoint::new(tensors)
             .with_scalar("seed", self.seed.into())
+            .with_scalar("rng.key_0", u64::from(key_0).into())
+            .with_scalar("rng.key_1", u64::from(key_1).into())
             .with_scalar("env_steps", self.env_steps.into())
             .with_scalar("iteration", self.iteration.into())
             .with_scalar("actor_opt.count", self.actor_opt.count.into())
@@ -438,6 +441,20 @@ impl Learner {
         learner.robot = robot;
         learner.iteration = checkpoint.scalar("iteration")?;
         learner.env_steps = checkpoint.scalar("env_steps")?;
+        if let (Some(k0), Some(k1)) = (
+            checkpoint.optional_scalar::<u64>("rng.key_0")?,
+            checkpoint.optional_scalar::<u64>("rng.key_1")?,
+        ) {
+            let k0 = u32::try_from(k0)
+                .map_err(|_| Error::Invalid("invalid checkpoint scalar rng.key_0".into()))?;
+            let k1 = u32::try_from(k1)
+                .map_err(|_| Error::Invalid("invalid checkpoint scalar rng.key_1".into()))?;
+            learner.key = crate::random::Key::from_words([k0, k1]);
+        } else {
+            for _ in 0..learner.iteration {
+                learner.key = learner.key.child(0);
+            }
+        }
         learner.actor_opt.count = checkpoint.scalar("actor_opt.count")?;
         learner.critic_opt.count = checkpoint.scalar("critic_opt.count")?;
         for (prefix, param) in learner

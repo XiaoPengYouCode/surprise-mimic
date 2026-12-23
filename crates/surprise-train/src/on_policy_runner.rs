@@ -1388,6 +1388,12 @@ pub fn train_task(
     output_root: Option<&Path>,
     schedule: Schedule<'_>,
 ) -> Result<()> {
+    if schedule.resume.is_some() && schedule.init_policy.is_some() {
+        return Err(Error::InvalidSchedule {
+            field: "init_policy",
+            reason: "cannot be combined with resume".into(),
+        });
+    }
     let resolved = crate::registry::resolve_task(
         schedule.robot.task,
         schedule.robot.robot_name(),
@@ -1563,7 +1569,15 @@ fn train_impl(
         run.learner
             .set_lr_schedule(resolved.runner_cfg.lr_schedule)?;
         let seed = run.learner.seed();
-        let probes = ProbeSchedule::new_mirrored(&library.clips, seed, mirror_enabled)?;
+        let mut probes = ProbeSchedule::new_mirrored(&library.clips, seed, mirror_enabled)?;
+        if schedule.resume.is_some() {
+            let probe_worlds = probes.tile_count().min(dims.worlds);
+            for past_it in 0..run.learner.iteration() {
+                if past_it >= 300 && (past_it - 300).is_multiple_of(150) {
+                    let _ = probes.draw_with_stops(probe_worlds);
+                }
+            }
+        }
         let gmax = motion_tracking_gmax(env.env_cfg());
         ActiveLearner::Motion {
             run: Box::new(run),
