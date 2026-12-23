@@ -23,6 +23,8 @@ pub const FUNC_TIME_OUT: &str = "lab::time_out";
 pub const FUNC_BASE_HEIGHT_BELOW: &str = "lab::base_height_below";
 /// Registry function ID for base tilt exceeding upright cosine drop threshold.
 pub const FUNC_BASE_TILT_EXCEEDS: &str = "lab::base_tilt_exceeds";
+/// Registry function ID for upper-body torso tilt exceeding upright cosine drop threshold.
+pub const FUNC_TORSO_TILT_EXCEEDS: &str = "lab::torso_tilt_exceeds";
 /// Registry function ID for upper-body / torso collision floor clearance violation.
 pub const FUNC_TORSO_CLEARANCE: &str = "lab::torso_clearance";
 /// Registry function ID for illegal contact sensor force threshold violation.
@@ -188,6 +190,19 @@ pub fn base_tilt_exceeds(name: impl Into<String>, max_cos_drop: f64) -> Terminat
     )
 }
 
+/// Builds a [`TerminationTermCfg`] (`Failure`) for `"lab::torso_tilt_exceeds"`.
+///
+/// Triggers when `1.0 - torso_up_z > max_cos_drop` (e.g., `0.35` ≈ 49.5° torso tilt).
+#[must_use]
+pub fn torso_tilt_exceeds(name: impl Into<String>, max_cos_drop: f64) -> TerminationTermCfg {
+    TerminationTermCfg::new(
+        name,
+        TerminationKind::Failure,
+        FUNC_TORSO_TILT_EXCEEDS,
+        serde_json::json!({ "max_cos_drop": max_cos_drop }),
+    )
+}
+
 /// Builds a [`TerminationTermCfg`] (`Failure`) for `"lab::torso_clearance"`.
 #[must_use]
 pub fn torso_clearance(name: impl Into<String>, min_clearance: f64) -> TerminationTermCfg {
@@ -317,6 +332,35 @@ pub(crate) fn register_terms() {
                 }))
             }),
             needs_kinematics: false,
+        },
+    );
+
+    register_termination_term(
+        FUNC_TORSO_TILT_EXCEEDS,
+        TerminationFactory {
+            validate: |raw| {
+                let p: BaseTiltExceedsParams = parse_params(FUNC_TORSO_TILT_EXCEEDS, raw)?;
+                if !p.max_cos_drop.is_finite() || p.max_cos_drop <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "terminations.threshold",
+                        reason: format!(
+                            "max_cos_drop must be finite and > 0, got {}",
+                            p.max_cos_drop
+                        ),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|_ctx, raw| {
+                let p: BaseTiltExceedsParams = parse_params(FUNC_TORSO_TILT_EXCEEDS, raw)?;
+                let min_up_z = 1.0 - p.max_cos_drop;
+                Ok(Arc::new(move |view| {
+                    let (_, q_torso) = view.torso_pose()?;
+                    let up_z = -gravity_z(&q_torso).squeeze_dim::<1>(1);
+                    Ok(up_z.lower_elem(min_up_z))
+                }))
+            }),
+            needs_kinematics: true,
         },
     );
 
@@ -472,6 +516,7 @@ mod tests {
             qvel: Tensor::zeros([3, model.qvel()], &d),
             warm: Tensor::zeros([3, model.qvel()], &d),
             previous: Tensor::zeros([3, actions.action_dim()], &d),
+            prev_previous: Tensor::zeros([3, actions.action_dim()], &d),
             friction: Tensor::ones([3], &d),
             com: Tensor::zeros([3, 3], &d),
             bias: Tensor::zeros([3, model.joints()], &d),

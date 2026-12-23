@@ -23,8 +23,22 @@ use surprise_random::{Key, Keys};
 pub const FUNC_VELOCITY_2D: &str = "lab::velocity_2d";
 /// Registry function ID for [`JumpCommand`].
 pub const FUNC_JUMP: &str = "lab::jump";
+/// Registry function ID for [`GaitPhaseCommand`].
+pub const FUNC_GAIT_PHASE: &str = "lab::gait_phase";
 /// Registry function ID for [`NullCommand`].
 pub const FUNC_NULL: &str = "lab::null";
+
+fn default_gait_frequency() -> f64 {
+    1.25
+}
+
+fn default_gait_stance_ratio() -> f64 {
+    0.55
+}
+
+fn default_gait_phase_offset() -> f64 {
+    0.5
+}
 
 fn default_resample_prob() -> f32 {
     0.005
@@ -898,6 +912,189 @@ pub fn null(name: impl Into<String>) -> CommandTermCfg {
     CommandTermCfg::new(name, FUNC_NULL, serde_json::json!({}))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GaitPhaseCommandParams {
+    #[serde(default = "default_gait_frequency")]
+    pub frequency: f64,
+    #[serde(default = "default_gait_stance_ratio")]
+    pub stance_ratio: f64,
+    #[serde(default = "default_gait_phase_offset")]
+    pub phase_offset: f64,
+}
+
+impl Default for GaitPhaseCommandParams {
+    fn default() -> Self {
+        Self {
+            frequency: default_gait_frequency(),
+            stance_ratio: default_gait_stance_ratio(),
+            phase_offset: default_gait_phase_offset(),
+        }
+    }
+}
+
+impl GaitPhaseCommandParams {
+    pub fn validate(&self) -> Result<()> {
+        if !self.frequency.is_finite() || self.frequency <= 0.0 {
+            return Err(Error::InvalidConfig {
+                field: "commands.gait_phase.frequency",
+                reason: format!("frequency must be finite and > 0, got {}", self.frequency),
+            });
+        }
+        if !self.stance_ratio.is_finite() || self.stance_ratio <= 0.0 || self.stance_ratio >= 1.0 {
+            return Err(Error::InvalidConfig {
+                field: "commands.gait_phase.stance_ratio",
+                reason: format!("stance_ratio must be in (0, 1), got {}", self.stance_ratio),
+            });
+        }
+        if !self.phase_offset.is_finite() || self.phase_offset < 0.0 || self.phase_offset >= 1.0 {
+            return Err(Error::InvalidConfig {
+                field: "commands.gait_phase.phase_offset",
+                reason: format!("phase_offset must be in [0, 1), got {}", self.phase_offset),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct GaitPhaseCommand {
+    cfg: GaitPhaseCommandParams,
+    dt: f64,
+    phase: Tensor<1>,
+}
+
+impl GaitPhaseCommand {
+    pub fn new(cfg: GaitPhaseCommandParams, dt: f64, device: &Device) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self {
+            cfg,
+            dt,
+            phase: Tensor::zeros([1], device),
+        })
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> &Tensor<1> {
+        &self.phase
+    }
+
+    #[must_use]
+    pub fn params(&self) -> GaitPhaseCommandParams {
+        self.cfg
+    }
+}
+
+impl CommandTerm for GaitPhaseCommand {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn reset_all(
+        &mut self,
+        num_envs: usize,
+        _model: &Model,
+        mode: Mode,
+        _scale: f32,
+        key: Key,
+        device: &Device,
+    ) -> Result<Option<CommandResetPose>> {
+        self.phase = match mode {
+            Mode::Train => {
+                let keys = Keys::root(key, device).split(num_envs)?;
+                keys.child(0)?.uniform(1)?.squeeze_dim::<1>(1)
+            }
+            Mode::Eval => Tensor::zeros([num_envs], device),
+        };
+        Ok(None)
+    }
+
+    fn reset_masked(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        _done_vec: &[bool],
+        _model: &Model,
+        mode: Mode,
+        _scale: f32,
+        key: Key,
+        device: &Device,
+    ) -> Result<Option<CommandResetPose>> {
+        let [n] = mask.dims();
+        let fresh = match mode {
+            Mode::Train => {
+                let keys = Keys::root(key, device).split(n)?;
+                keys.child(0)?.uniform(1)?.squeeze_dim::<1>(1)
+            }
+            Mode::Eval => Tensor::zeros([n], device),
+        };
+        self.phase = self.phase.clone().mask_where(mask.clone(), fresh);
+        Ok(None)
+    }
+
+    fn step(
+        &mut self,
+        done: &Tensor<1, Bool>,
+        _mode: Mode,
+        _scale: f32,
+        _key: Key,
+        _device: &Device,
+    ) -> Result<()> {
+        let dphi = self.cfg.frequency * self.dt;
+        let next = self.phase.clone() + dphi;
+        let wrapped = next.clone() - next.int().float();
+        self.phase = wrapped.mask_where(done.clone(), self.phase.clone());
+        Ok(())
+    }
+
+    fn snapshot(&self) -> CommandSnapshot {
+        Box::new(self.phase.clone().inner())
+    }
+
+    fn clone_with_snapshot(&self, snapshot: &CommandSnapshot) -> Result<Box<dyn CommandTerm>> {
+        let saved = snapshot
+            .downcast_ref::<Tensor<1>>()
+            .ok_or_else(|| Error::Invalid("invalid GaitPhaseCommand snapshot type".into()))?;
+        Ok(Box::new(Self {
+            cfg: self.cfg,
+            dt: self.dt,
+            phase: saved.clone(),
+        }))
+    }
+
+    fn supports_gpu_splice(&self) -> bool {
+        true
+    }
+
+    fn splice_from_snapshot(
+        &mut self,
+        mask: &Tensor<1, Bool>,
+        snapshot: &CommandSnapshot,
+        _device: &Device,
+    ) -> Result<bool> {
+        let saved = snapshot
+            .downcast_ref::<Tensor<1>>()
+            .ok_or_else(|| Error::Invalid("invalid GaitPhaseCommand snapshot type".into()))?;
+        self.phase = self.phase.clone().mask_where(mask.clone(), saved.clone());
+        Ok(true)
+    }
+}
+
+#[must_use]
+pub fn gait_phase(name: impl Into<String>, params: GaitPhaseCommandParams) -> CommandTermCfg {
+    CommandTermCfg::new(
+        name,
+        FUNC_GAIT_PHASE,
+        serde_json::json!({
+            "frequency": params.frequency,
+            "stance_ratio": params.stance_ratio,
+            "phase_offset": params.phase_offset,
+        }),
+    )
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
@@ -931,6 +1128,20 @@ pub(crate) fn register_terms() {
                     ctx.terrain.cloned(),
                     ctx.device,
                 )?))
+            }),
+        },
+    );
+
+    register_command_term(
+        FUNC_GAIT_PHASE,
+        CommandFactory {
+            validate: |raw| {
+                let p: GaitPhaseCommandParams = parse_params(FUNC_GAIT_PHASE, raw)?;
+                p.validate()
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: GaitPhaseCommandParams = parse_params(FUNC_GAIT_PHASE, raw)?;
+                Ok(Box::new(GaitPhaseCommand::new(p, ctx.dt, ctx.device)?))
             }),
         },
     );

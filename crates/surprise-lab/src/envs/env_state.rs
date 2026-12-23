@@ -17,6 +17,8 @@ pub struct EnvState {
     pub warm: Tensor<2>,
     /// Raw previous policy action `[N, action_dim]`.
     pub previous: Tensor<2>,
+    /// Raw policy action from two steps ago `[N, action_dim]`.
+    pub prev_previous: Tensor<2>,
     /// Per-world ground friction coefficient `[N]`.
     pub friction: Tensor<1>,
     /// Per-world torso center-of-mass offset `[N, 3]`.
@@ -56,6 +58,7 @@ impl EnvState {
             qvel: self.qvel.clone().inner(),
             warm: self.warm.clone().inner(),
             previous: self.previous.clone().inner(),
+            prev_previous: self.prev_previous.clone().inner(),
             friction: self.friction.clone().inner(),
             com: self.com.clone().inner(),
             bias: self.bias.clone().inner(),

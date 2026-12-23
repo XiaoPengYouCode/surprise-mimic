@@ -14,11 +14,12 @@ use crate::envs::manager_based_rl_env_cfg::{
     RewardManagerCfg, RewardTermCfg, SimCfg, TerminationManagerCfg, TerminationTermCfg,
 };
 use crate::envs::mdp;
-use crate::envs::mdp::commands::{JumpCommandParams, VelocityCommandParams};
+use crate::envs::mdp::commands::{
+    GaitPhaseCommandParams, JumpCommandParams, VelocityCommandParams,
+};
 use crate::envs::mdp::rewards::{
-    BaseHeightTargetParams, FeetAirTimeParams, FootAlternationParams, FootClearanceParams,
-    FootUnsafeEdgeParams, JumpApexHeightParams, TorsoClearanceParams, TrackVelParams,
-    UndesiredContactsParams,
+    BaseHeightTargetParams, FeetAirTimeParams, FootUnsafeEdgeParams, GaitPhaseClearanceParams,
+    JumpApexHeightParams, TorsoClearanceParams, TrackVelParams, UndesiredContactsParams,
 };
 use crate::envs::mdp::terminations::IllegalContactParams;
 use crate::managers::action_cfg::{ActionDelayCfg, ActionManagerCfg};
@@ -57,6 +58,8 @@ pub struct LocomotionCommandsCfg {
     pub base_velocity: Option<VelocityCommandParams>,
     pub jump: Option<JumpCommandParams>,
     #[serde(default)]
+    pub gait_phase: Option<GaitPhaseCommandParams>,
+    #[serde(default)]
     pub extra: Vec<CommandTermCfg>,
 }
 
@@ -70,6 +73,9 @@ impl LocomotionCommandsCfg {
         }
         if let Some(params) = self.jump {
             terms.push(mdp::commands::jump("jump", params));
+        }
+        if let Some(params) = self.gait_phase {
+            terms.push(mdp::commands::gait_phase("gait_phase", params));
         }
         terms.extend(self.extra);
         if terms.is_empty() {
@@ -245,6 +251,8 @@ impl From<LocomotionRewardsCfg> for RewardManagerCfg {
 pub struct LocomotionTerminationsCfg {
     pub base_height_below_ratio: Option<f64>,
     pub base_tilt: Option<f64>,
+    #[serde(default)]
+    pub torso_tilt: Option<f64>,
     pub non_finite: bool,
     pub time_out: Option<u32>,
     pub torso_clearance: Option<f64>,
@@ -267,6 +275,12 @@ impl LocomotionTerminationsCfg {
         if let Some(max_cos_drop) = self.base_tilt {
             terms.push(mdp::terminations::base_tilt_exceeds(
                 "base_tilt",
+                max_cos_drop,
+            ));
+        }
+        if let Some(max_cos_drop) = self.torso_tilt {
+            terms.push(mdp::terminations::torso_tilt_exceeds(
+                "torso_tilt",
                 max_cos_drop,
             ));
         }
@@ -670,8 +684,14 @@ impl LocomotionVelocityEnvCfg {
             lin_vel_y: [-0.3, 0.3],
             ang_vel_z: [-0.8, 0.8],
             resample_prob: 0.003,
-            standing_prob: 0.10,
+            standing_prob: 0.15,
         });
+        cfg.commands.gait_phase = Some(GaitPhaseCommandParams {
+            frequency: 1.25,
+            stance_ratio: 0.55,
+            phase_offset: 0.5,
+        });
+        cfg.terminations.torso_tilt = Some(0.35);
         cfg.rewards.track_lin_vel_xy = Some(WeightedTerm::new(
             2.5,
             TrackVelParams {
@@ -686,17 +706,18 @@ impl LocomotionVelocityEnvCfg {
                 command_name: None,
             },
         ));
-        cfg.rewards.flat_orientation = Some(-1.5);
-        cfg.rewards.lin_vel_z = None;
+        cfg.rewards.flat_orientation = Some(-0.5);
+        cfg.rewards.lin_vel_z = Some(-1.5);
+        cfg.rewards.ang_vel_xy = Some(-0.05);
         cfg.rewards.joint_posture = None;
         cfg.rewards.action_smoothness = Some(-0.15);
         cfg.rewards.torque_l2 = Some(-1.5e-4);
         cfg.rewards.joint_acc_l2 = Some(-5.0e-6);
         cfg.rewards.base_height = Some(WeightedTerm::new(
-            1.0,
+            1.5,
             BaseHeightTargetParams {
                 target_z: 0.0,
-                std: 0.20,
+                std: 0.12,
             },
         ));
         cfg.rewards.feet_air_time = None;
@@ -708,17 +729,26 @@ impl LocomotionVelocityEnvCfg {
             },
         ));
         cfg.rewards.extra.extend([
+            mdp::rewards::torso_orientation_l2("torso_orientation", -2.0),
+            mdp::rewards::torso_ang_vel_xy_l2("torso_ang_vel_xy", -0.10),
+            mdp::rewards::action_acc_l2("action_acc", -0.05),
             mdp::rewards::feet_slide("feet_slide", -0.25, None),
-            mdp::rewards::foot_clearance(
-                "foot_clearance",
-                -20.0,
-                FootClearanceParams {
-                    target_height: 0.15,
-                    max_vel: 1.0,
-                    one_sided: true,
+            mdp::rewards::gait_phase_clearance(
+                "gait_phase_clearance",
+                -25.0,
+                GaitPhaseClearanceParams {
+                    flat_height: 0.08,
+                    stair_height: 0.18,
+                    terrain_probe_radius: 0.24,
+                    lower_margin: 0.01,
+                    upper_margin: 0.03,
+                    stance_weight: 2.0,
+                    upper_weight: 0.5,
                     command_name: None,
+                    velocity_command_name: None,
                 },
             ),
+            mdp::rewards::stand_still("stand_still", -1.0, None),
             mdp::rewards::foot_unsafe_edge(
                 "foot_unsafe_edge",
                 -10.0,
@@ -727,18 +757,9 @@ impl LocomotionVelocityEnvCfg {
                     height_scale: 0.03,
                 },
             ),
-            mdp::rewards::foot_alternation(
-                "foot_alternation",
-                -0.8,
-                FootAlternationParams {
-                    ground_scale: 0.04,
-                    air_weight: 5.0,
-                    command_name: None,
-                },
-            ),
             mdp::rewards::joint_deviation_l1(
                 "joint_deviation_hip",
-                -0.25,
+                -1.0,
                 JointMask::Entity(
                     SceneEntityCfg::robot()
                         .with_joint_names([".*_hip_yaw_joint", ".*_hip_roll_joint"]),
@@ -746,12 +767,12 @@ impl LocomotionVelocityEnvCfg {
             ),
             mdp::rewards::joint_deviation_l1(
                 "joint_deviation_torso",
-                -0.25,
+                -1.0,
                 JointMask::Entity(SceneEntityCfg::robot().with_joint_names(["waist_.*"])),
             ),
             mdp::rewards::joint_deviation_l1(
                 "joint_deviation_arms",
-                -0.15,
+                -0.25,
                 JointMask::Entity(SceneEntityCfg::robot().with_joint_names([
                     ".*_shoulder_.*",
                     ".*_elbow_.*",
@@ -815,6 +836,9 @@ impl LocomotionVelocityEnvCfg {
                 },
             );
         if let Some(policy) = cfg.observations.group_mut("policy") {
+            policy
+                .terms
+                .push(mdp::observations::gait_phase("gait_phase", None, None));
             policy.terms.push(
                 mdp::observations::ray_caster_camera_depth(
                     "depth_front",
@@ -826,6 +850,9 @@ impl LocomotionVelocityEnvCfg {
             );
         }
         if let Some(critic) = cfg.observations.group_mut("critic") {
+            critic
+                .terms
+                .push(mdp::observations::gait_phase("gait_phase", None, None));
             critic.terms.push(
                 mdp::observations::ray_caster_height_scan(
                     "terrain_scan",

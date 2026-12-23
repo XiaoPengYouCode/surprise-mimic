@@ -8,7 +8,7 @@
 use crate::assets::model::Model;
 use crate::envs::env_view::EnvView;
 use crate::envs::manager_based_rl_env_cfg::{JointMask, RewardTermCfg};
-use crate::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
+use crate::envs::mdp::commands::{GaitPhaseCommand, JumpCommand, UniformVelocityCommand};
 use crate::envs::mdp::{
     relative_root_z, resolve_contact_reading, validate_contact_sensor, validate_opt_sensor_name,
 };
@@ -33,8 +33,12 @@ pub const FUNC_TRACK_ANG_VEL_Z: &str = "lab::track_ang_vel_z";
 pub const FUNC_LIN_VEL_Z_L2: &str = "lab::lin_vel_z_l2";
 /// Registry function ID for roll/pitch angular velocity squared penalty.
 pub const FUNC_ANG_VEL_XY_L2: &str = "lab::ang_vel_xy_l2";
+/// Registry function ID for upper-body torso roll/pitch angular velocity squared penalty.
+pub const FUNC_TORSO_ANG_VEL_XY_L2: &str = "lab::torso_ang_vel_xy_l2";
 /// Registry function ID for flat orientation (projected gravity XY squared) penalty.
 pub const FUNC_FLAT_ORIENTATION_L2: &str = "lab::flat_orientation_l2";
+/// Registry function ID for upper-body torso projected gravity XY squared penalty.
+pub const FUNC_TORSO_ORIENTATION_L2: &str = "lab::torso_orientation_l2";
 /// Registry function ID for exponential base height target reward.
 pub const FUNC_BASE_HEIGHT_TARGET: &str = "lab::base_height_target";
 /// Registry function ID for setpoint-scaled mean-squared action rate penalty.
@@ -45,6 +49,8 @@ pub const FUNC_ACTION_RATE_SUM_L2: &str = "lab::action_rate_sum_l2";
 pub const FUNC_ACTION_L2: &str = "lab::action_l2";
 /// Registry function ID for step-to-step action smoothness penalty.
 pub const FUNC_ACTION_SMOOTHNESS_L2: &str = "lab::action_smoothness_l2";
+/// Registry function ID for second-order action acceleration penalty (`mean_j (a_t - 2 a_{t-1} + a_{t-2})^2`).
+pub const FUNC_ACTION_ACC_L2: &str = "lab::action_acc_l2";
 /// Registry function ID for joint velocity L2 penalty.
 pub const FUNC_JOINT_VEL_L2: &str = "lab::joint_vel_l2";
 /// Registry function ID for joint acceleration L2 penalty.
@@ -69,6 +75,8 @@ pub const FUNC_FEET_SLIDE: &str = "lab::feet_slide";
 pub const FUNC_FOOT_CLEARANCE: &str = "lab::foot_clearance";
 pub const FUNC_FOOT_UNSAFE_EDGE: &str = "lab::foot_unsafe_edge";
 pub const FUNC_FOOT_ALTERNATION: &str = "lab::foot_alternation";
+pub const FUNC_GAIT_PHASE_CLEARANCE: &str = "lab::gait_phase_clearance";
+pub const FUNC_STAND_STILL: &str = "lab::stand_still";
 /// Registry function ID for undesired body contact force penalty.
 pub const FUNC_UNDESIRED_CONTACTS: &str = "lab::undesired_contacts";
 
@@ -98,6 +106,34 @@ fn default_alt_ground_scale() -> f64 {
 
 fn default_alt_air_weight() -> f64 {
     5.0
+}
+
+fn default_gait_flat_height() -> f64 {
+    0.08
+}
+
+fn default_gait_stair_height() -> f64 {
+    0.18
+}
+
+fn default_gait_terrain_probe_radius() -> f64 {
+    0.24
+}
+
+fn default_gait_lower_margin() -> f64 {
+    0.01
+}
+
+fn default_gait_upper_margin() -> f64 {
+    0.03
+}
+
+fn default_gait_stance_weight() -> f64 {
+    2.0
+}
+
+fn default_gait_upper_weight() -> f64 {
+    0.5
 }
 
 #[derive(Default, Deserialize)]
@@ -235,6 +271,50 @@ pub struct FootAlternationParams {
     pub ground_scale: f64,
     #[serde(default = "default_alt_air_weight")]
     pub air_weight: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GaitPhaseClearanceParams {
+    #[serde(default = "default_gait_flat_height")]
+    pub flat_height: f64,
+    #[serde(default = "default_gait_stair_height")]
+    pub stair_height: f64,
+    #[serde(default = "default_gait_terrain_probe_radius")]
+    pub terrain_probe_radius: f64,
+    #[serde(default = "default_gait_lower_margin")]
+    pub lower_margin: f64,
+    #[serde(default = "default_gait_upper_margin")]
+    pub upper_margin: f64,
+    #[serde(default = "default_gait_stance_weight")]
+    pub stance_weight: f64,
+    #[serde(default = "default_gait_upper_weight")]
+    pub upper_weight: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+    #[serde(default)]
+    pub velocity_command_name: Option<String>,
+}
+
+impl Default for GaitPhaseClearanceParams {
+    fn default() -> Self {
+        Self {
+            flat_height: default_gait_flat_height(),
+            stair_height: default_gait_stair_height(),
+            terrain_probe_radius: default_gait_terrain_probe_radius(),
+            lower_margin: default_gait_lower_margin(),
+            upper_margin: default_gait_upper_margin(),
+            stance_weight: default_gait_stance_weight(),
+            upper_weight: default_gait_upper_weight(),
+            command_name: None,
+            velocity_command_name: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandStillParams {
     #[serde(default)]
     pub command_name: Option<String>,
 }
@@ -651,6 +731,17 @@ pub fn ang_vel_xy_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
     RewardTermCfg::new(name, weight, FUNC_ANG_VEL_XY_L2, serde_json::json!({}))
 }
 
+/// Builds a [`RewardTermCfg`] for `"lab::torso_ang_vel_xy_l2"`.
+#[must_use]
+pub fn torso_ang_vel_xy_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_TORSO_ANG_VEL_XY_L2,
+        serde_json::json!({}),
+    )
+}
+
 /// Builds a [`RewardTermCfg`] for `"lab::flat_orientation_l2"`.
 #[must_use]
 pub fn flat_orientation_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
@@ -658,6 +749,17 @@ pub fn flat_orientation_l2(name: impl Into<String>, weight: f64) -> RewardTermCf
         name,
         weight,
         FUNC_FLAT_ORIENTATION_L2,
+        serde_json::json!({}),
+    )
+}
+
+/// Builds a [`RewardTermCfg`] for `"lab::torso_orientation_l2"`.
+#[must_use]
+pub fn torso_orientation_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_TORSO_ORIENTATION_L2,
         serde_json::json!({}),
     )
 }
@@ -706,6 +808,12 @@ pub fn action_smoothness_l2(name: impl Into<String>, weight: f64) -> RewardTermC
         FUNC_ACTION_SMOOTHNESS_L2,
         serde_json::json!({}),
     )
+}
+
+/// Builds a [`RewardTermCfg`] for `"lab::action_acc_l2"`.
+#[must_use]
+pub fn action_acc_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
+    RewardTermCfg::new(name, weight, FUNC_ACTION_ACC_L2, serde_json::json!({}))
 }
 
 /// Builds a [`RewardTermCfg`] for `"lab::joint_vel_l2"`.
@@ -879,6 +987,34 @@ pub fn foot_alternation(
     )
 }
 
+#[must_use]
+pub fn gait_phase_clearance(
+    name: impl Into<String>,
+    weight: f64,
+    params: GaitPhaseClearanceParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_GAIT_PHASE_CLEARANCE,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn stand_still(
+    name: impl Into<String>,
+    weight: f64,
+    command_name: Option<String>,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_STAND_STILL,
+        serde_json::json!({ "command_name": command_name }),
+    )
+}
+
 /// Builds a [`RewardTermCfg`] for `"lab::undesired_contacts"`.
 #[must_use]
 pub fn undesired_contacts(
@@ -1021,6 +1157,26 @@ pub(crate) fn register_terms() {
     );
 
     register_reward_term(
+        FUNC_TORSO_ANG_VEL_XY_L2,
+        RewardFactory {
+            validate: |raw| {
+                let _: EmptyParams = parse_params(FUNC_TORSO_ANG_VEL_XY_L2, raw)?;
+                Ok(())
+            },
+            compile: Arc::new(|_ctx, _raw| {
+                Ok((
+                    Arc::new(|view| {
+                        let w = view.torso_ang_vel_body()?;
+                        Ok(part(&w, 0, 2).square().sum_dim(1).squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
         FUNC_FLAT_ORIENTATION_L2,
         RewardFactory {
             validate: |raw| {
@@ -1037,6 +1193,27 @@ pub(crate) fn register_terms() {
                 ))
             }),
             needs_kinematics: false,
+        },
+    );
+
+    register_reward_term(
+        FUNC_TORSO_ORIENTATION_L2,
+        RewardFactory {
+            validate: |raw| {
+                let _: EmptyParams = parse_params(FUNC_TORSO_ORIENTATION_L2, raw)?;
+                Ok(())
+            },
+            compile: Arc::new(|_ctx, _raw| {
+                Ok((
+                    Arc::new(|view| {
+                        let (_, q) = view.torso_pose()?;
+                        let g = gravity(&q);
+                        Ok(part(&g, 0, 2).square().sum_dim(1).squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
         },
     );
 
@@ -1168,6 +1345,29 @@ pub(crate) fn register_terms() {
                             Some(mask) => raw * (mask * 0.85 + 0.15),
                             None => raw,
                         })
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_reward_term(
+        FUNC_ACTION_ACC_L2,
+        RewardFactory {
+            validate: |raw| {
+                let _: EmptyParams = parse_params(FUNC_ACTION_ACC_L2, raw)?;
+                Ok(())
+            },
+            compile: Arc::new(|_ctx, _raw| {
+                Ok((
+                    Arc::new(|view| {
+                        Ok((view.action.clone() - view.prev.previous.clone() * 2.0
+                            + view.prev.prev_previous.clone())
+                        .square()
+                        .mean_dim(1)
+                        .squeeze_dim::<1>(1))
                     }),
                     true,
                 ))
@@ -1858,6 +2058,245 @@ pub(crate) fn register_terms() {
                 ))
             }),
             needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_GAIT_PHASE_CLEARANCE,
+        RewardFactory {
+            validate: |raw| {
+                let p: GaitPhaseClearanceParams = parse_params(FUNC_GAIT_PHASE_CLEARANCE, raw)?;
+                if !p.flat_height.is_finite() || p.flat_height <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.flat_height",
+                        reason: format!(
+                            "flat_height must be finite and > 0, got {}",
+                            p.flat_height
+                        ),
+                    });
+                }
+                if !p.stair_height.is_finite() || p.stair_height < p.flat_height {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.stair_height",
+                        reason: format!(
+                            "stair_height must be finite and >= flat_height, got {}",
+                            p.stair_height
+                        ),
+                    });
+                }
+                if !p.terrain_probe_radius.is_finite() || p.terrain_probe_radius <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.terrain_probe_radius",
+                        reason: format!(
+                            "terrain_probe_radius must be finite and > 0, got {}",
+                            p.terrain_probe_radius
+                        ),
+                    });
+                }
+                if !p.lower_margin.is_finite()
+                    || p.lower_margin < 0.0
+                    || !p.upper_margin.is_finite()
+                    || p.upper_margin < 0.0
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.margins",
+                        reason: "lower_margin and upper_margin must be finite and >= 0".into(),
+                    });
+                }
+                if !p.stance_weight.is_finite()
+                    || p.stance_weight < 0.0
+                    || !p.upper_weight.is_finite()
+                    || p.upper_weight < 0.0
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.weights",
+                        reason: "stance_weight and upper_weight must be finite and >= 0".into(),
+                    });
+                }
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance.velocity_command_name",
+                        reason: "velocity_command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: GaitPhaseClearanceParams = parse_params(FUNC_GAIT_PHASE_CLEARANCE, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<GaitPhaseCommand>(name)?;
+                } else if ctx.commands.first_of_type::<GaitPhaseCommand>().is_none() {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_clearance",
+                        reason:
+                            "reward `lab::gait_phase_clearance` requires a GaitPhaseCommand term"
+                                .into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let flat_height = p.flat_height;
+                let stair_height = p.stair_height;
+                let probe_r = p.terrain_probe_radius;
+                let lower_margin = p.lower_margin;
+                let upper_margin = p.upper_margin;
+                let stance_weight = p.stance_weight;
+                let upper_weight = p.upper_weight;
+                let cmd_name = p.command_name;
+                let vel_cmd_name = p.velocity_command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let Some(spec) = foot_bodies.as_ref() else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let gait_cmd = match cmd_name.as_deref() {
+                            Some(name) => view.command::<GaitPhaseCommand>(name)?,
+                            None => view.first_command::<GaitPhaseCommand>().ok_or_else(|| {
+                                Error::InvalidConfig {
+                                    field: "commands",
+                                    reason: "gait_phase_clearance requires a GaitPhaseCommand term"
+                                        .into(),
+                                }
+                            })?,
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let f_count = spec.feet.len();
+                        let gait_params = gait_cmd.params();
+                        let stance_ratio = gait_params.stance_ratio;
+                        let swing_span = 1.0 - stance_ratio;
+                        let phase_offset = gait_params.phase_offset;
+                        let phi = gait_cmd.phase();
+                        let moving = match velocity_moving_mask(view, vel_cmd_name.as_deref())? {
+                            Some(m) => m,
+                            None => Tensor::ones([n], dev),
+                        };
+
+                        let mut swing_cols = Vec::with_capacity(f_count);
+                        let mut arc_cols = Vec::with_capacity(f_count);
+                        for f in 0..f_count {
+                            let raw_f = phi.clone() + (f as f64) * phase_offset;
+                            let phi_f = raw_f.clone() - raw_f.int().float();
+                            let in_swing_f = phi_f.clone().greater_equal_elem(stance_ratio).float()
+                                * moving.clone();
+                            let u_f = ((phi_f - stance_ratio) / swing_span).clamp(0.0, 1.0);
+                            let arc_f = (u_f * std::f64::consts::PI).sin();
+                            swing_cols.push(in_swing_f.unsqueeze_dim::<2>(1));
+                            arc_cols.push(arc_f.unsqueeze_dim::<2>(1));
+                        }
+                        let in_swing = Tensor::cat(swing_cols, 1);
+                        let in_stance = in_swing.clone().neg().add_scalar(1.0);
+                        let arc = Tensor::cat(arc_cols, 1);
+
+                        let h_peak = if let Some(terrain) = view.terrain
+                            && stair_height > flat_height
+                        {
+                            let sx = part(&cache.sole_xy, 0, 1).squeeze_dim::<2>(2).detach();
+                            let sy = part(&cache.sole_xy, 1, 1).squeeze_dim::<2>(2).detach();
+                            let xs = Tensor::cat(
+                                vec![
+                                    sx.clone().add_scalar(probe_r),
+                                    sx.clone().sub_scalar(probe_r),
+                                    sx.clone(),
+                                    sx,
+                                ],
+                                1,
+                            );
+                            let ys = Tensor::cat(
+                                vec![
+                                    sy.clone(),
+                                    sy.clone(),
+                                    sy.clone().add_scalar(probe_r),
+                                    sy.sub_scalar(probe_r),
+                                ],
+                                1,
+                            );
+                            let z_nb = terrain.sample_xy(xs, ys).reshape([n, 4, f_count]);
+                            let z_c = cache.z_terrain.clone().detach().unsqueeze_dim::<3>(1);
+                            let span = (z_nb - z_c).abs().max_dim(1).squeeze_dim::<2>(1);
+                            (span * 0.7 + flat_height).clamp(flat_height, stair_height)
+                        } else {
+                            Tensor::full([n, f_count], flat_height, dev)
+                        };
+
+                        let h_des = h_peak * arc * in_swing.clone();
+                        let clearance = cache.clearance;
+                        let stance_cost =
+                            relu(clearance.clone()).square() * in_stance * stance_weight;
+                        let low_err =
+                            relu(h_des.clone().sub_scalar(lower_margin) - clearance.clone());
+                        let high_err = relu(clearance - h_des.add_scalar(upper_margin));
+                        let swing_cost =
+                            (low_err.square() + high_err.square() * upper_weight) * in_swing;
+                        Ok((stance_cost + swing_cost).sum_dim(1).squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_STAND_STILL,
+        RewardFactory {
+            validate: |raw| {
+                let p: StandStillParams = parse_params(FUNC_STAND_STILL, raw)?;
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.stand_still.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: StandStillParams = parse_params(FUNC_STAND_STILL, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let nj = ctx.model.joints();
+                let offset = param_row(&ctx.model.offset, ctx.device);
+                let cmd_name = p.command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let Some(moving) = velocity_moving_mask(view, cmd_name.as_deref())? else {
+                            return Ok(Tensor::zeros([view.num_envs()], &view.next.qpos.device()));
+                        };
+                        let standing = moving.neg().add_scalar(1.0);
+                        let qvel_sq = part(&view.next.qvel, 6, nj)
+                            .square()
+                            .mean_dim(1)
+                            .squeeze_dim::<1>(1);
+                        let qpos_sq = (part(&view.next.qpos, 7, nj) - offset.clone())
+                            .square()
+                            .mean_dim(1)
+                            .squeeze_dim::<1>(1);
+                        let root_v_xy_sq = part(&view.next.qvel, 0, 2)
+                            .square()
+                            .sum_dim(1)
+                            .squeeze_dim::<1>(1);
+                        Ok((qvel_sq + qpos_sq * 2.0 + root_v_xy_sq * 2.0) * standing)
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: false,
         },
     );
 

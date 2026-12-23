@@ -13,7 +13,7 @@ use crate::managers::command_manager::{CommandManager, CommandTerm};
 use crate::managers::observation_manager::TerrainSampler;
 use crate::sensors::ray_caster::{RayCasterCameraData, RayCasterData};
 use crate::sensors::sensor_manager::{ContactReading, ImuReading, SensorReadings};
-use crate::utils::geometry::{ChainStep, Kinematics, cat, cross, gravity, part};
+use crate::utils::geometry::{ChainStep, Kinematics, cat, conjugate, cross, gravity, part, rotate};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -294,6 +294,29 @@ impl<'a> EnvView<'a> {
             return Ok((pos, ori));
         }
         Ok(self.kin.torso_pose(&self.next.qpos))
+    }
+
+    pub fn torso_ang_vel_body(&self) -> Result<Tensor<2>> {
+        if let Some(fk) = self.kinematics_leaves()? {
+            let idx = self.model.torso + 1;
+            let q = fk
+                .xquat
+                .clone()
+                .slice_dim(1, idx..idx + 1)
+                .squeeze_dim::<2>(1);
+            let w_world = part(
+                &fk.cvel
+                    .clone()
+                    .slice_dim(1, idx..idx + 1)
+                    .squeeze_dim::<2>(1),
+                0,
+                3,
+            );
+            return Ok(rotate(&conjugate(&q), &w_world));
+        }
+        Ok(self
+            .kin
+            .torso_ang_vel_body(&self.next.qpos, &self.next.qvel))
     }
 
     /// Lazily cached per-world squared action delta `sum_j (a_t - a_{t-1})^2` (`[N]`).

@@ -5,7 +5,7 @@
 
 use crate::envs::env_view::EnvView;
 use crate::envs::manager_based_rl_env_cfg::{JointMask, ObsTermCfg};
-use crate::envs::mdp::commands::{JumpCommand, UniformVelocityCommand};
+use crate::envs::mdp::commands::{GaitPhaseCommand, JumpCommand, UniformVelocityCommand};
 use crate::envs::mdp::{relative_root_z, validate_opt_sensor_name};
 use crate::error::{Error, Result};
 use crate::managers::observation_manager::JointSelection;
@@ -26,6 +26,8 @@ pub const FUNC_PROJECTED_GRAVITY: &str = "lab::projected_gravity";
 pub const FUNC_VELOCITY_COMMAND: &str = "lab::velocity_command";
 /// Registry function ID for active 4-dim jump command observation.
 pub const FUNC_JUMP_COMMAND: &str = "lab::jump_command";
+/// Registry function ID for 2-dim gait clock `[sin(2*pi*phi)*m, cos(2*pi*phi)*m]` observation.
+pub const FUNC_GAIT_PHASE: &str = "lab::gait_phase";
 /// Registry function ID for relative joint positions (`q - q_default + bias`).
 pub const FUNC_JOINT_POS_REL: &str = "lab::joint_pos_rel";
 /// Registry function ID for continuous 360-degree `[sin(q), cos(q)]` joint encoding.
@@ -75,6 +77,14 @@ struct EmptyParams {}
 pub struct ScaleParams {
     #[serde(default = "default_one")]
     pub scale: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaitPhaseObsParams {
+    #[serde(default)]
+    pub command_name: Option<String>,
+    #[serde(default)]
+    pub velocity_command_name: Option<String>,
 }
 
 /// Parameters for observations referencing a named command term.
@@ -374,6 +384,22 @@ pub fn sensor_height_scan(name: impl Into<String>, sensor: Option<String>) -> Ob
         name,
         FUNC_SENSOR_HEIGHT_SCAN,
         serde_json::json!({ "sensor": sensor }),
+    )
+}
+
+#[must_use]
+pub fn gait_phase(
+    name: impl Into<String>,
+    command_name: Option<String>,
+    velocity_command_name: Option<String>,
+) -> ObsTermCfg {
+    ObsTermCfg::new(
+        name,
+        FUNC_GAIT_PHASE,
+        serde_json::json!({
+            "command_name": command_name,
+            "velocity_command_name": velocity_command_name,
+        }),
     )
 }
 
@@ -1105,6 +1131,77 @@ pub(crate) fn register_terms() {
                         Ok(pos_z - hits_z - offset)
                     }),
                     dim,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_obs_term(
+        FUNC_GAIT_PHASE,
+        ObsFactory {
+            validate: |raw| {
+                let p: GaitPhaseObsParams = parse_params(FUNC_GAIT_PHASE, raw)?;
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.gait_phase.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "observations.gait_phase.velocity_command_name",
+                        reason: "velocity_command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: GaitPhaseObsParams = parse_params(FUNC_GAIT_PHASE, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<GaitPhaseCommand>(name)?;
+                }
+                if let Some(name) = &p.velocity_command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let cmd_name = p.command_name;
+                let vel_name = p.velocity_command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let gait = match cmd_name.as_deref() {
+                            Some(name) => Some(view.command::<GaitPhaseCommand>(name)?),
+                            None => view.first_command::<GaitPhaseCommand>(),
+                        };
+                        let Some(gait) = gait else {
+                            return Ok(Tensor::zeros([view.num_envs(), 2], view.device));
+                        };
+                        let vel_cmd = match vel_name.as_deref() {
+                            Some(name) => Some(view.command::<UniformVelocityCommand>(name)?),
+                            None => view.first_command::<UniformVelocityCommand>(),
+                        };
+                        let moving = match vel_cmd {
+                            Some(vc) => {
+                                let cmd = vc.commands();
+                                let lin_sq = part(cmd, 0, 2).square().sum_dim(1);
+                                let ang_sq = part(cmd, 2, 1).square();
+                                (lin_sq + ang_sq * 0.25).greater_elem(0.01).float()
+                            }
+                            None => Tensor::ones([view.num_envs(), 1], view.device),
+                        };
+                        let angle = gait
+                            .phase()
+                            .clone()
+                            .unsqueeze_dim::<2>(1)
+                            .mul_scalar(std::f64::consts::TAU);
+                        let s = angle.clone().sin() * moving.clone();
+                        let c = angle.cos() * moving;
+                        Ok(cat(vec![s, c]))
+                    }),
+                    2,
                 ))
             }),
             needs_kinematics: false,

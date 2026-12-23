@@ -361,6 +361,7 @@ fn splice_env_state(
     next.qvel = splice_tensor_2(done, &reset.qvel, next.qvel);
     next.warm = splice_tensor_2(done, &reset.warm, next.warm);
     next.previous = splice_tensor_2(done, &reset.previous, next.previous);
+    next.prev_previous = splice_tensor_2(done, &reset.prev_previous, next.prev_previous);
     if startup.com.is_none() && !preserve_custom_startup {
         next.com = splice_tensor_2(done, &reset.com, next.com);
     }
@@ -396,6 +397,7 @@ pub struct ManagerBasedCotangent {
     pub qpos: Tensor<2>,
     pub qvel: Tensor<2>,
     pub previous: Tensor<2>,
+    pub prev_previous: Tensor<2>,
     pub action_delay_grad: Vec<Tensor<2>>,
     pub action_filter_grad: Tensor<2>,
     /// Contiguous pending observation history frame gradients `[N, (L - 1) * D]`
@@ -412,6 +414,7 @@ impl ManagerBasedCotangent {
             qpos: leaf(&s.qpos),
             qvel: leaf(&s.qvel),
             previous: leaf(&s.previous),
+            prev_previous: leaf(&s.prev_previous),
             ..s.clone()
         }
     }
@@ -745,6 +748,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             qvel: Tensor::zeros([num_envs, model.qvel()], device),
             warm: Tensor::zeros([num_envs, model.qvel()], device),
             previous: Tensor::zeros([num_envs, actions.action_dim()], device),
+            prev_previous: Tensor::zeros([num_envs, actions.action_dim()], device),
             friction: Tensor::ones([num_envs], device) * 0.75,
             com: Tensor::zeros([num_envs, 3], device),
             bias: Tensor::zeros([num_envs, model.joints()], device),
@@ -1651,6 +1655,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             qvel,
             warm: Tensor::zeros([count, self.model.qvel()], d),
             previous: Tensor::zeros([count, action_dim], d),
+            prev_previous: Tensor::zeros([count, action_dim], d),
             friction,
             com,
             bias,
@@ -2024,6 +2029,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             qvel,
             warm,
             previous: actions.clone(),
+            prev_previous: prev.previous.clone(),
             friction: prev.friction.clone(),
             com: prev.com.clone(),
             bias: prev.bias.clone(),
@@ -2652,7 +2658,8 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             d_ctrl_direct,
             s_qpos_grad,
             s_qvel_grad,
-            s_prev_grad,
+            mut s_prev_grad,
+            s_prev_prev_grad,
             carried_history_grads,
         ) = if !has_imu_carry
             && (grads.d_obs.is_empty() || fused_post_obs.is_some())
@@ -2727,6 +2734,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 tape.prev_state.qpos.zeros_like(),
                 tape.prev_state.qvel.zeros_like(),
                 fused.d_prev_action,
+                tape.prev_state.prev_previous.zeros_like(),
                 carried_history_grads,
             )
         } else {
@@ -2866,6 +2874,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             let s_qpos_grad = gradient_opt(&s.qpos, direct.as_ref());
             let s_qvel_grad = gradient_opt(&s.qvel, direct.as_ref());
             let mut s_prev_grad = gradient_opt(&s.previous, direct.as_ref());
+            let s_prev_prev_grad = gradient_opt(&s.prev_previous, direct.as_ref());
 
             if let Some((fk_qpos, leaves)) = fk_bundle {
                 let g_xpos = direct.as_ref().and_then(|g| leaves.xpos.grad(g));
@@ -2934,6 +2943,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
                 s_qpos_grad,
                 s_qvel_grad,
                 s_prev_grad,
+                s_prev_prev_grad,
                 carried_history_grads,
             )
         };
@@ -2944,6 +2954,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             d_qpos = d_qpos + mask_rows_zero(&tape.done, &carry.qpos);
             d_qvel = d_qvel + mask_rows_zero(&tape.done, &carry.qvel);
             d_action_direct = d_action_direct + mask_rows_zero(&tape.done, &carry.previous);
+            s_prev_grad = s_prev_grad + mask_rows_zero(&tape.done, &carry.prev_previous);
         }
 
         let (dq_in, dv_in, d_ctrl_phys) = self.backend.vjp_with_dr(
@@ -3010,6 +3021,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             qpos: s_qpos_grad + dq_in,
             qvel: s_qvel_grad + dv_in,
             previous: s_prev_grad,
+            prev_previous: s_prev_prev_grad,
             action_delay_grad,
             action_filter_grad,
             history_grads: carried_history_grads,

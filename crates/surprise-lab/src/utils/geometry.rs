@@ -259,6 +259,20 @@ impl Kinematics {
         Self::eval_chain(qpos, &self.torso_steps)
     }
 
+    pub fn torso_ang_vel_body(&self, qpos: &Tensor<2>, qvel: &Tensor<2>) -> Tensor<2> {
+        let mut q = unit_root(qpos);
+        let mut w = rotate(&q, &part(qvel, 3, 3));
+        for step in &self.torso_steps {
+            let start = multiply(&q, &step.rotation);
+            let vel = part(qvel, step.qpos_index - 1, 1);
+            w = w + rotate(&start, &step.axis) * vel;
+            let half = part(qpos, step.qpos_index, 1) * 0.5;
+            let local = cat(vec![half.clone().cos(), half.sin() * step.axis.clone()]);
+            q = multiply(&start, &local);
+        }
+        rotate(&conjugate(&q), &w)
+    }
+
     pub fn bodies(&self, qpos: &Tensor<2>, qvel: &Tensor<2>) -> Tensor<3> {
         let [n, _] = qpos.dims();
         let pad = Tensor::zeros([n, 1], &qpos.device());

@@ -141,6 +141,7 @@ mod tests {
             qvel: Tensor::zeros([3, model.qvel()], &d),
             warm: Tensor::zeros([3, model.qvel()], &d),
             previous: Tensor::zeros([3, model.num_actions()], &d),
+            prev_previous: Tensor::zeros([3, model.num_actions()], &d),
             friction: Tensor::ones([3], &d),
             com: Tensor::zeros([3, 3], &d),
             bias: Tensor::zeros([3, model.joints()], &d),

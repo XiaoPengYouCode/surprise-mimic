@@ -260,6 +260,7 @@ mod tests {
             qvel: Tensor::zeros([n, model.qvel()], device),
             warm: Tensor::zeros([n, model.qvel()], device),
             previous: Tensor::zeros([n, model.num_actions()], device),
+            prev_previous: Tensor::zeros([n, model.num_actions()], device),
             friction: Tensor::ones([n], device),
             com: Tensor::zeros([n, 3], device),
             bias: Tensor::zeros([n, model.joints()], device),
