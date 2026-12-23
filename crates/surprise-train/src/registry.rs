@@ -509,10 +509,14 @@ fn is_extra_reward_func(func: &str) -> bool {
             | surprise_lab::envs::mdp::rewards::FUNC_FOOT_UNSAFE_EDGE
             | surprise_lab::envs::mdp::rewards::FUNC_FOOT_ALTERNATION
             | surprise_lab::envs::mdp::rewards::FUNC_GAIT_PHASE_CLEARANCE
+            | surprise_lab::envs::mdp::rewards::FUNC_GAIT_PHASE_CONTACT
+            | surprise_lab::envs::mdp::rewards::FUNC_FEET_TOO_NEAR
+            | surprise_lab::envs::mdp::rewards::FUNC_FEET_ORIENTATION_L2
             | surprise_lab::envs::mdp::rewards::FUNC_STAND_STILL
             | surprise_lab::envs::mdp::rewards::FUNC_TORSO_ORIENTATION_L2
             | surprise_lab::envs::mdp::rewards::FUNC_TORSO_ANG_VEL_XY_L2
             | surprise_lab::envs::mdp::rewards::FUNC_ACTION_ACC_L2
+            | surprise_lab::envs::mdp::rewards::FUNC_JOINT_VEL_L2
             | surprise_lab::envs::mdp::rewards::FUNC_UNDESIRED_CONTACTS
             | surprise_lab::envs::mdp::rewards::FUNC_TORQUE_L2
             | surprise_lab::envs::mdp::rewards::FUNC_JOINT_DEVIATION_L1

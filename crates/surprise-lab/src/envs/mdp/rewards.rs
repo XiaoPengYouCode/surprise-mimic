@@ -76,6 +76,9 @@ pub const FUNC_FOOT_CLEARANCE: &str = "lab::foot_clearance";
 pub const FUNC_FOOT_UNSAFE_EDGE: &str = "lab::foot_unsafe_edge";
 pub const FUNC_FOOT_ALTERNATION: &str = "lab::foot_alternation";
 pub const FUNC_GAIT_PHASE_CLEARANCE: &str = "lab::gait_phase_clearance";
+pub const FUNC_GAIT_PHASE_CONTACT: &str = "lab::gait_phase_contact";
+pub const FUNC_FEET_TOO_NEAR: &str = "lab::feet_too_near";
+pub const FUNC_FEET_ORIENTATION_L2: &str = "lab::feet_orientation_l2";
 pub const FUNC_STAND_STILL: &str = "lab::stand_still";
 /// Registry function ID for undesired body contact force penalty.
 pub const FUNC_UNDESIRED_CONTACTS: &str = "lab::undesired_contacts";
@@ -134,6 +137,18 @@ fn default_gait_stance_weight() -> f64 {
 
 fn default_gait_upper_weight() -> f64 {
     0.5
+}
+
+fn default_gait_contact_height() -> f64 {
+    0.025
+}
+
+fn default_gait_contact_temp() -> f64 {
+    0.01
+}
+
+fn default_feet_min_dist() -> f64 {
+    0.16
 }
 
 #[derive(Default, Deserialize)]
@@ -319,6 +334,43 @@ pub struct StandStillParams {
     pub command_name: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GaitPhaseContactParams {
+    #[serde(default = "default_gait_contact_height")]
+    pub contact_height: f64,
+    #[serde(default = "default_gait_contact_temp")]
+    pub contact_temp: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+    #[serde(default)]
+    pub velocity_command_name: Option<String>,
+}
+
+impl Default for GaitPhaseContactParams {
+    fn default() -> Self {
+        Self {
+            contact_height: default_gait_contact_height(),
+            contact_temp: default_gait_contact_temp(),
+            command_name: None,
+            velocity_command_name: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeetTooNearParams {
+    #[serde(default = "default_feet_min_dist")]
+    pub min_dist: f64,
+}
+
+impl Default for FeetTooNearParams {
+    fn default() -> Self {
+        Self {
+            min_dist: default_feet_min_dist(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal compiled helpers
 // ---------------------------------------------------------------------------
@@ -345,6 +397,7 @@ struct FootBodies {
 struct FootKinematicsCache {
     sole_xy: Tensor<3>,
     sole_v_xy: Tensor<3>,
+    foot_quats: Tensor<3>,
     z_terrain: Tensor<2>,
     clearance: Tensor<2>,
 }
@@ -450,7 +503,7 @@ fn compile_foot_bodies(model: &Model, device: &Device) -> Option<FootBodies> {
 fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKinematicsCache> {
     view.get_or_try_cache::<FootKinematicsCache, _>(|| {
         let f_count = spec.feet.len();
-        let (sole_xy, sole_v_xy, z_min) = if let Some(fk) = view.kinematics_leaves()? {
+        let (sole_xy, sole_v_xy, foot_quats, z_min) = if let Some(fk) = view.kinematics_leaves()? {
             let root_com = fk.subtree_com.clone().slice_dim(1, 1..2);
             let pos = fk.xpos.clone().select(1, spec.body_ids.clone());
             let q = fk.xquat.clone().select(1, spec.body_ids.clone());
@@ -460,7 +513,7 @@ fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKin
             let world_sole = pos.clone() + rotate(&q, &spec.sole_centers);
             let v_sole = v_com - cross(&(world_sole.clone() - root_com), &w);
             let ep_pos = pos.select(1, spec.endpoint_foot_ids.clone());
-            let ep_q = q.select(1, spec.endpoint_foot_ids.clone());
+            let ep_q = q.clone().select(1, spec.endpoint_foot_ids.clone());
             let ep_world = ep_pos + rotate(&ep_q, &spec.endpoint_offsets);
             let ep_z = part(&ep_world, 2, 1).squeeze_dim::<2>(2) - spec.endpoint_radii.clone();
             let mut per_foot_z = Vec::with_capacity(f_count);
@@ -476,11 +529,13 @@ fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKin
             (
                 part(&world_sole, 0, 2),
                 part(&v_sole, 0, 2),
+                q,
                 Tensor::cat(per_foot_z, 1),
             )
         } else {
             let mut xy_list = Vec::with_capacity(f_count);
             let mut v_xy_list = Vec::with_capacity(f_count);
+            let mut q_list = Vec::with_capacity(f_count);
             let mut z_list = Vec::with_capacity(f_count);
             for foot in &spec.feet {
                 let (pos_next, q_next) = Kinematics::eval_chain(&view.next.qpos, &foot.chain);
@@ -499,11 +554,13 @@ fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKin
                 }
                 xy_list.push(part(&world_next, 0, 2).unsqueeze_dim::<3>(1));
                 v_xy_list.push(v_xy.unsqueeze_dim::<3>(1));
+                q_list.push(q_next.unsqueeze_dim::<3>(1));
                 z_list.push(min_z.unwrap_or_else(|| part(&world_next, 2, 1)));
             }
             (
                 Tensor::cat(xy_list, 1),
                 Tensor::cat(v_xy_list, 1),
+                Tensor::cat(q_list, 1),
                 Tensor::cat(z_list, 1),
             )
         };
@@ -519,6 +576,7 @@ fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKin
         Ok(FootKinematicsCache {
             sole_xy,
             sole_v_xy,
+            foot_quats,
             z_terrain,
             clearance,
         })
@@ -1012,6 +1070,40 @@ pub fn stand_still(
         weight,
         FUNC_STAND_STILL,
         serde_json::json!({ "command_name": command_name }),
+    )
+}
+
+#[must_use]
+pub fn gait_phase_contact(
+    name: impl Into<String>,
+    weight: f64,
+    params: GaitPhaseContactParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_GAIT_PHASE_CONTACT,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn feet_too_near(name: impl Into<String>, weight: f64, min_dist: f64) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_FEET_TOO_NEAR,
+        serde_json::json!({ "min_dist": min_dist }),
+    )
+}
+
+#[must_use]
+pub fn feet_orientation_l2(name: impl Into<String>, weight: f64) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_FEET_ORIENTATION_L2,
+        serde_json::json!({}),
     )
 }
 
@@ -2297,6 +2389,190 @@ pub(crate) fn register_terms() {
                 ))
             }),
             needs_kinematics: false,
+        },
+    );
+
+    register_reward_term(
+        FUNC_GAIT_PHASE_CONTACT,
+        RewardFactory {
+            validate: |raw| {
+                let p: GaitPhaseContactParams = parse_params(FUNC_GAIT_PHASE_CONTACT, raw)?;
+                if !p.contact_height.is_finite() || p.contact_height <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_contact.contact_height",
+                        reason: format!(
+                            "contact_height must be finite and > 0, got {}",
+                            p.contact_height
+                        ),
+                    });
+                }
+                if !p.contact_temp.is_finite() || p.contact_temp <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_contact.contact_temp",
+                        reason: format!(
+                            "contact_temp must be finite and > 0, got {}",
+                            p.contact_temp
+                        ),
+                    });
+                }
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_contact.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_contact.velocity_command_name",
+                        reason: "velocity_command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: GaitPhaseContactParams = parse_params(FUNC_GAIT_PHASE_CONTACT, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<GaitPhaseCommand>(name)?;
+                } else if ctx.commands.first_of_type::<GaitPhaseCommand>().is_none() {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_phase_contact",
+                        reason: "reward `lab::gait_phase_contact` requires a GaitPhaseCommand term"
+                            .into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let contact_height = p.contact_height;
+                let inv_temp = 1.0 / p.contact_temp;
+                let cmd_name = p.command_name;
+                let vel_cmd_name = p.velocity_command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let Some(spec) = foot_bodies.as_ref() else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let gait_cmd = match cmd_name.as_deref() {
+                            Some(name) => view.command::<GaitPhaseCommand>(name)?,
+                            None => view.first_command::<GaitPhaseCommand>().ok_or_else(|| {
+                                Error::InvalidConfig {
+                                    field: "commands",
+                                    reason: "gait_phase_contact requires a GaitPhaseCommand term"
+                                        .into(),
+                                }
+                            })?,
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let f_count = spec.feet.len();
+                        let gait_params = gait_cmd.params();
+                        let stance_ratio = gait_params.stance_ratio;
+                        let phase_offset = gait_params.phase_offset;
+                        let phi = gait_cmd.phase();
+                        let moving = match velocity_moving_mask(view, vel_cmd_name.as_deref())? {
+                            Some(m) => m,
+                            None => Tensor::ones([n], dev),
+                        };
+
+                        let mut swing_cols = Vec::with_capacity(f_count);
+                        for f in 0..f_count {
+                            let raw_f = phi.clone() + (f as f64) * phase_offset;
+                            let phi_f = raw_f.clone() - raw_f.int().float();
+                            let in_swing_f =
+                                phi_f.greater_equal_elem(stance_ratio).float() * moving.clone();
+                            swing_cols.push(in_swing_f.unsqueeze_dim::<2>(1));
+                        }
+                        let in_swing = Tensor::cat(swing_cols, 1);
+                        let in_stance = in_swing.clone().neg().add_scalar(1.0);
+                        let p_contact = sigmoid(
+                            (cache.clearance.mul_scalar(-1.0).add_scalar(contact_height))
+                                * inv_temp,
+                        );
+                        let match_score = in_stance * p_contact.clone()
+                            + in_swing * p_contact.neg().add_scalar(1.0);
+                        Ok(match_score.mean_dim(1).squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_FEET_TOO_NEAR,
+        RewardFactory {
+            validate: |raw| {
+                let p: FeetTooNearParams = parse_params(FUNC_FEET_TOO_NEAR, raw)?;
+                if !p.min_dist.is_finite() || p.min_dist <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.feet_too_near.min_dist",
+                        reason: format!("min_dist must be finite and > 0, got {}", p.min_dist),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: FeetTooNearParams = parse_params(FUNC_FEET_TOO_NEAR, raw)?;
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let min_dist = p.min_dist;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let Some(spec) = foot_bodies.as_ref().filter(|s| s.feet.len() >= 2) else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let p0 = cache.sole_xy.clone().slice_dim(1, 0..1).squeeze_dim::<2>(1);
+                        let p1 = cache.sole_xy.slice_dim(1, 1..2).squeeze_dim::<2>(1);
+                        let dist = ((p0 - p1).square().sum_dim(1) + 1e-6)
+                            .sqrt()
+                            .squeeze_dim::<1>(1);
+                        Ok(relu(dist.neg().add_scalar(min_dist)))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_FEET_ORIENTATION_L2,
+        RewardFactory {
+            validate: |raw| {
+                let _: EmptyParams = parse_params(FUNC_FEET_ORIENTATION_L2, raw)?;
+                Ok(())
+            },
+            compile: Arc::new(|ctx, _raw| {
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let Some(spec) = foot_bodies.as_ref() else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let g = gravity(&cache.foot_quats);
+                        Ok(part(&g, 0, 2)
+                            .square()
+                            .sum_dim(2)
+                            .squeeze_dim::<2>(2)
+                            .sum_dim(1)
+                            .squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
         },
     );
 
