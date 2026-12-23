@@ -3031,6 +3031,15 @@ fn record_impl(
             }
             let triggers = vec![None; cmds.len()];
             sequences.extend(expand_rough_columns(&env.env_cfg().terrain, cmds, triggers));
+        } else if raw.eq_ignore_ascii_case("fwd_climb") {
+            let vx = velocity_command_params(env.env_cfg())
+                .map_or(0.55, |p| (p.lin_vel_x[1] * 0.55).max(0.4));
+            let mut cmds = Vec::with_capacity(600);
+            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 50));
+            cmds.extend(std::iter::repeat_n([vx, 0.0, 0.0], 450));
+            cmds.extend(std::iter::repeat_n([0.0, 0.0, 0.0], 100));
+            let triggers = vec![None; cmds.len()];
+            sequences.extend(expand_rough_columns(&env.env_cfg().terrain, cmds, triggers));
         } else if let Some((_, cmd)) = grid.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
             let total_horizon = env.env_cfg().sim.resolved_eval_horizon();
             let cmds = single_command_clip_schedule(*cmd, total_horizon);
