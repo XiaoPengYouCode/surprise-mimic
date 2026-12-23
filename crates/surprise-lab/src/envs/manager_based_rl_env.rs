@@ -387,7 +387,7 @@ struct ResetPool {
     reset_obs_key: Key,
     command_snap: BTreeMap<String, CommandSnapshot>,
     base_ctrl_snap: Option<CommandSnapshot>,
-    spawn_tiles: Vec<usize>,
+    spawn_xy: Vec<[f32; 2]>,
 }
 
 /// Differentiable state cotangent carried backward across time steps in [`ManagerBasedRlEnv`].
@@ -1215,6 +1215,11 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             )?
             .map(|d| PhysicsDrBatch { params: d.params });
         let command_snap = pool_commands.snapshot();
+        let spawn_xy = if self.env_cfg.curriculum.has_terrain_levels() {
+            read_xy(&state.qpos)?
+        } else {
+            Vec::new()
+        };
 
         self.reset_pool = Some(ResetPool {
             state,
@@ -1226,7 +1231,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             reset_obs_key,
             command_snap,
             base_ctrl_snap,
-            spawn_tiles,
+            spawn_xy,
         });
         Ok(())
     }
@@ -1802,7 +1807,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             return Ok(self.obs_batch_from_buffers());
         }
 
-        if self.env_cfg.curriculum.has_terrain_levels() {
+        let completed_terrain = if self.env_cfg.curriculum.has_terrain_levels() {
             let cur_xy = read_xy(&self.state.qpos)?;
             let fell_owned;
             let fell_slice = match fell_flags {
@@ -1843,10 +1848,10 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     ));
                 }
             }
-            if !completed.is_empty() {
-                self.curriculum.on_episode_end(&completed);
-            }
-        }
+            completed
+        } else {
+            Vec::new()
+        };
 
         let all_done = done_vec.iter().all(|&d| d);
         let can_splice_all = all_done
@@ -1855,20 +1860,33 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     .base_controller
                     .as_ref()
                     .is_none_or(|bc| bc.supports_gpu_splice()));
-        let pool_tiles_match = !self.has_custom_reset_events()
-            && can_splice_all
-            && self.reset_pool.as_ref().is_some_and(|pool| {
-                done_vec.iter().enumerate().all(|(w, &is_done)| {
-                    !is_done || pool.spawn_tiles[w] == self.curriculum.spawn_tile_index(w)
-                })
-            });
+        let use_reset_pool =
+            !self.has_custom_reset_events() && can_splice_all && self.reset_pool.is_some();
 
         let startup = *self.events.startup_params();
         let preserve_custom = self.has_custom_startup_events();
 
-        if pool_tiles_match {
+        if use_reset_pool {
             self.splice_from_reset_pool(mask, Some(done_vec), all_done)?;
+            if self.env_cfg.curriculum.has_terrain_levels() {
+                if let Some(pool) = &self.reset_pool
+                    && pool.spawn_xy.len() == self.num_envs
+                {
+                    for (w, &is_done) in done_vec.iter().enumerate() {
+                        if is_done {
+                            self.episode_spawn_xy[w] = pool.spawn_xy[w];
+                            self.episode_cmd_dist[w] = 0.0;
+                        }
+                    }
+                }
+                if !completed_terrain.is_empty() {
+                    self.curriculum.on_episode_end(&completed_terrain);
+                }
+            }
         } else {
+            if !completed_terrain.is_empty() {
+                self.curriculum.on_episode_end(&completed_terrain);
+            }
             let tile_indices: Vec<usize> = (0..self.num_envs)
                 .map(|w| self.curriculum.spawn_tile_index(w))
                 .collect();
@@ -1980,14 +1998,14 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             self.histories = Self::splice_histories(&self.histories, mask, &fresh_histories);
             self.last_reset_obs_key = Some(reset_obs_key);
             self.last_fk = reset_fk;
-        }
 
-        if self.env_cfg.curriculum.has_terrain_levels() {
-            let updated_xy = read_xy(&self.state.qpos)?;
-            for (w, &is_done) in done_vec.iter().enumerate() {
-                if is_done {
-                    self.episode_spawn_xy[w] = updated_xy[w];
-                    self.episode_cmd_dist[w] = 0.0;
+            if self.env_cfg.curriculum.has_terrain_levels() {
+                let updated_xy = read_xy(&self.state.qpos)?;
+                for (w, &is_done) in done_vec.iter().enumerate() {
+                    if is_done {
+                        self.episode_spawn_xy[w] = updated_xy[w];
+                        self.episode_cmd_dist[w] = 0.0;
+                    }
                 }
             }
         }
