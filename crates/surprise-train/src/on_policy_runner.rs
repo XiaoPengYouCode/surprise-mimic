@@ -1818,6 +1818,7 @@ fn train_impl(
                     (Vec::new(), Vec::new())
                 };
 
+            env.backend().drop_work_scratch();
             let opt_start = Instant::now();
             let reward_mean_t = rollout.batch.reward().clone().mean();
             let update = match rollout.batch {
@@ -2024,6 +2025,7 @@ fn train_impl(
                     }
                 };
                 let report = evaluator.run(&run.learner)?;
+                env.backend().release_scratch();
                 let eval_scalars = report.tracker_metrics();
                 tracker.log_eval(it, elapsed_s, run.learner.env_steps(), &eval_scalars);
                 let jnt_err = report

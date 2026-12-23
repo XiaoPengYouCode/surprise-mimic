@@ -127,6 +127,10 @@ impl ForestEngine {
         0
     }
 
+    pub fn drop_work_scratch(&self) {}
+
+    pub fn release_scratch(&self) {}
+
     pub fn step(&self, _: &State, _: &Tensor<2>, _: &Domain) -> Result<(State, ForestTape)> {
         Err(Error::Unsupported)
     }

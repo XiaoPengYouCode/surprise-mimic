@@ -41,8 +41,7 @@ pub struct ForestEngine {
     kin_dims: KinDims,
     packed: PackedForestModel,
     nominal_dr_cache: std::sync::Mutex<Option<(usize, Handle)>>,
-    work_fwd_cache: std::sync::Mutex<Option<(usize, Handle)>>,
-    work_vjp_cache: std::sync::Mutex<Option<(usize, Handle)>>,
+    work_cache: std::sync::Mutex<Option<(usize, Handle)>>,
     mat_fb_cache: std::sync::Mutex<Option<(usize, Handle)>>,
     dummy_handle: Handle,
 }
@@ -75,8 +74,7 @@ impl ForestEngine {
             kin_dims,
             packed,
             nominal_dr_cache: std::sync::Mutex::new(None),
-            work_fwd_cache: std::sync::Mutex::new(None),
-            work_vjp_cache: std::sync::Mutex::new(None),
+            work_cache: std::sync::Mutex::new(None),
             mat_fb_cache: std::sync::Mutex::new(None),
             dummy_handle,
         })
@@ -177,24 +175,48 @@ impl ForestEngine {
         Ok(handle)
     }
 
-    fn cached_scratch(
+    fn cached_scratch_elems(
         &self,
         slot: &std::sync::Mutex<Option<(usize, Handle)>>,
         n: usize,
         stride: usize,
         label: &'static str,
     ) -> Result<Handle> {
+        let needed = n
+            .checked_mul(stride)
+            .ok_or_else(|| Error::Invalid("forest scratch size overflow".into()))?;
         let mut cache = slot
             .lock()
             .map_err(|_| Error::Kernel(format!("{label} lock poisoned")))?;
-        if let Some((cached_n, handle)) = cache.as_ref()
-            && *cached_n >= n
+        if let Some((cached_elems, handle)) = cache.as_ref()
+            && *cached_elems >= needed
         {
             return Ok(handle.clone());
         }
         let handle = self.allocate([n, stride])?;
-        *cache = Some((n, handle.clone()));
+        *cache = Some((needed, handle.clone()));
         Ok(handle)
+    }
+
+    /// Drops transient physics scratchpad buffers (`work` and `mat_fb`) back to CubeCL's pool
+    /// without invoking driver-level page deallocation, allowing subsequent optimizer steps to
+    /// reuse those pages immediately.
+    pub fn drop_work_scratch(&self) {
+        if let Ok(mut guard) = self.work_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.mat_fb_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Releases all cached scratch buffers and asks CubeCL to return empty pages to Metal.
+    pub fn release_scratch(&self) {
+        self.drop_work_scratch();
+        if let Ok(mut guard) = self.nominal_dr_cache.lock() {
+            *guard = None;
+        }
+        let _ = self.client.memory_cleanup();
     }
 
     fn mat_fb_handle(&self, n: usize) -> Result<Handle> {
@@ -202,7 +224,7 @@ impl ForestEngine {
         if d.use_shared {
             return Ok(self.dummy_handle.clone());
         }
-        self.cached_scratch(&self.mat_fb_cache, n, d.mat_stride, "mat_fb_cache")
+        self.cached_scratch_elems(&self.mat_fb_cache, n, d.mat_stride, "mat_fb_cache")
     }
 
     /// Advance one control step with optional Sim-to-Real [`PhysicsDr`] multipliers `[N, 6]`
@@ -270,7 +292,7 @@ impl ForestEngine {
             self.allocate([n, d.nu])?
         };
         let work =
-            self.cached_scratch(&self.work_vjp_cache, n, d.work_vjp_stride, "work_vjp_cache")?;
+            self.cached_scratch_elems(&self.work_cache, n, d.work_vjp_stride, "work_cache")?;
         let mat_fb = self.mat_fb_handle(n)?;
 
         launch_vjp(
@@ -360,7 +382,7 @@ impl ForestEngine {
             self.dummy_handle.clone()
         };
         let work =
-            self.cached_scratch(&self.work_fwd_cache, n, d.work_fwd_stride, "work_fwd_cache")?;
+            self.cached_scratch_elems(&self.work_cache, n, d.work_fwd_stride, "work_cache")?;
         let mat_fb = self.mat_fb_handle(n)?;
         let tape_handle = tape.map_or(&self.dummy_handle, |t| &t.data);
         let record = tape.is_some();

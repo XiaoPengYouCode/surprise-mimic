@@ -24,6 +24,14 @@ impl SimEngine {
         &self.0
     }
 
+    pub fn drop_work_scratch(&self) {
+        self.0.drop_work_scratch();
+    }
+
+    pub fn release_scratch(&self) {
+        self.0.release_scratch();
+    }
+
     pub fn step(
         &self,
         state: &Physics,

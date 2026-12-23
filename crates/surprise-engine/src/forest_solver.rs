@@ -245,8 +245,6 @@ pub(crate) struct ForestDims {
     pub w_crb: usize,             // nb * 10
     pub w_cacc: usize,            // nb * 6
     pub w_cfrc: usize,            // nb * 6
-    pub w_bias: usize,            // nv
-    pub w_dir: usize,             // nv
     pub w_gpos: usize,            // ngeom * 3
     pub w_gmat: usize,            // ngeom * 9
     pub w_con_pos: usize,         // max_con * 3
@@ -273,6 +271,7 @@ pub(crate) struct ForestDims {
     pub w_handoff_qacc_sm: usize, // nv (qacc_smooth handoff k_pre -> k_post)
     pub w_handoff_aux: usize,     // 4 ([nrow, nec, 0, 0])
     // Extra adjoint scratch (allocated only in VJP `work_vjp_stride`):
+    pub w_dir: usize,      // nv
     pub w_qacc: usize,     // nv
     pub w_lam1: usize,     // nv
     pub w_lam2: usize,     // nv
@@ -1136,8 +1135,6 @@ impl PackedForestModel {
         let w_crb = alloc(nb * 10);
         let w_cacc = alloc(nb * 6);
         let w_cfrc = alloc(nb * 6);
-        let w_bias = alloc(nv);
-        let w_dir = alloc(nv);
         let w_gpos = alloc(ngeom.max(1) * 3);
         let w_gmat = alloc(ngeom.max(1) * 9);
         let w_con_pos = alloc(max_con * 3);
@@ -1164,6 +1161,7 @@ impl PackedForestModel {
         let w_handoff_qacc_sm = alloc(nv);
         let w_handoff_aux = alloc(4);
         let work_fwd_stride = alloc(0);
+        let w_dir = alloc(nv);
         let w_qacc = alloc(nv);
         let w_lam1 = alloc(nv);
         let w_lam2 = alloc(nv);
@@ -1360,7 +1358,6 @@ impl PackedForestModel {
             w_crb,
             w_cacc,
             w_cfrc,
-            w_bias,
             w_dir,
             w_gpos,
             w_gmat,
