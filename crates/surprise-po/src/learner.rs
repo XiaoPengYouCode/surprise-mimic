@@ -1337,10 +1337,15 @@ impl Learner {
         batch: &RecurrentBatch,
         action_scale: &Tensor<1>,
         chunk_rows: usize,
-        _regression_rows: u32,
+        regression_rows: u32,
     ) -> Result<Update> {
         let spec = self.spec;
         let (history, worlds, rows) = batch.shape(spec)?;
+        if regression_rows == 0 {
+            return Err(Error::Invalid(
+                "optimizer chunk and regression rows must be positive".into(),
+            ));
+        }
         let env_steps = self.begin_window(rows, chunk_rows)?;
         let m = history * worlds;
         let device = batch.action.device().without_autodiff();
@@ -1385,7 +1390,14 @@ impl Learner {
         let bad_init_hw = bad_init_h.unsqueeze_dim::<2>(0).expand([history, worlds]);
         let live = live.mask_fill(bad_obs_hw.bool_or(bad_init_hw), 0.0);
         let done = batch.done.clone().without_autodiff();
-        let divisor = live.clone().sum().clamp_min(1.0);
+        let full_divisor = live.clone().sum().clamp_min(1.0);
+        let mb_worlds = (regression_rows as usize / history.max(1)).clamp(1, worlds);
+        let use_minibatch = mb_worlds < worlds;
+        let batches_per_epoch = worlds.div_ceil(mb_worlds);
+        let worlds_u32 =
+            u32::try_from(worlds).map_err(|_| Error::Invalid("too many rollout worlds".into()))?;
+        let reg_key = self.key.child(1).child(2);
+        let mut cached_epoch: Option<(usize, Vec<u32>)> = None;
         let mut world_chunk = chunk_rows.max(1);
         if spec.has_depth_cnn() {
             let max_worlds =
@@ -1393,18 +1405,55 @@ impl Learner {
             world_chunk = world_chunk.min(max_worlds);
         }
         let mut losses = Vec::new();
-        for _step in 0..ACTOR_STEPS {
+        for step in 0..ACTOR_STEPS {
+            let (obs_step, target_step, live_step, done_step, init_h_step, step_worlds, divisor) =
+                if use_minibatch {
+                    let step_idx = step as usize;
+                    let epoch = step_idx / batches_per_epoch;
+                    let slot = step_idx % batches_per_epoch;
+                    if cached_epoch.as_ref().is_none_or(|(e, _)| *e != epoch) {
+                        let epoch_u32 = u32::try_from(epoch)
+                            .map_err(|_| Error::Invalid("too many regression epochs".into()))?;
+                        cached_epoch =
+                            Some((epoch, reg_key.child(epoch_u32).permutation(worlds_u32)));
+                    }
+                    let perm = &cached_epoch.as_ref().unwrap().1;
+                    let start = slot * mb_worlds;
+                    let end = (start + mb_worlds).min(worlds);
+                    let mb_ids = indices(&perm[start..end], &device);
+                    let live_mb = live.clone().select(1, mb_ids.clone());
+                    let mb_divisor = live_mb.clone().sum().clamp_min(1.0);
+                    (
+                        obs.clone().select(1, mb_ids.clone()),
+                        target.clone().select(1, mb_ids.clone()),
+                        live_mb,
+                        done.clone().select(1, mb_ids.clone()),
+                        initial_hidden.clone().select(0, mb_ids),
+                        end - start,
+                        mb_divisor,
+                    )
+                } else {
+                    (
+                        obs.clone(),
+                        target.clone(),
+                        live.clone(),
+                        done.clone(),
+                        initial_hidden.clone(),
+                        worlds,
+                        full_divisor.clone(),
+                    )
+                };
             let model = self.actor.trainable(self.precision);
             let mut gradients = Accumulator::default();
-            for w0 in (0..worlds).step_by(world_chunk) {
-                let w1 = (w0 + world_chunk).min(worlds);
+            for w0 in (0..step_worlds).step_by(world_chunk) {
+                let w1 = (w0 + world_chunk).min(step_worlds);
                 let cw = w1 - w0;
-                let obs_chunk = obs.clone().slice_dim(1, w0..w1);
+                let obs_chunk = obs_step.clone().slice_dim(1, w0..w1);
                 let gru_in_chunk = model.encode_recurrent_sequence(&obs_chunk);
-                let target_chunk = target.clone().slice_dim(1, w0..w1);
-                let live_chunk = live.clone().slice_dim(1, w0..w1);
-                let done_chunk = done.clone().slice_dim(1, w0..w1);
-                let mut h = initial_hidden.clone().slice_dim(0, w0..w1);
+                let target_chunk = target_step.clone().slice_dim(1, w0..w1);
+                let live_chunk = live_step.clone().slice_dim(1, w0..w1);
+                let done_chunk = done_step.clone().slice_dim(1, w0..w1);
+                let mut h = init_h_step.clone().slice_dim(0, w0..w1);
                 let mut chunk_loss: Option<Tensor<1>> = None;
                 for t in 0..history {
                     if t > 0 {
