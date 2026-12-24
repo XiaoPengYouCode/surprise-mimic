@@ -81,6 +81,8 @@ pub const FUNC_FOOT_UNSAFE_EDGE: &str = "lab::foot_unsafe_edge";
 pub const FUNC_FOOT_ALTERNATION: &str = "lab::foot_alternation";
 pub const FUNC_GAIT_PHASE_CLEARANCE: &str = "lab::gait_phase_clearance";
 pub const FUNC_GAIT_PHASE_CONTACT: &str = "lab::gait_phase_contact";
+pub const FUNC_GAIT_STEP_OVER: &str = "lab::gait_step_over";
+pub const FUNC_FOOT_IMPACT_VEL: &str = "lab::foot_impact_vel";
 pub const FUNC_FEET_TOO_NEAR: &str = "lab::feet_too_near";
 pub const FUNC_FEET_ORIENTATION_L2: &str = "lab::feet_orientation_l2";
 pub const FUNC_STAND_STILL: &str = "lab::stand_still";
@@ -416,6 +418,97 @@ impl Default for GaitPhaseContactParams {
     }
 }
 
+fn default_step_over_min_cmd_speed() -> f64 {
+    0.25
+}
+
+fn default_step_over_fraction() -> f64 {
+    0.80
+}
+
+fn default_step_over_min_dist() -> f64 {
+    0.18
+}
+
+fn default_step_over_max_dist() -> f64 {
+    0.28
+}
+
+fn default_step_over_pre_span() -> f64 {
+    0.15
+}
+
+fn default_step_over_post_span() -> f64 {
+    0.08
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GaitStepOverParams {
+    #[serde(default = "default_step_over_min_cmd_speed")]
+    pub min_cmd_speed: f64,
+    #[serde(default = "default_step_over_fraction")]
+    pub step_fraction: f64,
+    #[serde(default = "default_step_over_min_dist")]
+    pub min_step_over: f64,
+    #[serde(default = "default_step_over_max_dist")]
+    pub max_step_over: f64,
+    #[serde(default = "default_step_over_pre_span")]
+    pub pre_touchdown_span: f64,
+    #[serde(default = "default_step_over_post_span")]
+    pub post_touchdown_span: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+    #[serde(default)]
+    pub velocity_command_name: Option<String>,
+}
+
+impl Default for GaitStepOverParams {
+    fn default() -> Self {
+        Self {
+            min_cmd_speed: default_step_over_min_cmd_speed(),
+            step_fraction: default_step_over_fraction(),
+            min_step_over: default_step_over_min_dist(),
+            max_step_over: default_step_over_max_dist(),
+            pre_touchdown_span: default_step_over_pre_span(),
+            post_touchdown_span: default_step_over_post_span(),
+            command_name: None,
+            velocity_command_name: None,
+        }
+    }
+}
+
+fn default_impact_height_threshold() -> f64 {
+    0.06
+}
+
+fn default_impact_height_temp() -> f64 {
+    0.015
+}
+
+fn default_impact_vel_threshold() -> f64 {
+    0.45
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FootImpactVelParams {
+    #[serde(default = "default_impact_height_threshold")]
+    pub height_threshold: f64,
+    #[serde(default = "default_impact_height_temp")]
+    pub height_temp: f64,
+    #[serde(default = "default_impact_vel_threshold")]
+    pub vel_threshold: f64,
+}
+
+impl Default for FootImpactVelParams {
+    fn default() -> Self {
+        Self {
+            height_threshold: default_impact_height_threshold(),
+            height_temp: default_impact_height_temp(),
+            vel_threshold: default_impact_vel_threshold(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FeetTooNearParams {
     #[serde(default = "default_feet_min_dist")]
@@ -456,6 +549,7 @@ struct FootBodies {
 struct FootKinematicsCache {
     sole_xy: Tensor<3>,
     sole_v_xy: Tensor<3>,
+    sole_v_z: Tensor<2>,
     foot_quats: Tensor<3>,
     z_terrain: Tensor<2>,
     clearance: Tensor<2>,
@@ -562,67 +656,73 @@ fn compile_foot_bodies(model: &Model, device: &Device) -> Option<FootBodies> {
 fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKinematicsCache> {
     view.get_or_try_cache::<FootKinematicsCache, _>(|| {
         let f_count = spec.feet.len();
-        let (sole_xy, sole_v_xy, foot_quats, z_min) = if let Some(fk) = view.kinematics_leaves()? {
-            let root_com = fk.subtree_com.clone().slice_dim(1, 1..2);
-            let pos = fk.xpos.clone().select(1, spec.body_ids.clone());
-            let q = fk.xquat.clone().select(1, spec.body_ids.clone());
-            let cvel = fk.cvel.clone().select(1, spec.body_ids.clone());
-            let w = part(&cvel, 0, 3);
-            let v_com = part(&cvel, 3, 3);
-            let world_sole = pos.clone() + rotate(&q, &spec.sole_centers);
-            let v_sole = v_com - cross(&(world_sole.clone() - root_com), &w);
-            let ep_pos = pos.select(1, spec.endpoint_foot_ids.clone());
-            let ep_q = q.clone().select(1, spec.endpoint_foot_ids.clone());
-            let ep_world = ep_pos + rotate(&ep_q, &spec.endpoint_offsets);
-            let ep_z = part(&ep_world, 2, 1).squeeze_dim::<2>(2) - spec.endpoint_radii.clone();
-            let mut per_foot_z = Vec::with_capacity(f_count);
-            for foot in &spec.feet {
-                let mut cur = ep_z
-                    .clone()
-                    .slice_dim(1, foot.endpoint_range.start..foot.endpoint_range.start + 1);
-                for k in (foot.endpoint_range.start + 1)..foot.endpoint_range.end {
-                    cur = cur.min_pair(ep_z.clone().slice_dim(1, k..k + 1));
+        let (sole_xy, sole_v_xy, sole_v_z, foot_quats, z_min) =
+            if let Some(fk) = view.kinematics_leaves()? {
+                let root_com = fk.subtree_com.clone().slice_dim(1, 1..2);
+                let pos = fk.xpos.clone().select(1, spec.body_ids.clone());
+                let q = fk.xquat.clone().select(1, spec.body_ids.clone());
+                let cvel = fk.cvel.clone().select(1, spec.body_ids.clone());
+                let w = part(&cvel, 0, 3);
+                let v_com = part(&cvel, 3, 3);
+                let world_sole = pos.clone() + rotate(&q, &spec.sole_centers);
+                let v_sole = v_com - cross(&(world_sole.clone() - root_com), &w);
+                let ep_pos = pos.select(1, spec.endpoint_foot_ids.clone());
+                let ep_q = q.clone().select(1, spec.endpoint_foot_ids.clone());
+                let ep_world = ep_pos + rotate(&ep_q, &spec.endpoint_offsets);
+                let ep_z = part(&ep_world, 2, 1).squeeze_dim::<2>(2) - spec.endpoint_radii.clone();
+                let mut per_foot_z = Vec::with_capacity(f_count);
+                for foot in &spec.feet {
+                    let mut cur = ep_z
+                        .clone()
+                        .slice_dim(1, foot.endpoint_range.start..foot.endpoint_range.start + 1);
+                    for k in (foot.endpoint_range.start + 1)..foot.endpoint_range.end {
+                        cur = cur.min_pair(ep_z.clone().slice_dim(1, k..k + 1));
+                    }
+                    per_foot_z.push(cur);
                 }
-                per_foot_z.push(cur);
-            }
-            (
-                part(&world_sole, 0, 2),
-                part(&v_sole, 0, 2),
-                q,
-                Tensor::cat(per_foot_z, 1),
-            )
-        } else {
-            let mut xy_list = Vec::with_capacity(f_count);
-            let mut v_xy_list = Vec::with_capacity(f_count);
-            let mut q_list = Vec::with_capacity(f_count);
-            let mut z_list = Vec::with_capacity(f_count);
-            for foot in &spec.feet {
-                let (pos_next, q_next) = Kinematics::eval_chain(&view.next.qpos, &foot.chain);
-                let (pos_prev, q_prev) = Kinematics::eval_chain(&view.prev.qpos, &foot.chain);
-                let world_next = pos_next.clone() + rotate(&q_next, &foot.sole_center);
-                let world_prev = pos_prev + rotate(&q_prev, &foot.sole_center);
-                let v_xy = (part(&world_next, 0, 2) - part(&world_prev, 0, 2)) / view.dt;
-                let mut min_z: Option<Tensor<2>> = None;
-                for (offset, radius) in &foot.endpoints {
-                    let pt_world = pos_next.clone() + rotate(&q_next, offset);
-                    let pz = part(&pt_world, 2, 1) - *radius;
-                    min_z = Some(match min_z {
-                        Some(prev) => prev.min_pair(pz),
-                        None => pz,
-                    });
+                (
+                    part(&world_sole, 0, 2),
+                    part(&v_sole, 0, 2),
+                    part(&v_sole, 2, 1).squeeze_dim::<2>(2),
+                    q,
+                    Tensor::cat(per_foot_z, 1),
+                )
+            } else {
+                let mut xy_list = Vec::with_capacity(f_count);
+                let mut v_xy_list = Vec::with_capacity(f_count);
+                let mut v_z_list = Vec::with_capacity(f_count);
+                let mut q_list = Vec::with_capacity(f_count);
+                let mut z_list = Vec::with_capacity(f_count);
+                for foot in &spec.feet {
+                    let (pos_next, q_next) = Kinematics::eval_chain(&view.next.qpos, &foot.chain);
+                    let (pos_prev, q_prev) = Kinematics::eval_chain(&view.prev.qpos, &foot.chain);
+                    let world_next = pos_next.clone() + rotate(&q_next, &foot.sole_center);
+                    let world_prev = pos_prev + rotate(&q_prev, &foot.sole_center);
+                    let v_xy = (part(&world_next, 0, 2) - part(&world_prev, 0, 2)) / view.dt;
+                    let v_z = (part(&world_next, 2, 1) - part(&world_prev, 2, 1)) / view.dt;
+                    let mut min_z: Option<Tensor<2>> = None;
+                    for (offset, radius) in &foot.endpoints {
+                        let pt_world = pos_next.clone() + rotate(&q_next, offset);
+                        let pz = part(&pt_world, 2, 1) - *radius;
+                        min_z = Some(match min_z {
+                            Some(prev) => prev.min_pair(pz),
+                            None => pz,
+                        });
+                    }
+                    xy_list.push(part(&world_next, 0, 2).unsqueeze_dim::<3>(1));
+                    v_xy_list.push(v_xy.unsqueeze_dim::<3>(1));
+                    v_z_list.push(v_z);
+                    q_list.push(q_next.unsqueeze_dim::<3>(1));
+                    z_list.push(min_z.unwrap_or_else(|| part(&world_next, 2, 1)));
                 }
-                xy_list.push(part(&world_next, 0, 2).unsqueeze_dim::<3>(1));
-                v_xy_list.push(v_xy.unsqueeze_dim::<3>(1));
-                q_list.push(q_next.unsqueeze_dim::<3>(1));
-                z_list.push(min_z.unwrap_or_else(|| part(&world_next, 2, 1)));
-            }
-            (
-                Tensor::cat(xy_list, 1),
-                Tensor::cat(v_xy_list, 1),
-                Tensor::cat(q_list, 1),
-                Tensor::cat(z_list, 1),
-            )
-        };
+                (
+                    Tensor::cat(xy_list, 1),
+                    Tensor::cat(v_xy_list, 1),
+                    Tensor::cat(v_z_list, 1),
+                    Tensor::cat(q_list, 1),
+                    Tensor::cat(z_list, 1),
+                )
+            };
         let z_terrain = match view.terrain {
             Some(t) => {
                 let sx = part(&sole_xy, 0, 1).squeeze_dim::<2>(2);
@@ -635,6 +735,7 @@ fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKin
         Ok(FootKinematicsCache {
             sole_xy,
             sole_v_xy,
+            sole_v_z,
             foot_quats,
             z_terrain,
             clearance,
@@ -1170,6 +1271,34 @@ pub fn gait_phase_contact(
         name,
         weight,
         FUNC_GAIT_PHASE_CONTACT,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn gait_step_over(
+    name: impl Into<String>,
+    weight: f64,
+    params: GaitStepOverParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_GAIT_STEP_OVER,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn foot_impact_vel(
+    name: impl Into<String>,
+    weight: f64,
+    params: FootImpactVelParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_FOOT_IMPACT_VEL,
         serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
     )
 }
@@ -2742,6 +2871,256 @@ pub(crate) fn register_terms() {
     );
 
     register_reward_term(
+        FUNC_GAIT_STEP_OVER,
+        RewardFactory {
+            validate: |raw| {
+                let p: GaitStepOverParams = parse_params(FUNC_GAIT_STEP_OVER, raw)?;
+                if !p.min_cmd_speed.is_finite() || p.min_cmd_speed < 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.min_cmd_speed",
+                        reason: format!(
+                            "min_cmd_speed must be finite and >= 0, got {}",
+                            p.min_cmd_speed
+                        ),
+                    });
+                }
+                if !p.step_fraction.is_finite() || p.step_fraction <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.step_fraction",
+                        reason: format!(
+                            "step_fraction must be finite and > 0, got {}",
+                            p.step_fraction
+                        ),
+                    });
+                }
+                if !p.min_step_over.is_finite() || p.min_step_over < 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.min_step_over",
+                        reason: format!(
+                            "min_step_over must be finite and >= 0, got {}",
+                            p.min_step_over
+                        ),
+                    });
+                }
+                if !p.max_step_over.is_finite() || p.max_step_over < p.min_step_over {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.max_step_over",
+                        reason: format!(
+                            "max_step_over ({}) must be finite and >= min_step_over ({})",
+                            p.max_step_over, p.min_step_over
+                        ),
+                    });
+                }
+                if !p.pre_touchdown_span.is_finite()
+                    || p.pre_touchdown_span <= 0.0
+                    || !p.post_touchdown_span.is_finite()
+                    || p.post_touchdown_span <= 0.0
+                    || p.pre_touchdown_span + p.post_touchdown_span >= 1.0
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.touchdown_span",
+                        reason: format!(
+                            "pre_touchdown_span ({}) and post_touchdown_span ({}) must be > 0 with sum < 1",
+                            p.pre_touchdown_span, p.post_touchdown_span
+                        ),
+                    });
+                }
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over.velocity_command_name",
+                        reason: "velocity_command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: GaitStepOverParams = parse_params(FUNC_GAIT_STEP_OVER, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<GaitPhaseCommand>(name)?;
+                } else if ctx.commands.first_of_type::<GaitPhaseCommand>().is_none() {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over",
+                        reason: "reward `lab::gait_step_over` requires a GaitPhaseCommand term"
+                            .into(),
+                    });
+                }
+                if let Some(name) = &p.velocity_command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                } else if ctx
+                    .commands
+                    .first_of_type::<UniformVelocityCommand>()
+                    .is_none()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.gait_step_over",
+                        reason:
+                            "reward `lab::gait_step_over` requires a UniformVelocityCommand term"
+                                .into(),
+                    });
+                }
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let min_cmd_speed = p.min_cmd_speed;
+                let step_fraction = p.step_fraction;
+                let min_step_over = p.min_step_over;
+                let max_step_over = p.max_step_over;
+                let pre_span = p.pre_touchdown_span;
+                let post_span = p.post_touchdown_span;
+                let cmd_name = p.command_name;
+                let vel_cmd_name = p.velocity_command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let Some(spec) = foot_bodies.as_ref().filter(|s| s.feet.len() >= 2) else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let gait_cmd = match cmd_name.as_deref() {
+                            Some(name) => view.command::<GaitPhaseCommand>(name)?,
+                            None => view.first_command::<GaitPhaseCommand>().ok_or_else(|| {
+                                Error::InvalidConfig {
+                                    field: "commands",
+                                    reason: "gait_step_over requires a GaitPhaseCommand term"
+                                        .into(),
+                                }
+                            })?,
+                        };
+                        let vel_cmd = match vel_cmd_name.as_deref() {
+                            Some(name) => view.command::<UniformVelocityCommand>(name)?,
+                            None => {
+                                view.first_command::<UniformVelocityCommand>()
+                                    .ok_or_else(|| Error::InvalidConfig {
+                                        field: "commands",
+                                        reason:
+                                            "gait_step_over requires a UniformVelocityCommand term"
+                                                .into(),
+                                    })?
+                            }
+                        };
+                        let vel = vel_cmd.commands();
+                        let v_xy = part(vel, 0, 2);
+                        let v_lin = (v_xy.clone().square().sum_dim(1) + 1e-8)
+                            .sqrt()
+                            .squeeze_dim::<1>(1);
+                        let gate_lo = (min_cmd_speed - 0.05).max(0.0);
+                        let cmd_gate = ((v_lin.clone() - gate_lo) / 0.10).clamp(0.0, 1.0);
+
+                        let inv_v = v_lin.clone().unsqueeze_dim::<2>(1).recip();
+                        let u_body = Tensor::cat(vec![v_xy * inv_v, Tensor::zeros([n, 1], dev)], 1);
+                        let root_q = part(&view.next.qpos, 3, 4).detach();
+                        let u_world_xy = part(&rotate(&root_q, &u_body), 0, 2);
+                        let u_w_norm = (u_world_xy.clone().square().sum_dim(1) + 1e-8).sqrt();
+                        let heading_xy = u_world_xy / u_w_norm;
+
+                        let freq = gait_cmd.effective_frequency(vel);
+                        let d_min = ((v_lin / (freq * 2.0)) * step_fraction)
+                            .clamp(min_step_over, max_step_over);
+
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let p0 = cache.sole_xy.clone().slice_dim(1, 0..1).squeeze_dim::<2>(1);
+                        let p1 = cache.sole_xy.slice_dim(1, 1..2).squeeze_dim::<2>(1);
+
+                        let phase_offset = gait_cmd.params().phase_offset;
+                        let phi = gait_cmd.phase();
+                        let mut total = Tensor::zeros([n], dev);
+                        for (f, (p_swing, p_stance)) in [(0usize, (&p0, &p1)), (1usize, (&p1, &p0))]
+                        {
+                            let raw_f = phi.clone() + (f as f64) * phase_offset;
+                            let phi_f = raw_f.clone() - raw_f.int().float();
+                            let pre =
+                                ((phi_f.clone() - (1.0 - pre_span)) / pre_span).clamp(0.0, 1.0);
+                            let post = (phi_f.neg() / post_span + 1.0).clamp(0.0, 1.0);
+                            let w_td = pre + post;
+
+                            let adv = ((p_swing.clone() - p_stance.clone().detach())
+                                * heading_xy.clone())
+                            .sum_dim(1)
+                            .squeeze_dim::<1>(1);
+                            let deficit = relu(d_min.clone() - adv);
+                            total = total + deficit.square() * w_td;
+                        }
+                        Ok(total * cmd_gate)
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_FOOT_IMPACT_VEL,
+        RewardFactory {
+            validate: |raw| {
+                let p: FootImpactVelParams = parse_params(FUNC_FOOT_IMPACT_VEL, raw)?;
+                if !p.height_threshold.is_finite() || p.height_threshold <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_impact_vel.height_threshold",
+                        reason: format!(
+                            "height_threshold must be finite and > 0, got {}",
+                            p.height_threshold
+                        ),
+                    });
+                }
+                if !p.height_temp.is_finite() || p.height_temp <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_impact_vel.height_temp",
+                        reason: format!(
+                            "height_temp must be finite and > 0, got {}",
+                            p.height_temp
+                        ),
+                    });
+                }
+                if !p.vel_threshold.is_finite() || p.vel_threshold < 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.foot_impact_vel.vel_threshold",
+                        reason: format!(
+                            "vel_threshold must be finite and >= 0, got {}",
+                            p.vel_threshold
+                        ),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: FootImpactVelParams = parse_params(FUNC_FOOT_IMPACT_VEL, raw)?;
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                let h_thresh = p.height_threshold;
+                let inv_temp = 1.0 / p.height_temp;
+                let v_thresh = p.vel_threshold;
+                Ok((
+                    Arc::new(move |view| {
+                        let n = view.num_envs();
+                        let dev = &view.next.qpos.device();
+                        let Some(spec) = foot_bodies.as_ref() else {
+                            return Ok(Tensor::zeros([n], dev));
+                        };
+                        let cache = eval_foot_kinematics(view, spec)?;
+                        let near_ground = sigmoid(
+                            (cache.clearance.clone().neg().add_scalar(h_thresh)) * inv_temp,
+                        );
+                        let excess = relu(cache.sole_v_z.neg().sub_scalar(v_thresh));
+                        Ok((near_ground * excess.square())
+                            .sum_dim(1)
+                            .squeeze_dim::<1>(1))
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
         FUNC_FEET_TOO_NEAR,
         RewardFactory {
             validate: |raw| {
@@ -2856,4 +3235,320 @@ pub(crate) fn register_terms() {
             needs_kinematics: false,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::model::Model;
+    use crate::envs::env_state::EnvState;
+    use crate::envs::env_view::EnvView;
+    use crate::envs::mdp::commands::{
+        GaitPhaseCommand, GaitPhaseCommandParams, UniformVelocityCommand, VelocityCommandParams,
+    };
+    use crate::envs::vec_env::Mode;
+    use crate::managers::action_cfg::ActionManagerCfg;
+    use crate::managers::action_manager::ActionManager;
+    use crate::managers::command_manager::CommandManager;
+    use crate::managers::reward_manager::{CompiledRewardTerm, RewardManager};
+    use crate::managers::term_registry::{CompileContext, compile_reward_term};
+    use crate::sensors::sensor_cfg::SensorManagerCfg;
+    use crate::sensors::sensor_manager::{SensorManager, SensorReadings};
+    use crate::utils::geometry::Kinematics;
+    use burn::tensor::{Tensor, TensorData};
+    use std::collections::BTreeMap;
+    use surprise_random::Key;
+
+    #[test]
+    fn gait_step_over_and_foot_impact_vel_forward_and_bptt_gradients() -> Result<()> {
+        let d = Device::flex();
+        let model = Model::new()?;
+        let dt = 0.02_f64;
+        let nj = model.joints();
+        let nq = model.qpos();
+        let nv = model.qvel();
+        let l_hip_idx = (0..nj)
+            .find(|&j| model.joint_name(j) == "left_hip_pitch_joint")
+            .ok_or_else(|| Error::Invalid("missing left_hip_pitch_joint".into()))?;
+        let r_hip_idx = (0..nj)
+            .find(|&j| model.joint_name(j) == "right_hip_pitch_joint")
+            .ok_or_else(|| Error::Invalid("missing right_hip_pitch_joint".into()))?;
+
+        let mut commands = CommandManager::new();
+        commands.insert(
+            "base_velocity",
+            Box::new(UniformVelocityCommand::new(
+                VelocityCommandParams {
+                    lin_vel_x: [-0.3, 1.0],
+                    lin_vel_y: [-0.3, 0.3],
+                    ang_vel_z: [-0.8, 0.8],
+                    resample_prob: 0.0,
+                    standing_prob: 0.0,
+                },
+                &d,
+            )?),
+        );
+        commands.insert(
+            "gait_phase",
+            Box::new(GaitPhaseCommand::new(
+                GaitPhaseCommandParams {
+                    frequency: 0.85,
+                    stance_ratio: 0.55,
+                    phase_offset: 0.5,
+                    adaptive_step_length: Some(0.33),
+                    min_frequency: 0.65,
+                    max_frequency: 1.15,
+                },
+                dt,
+                &d,
+            )?),
+        );
+        commands.reset_all(4, &model, Mode::Eval, 1.0, Key::seed(1), &d)?;
+        // 4 worlds at phi = 0.0 (foot 0 = left foot touchdown, foot 1 = right foot stance):
+        // w0: standing [0,0,0] -> gated off (0.0)
+        // w1: pure yaw turn [0,0,0.6] -> gated off (0.0)
+        // w2: walking forward [0.55,0,0], feet side-by-side (step-by-step) -> penalized (>0)
+        // w3: walking forward [0.55,0,0], left leg swung far forward (step-over-step) -> 0.0
+        let v_data: Vec<f32> = vec![
+            0.0, 0.0, 0.0, // w0
+            0.0, 0.0, 0.6, // w1
+            0.55, 0.0, 0.0, // w2
+            0.55, 0.0, 0.0, // w3
+        ];
+        commands
+            .get_mut::<UniformVelocityCommand>("base_velocity")?
+            .set_commands(Tensor::from_data(TensorData::new(v_data, [4, 3]), &d))?;
+
+        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
+        let sensors = SensorManager::compile(&SensorManagerCfg::default(), &model, None, dt, &d)?;
+        let extras = BTreeMap::new();
+        let ctx = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            sensors: &sensors,
+            terrain: None,
+            commands: &commands,
+            dt,
+            extras: &extras,
+        };
+        let (so_fn, so_dt, _) = compile_reward_term(
+            &ctx,
+            FUNC_GAIT_STEP_OVER,
+            &serde_json::to_value(GaitStepOverParams::default()).unwrap(),
+        )?;
+        let (imp_fn, imp_dt, _) = compile_reward_term(
+            &ctx,
+            FUNC_FOOT_IMPACT_VEL,
+            &serde_json::to_value(FootImpactVelParams::default()).unwrap(),
+        )?;
+        let rewards = RewardManager::new(vec![
+            CompiledRewardTerm {
+                name: "step_over".into(),
+                weight: 1.0,
+                scale_by_dt: so_dt,
+                func: so_fn,
+            },
+            CompiledRewardTerm {
+                name: "impact".into(),
+                weight: 1.0,
+                scale_by_dt: imp_dt,
+                func: imp_fn,
+            },
+        ])?;
+
+        let kin = Kinematics::new(&model, &d)?;
+        let root_z = model.init_root_z.unwrap_or(0.755) as f32;
+        let mut q_next_vec = Vec::with_capacity(4 * nq);
+        for w in 0..4 {
+            let mut row = vec![0.0_f32; nq];
+            row[2] = root_z;
+            row[3] = 1.0; // identity quat wxyz
+            for (j, &off) in model.offset.iter().enumerate() {
+                row[7 + j] = off as f32;
+            }
+            if w == 3 {
+                // Swing left leg well ahead of right leg (> 0.28 m step-over).
+                row[7 + l_hip_idx] = -1.05;
+                row[7 + r_hip_idx] = 0.25;
+            }
+            q_next_vec.extend_from_slice(&row);
+        }
+        // Build q_prev so w0/w1 are still, w2 drops gently (-0.2 m/s), w3 slams down (-1.6 m/s).
+        let mut q_prev_vec = q_next_vec.clone();
+        q_prev_vec[2 * nq + 2] += (0.20 * dt) as f32;
+        q_prev_vec[3 * nq + 2] += (1.60 * dt) as f32;
+
+        let q_prev = Tensor::from_data(TensorData::new(q_prev_vec, [4, nq]), &d);
+        let q_next_base = Tensor::from_data(TensorData::new(q_next_vec.clone(), [4, nq]), &d);
+        let v_zero = Tensor::zeros([4, nv], &d);
+        let act_zero = Tensor::zeros([4, actions.action_dim()], &d);
+        let ctrl_zero = Tensor::zeros([4, actions.num_actuators()], &d);
+        let empty_readings = SensorReadings::default();
+
+        let make_state = |qpos: Tensor<2>| EnvState {
+            qpos,
+            qvel: v_zero.clone(),
+            warm: v_zero.clone(),
+            previous: act_zero.clone(),
+            prev_previous: act_zero.clone(),
+            friction: Tensor::ones([4], &d),
+            com: Tensor::zeros([4, 3], &d),
+            bias: Tensor::zeros([4, nj], &d),
+            terrain_tiles: vec![0; 4],
+            steps: Tensor::zeros([4], &d),
+        };
+
+        let eval_terms = |q_next: Tensor<2>,
+                          scales: Option<&BTreeMap<String, f64>>|
+         -> Result<(Tensor<1>, Vec<Tensor<1>>)> {
+            let prev_state = make_state(q_prev.clone());
+            let next_state = make_state(q_next);
+            let view = EnvView::new(
+                &model,
+                &d,
+                Mode::Eval,
+                dt,
+                100,
+                &prev_state,
+                &next_state,
+                &act_zero,
+                &ctrl_zero,
+                &actions,
+                &commands,
+                Some(&empty_readings),
+                None,
+                Key::seed(2),
+                &[],
+                None,
+                None,
+                &kin,
+            );
+            let out = rewards.compute(&view, scales, true)?;
+            Ok((
+                out.total,
+                vec![out.breakdown[0].1.clone(), out.breakdown[1].1.clone()],
+            ))
+        };
+
+        // 1. Forward behavior checks (RewardManager scales by dt).
+        let (_, terms) = eval_terms(q_next_base.clone(), None)?;
+        let step_over_vals = terms[0].clone().try_into_data()?.try_into_vec_as::<f32>()?;
+        let impact_vals = terms[1].clone().try_into_data()?.try_into_vec_as::<f32>()?;
+
+        assert!(step_over_vals[0].abs() < 1e-7, "standing must be 0");
+        assert!(step_over_vals[1].abs() < 1e-7, "pure yaw turn must be 0");
+        assert!(
+            step_over_vals[2] > 1e-4,
+            "side-by-side at touchdown must be penalized, got {}",
+            step_over_vals[2]
+        );
+        assert!(
+            step_over_vals[3].abs() < 1e-7,
+            "step-over-step (>d_min) must have 0 penalty, got {}",
+            step_over_vals[3]
+        );
+
+        assert!(impact_vals[0].abs() < 1e-7, "still foot must have 0 impact");
+        assert!(
+            impact_vals[2].abs() < 1e-7,
+            "gentle -0.2 m/s descent below 0.45 m/s deadzone must have 0 impact, got {}",
+            impact_vals[2]
+        );
+        assert!(
+            impact_vals[3] > 1e-3,
+            "hard -1.6 m/s impact near ground must be penalized, got {}",
+            impact_vals[3]
+        );
+
+        // 2. Autodiff gradient check on step_over for w2 (landing foot 0 = left leg).
+        let mut only_step_over = BTreeMap::new();
+        only_step_over.insert("step_over".into(), 1.0);
+        only_step_over.insert("impact".into(), 0.0);
+        let q_leaf = q_next_base.clone().inner().autodiff().require_grad();
+        let (so_total, _) = eval_terms(q_leaf.clone(), Some(&only_step_over))?;
+        let grads = so_total.sum().backward();
+        let g_q = q_leaf
+            .grad(&grads)
+            .ok_or_else(|| Error::Invalid("missing step_over grad".into()))?
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        let ad_l_hip = g_q[2 * nq + 7 + l_hip_idx];
+        let ad_r_hip = g_q[2 * nq + 7 + r_hip_idx];
+
+        // Stance leg (right hip) must have EXACT zero gradient due to `.detach()`.
+        assert!(
+            ad_r_hip.abs() < 1e-7,
+            "detached stance leg must have 0 gradient, got {ad_r_hip}"
+        );
+        // Landing swing leg (left hip_pitch: more negative -> swings foot forward +X, lowering cost -> positive d(cost)/d(q_l_hip)).
+        assert!(
+            ad_l_hip > 1e-4,
+            "left_hip_pitch grad should be > 0 so -grad swings left foot forward, got {ad_l_hip}"
+        );
+
+        // Central finite-difference verification on left_hip_pitch of w2.
+        let eps = 1e-3_f32;
+        let mut qp = q_next_vec.clone();
+        qp[2 * nq + 7 + l_hip_idx] += eps;
+        let mut qm = q_next_vec.clone();
+        qm[2 * nq + 7 + l_hip_idx] -= eps;
+        let fp = eval_terms(
+            Tensor::from_data(TensorData::new(qp, [4, nq]), &d),
+            Some(&only_step_over),
+        )?
+        .0
+        .try_into_data()?
+        .try_into_vec_as::<f32>()?[2];
+        let fm = eval_terms(
+            Tensor::from_data(TensorData::new(qm, [4, nq]), &d),
+            Some(&only_step_over),
+        )?
+        .0
+        .try_into_data()?
+        .try_into_vec_as::<f32>()?[2];
+        let fd_l_hip = (fp - fm) / (2.0 * eps);
+        assert!(
+            (ad_l_hip - fd_l_hip).abs() < 2e-4,
+            "step_over autodiff ({ad_l_hip}) != FD ({fd_l_hip})"
+        );
+
+        // 3. Autodiff vs FD check on foot_impact_vel for w3 root z.
+        let mut only_impact = BTreeMap::new();
+        only_impact.insert("step_over".into(), 0.0);
+        only_impact.insert("impact".into(), 1.0);
+        let q_leaf2 = q_next_base.inner().autodiff().require_grad();
+        let (impact_t, _) = eval_terms(q_leaf2.clone(), Some(&only_impact))?;
+        let g_imp = q_leaf2
+            .grad(&impact_t.sum().backward())
+            .ok_or_else(|| Error::Invalid("missing impact grad".into()))?
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        let ad_z = g_imp[3 * nq + 2];
+        let mut qpz = q_next_vec.clone();
+        qpz[3 * nq + 2] += eps;
+        let mut qmz = q_next_vec;
+        qmz[3 * nq + 2] -= eps;
+        let fpz = eval_terms(
+            Tensor::from_data(TensorData::new(qpz, [4, nq]), &d),
+            Some(&only_impact),
+        )?
+        .0
+        .try_into_data()?
+        .try_into_vec_as::<f32>()?[3];
+        let fmz = eval_terms(
+            Tensor::from_data(TensorData::new(qmz, [4, nq]), &d),
+            Some(&only_impact),
+        )?
+        .0
+        .try_into_data()?
+        .try_into_vec_as::<f32>()?[3];
+        let fd_z = (fpz - fmz) / (2.0 * eps);
+        assert!(
+            ad_z < -1e-2 && (ad_z - fd_z).abs() < 5e-3,
+            "foot_impact_vel autodiff ({ad_z}) != FD ({fd_z})"
+        );
+        Ok(())
+    }
 }

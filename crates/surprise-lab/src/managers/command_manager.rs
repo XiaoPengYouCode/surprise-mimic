@@ -73,6 +73,20 @@ pub trait CommandTerm: Send + Sync {
         device: &Device,
     ) -> Result<()>;
 
+    /// Advances command state by one control step with read-only access to peer command tensors
+    /// captured before the tick (e.g., velocity-adaptive gait phase frequency).
+    fn step_with_commands(
+        &mut self,
+        done: &Tensor<1, Bool>,
+        mode: Mode,
+        scale: f32,
+        key: Key,
+        device: &Device,
+        _peer_commands: &BTreeMap<String, Tensor<2>>,
+    ) -> Result<()> {
+        self.step(done, mode, scale, key, device)
+    }
+
     /// Captures an opaque snapshot of the term's current state.
     fn snapshot(&self) -> CommandSnapshot;
 
@@ -290,9 +304,14 @@ impl CommandManager {
         key: Key,
         device: &Device,
     ) -> Result<()> {
+        let peer_commands: BTreeMap<String, Tensor<2>> = self
+            .terms
+            .iter()
+            .filter_map(|(name, term)| term.command_tensor().map(|t| (name.clone(), t)))
+            .collect();
         for (idx, term) in self.terms.values_mut().enumerate() {
             let term_key = key.child(u32::try_from(idx)?);
-            term.step(done, mode, scale, term_key, device)?;
+            term.step_with_commands(done, mode, scale, term_key, device, &peer_commands)?;
         }
         Ok(())
     }

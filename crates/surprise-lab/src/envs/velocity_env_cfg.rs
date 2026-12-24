@@ -18,9 +18,10 @@ use crate::envs::mdp::commands::{
     GaitPhaseCommandParams, JumpCommandParams, VelocityCommandParams,
 };
 use crate::envs::mdp::rewards::{
-    BaseHeightAboveSupportParams, BaseHeightTargetParams, FeetAirTimeParams, FootUnsafeEdgeParams,
-    GaitPhaseClearanceParams, GaitPhaseContactParams, IdlePenaltyParams, JumpApexHeightParams,
-    TorsoClearanceParams, TrackVelParams, UndesiredContactsParams,
+    BaseHeightAboveSupportParams, BaseHeightTargetParams, FeetAirTimeParams, FootImpactVelParams,
+    FootUnsafeEdgeParams, GaitPhaseClearanceParams, GaitPhaseContactParams, GaitStepOverParams,
+    IdlePenaltyParams, JumpApexHeightParams, TorsoClearanceParams, TrackVelParams,
+    UndesiredContactsParams,
 };
 use crate::envs::mdp::terminations::IllegalContactParams;
 use crate::managers::action_cfg::{ActionDelayCfg, ActionManagerCfg};
@@ -688,9 +689,12 @@ impl LocomotionVelocityEnvCfg {
             standing_prob: 0.15,
         });
         cfg.commands.gait_phase = Some(GaitPhaseCommandParams {
-            frequency: 1.25,
+            frequency: 0.85,
             stance_ratio: 0.55,
             phase_offset: 0.5,
+            adaptive_step_length: Some(0.33),
+            min_frequency: 0.65,
+            max_frequency: 1.15,
         });
         cfg.terminations.base_tilt = Some(0.45);
         cfg.terminations.torso_tilt = Some(0.30);
@@ -702,7 +706,7 @@ impl LocomotionVelocityEnvCfg {
             },
         ));
         cfg.rewards.track_ang_vel_z = Some(WeightedTerm::new(
-            1.2,
+            2.0,
             TrackVelParams {
                 std: 0.45,
                 command_name: None,
@@ -766,7 +770,7 @@ impl LocomotionVelocityEnvCfg {
                 -40.0,
                 GaitPhaseClearanceParams {
                     flat_height: 0.06,
-                    stair_height: 0.18,
+                    stair_height: 0.20,
                     terrain_probe_radius: 0.24,
                     lower_margin: 0.01,
                     upper_margin: 0.03,
@@ -776,7 +780,9 @@ impl LocomotionVelocityEnvCfg {
                     velocity_command_name: None,
                 },
             ),
-            mdp::rewards::feet_too_near("feet_too_near", -2.0, 0.16),
+            mdp::rewards::gait_step_over("gait_step_over", -15.0, GaitStepOverParams::default()),
+            mdp::rewards::foot_impact_vel("foot_impact_vel", -0.5, FootImpactVelParams::default()),
+            mdp::rewards::feet_too_near("feet_too_near", -2.0, 0.18),
             mdp::rewards::feet_orientation_l2("feet_orientation", -0.3),
             mdp::rewards::stand_still("stand_still", -1.5, None),
             mdp::rewards::foot_unsafe_edge(
@@ -802,7 +808,7 @@ impl LocomotionVelocityEnvCfg {
             ),
             mdp::rewards::joint_deviation_l1(
                 "joint_deviation_arms",
-                -0.10,
+                -0.20,
                 JointMask::Entity(SceneEntityCfg::robot().with_joint_names([
                     ".*_shoulder_.*",
                     ".*_elbow_.*",
