@@ -199,7 +199,7 @@ impl TerrainCfg {
         Self::Generator(TerrainGeneratorCfg {
             seed: 42,
             num_rows: 5,
-            num_cols: 4,
+            num_cols: 5,
             tile_size: [8.0, 8.0],
             horizontal_scale: 0.02,
             border_width: 2.0,
@@ -207,7 +207,7 @@ impl TerrainCfg {
             sub_terrains: vec![
                 SubTerrainEntry {
                     name: "stairs_up".into(),
-                    proportion: 0.50,
+                    proportion: 0.20,
                     cfg: SubTerrainCfg::MeshInvertedPyramidStairs(
                         MeshInvertedPyramidStairsTerrainCfg {
                             border_width: 1.0,
@@ -219,8 +219,21 @@ impl TerrainCfg {
                     ),
                 },
                 SubTerrainEntry {
+                    name: "stairs_up_wide".into(),
+                    proportion: 0.20,
+                    cfg: SubTerrainCfg::MeshInvertedPyramidStairs(
+                        MeshInvertedPyramidStairsTerrainCfg {
+                            border_width: 1.0,
+                            step_height_range: [0.00, 0.16],
+                            step_width: 0.50,
+                            platform_width: 2.0,
+                            holes: false,
+                        },
+                    ),
+                },
+                SubTerrainEntry {
                     name: "stairs_down".into(),
-                    proportion: 0.35,
+                    proportion: 0.20,
                     cfg: SubTerrainCfg::MeshPyramidStairs(MeshPyramidStairsTerrainCfg {
                         border_width: 1.0,
                         step_height_range: [0.00, 0.16],
@@ -230,8 +243,19 @@ impl TerrainCfg {
                     }),
                 },
                 SubTerrainEntry {
+                    name: "stairs_down_wide".into(),
+                    proportion: 0.20,
+                    cfg: SubTerrainCfg::MeshPyramidStairs(MeshPyramidStairsTerrainCfg {
+                        border_width: 1.0,
+                        step_height_range: [0.00, 0.16],
+                        step_width: 0.50,
+                        platform_width: 2.0,
+                        holes: false,
+                    }),
+                },
+                SubTerrainEntry {
                     name: "flat".into(),
-                    proportion: 0.15,
+                    proportion: 0.20,
                     cfg: SubTerrainCfg::Flat,
                 },
             ],
@@ -1313,10 +1337,10 @@ mod tests {
         else {
             panic!("expected TerrainGeometry::Boxes");
         };
-        // 10 stairs_up * 29 + 5 stairs_down * 8 + 5 flat * 1 + 4 outer border = 339
-        assert_eq!(boxes.len(), 339);
-        assert_eq!(terrain.spawns.len(), 20);
-        assert_eq!(half_extents_xy, [18.0, 22.0]);
+        // 5 stairs_up * 29 + 5 stairs_up_wide * 21 + 5 stairs_down * 8 + 5 stairs_down_wide * 6 + 5 flat * 1 + 4 outer border = 329
+        assert_eq!(boxes.len(), 329);
+        assert_eq!(terrain.spawns.len(), 25);
+        assert_eq!(half_extents_xy, [22.0, 22.0]);
         assert!((sampler_resolution - 0.02).abs() < 1e-9);
         let max_sh = f64::from(0.16f32);
         assert!((max_z - 7.0 * max_sh).abs() < 1e-9);
@@ -1325,14 +1349,16 @@ mod tests {
         assert_boxes_non_overlapping(boxes);
 
         for (idx, sp) in terrain.spawns.iter().enumerate() {
-            let tr = idx / 4;
-            let tc = idx % 4;
+            let tr = idx / 5;
+            let tc = idx % 5;
             let diff = (tr as f64 + 1.0) / 5.0;
             let sh = diff * max_sh;
             let expected_z = match tc {
-                0 | 1 => -7.0 * sh,
+                0 => -7.0 * sh,
+                1 => -5.0 * sh,
                 2 => 7.0 * sh,
-                3 => 0.0,
+                3 => 5.0 * sh,
+                4 => 0.0,
                 _ => unreachable!(),
             };
             assert!(
@@ -1349,7 +1375,7 @@ mod tests {
         }
 
         // Verify sharp 90° step drop on row 4, col 2 (stairs_down, sh = 0.16, top half-width = 1.08).
-        let sp_down = terrain.spawns[4 * 4 + 2];
+        let sp_down = terrain.spawns[4 * 5 + 2];
         let z_inner = terrain.sample_height(sp_down[0] + 1.07, sp_down[1]);
         let z_outer = terrain.sample_height(sp_down[0] + 1.09, sp_down[1]);
         assert!((z_inner - 7.0 * max_sh).abs() < 1e-12);

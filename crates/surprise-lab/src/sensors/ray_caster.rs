@@ -977,7 +977,7 @@ mod tests {
         let rc = Arc::new(build_scene_render_context(Some(&terrain), &[], &[], &dev)?);
 
         // Downward ray over row 4, col 2 (stairs_down top platform at z = 7 * 0.16 = 1.12).
-        let sp_down = terrain.spawns[4 * 4 + 2];
+        let sp_down = terrain.spawns[4 * 5 + 2];
         let caster_down = RayCaster::new(
             RayCasterCfg {
                 body_name: None,

@@ -41,6 +41,10 @@ pub const FUNC_FLAT_ORIENTATION_L2: &str = "lab::flat_orientation_l2";
 pub const FUNC_TORSO_ORIENTATION_L2: &str = "lab::torso_orientation_l2";
 /// Registry function ID for exponential base height target reward.
 pub const FUNC_BASE_HEIGHT_TARGET: &str = "lab::base_height_target";
+/// Registry function ID for support-foot-referenced exponential base height reward.
+pub const FUNC_BASE_HEIGHT_ABOVE_SUPPORT: &str = "lab::base_height_above_support";
+/// Registry function ID for smooth differentiable anti-idle / anti-freeze penalty.
+pub const FUNC_IDLE_PENALTY: &str = "lab::idle_penalty";
 /// Registry function ID for setpoint-scaled mean-squared action rate penalty.
 pub const FUNC_ACTION_RATE_L2: &str = "lab::action_rate_l2";
 /// Registry function ID for raw sum-squared action rate penalty (`sum_j (a_t - a_{t-1})^2`).
@@ -151,6 +155,18 @@ fn default_feet_min_dist() -> f64 {
     0.16
 }
 
+fn default_support_height_std() -> f64 {
+    0.12
+}
+
+fn default_idle_cmd_threshold() -> f64 {
+    0.20
+}
+
+fn default_idle_min_vel_ratio() -> f64 {
+    0.50
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
@@ -171,6 +187,49 @@ pub struct BaseHeightTargetParams {
     pub target_z: f64,
     #[serde(default = "default_height_std")]
     pub std: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BaseHeightAboveSupportParams {
+    #[serde(default, alias = "target")]
+    pub target_z: f64,
+    #[serde(default = "default_support_height_std")]
+    pub std: f64,
+    #[serde(default = "default_gait_contact_height")]
+    pub contact_height: f64,
+    #[serde(default = "default_gait_contact_temp")]
+    pub contact_temp: f64,
+}
+
+impl Default for BaseHeightAboveSupportParams {
+    fn default() -> Self {
+        Self {
+            target_z: 0.0,
+            std: default_support_height_std(),
+            contact_height: default_gait_contact_height(),
+            contact_temp: default_gait_contact_temp(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdlePenaltyParams {
+    #[serde(default = "default_idle_cmd_threshold")]
+    pub cmd_threshold: f64,
+    #[serde(default = "default_idle_min_vel_ratio")]
+    pub min_vel_ratio: f64,
+    #[serde(default)]
+    pub command_name: Option<String>,
+}
+
+impl Default for IdlePenaltyParams {
+    fn default() -> Self {
+        Self {
+            cmd_threshold: default_idle_cmd_threshold(),
+            min_vel_ratio: default_idle_min_vel_ratio(),
+            command_name: None,
+        }
+    }
 }
 
 /// Parameters for `"lab::action_rate_l2"`.
@@ -572,7 +631,7 @@ fn eval_foot_kinematics(view: &EnvView<'_>, spec: &FootBodies) -> Result<FootKin
             }
             None => z_min.zeros_like(),
         };
-        let clearance = z_min - z_terrain.clone();
+        let clearance = z_min - z_terrain.clone().detach();
         Ok(FootKinematicsCache {
             sole_xy,
             sole_v_xy,
@@ -836,6 +895,34 @@ pub fn base_height_target(
         weight,
         FUNC_BASE_HEIGHT_TARGET,
         serde_json::json!({ "target_z": target_z, "std": std }),
+    )
+}
+
+#[must_use]
+pub fn base_height_above_support(
+    name: impl Into<String>,
+    weight: f64,
+    params: BaseHeightAboveSupportParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_BASE_HEIGHT_ABOVE_SUPPORT,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
+    )
+}
+
+#[must_use]
+pub fn idle_penalty(
+    name: impl Into<String>,
+    weight: f64,
+    params: IdlePenaltyParams,
+) -> RewardTermCfg {
+    RewardTermCfg::new(
+        name,
+        weight,
+        FUNC_IDLE_PENALTY,
+        serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({})),
     )
 }
 
@@ -1344,6 +1431,155 @@ pub(crate) fn register_terms() {
                             Some(mask) => raw * mask,
                             None => raw,
                         })
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: false,
+        },
+    );
+
+    register_reward_term(
+        FUNC_BASE_HEIGHT_ABOVE_SUPPORT,
+        RewardFactory {
+            validate: |raw| {
+                let p: BaseHeightAboveSupportParams =
+                    parse_params(FUNC_BASE_HEIGHT_ABOVE_SUPPORT, raw)?;
+                if !p.target_z.is_finite() {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.base_height_above_support.target_z",
+                        reason: format!("target_z must be finite, got {}", p.target_z),
+                    });
+                }
+                if !p.std.is_finite() || p.std <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.base_height_above_support.std",
+                        reason: format!("std must be finite and > 0, got {}", p.std),
+                    });
+                }
+                if !p.contact_height.is_finite() || p.contact_height <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.base_height_above_support.contact_height",
+                        reason: format!(
+                            "contact_height must be finite and > 0, got {}",
+                            p.contact_height
+                        ),
+                    });
+                }
+                if !p.contact_temp.is_finite() || p.contact_temp <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.base_height_above_support.contact_temp",
+                        reason: format!(
+                            "contact_temp must be finite and > 0, got {}",
+                            p.contact_temp
+                        ),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: BaseHeightAboveSupportParams =
+                    parse_params(FUNC_BASE_HEIGHT_ABOVE_SUPPORT, raw)?;
+                let target_z = if p.target_z > 0.0 {
+                    p.target_z
+                } else {
+                    ctx.model.nominal_standing_z()
+                };
+                let inv_std_sq = 1.0 / (p.std * p.std);
+                let contact_height = p.contact_height;
+                let inv_temp = 1.0 / p.contact_temp;
+                let foot_bodies = compile_foot_bodies(ctx.model, ctx.device);
+                Ok((
+                    Arc::new(move |view| {
+                        let z_root = part(&view.next.qpos, 2, 1).squeeze_dim::<1>(1);
+                        let h_rel = if let (Some(spec), Some(_)) =
+                            (foot_bodies.as_ref(), view.terrain)
+                        {
+                            let cache = eval_foot_kinematics(view, spec)?;
+                            let p_contact = sigmoid(
+                                (cache.clearance.mul_scalar(-1.0).add_scalar(contact_height))
+                                    * inv_temp,
+                            );
+                            let eps = 1e-4;
+                            let z_max = cache.z_terrain.clone().max_dim(1).squeeze_dim::<1>(1);
+                            let p_sum = p_contact.clone().sum_dim(1).squeeze_dim::<1>(1);
+                            let z_weighted =
+                                (p_contact * cache.z_terrain).sum_dim(1).squeeze_dim::<1>(1);
+                            let z_support = ((z_weighted + z_max * eps) / (p_sum + eps)).detach();
+                            z_root - z_support
+                        } else {
+                            z_root
+                        };
+                        let err_sq = (h_rel - target_z).square();
+                        let raw = (err_sq * (-inv_std_sq)).exp();
+                        Ok(match jump_loco_mask(view) {
+                            Some(mask) => raw * mask,
+                            None => raw,
+                        })
+                    }),
+                    true,
+                ))
+            }),
+            needs_kinematics: true,
+        },
+    );
+
+    register_reward_term(
+        FUNC_IDLE_PENALTY,
+        RewardFactory {
+            validate: |raw| {
+                let p: IdlePenaltyParams = parse_params(FUNC_IDLE_PENALTY, raw)?;
+                if !p.cmd_threshold.is_finite() || p.cmd_threshold <= 0.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.idle_penalty.cmd_threshold",
+                        reason: format!(
+                            "cmd_threshold must be finite and > 0, got {}",
+                            p.cmd_threshold
+                        ),
+                    });
+                }
+                if !p.min_vel_ratio.is_finite() || p.min_vel_ratio <= 0.0 || p.min_vel_ratio > 1.0 {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.idle_penalty.min_vel_ratio",
+                        reason: format!("min_vel_ratio must be in (0, 1], got {}", p.min_vel_ratio),
+                    });
+                }
+                if let Some(name) = &p.command_name
+                    && name.trim().is_empty()
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "rewards.idle_penalty.command_name",
+                        reason: "command_name must be non-empty when specified".into(),
+                    });
+                }
+                Ok(())
+            },
+            compile: Arc::new(|ctx, raw| {
+                let p: IdlePenaltyParams = parse_params(FUNC_IDLE_PENALTY, raw)?;
+                if let Some(name) = &p.command_name {
+                    let _ = ctx.commands.get::<UniformVelocityCommand>(name)?;
+                }
+                let cmd_threshold = p.cmd_threshold;
+                let min_vel_ratio = p.min_vel_ratio;
+                let cmd_name = p.command_name;
+                Ok((
+                    Arc::new(move |view| {
+                        let cmd = resolve_vel_cmd(view, cmd_name.as_deref())?;
+                        let cmd_xy = part(cmd.commands(), 0, 2);
+                        let cmd_speed =
+                            (cmd_xy.clone().square().sum_dim(1).squeeze_dim::<1>(1) + 1e-8).sqrt();
+                        let active = cmd_speed.clone().greater_elem(cmd_threshold).float();
+                        let cmd_dir =
+                            cmd_xy / cmd_speed.clone().clamp_min(1e-4).unsqueeze_dim::<2>(1);
+                        let q_root = unit_root(&view.next.qpos);
+                        let v_body =
+                            rotate(&conjugate(&yaw(&q_root)), &part(&view.next.qvel, 0, 3));
+                        let v_along = (part(&v_body, 0, 2) * cmd_dir)
+                            .sum_dim(1)
+                            .squeeze_dim::<1>(1);
+                        let shortfall = relu(cmd_speed.clone() * min_vel_ratio - v_along)
+                            / cmd_speed.clamp_min(cmd_threshold);
+                        Ok(shortfall.square() * active)
                     }),
                     true,
                 ))

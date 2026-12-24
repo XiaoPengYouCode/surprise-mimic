@@ -1423,7 +1423,7 @@ mod tests {
             .generate()?
             .ok_or_else(|| Error::Invalid("expected stairs terrain".into()))?;
         let sampler = TerrainSampler::from_generated(&terrain, &dev)?;
-        assert_eq!(sampler.ncol, 1801);
+        assert_eq!(sampler.ncol, 2201);
         assert_eq!(sampler.nrow, 2201);
 
         let n = terrain.spawns.len();
@@ -1441,7 +1441,7 @@ mod tests {
         }
 
         // Verify step tread interiors on row 4, col 2 (stairs_down, sh=0.16, top half-width=1.08, step_width=0.32).
-        let sp_down = terrain.spawns[4 * 4 + 2];
+        let sp_down = terrain.spawns[4 * 5 + 2];
         let offsets = [0.0f64, 1.00, 1.24, 1.56, 3.50];
         let expected = [7.0 * 0.16, 7.0 * 0.16, 6.0 * 0.16, 5.0 * 0.16, 0.0];
         let ox: Vec<f32> = offsets.iter().map(|d| (sp_down[0] + d) as f32).collect();
