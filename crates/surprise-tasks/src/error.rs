@@ -85,7 +85,7 @@ pub enum Error {
     Layout(#[from] surprise_layout::LayoutError),
 
     #[error("{0}")]
-    Random(#[from] surprise_random::Error),
+    Random(#[from] surprise_kernel::random::Error),
 
     #[error("{0}")]
     Rl(surprise_rl::Error),

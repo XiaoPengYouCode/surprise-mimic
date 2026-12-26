@@ -43,7 +43,7 @@ use burn::tensor::{Bool, Device, Gradients, Tensor, TensorData};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use surprise_random::{Key, Keys};
+use surprise_kernel::random::{Key, Keys};
 
 pub use surprise_engine::{Domain, PhysicsDr, State as Physics, StepResult};
 

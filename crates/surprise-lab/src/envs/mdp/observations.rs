@@ -1296,7 +1296,7 @@ mod tests {
     use crate::utils::geometry::Kinematics;
     use burn::tensor::{Device, Tensor, TensorData};
     use std::collections::BTreeMap;
-    use surprise_random::Key;
+    use surprise_kernel::random::Key;
 
     #[test]
     fn ray_caster_height_scan_propagates_root_z_grad_and_detaches_hits() -> Result<()> {

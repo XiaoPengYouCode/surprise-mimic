@@ -11,7 +11,7 @@ default = ["linear-frames"]
 linear-frames = []
 metal = [
     "surprise-lab/metal",
-    "surprise-random/metal",
+    "surprise-kernel/metal",
     "burn/metal",
     "burn/extension",
     "dep:burn-autodiff",
@@ -26,8 +26,8 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surprise-board-sdk.workspace = true
+surprise-kernel.workspace = true
 surprise-lab.workspace = true
-surprise-random.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 

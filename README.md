@@ -97,7 +97,7 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 | [`surprise-model`](crates/surprise-model) | Canonical `EngineModel`, MuJoCo MJCF/URDF importer, capability checks, ONNX loader, and TOML robot profiles |
 | [`surprise-layout`](crates/surprise-layout) | Articulated tree topology, constant buffer layouts, and sparse Cholesky schedules |
 | [`surprise-codegen`](crates/surprise-codegen) | Per-model CubeCL solver and constant/layout module code generation (`.rs`) |
-| [`surprise-random`](crates/surprise-random) | Deterministic JAX-compatible Threefry PRNG keys for policy initialization and sampling |
+| [`surprise-kernel`](crates/surprise-kernel) | Custom GPU/CPU kernels organized as one top-level module per kernel family (starting with `random`: deterministic JAX-compatible Threefry PRNG and Metal sampling kernels) |
 
 Run `cargo test --locked --workspace` for the workspace tests. The Rust source is available under Apache-2.0. [License](LICENSE) · [Third-party notices](NOTICE)
 

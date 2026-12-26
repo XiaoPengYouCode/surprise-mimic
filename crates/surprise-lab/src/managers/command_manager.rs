@@ -13,7 +13,7 @@ use crate::managers::metrics_manager::{DeferredMetrics, MetricsManager};
 use burn::tensor::{Bool, Device, Tensor};
 use std::any::Any;
 use std::collections::BTreeMap;
-use surprise_random::Key;
+use surprise_kernel::random::Key;
 
 /// Opaque thread-safe snapshot of a [`CommandTerm`]'s internal state for BPTT tape replay.
 pub type CommandSnapshot = Box<dyn Any + Send + Sync>;

@@ -1,4 +1,4 @@
-//! Surprise Lab deterministic JAX-compatible keys used for policy initialization and sampling.
+//! Deterministic JAX-compatible Threefry PRNG keys and Metal sampling kernels.
 
 mod error;
 pub use error::{Error, Result};

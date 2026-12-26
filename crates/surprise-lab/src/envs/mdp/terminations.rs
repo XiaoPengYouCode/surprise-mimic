@@ -459,7 +459,7 @@ mod tests {
     use crate::utils::geometry::Kinematics;
     use burn::tensor::Device;
     use std::collections::BTreeMap;
-    use surprise_random::Key;
+    use surprise_kernel::random::Key;
 
     #[test]
     fn builtin_terminations_evaluate_height_tilt_nonfinite_and_timeout() -> Result<()> {

@@ -1,5 +1,6 @@
 [package]
-name = "surprise-random"
+name = "surprise-kernel"
+description = "Surprise Kernel: custom GPU/CPU kernels organized as one top-level module per kernel family."
 edition.workspace = true
 version.workspace = true
 license.workspace = true

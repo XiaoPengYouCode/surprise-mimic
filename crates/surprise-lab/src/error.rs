@@ -73,7 +73,7 @@ pub enum Error {
     Integer(#[from] std::num::TryFromIntError),
 
     #[error(transparent)]
-    Random(#[from] surprise_random::Error),
+    Random(#[from] surprise_kernel::random::Error),
 
     #[error("robot geometry: {0}")]
     Geometry(#[from] serde_json::Error),

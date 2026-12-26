@@ -1,6 +1,5 @@
 //! Partitionable Threefry: each row owns a key and each column its uint32 counter.
-use crate::Key;
-use crate::Result;
+use super::{Error, Key, Result, normal};
 use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -84,7 +83,7 @@ impl Keys {
             .try_into_data()?
             .try_into_vec::<u32>()?
             .into_iter()
-            .map(|m| crate::normal::from_mantissa(m, truncated))
+            .map(|m| normal::from_mantissa(m, truncated))
             .collect();
         Ok(Tensor::from_data(
             TensorData::new(values, [self.len(), width]),
@@ -98,7 +97,7 @@ impl Keys {
             .checked_mul(count)
             .filter(|&n| n > 0 && n <= u32::MAX as usize / 2);
         if total.is_none() {
-            return Err(crate::Error::InvalidDimensions { rows, count });
+            return Err(Error::InvalidDimensions { rows, count });
         }
         let width = if pairs { count * 2 } else { count };
         #[cfg(all(feature = "metal", target_os = "macos"))]

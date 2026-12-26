@@ -13,7 +13,7 @@ use crate::managers::termination_manager::TerminationFn;
 use burn::tensor::{Bool, Tensor};
 use std::fmt;
 use std::sync::Arc;
-use surprise_random::Key;
+use surprise_kernel::random::Key;
 
 /// Differentiable custom observation closure returning `[N, dim]`.
 pub type CustomObsFn = ObsFn;

@@ -17,6 +17,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use surprise_engine::ForestEngine;
+use surprise_kernel::random::Key;
 use surprise_lab::assets::Model;
 use surprise_lab::envs::mdp::commands::{
     JumpCommand, UniformVelocityCommand, VelocityCommandParams,
@@ -29,7 +30,6 @@ use surprise_lab::managers::{CustomTerms, TerrainSampler};
 use surprise_lab::runtime::{RobotLoadSpec, SharedRuntime, build_shared_runtime};
 use surprise_lab::terrains::TerrainCfg;
 use surprise_lab::utils::geometry::{Kinematics, conjugate, part, rotate, unit_root, yaw};
-use surprise_random::Key;
 use surprise_rl::collector::{BpttRolloutCollector, eval_act_step, init_hidden_opt};
 use surprise_rl::config::{
     Dimensions, RunnerOverrides, TrainSchedule, policy_arch_label, policy_spec_for_env,

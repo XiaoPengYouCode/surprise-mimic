@@ -7,6 +7,7 @@ use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
+use surprise_kernel::random::{Key, Keys};
 use surprise_lab::assets::Model;
 use surprise_lab::envs::{CommandTermCfg, EnvState, EnvView, Mode, SensorNoiseCfg};
 use surprise_lab::managers::{
@@ -17,7 +18,6 @@ use surprise_lab::utils::geometry::{
     angle_squared, cat, columns, conjugate, gravity_z, multiply, part, rotate, yaw,
 };
 use surprise_lab::{Error as LabError, Result as LabResult};
-use surprise_random::{Key, Keys};
 
 /// Key inside [`surprise_lab::managers::CompileContext::extras`] / [`surprise_lab::envs::EnvBuildOptions::extras`]
 /// storing the `Arc<MotionLibrary>` consumed by [`MotionCommand`].

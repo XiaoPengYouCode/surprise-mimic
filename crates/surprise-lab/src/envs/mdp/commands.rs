@@ -17,7 +17,7 @@ use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::sync::Arc;
-use surprise_random::{Key, Keys};
+use surprise_kernel::random::{Key, Keys};
 
 /// Registry function ID for [`UniformVelocityCommand`].
 pub const FUNC_VELOCITY_2D: &str = "lab::velocity_2d";

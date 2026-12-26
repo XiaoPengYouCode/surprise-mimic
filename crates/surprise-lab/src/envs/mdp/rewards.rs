@@ -4539,7 +4539,7 @@ mod tests {
     use crate::utils::geometry::Kinematics;
     use burn::tensor::{Tensor, TensorData};
     use std::collections::BTreeMap;
-    use surprise_random::Key;
+    use surprise_kernel::random::Key;
 
     #[test]
     fn gait_step_over_and_foot_impact_vel_forward_and_bptt_gradients() -> Result<()> {

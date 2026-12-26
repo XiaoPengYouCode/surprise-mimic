@@ -17,7 +17,7 @@ use crate::utils::geometry::{ChainStep, Kinematics, cat, conjugate, cross, gravi
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use std::cell::OnceCell;
 use std::sync::Arc;
-use surprise_random::Key;
+use surprise_kernel::random::Key;
 
 /// Thread-safe cache of detached, non-autodiff per-step intermediates (terrain lookups,
 /// sole-edge cut-off grids, winning 3D obstacle columns) computed during `step_diff` and reused

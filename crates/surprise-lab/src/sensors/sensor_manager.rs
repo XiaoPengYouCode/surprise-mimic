@@ -27,7 +27,7 @@ use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation::relu};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use surprise_random::{Key, Keys};
+use surprise_kernel::random::{Key, Keys};
 
 const GRAVITY_MPS2: f64 = 9.81;
 const INITIAL_CONTACT_CLEARANCE_M: f64 = 0.015;

@@ -2,10 +2,10 @@
 members = [
     "crates/surprise-codegen",
     "crates/surprise-engine",
+    "crates/surprise-kernel",
     "crates/surprise-lab",
     "crates/surprise-layout",
     "crates/surprise-model",
-    "crates/surprise-random",
     "crates/surprise-rl",
     "crates/surprise-tasks",
     "xtask",
@@ -31,10 +31,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 surprise-codegen = { path = "crates/surprise-codegen" }
 surprise-engine = { path = "crates/surprise-engine" }
+surprise-kernel = { path = "crates/surprise-kernel" }
 surprise-lab = { path = "crates/surprise-lab" }
 surprise-layout = { path = "crates/surprise-layout" }
 surprise-model = { path = "crates/surprise-model" }
-surprise-random = { path = "crates/surprise-random" }
 surprise-rl = { path = "crates/surprise-rl", default-features = false }
 surprise-tasks = { path = "crates/surprise-tasks", default-features = false }
 surprise-board-sdk = { git = "https://github.com/XiaoPengYouCode/surprise-board.git", branch = "main" }

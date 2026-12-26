@@ -4,7 +4,7 @@ use crate::Result;
 use crate::envs::{PhysicsRandomizationParams, ResetRandomizationParams, SensorNoiseCfg};
 use crate::utils::geometry::{cat, multiply, part};
 use burn::tensor::{Device, Tensor, TensorData};
-use surprise_random::Keys;
+use surprise_kernel::random::Keys;
 
 fn limits<const N: usize>(values: [f32; N], device: &Device) -> Tensor<2> {
     Tensor::from_data(TensorData::new(values.to_vec(), [1, N]), device)
@@ -173,7 +173,7 @@ pub fn sensor_noise(keys: &Keys, joints: usize, cfg: &SensorNoiseCfg) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surprise_random::Key;
+    use surprise_kernel::random::Key;
 
     fn sample_params() -> PhysicsRandomizationParams {
         PhysicsRandomizationParams {

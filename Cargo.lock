@@ -5635,6 +5635,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "surprise-kernel"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "burn-cubecl",
+ "burn-dispatch",
+ "cubecl",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "surprise-lab"
 version = "0.1.0"
 dependencies = [
@@ -5643,9 +5654,9 @@ dependencies = [
  "serde",
  "serde_json",
  "surprise-engine",
+ "surprise-kernel",
  "surprise-layout",
  "surprise-model",
- "surprise-random",
  "thiserror 2.0.21",
 ]
 
@@ -5672,17 +5683,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "surprise-random"
-version = "0.1.0"
-dependencies = [
- "burn",
- "burn-cubecl",
- "burn-dispatch",
- "cubecl",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "surprise-rl"
 version = "0.1.0"
 dependencies = [
@@ -5695,8 +5695,8 @@ dependencies = [
  "serde",
  "serde_json",
  "surprise-board-sdk",
+ "surprise-kernel",
  "surprise-lab",
- "surprise-random",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -5710,10 +5710,10 @@ dependencies = [
  "serde",
  "serde_json",
  "surprise-engine",
+ "surprise-kernel",
  "surprise-lab",
  "surprise-layout",
  "surprise-model",
- "surprise-random",
  "surprise-rl",
  "tempfile",
  "thiserror 2.0.21",

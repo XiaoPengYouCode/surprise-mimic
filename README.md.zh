@@ -97,7 +97,7 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 | [`surprise-model`](crates/surprise-model) | 通用 `EngineModel`、MuJoCo MJCF/URDF 导入、能力检查、ONNX 加载器与 TOML 机器人配置 |
 | [`surprise-layout`](crates/surprise-layout) | 铰接树拓扑、常量缓冲布局与稀疏 Cholesky 调度 |
 | [`surprise-codegen`](crates/surprise-codegen) | 按机型生成独立 CubeCL 求解器与常量/布局源码模块（`.rs`） |
-| [`surprise-random`](crates/surprise-random) | 用于策略初始化与采样的确定性 JAX 兼容 Threefry 随机数生成器 |
+| [`surprise-kernel`](crates/surprise-kernel) | 自定义 GPU/CPU Kernel 基础设施，按顶层模块组织各类 kernel（当前含 `random`：确定性 JAX 兼容 Threefry 随机数与 Metal 采样 kernel） |
 
 执行 `cargo test --locked --workspace` 运行工作区测试。Rust 源码采用 Apache-2.0 许可。[许可证](LICENSE) · [第三方声明](NOTICE)
 

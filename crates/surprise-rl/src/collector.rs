@@ -8,8 +8,8 @@ use crate::{
 use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
 use std::collections::BTreeMap;
 use std::time::Instant;
+use surprise_kernel::random::{Key, Keys};
 use surprise_lab::envs::{DiffVecEnv, ObsBatch, StepGrads, VecEnv};
-use surprise_random::{Key, Keys};
 
 const GAMMA: f64 = 0.99;
 

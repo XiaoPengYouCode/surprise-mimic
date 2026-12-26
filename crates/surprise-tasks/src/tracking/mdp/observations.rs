@@ -6,6 +6,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use surprise_kernel::random::{Key, Keys};
 use surprise_lab::envs::{EnvView, Mode, ObsTermCfg, ObservationManagerCfg};
 use surprise_lab::managers::{
     CompileContext, FusedObsEvaluator, FusedObsVjp, ObsFactory, parse_params,
@@ -14,7 +15,6 @@ use surprise_lab::managers::{
 use surprise_lab::utils::geometry::{cat, conjugate, gravity, part, rotate, yaw};
 use surprise_lab::utils::randomization::sensor_noise;
 use surprise_lab::{Error as LabError, Result as LabResult};
-use surprise_random::{Key, Keys};
 
 /// Registry function ID for single-frame proprioceptive actor observation (`"history"` group).
 pub const FUNC_PROPRIO: &str = "mimic::proprio";

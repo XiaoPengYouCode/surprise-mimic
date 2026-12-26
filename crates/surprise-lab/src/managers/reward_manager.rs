@@ -247,7 +247,7 @@ mod tests {
     use crate::managers::command_manager::CommandManager;
     use crate::utils::geometry::Kinematics;
     use burn::tensor::{Device, TensorData};
-    use surprise_random::Key;
+    use surprise_kernel::random::Key;
 
     fn make_state(model: &Model, n: usize, qpos_z: f32, device: &Device) -> EnvState {
         let mut qpos = vec![0.0f32; n * model.qpos()];

@@ -12,13 +12,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
+use surprise_kernel::random::Key;
 use surprise_lab::assets::{ClearanceBox, Model, RobotSpec};
 use surprise_lab::envs::{
     DiffVecEnv, Domain, ManagerBasedRlEnv, ManagerBasedRlEnvCfg, Mode, Physics, PhysicsBackend,
     PhysicsDr, StepGrads, StepResult, VecEnv,
 };
 use surprise_lab::utils::geometry::part;
-use surprise_random::Key;
 
 type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

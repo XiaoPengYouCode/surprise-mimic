@@ -14,8 +14,8 @@ use std::sync::Arc;
 use surprise_engine::{
     RayFilter, RayGeom, RayPose, RenderContext, RenderContextCfg, rays, transform_rays,
 };
+use surprise_kernel::random::{Key, Keys};
 use surprise_model::{GeomType, HFieldData, MeshData};
-use surprise_random::{Key, Keys};
 
 fn normalize_quat_arr(q: [f32; 4]) -> [f32; 4] {
     let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];

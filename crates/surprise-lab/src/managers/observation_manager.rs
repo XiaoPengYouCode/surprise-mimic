@@ -18,7 +18,7 @@ use crate::utils::geometry::{cat, part};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use surprise_random::{Key, Keys};
+use surprise_kernel::random::{Key, Keys};
 
 /// On-device differentiable heightfield sampler (`[N, P]` world `(x, y)` -> `[N, P]` surface Z).
 #[derive(Clone)]

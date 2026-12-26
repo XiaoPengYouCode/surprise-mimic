@@ -1106,6 +1106,7 @@ mod tests {
     use super::*;
     use burn::tensor::{Bool, Device, Tensor, TensorData};
     use std::collections::BTreeMap;
+    use surprise_kernel::random::Key;
     use surprise_lab::assets::model::Model;
     use surprise_lab::envs::mdp::commands::{GaitPhaseCommand, UniformVelocityCommand};
     use surprise_lab::envs::{EnvState, EnvView, Mode};
@@ -1120,7 +1121,6 @@ mod tests {
     use surprise_lab::terrains::{GeneratedTerrain, TerrainBox, TerrainGeometry};
     use surprise_lab::utils::geometry::Kinematics;
     use surprise_lab::{Error, Result};
-    use surprise_random::Key;
 
     #[test]
     fn stairs_perceptive_full_reward_audit_and_bptt_proof() -> Result<()> {

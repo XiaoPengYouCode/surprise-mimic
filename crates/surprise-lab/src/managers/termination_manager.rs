@@ -127,7 +127,7 @@ mod tests {
     use crate::managers::command_manager::CommandManager;
     use crate::utils::geometry::Kinematics;
     use burn::tensor::Device;
-    use surprise_random::Key;
+    use surprise_kernel::random::Key;
 
     #[test]
     fn termination_manager_separates_failure_and_timeout_and_rejects_duplicates() -> Result<()> {

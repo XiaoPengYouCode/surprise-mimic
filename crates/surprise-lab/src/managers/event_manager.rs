@@ -16,7 +16,7 @@ use crate::utils::PhysicsDrBatch;
 use crate::utils::geometry::{cat, gravity_z, part, unit_root};
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
-use surprise_random::{Key, Keys};
+use surprise_kernel::random::{Key, Keys};
 
 /// Compiled runtime event manager executing `Startup`, `Reset`, `Eval`, and `Interval` events.
 #[derive(Clone, Debug)]

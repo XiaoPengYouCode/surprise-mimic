@@ -22,9 +22,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use surprise_kernel::random::Key;
 use surprise_lab::envs::{ManagerBasedRlEnv, PhysicsBackend, VecEnv};
 use surprise_lab::managers::CurriculumState;
-use surprise_random::Key;
 
 /// Default periodic evaluation interval (in updates) passed to [`TrainingHooks::on_periodic_eval`].
 pub const PERIODIC_EVAL_EVERY: usize = 1000;

@@ -55,7 +55,7 @@ pub enum Error {
         input: usize,
         output: usize,
         #[source]
-        source: surprise_random::Error,
+        source: surprise_kernel::random::Error,
     },
 
     #[error("checkpoint format error: {0}")]
@@ -82,7 +82,7 @@ pub enum Error {
     Lab(#[from] surprise_lab::Error),
 
     #[error("{0}")]
-    Random(#[from] surprise_random::Error),
+    Random(#[from] surprise_kernel::random::Error),
 
     #[error("Tracker error: {0}")]
     Tracker(#[from] surprise_board_sdk::Error),

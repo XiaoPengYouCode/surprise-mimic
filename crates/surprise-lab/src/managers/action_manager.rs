@@ -12,7 +12,7 @@ use crate::managers::command_manager::{CommandManager, CommandSnapshot};
 use crate::managers::{ActionManagerCfg, ActionTerm};
 use crate::{Error, Result};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
-use surprise_random::Key;
+use surprise_kernel::random::Key;
 
 /// Pluggable frozen/residual base controller (e.g., pretrained ONNX standing/locomotion policy)
 /// supplying a dynamic per-step PD setpoint offset `[N, action_dim]` to [`ActionManager`].

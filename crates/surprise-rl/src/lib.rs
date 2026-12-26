@@ -22,7 +22,7 @@ mod cube_ops;
 mod learner;
 mod network;
 mod optim;
-pub use surprise_random as random;
+pub use surprise_kernel::random;
 mod window;
 
 pub use learner::{

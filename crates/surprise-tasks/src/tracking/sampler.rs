@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use burn::store::burn_pack::Tensor as PackTensor;
 use burn::tensor::Device;
 use std::collections::BTreeMap;
-use surprise_random::{Key, Keys};
+use surprise_kernel::random::{Key, Keys};
 use surprise_rl::io::{pack_vector, vector_from_tensors};
 
 const BIN: usize = 50;
