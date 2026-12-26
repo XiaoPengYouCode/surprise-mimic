@@ -404,14 +404,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let attached = g1.attach_mjcf_cameras(HEAD_CAM_XML)?;
     assert_eq!(attached, 1);
 
-    let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
-    cfg.sensors.sensors.clear();
-    cfg.rewards.terms.clear();
-    cfg.terminations.terms.clear();
-    cfg.commands.terms.clear();
-    cfg.curriculum.terms.clear();
-    cfg.metrics.terms.clear();
-    cfg.observations.groups.clear();
+    let mut cfg = ManagerBasedRlEnvCfg::empty("play_depth_camera").into_play();
     cfg.scene.rigid_objects = obstacles;
     cfg.sensors = cfg.sensors.ray_caster_camera(
         "head_cam",

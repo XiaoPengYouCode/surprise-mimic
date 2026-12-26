@@ -1,3 +1,5 @@
+mod tools;
+
 use std::{
     collections::BTreeSet,
     env,
@@ -6,9 +8,8 @@ use std::{
     process::ExitCode,
     str::FromStr,
 };
-use surprise_train::RobotConfig;
-use surprise_train::on_policy_runner::{Schedule, evaluate_task, record_task, train_task};
-use surprise_train::registry::list_tasks;
+use surprise_tasks::registry::list_tasks;
+use surprise_tasks::workflow::{RobotConfig, Schedule, evaluate_task, record_task, train_task};
 
 const HELP: &str = "Usage: cargo x <tasks|export|codegen|train|evaluate|record>
   tasks     List registered Surprise Lab RL tasks and manager presets
@@ -360,7 +361,7 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
 }
 
 impl Task<'_> {
-    fn run(self) -> surprise_train::Result<()> {
+    fn run(self) -> surprise_tasks::Result<()> {
         match self {
             Self::Help(text) => println!("{text}"),
             Self::Version => println!("cargo x {}", env!("CARGO_PKG_VERSION")),
@@ -417,13 +418,13 @@ impl Task<'_> {
                 assets,
                 output,
             } => {
-                let exported = surprise_train::export_robots(robot, assets, output)?;
+                let exported = tools::export_robots(robot, assets, output)?;
                 for line in exported {
                     println!("Exported {line} -> {}", output.display());
                 }
             }
             Self::Codegen { robot, output } => {
-                let summary = surprise_train::codegen_solver(robot, output)?;
+                let summary = tools::codegen_solver(robot, output)?;
                 println!("Generated {summary} -> {}", output.display());
             }
             Self::Train {
@@ -451,7 +452,7 @@ impl Task<'_> {
 }
 
 fn main() -> ExitCode {
-    let _signal_guard = surprise_train::signal::install();
+    let _signal_guard = surprise_rl::signal::install();
     let argv: Vec<_> = env::args_os().skip(1).collect();
     let task = match parse(&argv) {
         Ok(task) => task,
@@ -462,7 +463,7 @@ fn main() -> ExitCode {
     };
     match task.run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(surprise_train::Error::Interrupted { signal }) => {
+        Err(surprise_tasks::Error::Interrupted { signal }) => {
             eprintln!("Interrupted by {signal}; exiting.");
             ExitCode::from(signal.exit_code())
         }

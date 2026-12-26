@@ -441,14 +441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         standalone_lidar.num_rays() + standalone_grid.num_rays(),
     );
 
-    let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
-    cfg.sensors.sensors.clear();
-    cfg.rewards.terms.clear();
-    cfg.terminations.terms.clear();
-    cfg.commands.terms.clear();
-    cfg.curriculum.terms.clear();
-    cfg.metrics.terms.clear();
-    cfg.observations.groups.clear();
+    let mut cfg = ManagerBasedRlEnvCfg::empty("play_lidar_raycast").into_play();
     cfg.terrain = terrain_cfg;
     cfg.scene.rigid_objects = obstacles;
     cfg.sensors = cfg

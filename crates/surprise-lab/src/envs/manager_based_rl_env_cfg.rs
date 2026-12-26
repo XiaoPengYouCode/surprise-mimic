@@ -8,7 +8,6 @@
 //! can register domain-specific MDP terms without modifying `surprise-lab`.
 
 use crate::envs::mdp;
-use crate::envs::velocity_env_cfg::LocomotionVelocityEnvCfg;
 use crate::error::{Error, Result};
 use crate::managers::action_cfg::{ActionManagerCfg, ActionTerm};
 use crate::managers::curriculum_cfg::{CurriculumManagerCfg, CurriculumTerm};
@@ -19,6 +18,21 @@ use crate::sensors::{CameraDataType, ContactBodyFilter, SensorKind, SensorManage
 use crate::terrains::TerrainCfg;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Strongly-typed weighted MDP reward term combining a scalar `weight` with typed `params`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeightedTerm<P = ()> {
+    pub weight: f64,
+    pub params: P,
+}
+
+impl<P> WeightedTerm<P> {
+    /// Constructs a [`WeightedTerm`] from a scalar reward `weight` and typed `params`.
+    #[must_use]
+    pub const fn new(weight: f64, params: P) -> Self {
+        Self { weight, params }
+    }
+}
 
 /// Joint subset selector for composable observation, action, and reward MDP terms.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1368,72 +1382,25 @@ pub struct ManagerBasedRlEnvCfg {
 }
 
 impl ManagerBasedRlEnvCfg {
-    /// Zero-mocap body-frame velocity command locomotion on flat ground for any humanoid
-    /// (`Surprise-Velocity-Flat-v0`).
+    /// Constructs an empty environment configuration skeleton with default sim/scene/action
+    /// settings and no task-specific commands, observations, rewards, or terminations.
     #[must_use]
-    pub fn velocity_flat() -> Self {
-        LocomotionVelocityEnvCfg::velocity_flat().into_env_cfg()
-    }
-
-    /// Zero-mocap wheel-legged velocity locomotion with 360-degree `sin/cos` wheel joint encoding
-    /// and upper-body floor clearance guard (`Surprise-Velocity-WheelLegged-v0`).
-    #[must_use]
-    pub fn velocity_wheel_legged() -> Self {
-        LocomotionVelocityEnvCfg::velocity_wheel_legged().into_env_cfg()
-    }
-
-    /// Zero-mocap closed-chain wheel-legged velocity locomotion for SE3 SerialLeg
-    /// (`Surprise-Velocity-SerialLeg-v0`): policy observes only encoder-equipped actuated joints
-    /// + 360-degree wheel `sin/cos`, while critic observes all joints including passive knees/couplers.
-    #[must_use]
-    pub fn velocity_serialleg() -> Self {
-        LocomotionVelocityEnvCfg::velocity_serialleg().into_env_cfg()
-    }
-
-    /// Zero-mocap rough-terrain velocity locomotion for humanoids (`Surprise-Velocity-Rough-v0`):
-    /// uses Isaac Lab-style multi-tile curriculum heightfield + asymmetric `HeightScan` critic.
-    #[must_use]
-    pub fn velocity_rough() -> Self {
-        LocomotionVelocityEnvCfg::velocity_rough().into_env_cfg()
-    }
-
-    #[must_use]
-    pub fn stairs_perceptive() -> Self {
-        LocomotionVelocityEnvCfg::stairs_perceptive().into_env_cfg()
-    }
-
-    /// Zero-mocap rough-terrain closed-chain velocity locomotion for SE3 SerialLeg
-    /// (`Surprise-Velocity-SerialLeg-Rough-v0`): blind proprioceptive policy +
-    /// asymmetric `HeightScan` critic across random cobbles, waves, 14° slopes, and bumps.
-    #[must_use]
-    pub fn velocity_serialleg_rough() -> Self {
-        LocomotionVelocityEnvCfg::velocity_serialleg_rough().into_env_cfg()
-    }
-
-    /// Zero-TO differentiable jumping + locomotion for SE3 SerialLeg (`Surprise-Jump-SerialLeg-v0`).
-    #[must_use]
-    pub fn jump_serialleg() -> Self {
-        LocomotionVelocityEnvCfg::jump_serialleg().into_env_cfg()
-    }
-
-    /// Zero-TO rough-terrain running + jumping for SE3 SerialLeg (`Surprise-Jump-SerialLeg-Rough-v0`).
-    #[must_use]
-    pub fn jump_serialleg_rough() -> Self {
-        LocomotionVelocityEnvCfg::jump_serialleg_rough().into_env_cfg()
-    }
-
-    /// Command-free upright stand-up & balance recovery task for SE3 SerialLeg
-    /// (`Surprise-StandUp-SerialLeg-v0`).
-    #[must_use]
-    pub fn standup_serialleg() -> Self {
-        LocomotionVelocityEnvCfg::standup_serialleg().into_env_cfg()
-    }
-
-    /// Isaac Lab / `mjlab` sim-to-real RMA locomotion showcase for SE3 SerialLeg
-    /// (`Surprise-Locomotion-SerialLeg-Rma-v0`).
-    #[must_use]
-    pub fn locomotion_serialleg_rma() -> Self {
-        LocomotionVelocityEnvCfg::locomotion_serialleg_rma().into_env_cfg()
+    pub fn empty(task_id: impl Into<String>) -> Self {
+        Self {
+            task_id: task_id.into(),
+            sim: SimCfg::default(),
+            scene: InteractiveSceneCfg::default(),
+            terrain: TerrainCfg::Plane,
+            actions: ActionManagerCfg::model_default(),
+            sensors: SensorManagerCfg::default(),
+            commands: CommandManagerCfg::default(),
+            observations: ObservationManagerCfg::default(),
+            events: EventManagerCfg::default(),
+            rewards: RewardManagerCfg::default(),
+            terminations: TerminationManagerCfg::default(),
+            curriculum: CurriculumManagerCfg::default(),
+            metrics: MetricsManagerCfg::default(),
+        }
     }
 
     /// Transform a training env config into a clean evaluation / playback config (`play = true`),
@@ -1843,9 +1810,45 @@ mod tests {
     use crate::managers::curriculum_cfg::{CurriculumTermCfg, RewardStage};
     use crate::sensors::SensorTermCfg;
 
+    fn minimal_env_cfg() -> ManagerBasedRlEnvCfg {
+        let mut cfg = ManagerBasedRlEnvCfg::empty("test_env");
+        cfg.sensors.sensors.push(SensorTermCfg {
+            name: "imu".into(),
+            kind: SensorKind::Imu {
+                body_name: None,
+                lin_acc_noise: 0.0,
+                ang_vel_noise: 0.0,
+                lin_acc_bias: 0.0,
+                ang_vel_bias: 0.0,
+                delay_steps: 0,
+            },
+        });
+        cfg.commands.terms.push(mdp::commands::null("null"));
+        cfg.observations.groups.push(ObsGroupCfg {
+            name: "policy".into(),
+            history_len: 1,
+            enable_corruption: false,
+            terms: vec![mdp::observations::projected_gravity("g")],
+        });
+        cfg.observations.groups.push(ObsGroupCfg {
+            name: "critic".into(),
+            history_len: 1,
+            enable_corruption: false,
+            terms: vec![mdp::observations::projected_gravity("g")],
+        });
+        cfg.rewards
+            .terms
+            .push(mdp::rewards::action_rate_l2("action_rate", -0.01));
+        cfg.terminations
+            .terms
+            .push(mdp::terminations::time_out("time_out", None));
+        cfg.validate().expect("minimal test cfg valid");
+        cfg
+    }
+
     #[test]
     fn env_validate_cross_checks_curriculum_and_named_sensors() {
-        let mut bad_sched = ManagerBasedRlEnvCfg::velocity_flat();
+        let mut bad_sched = minimal_env_cfg();
         bad_sched.curriculum.upsert(CurriculumTermCfg {
             name: "bad_sched".into(),
             term: CurriculumTerm::RewardWeightSchedule {
@@ -1864,7 +1867,7 @@ mod tests {
             })
         ));
 
-        let mut wrong_kind = ManagerBasedRlEnvCfg::velocity_flat();
+        let mut wrong_kind = minimal_env_cfg();
         wrong_kind
             .rewards
             .upsert(mdp::rewards::feet_slide("slide", -0.1, Some("imu".into())));
@@ -1876,7 +1879,7 @@ mod tests {
             })
         ));
 
-        let mut no_air_time = ManagerBasedRlEnvCfg::velocity_flat();
+        let mut no_air_time = minimal_env_cfg();
         no_air_time.sensors.upsert(SensorTermCfg {
             name: "contact_no_air".into(),
             kind: SensorKind::Contact {

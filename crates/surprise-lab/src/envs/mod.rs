@@ -7,7 +7,6 @@ pub mod manager_based_rl_env;
 pub mod manager_based_rl_env_cfg;
 pub mod mdp;
 pub mod vec_env;
-pub mod velocity_env_cfg;
 
 pub use builder::{
     EnvCfgBuilder, EventManagerBuilder, ObsGroupBuilder, RewardManagerBuilder,
@@ -26,13 +25,9 @@ pub use manager_based_rl_env_cfg::{
     JointMask, ManagerBasedRlEnvCfg, ObsGroupCfg, ObsTermCfg, ObservationManagerCfg,
     PhysicsRandomizationParams, PushEventSpec, PushGate, ResetRandomizationParams,
     RewardManagerCfg, RewardTermCfg, SensorNoiseCfg, SimCfg, StartupRandomizationParams,
-    TerminationKind, TerminationManagerCfg, TerminationTermCfg,
+    TerminationKind, TerminationManagerCfg, TerminationTermCfg, WeightedTerm,
 };
 pub use vec_env::{
     ActionSpec, CurriculumSnapshot, DiffVecEnv, Mode, ObsBatch, ObsGroupSpec, ObsGroupsSpec,
     StepGrads, StepOutput, VecEnv,
-};
-pub use velocity_env_cfg::{
-    LocomotionCommandsCfg, LocomotionRewardsCfg, LocomotionTerminationsCfg,
-    LocomotionVelocityEnvCfg, WeightedTerm,
 };

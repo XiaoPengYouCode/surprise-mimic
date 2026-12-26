@@ -1,0 +1,41 @@
+[package]
+name = "surprise-rl"
+description = "Surprise RL: differentiable BPTT policy optimization (NablaPO), on-policy runner, rollout collector, and experiment tracking."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["linear-frames"]
+linear-frames = []
+metal = [
+    "surprise-lab/metal",
+    "surprise-random/metal",
+    "burn/metal",
+    "burn/extension",
+    "dep:burn-autodiff",
+    "dep:burn-cubecl",
+    "dep:burn-dispatch",
+    "dep:cubecl",
+]
+
+[dependencies]
+burn = { workspace = true, features = ["std", "autodiff", "store"] }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+surprise-board-sdk.workspace = true
+surprise-lab.workspace = true
+surprise-random.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+burn-autodiff = { workspace = true, optional = true }
+burn-cubecl = { workspace = true, optional = true }
+burn-dispatch = { workspace = true, optional = true }
+cubecl = { workspace = true, features = ["metal-native"], optional = true }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["flex", "rayon", "simd"] }

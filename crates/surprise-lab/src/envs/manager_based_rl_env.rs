@@ -97,6 +97,60 @@ pub trait PhysicsBackend {
     }
 }
 
+impl PhysicsBackend for Arc<surprise_engine::ForestEngine> {
+    type Tape = surprise_engine::ForestTape;
+
+    fn forward_with_dr(
+        &self,
+        state: &Physics,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+    ) -> Result<StepResult> {
+        Ok(self.as_ref().forward_with_dr(state, ctrl, domain, dr)?)
+    }
+
+    fn step_with_dr(
+        &self,
+        state: &Physics,
+        ctrl: &Tensor<2>,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+    ) -> Result<(StepResult, Self::Tape)> {
+        Ok(self.as_ref().step_with_dr(state, ctrl, domain, dr)?)
+    }
+
+    fn vjp_with_dr(
+        &self,
+        tape: &Self::Tape,
+        domain: &Domain,
+        dr: Option<&PhysicsDr>,
+        dq_out: &Tensor<2>,
+        dv_out: &Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+        Ok(self
+            .as_ref()
+            .vjp_with_dr(tape, domain, dr, dq_out, dv_out)?)
+    }
+
+    fn kinematics(
+        &self,
+        state: &Physics,
+        domain: &Domain,
+    ) -> Result<Option<surprise_engine::Kinematics>> {
+        Ok(Some(self.as_ref().kinematics(state, domain)?))
+    }
+
+    fn kinematics_vjp(
+        &self,
+        state: &Physics,
+        domain: &Domain,
+        grad: &surprise_engine::Kinematics,
+    ) -> Result<Option<(Tensor<2>, Tensor<2>)>> {
+        Ok(Some(self.as_ref().kinematics_vjp(state, domain, grad)?))
+    }
+}
+
 /// Optional runtime extensions and user hooks passed to [`ManagerBasedRlEnv::with_options`].
 #[derive(Default)]
 pub struct EnvBuildOptions {
@@ -3560,10 +3614,141 @@ mod tests {
         }
     }
 
+    fn test_velocity_flat_cfg() -> ManagerBasedRlEnvCfg {
+        use crate::envs::manager_based_rl_env_cfg::{
+            CommandManagerCfg, EventManagerCfg, JointMask, ObsGroupCfg, ObservationManagerCfg,
+            RewardManagerCfg, SimCfg, TerminationManagerCfg,
+        };
+        use crate::envs::mdp;
+        use crate::envs::mdp::commands::VelocityCommandParams;
+        use crate::managers::action_cfg::ActionManagerCfg;
+        use crate::managers::curriculum_cfg::CurriculumManagerCfg;
+        use crate::managers::metrics_cfg::MetricsManagerCfg;
+        use crate::scene::InteractiveSceneCfg;
+        use crate::sensors::SensorManagerCfg;
+        use crate::terrains::TerrainCfg;
+
+        let sim = SimCfg::default();
+        let policy_terms = vec![
+            mdp::observations::projected_gravity("projected_gravity").with_noise(0.05),
+            mdp::observations::base_ang_vel("base_ang_vel", 0.5).with_noise(0.10),
+            mdp::observations::joint_pos_rel("joint_pos", JointMask::PositionOnly).with_noise(0.01),
+            mdp::observations::joint_vel("joint_vel", 0.2, JointMask::All).with_noise(0.10),
+            mdp::observations::last_action("last_action"),
+            mdp::observations::velocity_command("velocity_command", None),
+        ];
+        let mut critic_terms = policy_terms.clone();
+        for term in &mut critic_terms {
+            term.noise = 0.0;
+        }
+        critic_terms.extend([
+            mdp::observations::base_lin_vel("base_lin_vel", 1.0),
+            mdp::observations::root_height("root_height"),
+            mdp::observations::domain_context("domain_context"),
+        ]);
+        ManagerBasedRlEnvCfg {
+            task_id: "test_velocity_flat".into(),
+            sim,
+            scene: InteractiveSceneCfg::default(),
+            terrain: TerrainCfg::Plane,
+            actions: ActionManagerCfg::model_default(),
+            sensors: SensorManagerCfg::standard_locomotion(),
+            commands: CommandManagerCfg {
+                terms: vec![mdp::commands::velocity_2d(
+                    "base_velocity",
+                    VelocityCommandParams {
+                        lin_vel_x: [-0.8, 1.2],
+                        lin_vel_y: [-0.4, 0.4],
+                        ang_vel_z: [-1.0, 1.0],
+                        resample_prob: 0.005,
+                        standing_prob: 0.15,
+                    },
+                )],
+            },
+            observations: ObservationManagerCfg {
+                enable_corruption: true,
+                groups: vec![
+                    ObsGroupCfg {
+                        name: "policy".into(),
+                        history_len: 1,
+                        enable_corruption: true,
+                        terms: policy_terms,
+                    },
+                    ObsGroupCfg {
+                        name: "critic".into(),
+                        history_len: 1,
+                        enable_corruption: false,
+                        terms: critic_terms,
+                    },
+                ],
+            },
+            events: EventManagerCfg::standard_reset_dr(),
+            rewards: RewardManagerCfg {
+                terms: vec![
+                    mdp::rewards::track_lin_vel_xy("track_lin_vel_xy", 2.0, 0.5, None),
+                    mdp::rewards::track_ang_vel_z("track_ang_vel_z", 1.0, 0.5, None),
+                    mdp::rewards::base_height_target("base_height", 1.0, 0.0, 0.15),
+                    mdp::rewards::action_rate_l2("action_rate", -0.05),
+                    mdp::rewards::joint_pos_limits("joint_limit", -2.0),
+                ],
+            },
+            terminations: TerminationManagerCfg {
+                terms: vec![
+                    mdp::terminations::time_out("time_out", Some(sim.episode_max_steps)),
+                    mdp::terminations::non_finite_state("non_finite"),
+                    mdp::terminations::base_height_below_ratio("low_root", 0.55),
+                    mdp::terminations::base_tilt_exceeds("bad_ori", 0.6),
+                ],
+            },
+            curriculum: CurriculumManagerCfg::default(),
+            metrics: MetricsManagerCfg::standard_locomotion(),
+        }
+    }
+
+    fn test_velocity_rough_cfg() -> ManagerBasedRlEnvCfg {
+        use crate::managers::curriculum_cfg::CurriculumManagerCfg;
+        use crate::terrains::TerrainCfg;
+
+        let mut cfg = test_velocity_flat_cfg();
+        cfg.task_id = "test_velocity_rough".into();
+        cfg.terrain = TerrainCfg::rough_locomotion();
+        cfg.curriculum = CurriculumManagerCfg::rough_locomotion();
+        if let Some(critic) = cfg.observations.group_mut("critic") {
+            critic.terms.push(mdp::observations::height_scan(
+                "height_scan",
+                [1.2, 0.8],
+                0.2,
+                0.75,
+                true,
+            ));
+        }
+        cfg
+    }
+
+    fn test_standup_cfg() -> ManagerBasedRlEnvCfg {
+        use crate::envs::manager_based_rl_env_cfg::{EventMode, EventTerm, EventTermCfg};
+
+        let mut cfg = test_velocity_flat_cfg();
+        cfg.task_id = "test_standup".into();
+        cfg.events.upsert(
+            EventTermCfg::new(
+                "reset_pose",
+                EventMode::Reset,
+                EventTerm::ResetPoseNoise {
+                    pos: [0.05, 0.05, 0.02],
+                    rot_axis: [0.45, 0.45, 0.40],
+                    joints: 0.0,
+                },
+            )
+            .with_preserve_on_play(true),
+        );
+        cfg
+    }
+
     #[test]
     fn manager_env_reset_step_and_vjp_match_finite_differences() -> Result<()> {
         let d = Device::flex();
-        let cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let cfg = test_velocity_flat_cfg().into_play();
         let backend = MockPhysicsBackend {
             dt: 0.02,
             vel_decay: 0.95,
@@ -3623,7 +3808,7 @@ mod tests {
             let mut probe = ManagerBasedRlEnv::new(
                 backend,
                 Model::new()?,
-                ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+                test_velocity_flat_cfg().into_play(),
                 2,
                 Mode::Eval,
                 7,
@@ -3661,7 +3846,7 @@ mod tests {
     fn manager_env_multistep_bptt_with_delay_filter_and_history_matches_fd() -> Result<()> {
         let d = Device::flex();
         let make_cfg = || {
-            let mut cfg = with_history_lens(ManagerBasedRlEnvCfg::velocity_flat().into_play(), 3);
+            let mut cfg = with_history_lens(test_velocity_flat_cfg().into_play(), 3);
             cfg.actions.delay = ActionDelayCfg::fixed(1);
             cfg.actions.filter = ActionFilterCfg { alpha: 0.6 };
             cfg
@@ -3801,7 +3986,7 @@ mod tests {
         let mut env = ManagerBasedRlEnv::new(
             backend,
             Model::new()?,
-            ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+            test_velocity_flat_cfg().into_play(),
             2,
             Mode::Eval,
             53,
@@ -3892,7 +4077,7 @@ mod tests {
     fn torque_l2_with_delay_filter_step_vjp_matches_finite_differences() -> Result<()> {
         let d = Device::flex();
         let make_cfg = || {
-            let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+            let mut cfg = test_velocity_flat_cfg().into_play();
             cfg.actions.delay = ActionDelayCfg::fixed(1);
             cfg.actions.filter = ActionFilterCfg { alpha: 0.5 };
             cfg.rewards.terms = vec![
@@ -3976,7 +4161,7 @@ mod tests {
     fn manager_env_imu_and_sensor_height_scan_bptt_matches_fd() -> Result<()> {
         let d = Device::flex();
         let make_cfg = || {
-            let mut cfg = ManagerBasedRlEnvCfg::velocity_rough().into_play();
+            let mut cfg = test_velocity_rough_cfg().into_play();
             cfg.sensors = SensorManagerCfg {
                 sensors: vec![
                     SensorTermCfg {
@@ -4153,7 +4338,7 @@ mod tests {
     #[test]
     fn step_diff_rejects_delayed_imu_instead_of_silently_detaching() -> Result<()> {
         let d = Device::flex();
-        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let mut cfg = test_velocity_flat_cfg().into_play();
         cfg.sensors = SensorManagerCfg {
             sensors: vec![SensorTermCfg {
                 name: "delayed_imu".into(),
@@ -4204,7 +4389,7 @@ mod tests {
         let standup = ManagerBasedRlEnv::new(
             backend,
             Model::from_spec(&synthetic_serialleg_spec(true))?,
-            ManagerBasedRlEnvCfg::standup_serialleg().into_play(),
+            test_standup_cfg().into_play(),
             8,
             Mode::Eval,
             707,
@@ -4235,7 +4420,7 @@ mod tests {
         let vel = ManagerBasedRlEnv::new(
             backend,
             Model::new()?,
-            ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+            test_velocity_flat_cfg().into_play(),
             4,
             Mode::Eval,
             707,
@@ -4261,7 +4446,7 @@ mod tests {
     fn startup_events_preserve_friction_com_bias_and_physics_dr_across_masked_resets() -> Result<()>
     {
         let d = Device::flex();
-        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat();
+        let mut cfg = test_velocity_flat_cfg();
         cfg.events.upsert(EventTermCfg {
             name: "foot_friction".into(),
             mode: EventMode::Startup,
@@ -4476,7 +4661,7 @@ mod tests {
         let mut env = ManagerBasedRlEnv::with_options(
             backend,
             Model::new()?,
-            ManagerBasedRlEnvCfg::velocity_flat().into_play(),
+            test_velocity_flat_cfg().into_play(),
             2,
             Mode::Eval,
             101,
@@ -4512,7 +4697,7 @@ mod tests {
     #[test]
     fn eval_mode_masks_dead_and_nan_worlds_from_drain_metrics() -> Result<()> {
         let d = Device::flex();
-        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let mut cfg = test_velocity_flat_cfg().into_play();
         cfg.metrics.upsert(MetricTermCfg {
             name: "jump".into(),
             kind: MetricKind::JumpStats,
@@ -4634,7 +4819,7 @@ mod tests {
     #[test]
     fn prepare_reset_pool_aligns_obs_with_curriculum_tiles() -> Result<()> {
         let d = Device::flex();
-        let cfg = ManagerBasedRlEnvCfg::velocity_rough().into_play();
+        let cfg = test_velocity_rough_cfg().into_play();
         let backend = MockPhysicsBackend {
             dt: 0.02,
             vel_decay: 0.95,
@@ -4962,7 +5147,7 @@ mod tests {
             fk_vjp_calls: Arc::clone(&fk_vjp_calls),
         };
 
-        let mut cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let mut cfg = test_velocity_flat_cfg().into_play();
         cfg.commands.terms = vec![crate::envs::CommandTermCfg::new(
             "pose_cmd",
             "test::pose_override_splice",
@@ -5046,7 +5231,7 @@ mod tests {
     #[test]
     fn skip_rewards_returns_zero_rewards_with_identical_terminations() -> Result<()> {
         let d = Device::flex();
-        let cfg = ManagerBasedRlEnvCfg::velocity_flat().into_play();
+        let cfg = test_velocity_flat_cfg().into_play();
         let mut full_env = ManagerBasedRlEnv::new(
             MockPhysicsBackend {
                 dt: 0.02,

@@ -1,0 +1,43 @@
+[package]
+name = "surprise-tasks"
+description = "Surprise Tasks: all concrete RL task definitions (locomotion, stairs, jump, stand-up, RMA, and motion tracking), unified task registry, and task workflows."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["linear-frames"]
+linear-frames = ["surprise-rl/linear-frames"]
+metal = [
+    "surprise-lab/metal",
+    "surprise-rl/metal",
+    "surprise-random/metal",
+    "burn/metal",
+    "burn/autodiff",
+]
+mujoco = ["surprise-lab/mujoco", "surprise-model/mujoco"]
+
+[dependencies]
+burn = { workspace = true, features = ["std", "autodiff", "store"] }
+nalgebra = { workspace = true, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+surprise-engine.workspace = true
+surprise-lab.workspace = true
+surprise-layout.workspace = true
+surprise-model.workspace = true
+surprise-random.workspace = true
+surprise-rl.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+surprise-lab = { workspace = true, features = ["metal"] }
+surprise-rl = { workspace = true, features = ["metal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+burn = { workspace = true, features = ["autotune"] }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["std", "flex", "autodiff"] }
+tempfile.workspace = true

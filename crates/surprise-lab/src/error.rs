@@ -80,6 +80,15 @@ pub enum Error {
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Engine(#[from] surprise_engine::Error),
+
+    #[error(transparent)]
+    Model(#[from] surprise_model::Error),
+
+    #[error(transparent)]
+    Layout(#[from] surprise_layout::LayoutError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

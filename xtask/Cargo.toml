@@ -7,8 +7,14 @@ publish = false
 
 [features]
 default = ["linear-frames"]
-linear-frames = ["surprise-train/linear-frames"]
-mujoco = ["surprise-train/mujoco"]
+linear-frames = ["surprise-tasks/linear-frames", "surprise-rl/linear-frames"]
+mujoco = ["surprise-tasks/mujoco", "surprise-model/mujoco"]
 
 [dependencies]
-surprise-train.workspace = true
+serde_json.workspace = true
+surprise-codegen.workspace = true
+surprise-lab.workspace = true
+surprise-layout.workspace = true
+surprise-model.workspace = true
+surprise-rl.workspace = true
+surprise-tasks.workspace = true

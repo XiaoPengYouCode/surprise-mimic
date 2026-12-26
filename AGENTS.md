@@ -9,21 +9,19 @@
 - **Check**: `cargo check --locked --workspace --all-targets`
 - **Tests**:
   - Full workspace (CI): `cargo test --locked --workspace`
-  - Fast targeted run: `cargo test -p <crate> --lib <test_filter>` (note `bptt_collector_*` tests in `surprise-train` take ~90 s in dev profile)
-  - Fused Metal parity: `cargo test -p surprise-mimic --lib fused_metal`
+  - Fast targeted run: `cargo test -p <crate> --lib <test_filter>` (note `bptt_collector_*` tests take ~90 s in dev profile)
+  - Fused Metal parity: `cargo test -p surprise-tasks --lib fused_metal`
 
 ## Repo Layout & Ownership
-- `crates/surprise-mimic`: Motion-tracking plugin, `TrackingEnvCfg`, `mimic::*` MDP terms, presets (`Surprise-Mimic-*`).
-- `crates/surprise-lab`: `ManagerBasedRlEnv`, managers, `TermRegistry`, built-in `lab::*` terms, locomotion tasks.
+- `crates/surprise-tasks`: All concrete RL tasks (`velocity/` locomotion/stairs/jump/standup/RMA presets + `tracking/` motion-tracking plugin, `TrackingEnvCfg`, `mimic::*` MDP terms), unified task registry, evaluation, and rollout recording.
+- `crates/surprise-rl`: NablaPO Burn actor/critic networks, BPTT action-target regression, Burnpack checkpoints, `OnPolicyRunner`, `BpttRolloutCollector`, and `RunnerCfg`.
+- `crates/surprise-lab`: `ManagerBasedRlEnv`, managers, `TermRegistry`, built-in `lab::*` terms, runtime assembly (`ForestEngine` `PhysicsBackend`), and procedural terrain.
 - `crates/surprise-engine`: CubeCL Metal differentiable physics (`ForestEngine`) and fused tracking reward/obs kernels.
-- `crates/surprise-po`: Burn actor/critic networks, BPTT action-target regression, Burnpack checkpoints.
-- `crates/surprise-train`: On-policy runner, task registry, evaluation, rollout recording.
 - `configs/robots/<id>.toml`: Per-robot actuator/PD/tracked-body profiles.
-- `docs/architecture/manager-based-task-runner.md`: Architecture reference.
 
 ## Project-Specific Quirks
 - **Metal required for sim/train/eval**: `ForestEngine` runs on Apple Silicon Metal (macOS). Prefix unattended training runs with `caffeinate -dims`.
-- **Fused reward/obs parity**: Reward and observation math in `crates/surprise-mimic/src/mdp/` has fused Metal counterparts in `crates/surprise-engine`. Whenever you change tracking reward/obs math, keep both paths aligned and verify with `cargo test -p surprise-mimic --lib fused_metal`.
+- **Fused reward/obs parity**: Reward and observation math in `crates/surprise-tasks/src/tracking/mdp/` has fused Metal counterparts in `crates/surprise-engine`. Whenever you change tracking reward/obs math, keep both paths aligned and verify with `cargo test -p surprise-tasks --lib fused_metal`.
 - **Pinned CubeCL patch**: `Cargo.toml` pins `cubecl*` via `[patch.crates-io]` for Metal BF16-to-FP32 accumulation. Do not unpin or bump `burn`/`cubecl` versions without explicit approval and full parity testing.
 - **Preprocessed 50 Hz `.npz` motion format**: `MotionLibrary::load_for_model` only loads preprocessed **50 Hz `wxyz` `.npz`** clips (recursively discovering subdirectories such as `lafan1/`, `omnixtreme/`, `stand_balance/`). Each `.npz` contains `qpos` (`[T, 7 + nj]` float32/float64, `[px, py, pz, qw, qx, qy, qz, j_0..j_{nj-1}]`, matching `runs/models/<id>.json` joint order) and optional `fps = 50` / `dt = 0.02`. Convert legacy 30 Hz `xyzw` CSVs offline via `python3 tools/convert_csv_to_npz.py <in_dir> <out_dir>`.
 - **Rollout videos**: Follow `.agents/rules/rollout-video-style.md` (full-clip `cargo x record --follow`, 1.5–2.0 s live-physics tail, studio render via `../surprise-mimic-render`).

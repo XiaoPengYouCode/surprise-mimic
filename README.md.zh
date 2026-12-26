@@ -28,7 +28,6 @@ px, py, pz, qx, qy, qz, qw, j_0, ..., j_{nu-1}
 
 - 根姿态四元数采用 `xyzw` 顺序。
 - 关节列 `j_0 .. j_{nu-1}` 必须严格按 `runs/models/<id>.json` 中的执行器关节顺序排列。
-- 40 条 LAFAN1 标准动作的文件名清单见 [`crates/surprise-mimic/assets/lafan1_g1.txt`](crates/surprise-mimic/assets/lafan1_g1.txt)。
 
 外部 GMR 重定向流程：
 
@@ -57,7 +56,7 @@ cargo x train \
 
 训练一轮后，`logs/ckpt/YYYYMMDD_HHMMSS/` 中会生成 `training.jsonl` 和 `model_0.bpk`。目录名取自本次训练启动时的本地时间，可用 `--output DIR` 更改根目录。将 `g1` 替换为 `rp1`、`rpo`、`dr02_std`、`dr02_pro`、`a3` 或 `pm01` 及其对应的模型、TOML 配置和 `runs/data_gmr_<id>` 目录即可训练其他机型。
 
-完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步，策略回归每步使用 16,384 条样本。长时间无人值守训练建议在命令前加 `caffeinate -dims`，防止 macOS 熄屏导致 Metal GPU 降频。[LAFAN1 配置](crates/surprise-train/assets/lafan1.toml)
+完整训练可省略 `--worlds`、`--horizon`、`--regression-rows` 和 `--until-update`。默认运行 24,000 轮，每轮并行推进 2,048 个环境，每个环境推进 64 个控制步，策略回归每步使用 16,384 条样本。长时间无人值守训练建议在命令前加 `caffeinate -dims`，防止 macOS 熄屏导致 Metal GPU 降频。[LAFAN1 配置](crates/surprise-tasks/assets/lafan1.toml)
 
 默认启用 `half-width` 和 `linear-frames`。actor 隐藏层宽度为 [1024, 512, 256, 128]。`linear-frames` 在参考序列和传感器历史中保留第 0、3、6、9 帧，将分段线性插值折入首层权重，直接训练四个采样点对应的矩阵。恢复训练、评估或录制轨迹时使用相同的 feature。
 
@@ -91,10 +90,9 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 
 | Crate | 职责 |
 | --- | --- |
-| [`surprise-lab`](crates/surprise-lab) | 统一管理器架构 RL 环境（`ManagerBasedRlEnv`）、9 个并行运行时管理器、`TermRegistry`、内置 `mdp::*` 项与程序化地形 |
-| [`surprise-mimic`](crates/surprise-mimic) | 动作跟踪任务插件（`MotionCommand`、`mimic::*` MDP 项、`MotionLibrary`、ONNX 基础控制器与 `Surprise-Mimic-*` 预设） |
-| [`surprise-train`](crates/surprise-train) | 统一在策略 BPTT 训练器、任务注册表、模型导出、检查点、评估和轨迹录制 |
-| [`surprise-po`](crates/surprise-po) | Burn 策略与价值网络（`MimicDualStream`、`FeedForward`、`Recurrent`）、动作目标回归和 Burnpack 权重 |
+| [`surprise-tasks`](crates/surprise-tasks) | 所有具体 RL 任务（`LocomotionVelocityEnvCfg` 运动预设与动作跟踪 `TrackingEnvCfg`/`MotionCommand`/`mimic::*` MDP 项/`MotionLibrary`/ONNX 基础控制器）、统一任务注册表、评估与轨迹录制 |
+| [`surprise-rl`](crates/surprise-rl) | NablaPO Burn 策略与价值网络（`MimicDualStream`、`FeedForward`、`Recurrent`）、动作目标回归、Burnpack 权重与通用 `OnPolicyRunner` / `BpttRolloutCollector` |
+| [`surprise-lab`](crates/surprise-lab) | 统一管理器架构 RL 环境（`ManagerBasedRlEnv`）、9 个并行运行时管理器、`TermRegistry`、内置 `mdp::*` 项、运行时装配与程序化地形 |
 | [`surprise-engine`](crates/surprise-engine) | 多机器人可微 CubeCL Metal 物理求解器（`ForestEngine`）与通用运动学 |
 | [`surprise-model`](crates/surprise-model) | 通用 `EngineModel`、MuJoCo MJCF/URDF 导入、能力检查、ONNX 加载器与 TOML 机器人配置 |
 | [`surprise-layout`](crates/surprise-layout) | 铰接树拓扑、常量缓冲布局与稀疏 Cholesky 调度 |

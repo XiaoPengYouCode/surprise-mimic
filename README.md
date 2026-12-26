@@ -28,7 +28,6 @@ px, py, pz, qx, qy, qz, qw, j_0, ..., j_{nu-1}
 
 - Root orientation uses `xyzw` quaternion order.
 - Joint columns `j_0 .. j_{nu-1}` must follow the exact actuator joint order of `runs/models/<id>.json`.
-- For the 40-clip LAFAN1 benchmark, match the filenames listed in [`crates/surprise-mimic/assets/lafan1_g1.txt`](crates/surprise-mimic/assets/lafan1_g1.txt).
 
 Outline of the external GMR pipeline:
 
@@ -57,7 +56,7 @@ cargo x train \
 
 After one update, look for `training.jsonl` and `model_0.bpk` in `logs/ckpt/YYYYMMDD_HHMMSS/`. The timestamp is the local time at training startup. Set `--output DIR` to use a root other than `logs`. Swap `g1` for any other configured robot (`rp1`, `rpo`, `dr02_std`, `dr02_pro`, `a3`, `pm01`) with its matching model, TOML profile, and `runs/data_gmr_<id>` directory.
 
-For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. For unattended macOS runs, prefix the command with `caffeinate -dims` to prevent display sleep from throttling Metal GPU clocks. [LAFAN1 configuration](crates/surprise-train/assets/lafan1.toml)
+For a full run, omit `--worlds`, `--horizon`, `--regression-rows`, and `--until-update`. The defaults are 2,048 environments, 64 control steps per rollout window, 16,384 samples per actor regression step, and 24,000 updates. For unattended macOS runs, prefix the command with `caffeinate -dims` to prevent display sleep from throttling Metal GPU clocks. [LAFAN1 configuration](crates/surprise-tasks/assets/lafan1.toml)
 
 `linear-frames` is enabled by default. The actor hidden widths are `[2048, 1024, 512, 256]`. The policy uses frames 0, 3, 6 and 9 of the ten-frame reference and sensor histories. It folds piecewise-linear interpolation into the first-layer weights and trains the four-knot matrices directly. Use the same features to resume, evaluate or record a training checkpoint.
 
@@ -91,10 +90,9 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 
 | Crate | Responsibility |
 | --- | --- |
-| [`surprise-lab`](crates/surprise-lab) | Unified manager-based RL environment (`ManagerBasedRlEnv`), typed task configs (`LocomotionVelocityEnvCfg`), 9 peer runtime managers, `TermRegistry`, built-in `mdp::*` terms, and procedural terrain |
-| [`surprise-mimic`](crates/surprise-mimic) | Motion-tracking task plugin (`TrackingEnvCfg`, `MotionCommand`, `mimic::*` MDP terms, `MotionLibrary`, ONNX base controller, and `Surprise-Mimic-*` presets) |
-| [`surprise-train`](crates/surprise-train) | Unified on-policy BPTT runner, task registry, model export, checkpoints, evaluation, and rollout recording |
-| [`surprise-po`](crates/surprise-po) | Burn actor/critic networks (`MimicDualStream`, `FeedForward`, `Recurrent`), action-target regression, and Burnpack checkpoints |
+| [`surprise-tasks`](crates/surprise-tasks) | All concrete RL tasks (`LocomotionVelocityEnvCfg` presets, motion-tracking `TrackingEnvCfg`, `MotionCommand`, `mimic::*` MDP terms, `MotionLibrary`, ONNX base controller), unified task registry, evaluation, and rollout recording |
+| [`surprise-rl`](crates/surprise-rl) | NablaPO Burn actor/critic networks (`MimicDualStream`, `FeedForward`, `Recurrent`), action-target regression, Burnpack checkpoints, and generic `OnPolicyRunner` / `BpttRolloutCollector` |
+| [`surprise-lab`](crates/surprise-lab) | Unified manager-based RL environment (`ManagerBasedRlEnv`), 9 peer runtime managers, `TermRegistry`, built-in `mdp::*` terms, runtime assembly, and procedural terrain |
 | [`surprise-engine`](crates/surprise-engine) | Multi-robot differentiable CubeCL Metal physics solver (`ForestEngine`) and generic kinematics |
 | [`surprise-model`](crates/surprise-model) | Canonical `EngineModel`, MuJoCo MJCF/URDF importer, capability checks, ONNX loader, and TOML robot profiles |
 | [`surprise-layout`](crates/surprise-layout) | Articulated tree topology, constant buffer layouts, and sparse Cholesky schedules |

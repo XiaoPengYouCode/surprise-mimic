@@ -8,6 +8,7 @@ description = "Surprise Lab: Isaac Lab-inspired manager-based differentiable RL 
 
 [features]
 metal = ["surprise-random/metal", "burn/metal", "burn/autodiff"]
+mujoco = ["surprise-model/mujoco"]
 
 [dependencies]
 burn = { workspace = true, features = ["autodiff", "std"] }

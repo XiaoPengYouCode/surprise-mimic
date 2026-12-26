@@ -5660,22 +5660,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "surprise-mimic"
-version = "0.1.0"
-dependencies = [
- "burn",
- "nalgebra",
- "serde",
- "serde_json",
- "surprise-engine",
- "surprise-lab",
- "surprise-layout",
- "surprise-model",
- "surprise-random",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "surprise-model"
 version = "0.1.0"
 dependencies = [
@@ -5685,21 +5669,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml",
-]
-
-[[package]]
-name = "surprise-po"
-version = "0.1.0"
-dependencies = [
- "burn",
- "burn-autodiff",
- "burn-cubecl",
- "burn-dispatch",
- "cubecl",
- "serde",
- "surprise-random",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5714,22 +5683,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "surprise-train"
+name = "surprise-rl"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-autodiff",
+ "burn-cubecl",
+ "burn-dispatch",
  "chrono",
+ "cubecl",
  "serde",
  "serde_json",
  "surprise-board-sdk",
- "surprise-codegen",
+ "surprise-lab",
+ "surprise-random",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "surprise-tasks"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "nalgebra",
+ "serde",
+ "serde_json",
  "surprise-engine",
  "surprise-lab",
  "surprise-layout",
- "surprise-mimic",
  "surprise-model",
- "surprise-po",
  "surprise-random",
+ "surprise-rl",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -7274,7 +7259,13 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
- "surprise-train",
+ "serde_json",
+ "surprise-codegen",
+ "surprise-lab",
+ "surprise-layout",
+ "surprise-model",
+ "surprise-rl",
+ "surprise-tasks",
 ]
 
 [[package]]
