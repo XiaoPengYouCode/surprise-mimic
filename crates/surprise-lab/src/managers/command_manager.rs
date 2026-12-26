@@ -87,6 +87,32 @@ pub trait CommandTerm: Send + Sync {
         self.step(done, mode, scale, key, device)
     }
 
+    /// Synchronizes command-owned world-frame references (e.g., integrated heading / carrot anchor)
+    /// against the freshly reset robot pose `qpos` (`mask == None` syncs all worlds).
+    fn sync_post_reset(
+        &mut self,
+        _qpos: &Tensor<2>,
+        _mask: Option<&Tensor<1, Bool>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Advances command state by one control step with post-step robot pose `qpos` and `dt`.
+    #[allow(clippy::too_many_arguments)]
+    fn step_with_state(
+        &mut self,
+        done: &Tensor<1, Bool>,
+        mode: Mode,
+        scale: f32,
+        key: Key,
+        device: &Device,
+        peer_commands: &BTreeMap<String, Tensor<2>>,
+        _qpos: &Tensor<2>,
+        _dt: f64,
+    ) -> Result<()> {
+        self.step_with_commands(done, mode, scale, key, device, peer_commands)
+    }
+
     /// Captures an opaque snapshot of the term's current state.
     fn snapshot(&self) -> CommandSnapshot;
 
@@ -295,6 +321,18 @@ impl CommandManager {
         Ok(pose_override)
     }
 
+    /// Synchronizes world-frame command references against `qpos` after a full or masked reset.
+    pub fn sync_post_reset(
+        &mut self,
+        qpos: &Tensor<2>,
+        mask: Option<&Tensor<1, Bool>>,
+    ) -> Result<()> {
+        for term in self.terms.values_mut() {
+            term.sync_post_reset(qpos, mask)?;
+        }
+        Ok(())
+    }
+
     /// Advances every registered command term by one control step.
     pub fn step(
         &mut self,
@@ -312,6 +350,39 @@ impl CommandManager {
         for (idx, term) in self.terms.values_mut().enumerate() {
             let term_key = key.child(u32::try_from(idx)?);
             term.step_with_commands(done, mode, scale, term_key, device, &peer_commands)?;
+        }
+        Ok(())
+    }
+
+    /// Advances every registered command term by one control step with post-step `qpos` and `dt`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_state(
+        &mut self,
+        done: &Tensor<1, Bool>,
+        mode: Mode,
+        scale: f32,
+        key: Key,
+        device: &Device,
+        qpos: &Tensor<2>,
+        dt: f64,
+    ) -> Result<()> {
+        let peer_commands: BTreeMap<String, Tensor<2>> = self
+            .terms
+            .iter()
+            .filter_map(|(name, term)| term.command_tensor().map(|t| (name.clone(), t)))
+            .collect();
+        for (idx, term) in self.terms.values_mut().enumerate() {
+            let term_key = key.child(u32::try_from(idx)?);
+            term.step_with_state(
+                done,
+                mode,
+                scale,
+                term_key,
+                device,
+                &peer_commands,
+                qpos,
+                dt,
+            )?;
         }
         Ok(())
     }

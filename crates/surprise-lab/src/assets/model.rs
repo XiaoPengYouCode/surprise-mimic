@@ -39,6 +39,8 @@ pub struct Model {
     pub velocity_step_delta: Option<f64>,
     /// Upper-body / torso collision primitives checked for unwanted floor contact.
     pub clearance_boxes: Vec<ClearanceBox>,
+    /// Non-foot lower-limb collision capsules (`leads_to_foot` links).
+    limb_capsules: Vec<FootCapsule>,
     /// Geometric height ratio relative to a full-scale humanoid (`1.0` for G1, `~0.18` for Beni).
     pub height_scale: f64,
     /// For each policy action `a in 0..num_actions`, the 0-based joint index it drives.
@@ -201,6 +203,7 @@ impl Model {
             position_step_delta: spec.position_step_delta,
             velocity_step_delta: spec.velocity_step_delta,
             clearance_boxes: spec.clearance_boxes.clone(),
+            limb_capsules: spec.limb_capsules.clone(),
             height_scale: 1.0,
             actuated_joint_indices,
             actuator_slots,
@@ -326,6 +329,12 @@ impl Model {
     #[must_use]
     pub fn feet(&self) -> &[FootCapsule] {
         &self.feet
+    }
+
+    /// Non-foot lower-limb collision capsules (`leads_to_foot` links: shins, knees, thighs, hips).
+    #[must_use]
+    pub fn limb_capsules(&self) -> &[FootCapsule] {
+        &self.limb_capsules
     }
 
     pub fn foot_min(&self, q: &[f64]) -> f64 {

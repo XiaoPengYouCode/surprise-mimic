@@ -19,6 +19,14 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 use surprise_random::Key;
 
+/// Thread-safe cache of detached, non-autodiff per-step intermediates (terrain lookups,
+/// sole-edge cut-off grids, winning 3D obstacle columns) computed during `step_diff` and reused
+/// verbatim during `step_vjp` so backward replay skips redundant detached terrain queries.
+#[derive(Clone, Default)]
+pub struct DetachedStepCache {
+    entries: std::collections::BTreeMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+}
+
 /// Batched rigid-body forward kinematics tensors produced by `ForestEngine::kinematics`
 /// or injected as autodiff leaves during `step_vjp` / `obs_vjp`.
 #[derive(Clone)]
@@ -131,6 +139,7 @@ pub struct EnvView<'a> {
     burn_bodies_cache: OnceCell<Tensor<3>>,
     step_cache:
         std::cell::RefCell<std::collections::BTreeMap<std::any::TypeId, Box<dyn std::any::Any>>>,
+    detached_cache: std::cell::RefCell<DetachedStepCache>,
 }
 
 impl<'a> EnvView<'a> {
@@ -182,6 +191,7 @@ impl<'a> EnvView<'a> {
             raw_fk_cache: OnceCell::new(),
             burn_bodies_cache: OnceCell::new(),
             step_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            detached_cache: std::cell::RefCell::new(DetachedStepCache::default()),
         }
     }
 
@@ -190,6 +200,46 @@ impl<'a> EnvView<'a> {
     pub fn with_post_step(mut self, is_post_step: bool) -> Self {
         self.is_post_step = is_post_step;
         self
+    }
+
+    /// Attaches a pre-populated [`DetachedStepCache`] (for example from `step_diff`'s tape
+    /// into `step_vjp`'s reward view) so detached terrain intermediates are reused verbatim.
+    #[must_use]
+    pub fn with_detached_cache(mut self, cache: DetachedStepCache) -> Self {
+        self.detached_cache = std::cell::RefCell::new(cache);
+        self
+    }
+
+    /// Extracts all detached intermediates cached on this view so the caller can store them
+    /// in a BPTT tape and pass them back into `step_vjp`.
+    #[must_use]
+    pub fn take_detached_cache(&mut self) -> DetachedStepCache {
+        std::mem::take(self.detached_cache.get_mut())
+    }
+
+    /// Lazily computes and caches a detached, non-autodiff step-scoped intermediate so both
+    /// independent terms on this step and the subsequent `step_vjp` replay share one evaluation.
+    ///
+    /// Callers must only store detached (`without_autodiff`) tensors in `T`.
+    pub fn get_or_try_detached_cache<T: Clone + Send + Sync + 'static, F>(
+        &self,
+        init: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let tid = std::any::TypeId::of::<T>();
+        if let Some(existing) = self.detached_cache.borrow().entries.get(&tid)
+            && let Some(val) = existing.downcast_ref::<T>()
+        {
+            return Ok(val.clone());
+        }
+        let val = init()?;
+        self.detached_cache
+            .borrow_mut()
+            .entries
+            .insert(tid, Arc::new(val.clone()));
+        Ok(val)
     }
 
     /// Lazily computes and caches any plugin-defined step-scoped intermediate on this [`EnvView`],

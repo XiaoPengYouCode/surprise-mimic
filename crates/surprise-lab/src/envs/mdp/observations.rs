@@ -1126,9 +1126,11 @@ pub(crate) fn register_terms() {
                                 consumer: FUNC_RAY_CASTER_HEIGHT_SCAN,
                             }
                         })?;
-                        let pos_z = part(&rc.pos_w, 2, 1);
-                        let hits_z = part(&rc.ray_hits_w, 2, 1).squeeze_dim::<2>(2);
-                        Ok(pos_z - hits_z - offset)
+                        let pos_z = part(&rc.pos_w, 2, 1).detach();
+                        let root_z = part(&view.next.qpos, 2, 1);
+                        let live_pos_z = pos_z + (root_z.clone() - root_z.detach());
+                        let hits_z = part(&rc.ray_hits_w, 2, 1).squeeze_dim::<2>(2).detach();
+                        Ok(live_pos_z - hits_z - offset)
                     }),
                     dim,
                 ))
@@ -1274,4 +1276,168 @@ pub(crate) fn register_terms() {
             needs_kinematics: false,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::model::Model;
+    use crate::envs::env_state::EnvState;
+    use crate::envs::env_view::EnvView;
+    use crate::envs::vec_env::Mode;
+    use crate::managers::action_cfg::ActionManagerCfg;
+    use crate::managers::action_manager::ActionManager;
+    use crate::managers::command_manager::CommandManager;
+    use crate::managers::term_registry::{CompileContext, compile_obs_term};
+    use crate::sensors::{
+        GridOrdering, GridPatternCfg, OffsetCfg, RayAlignment, RayCasterCfg, RayCasterData,
+        RayCasterTarget, RayPatternCfg, SensorManager, SensorManagerCfg, SensorReadings,
+    };
+    use crate::utils::geometry::Kinematics;
+    use burn::tensor::{Device, Tensor, TensorData};
+    use std::collections::BTreeMap;
+    use surprise_random::Key;
+
+    #[test]
+    fn ray_caster_height_scan_propagates_root_z_grad_and_detaches_hits() -> Result<()> {
+        let d = Device::flex();
+        let model = Model::new()?;
+        let dt = 0.02_f64;
+        let nj = model.joints();
+        let nq = model.qpos();
+        let nv = model.qvel();
+
+        let sensor_cfg = SensorManagerCfg::default().ray_caster(
+            "terrain_scan",
+            RayCasterCfg {
+                body_name: None,
+                camera_name: None,
+                offset: OffsetCfg::default(),
+                ray_alignment: RayAlignment::Yaw,
+                pattern: RayPatternCfg::Grid(GridPatternCfg {
+                    resolution: 0.2,
+                    size: [0.4, 0.2],
+                    direction: [0.0, 0.0, -1.0],
+                    ordering: GridOrdering::Xy,
+                }),
+                max_distance: 5.0,
+                drift_range: [0.0, 0.0],
+                update_period: 0.0,
+                exclude_self_body: true,
+                compute_normals: false,
+                target: RayCasterTarget::TerrainAndStatic,
+            },
+        );
+        let sensors = SensorManager::compile(&sensor_cfg, &model, None, dt, &d)?;
+        let actions = ActionManager::compile(&ActionManagerCfg::model_default(), &model, &d)?;
+        let commands = CommandManager::new();
+        let extras = BTreeMap::new();
+        let ctx = CompileContext {
+            model: &model,
+            device: &d,
+            active_entity_name: "robot",
+            actions: &actions,
+            sensors: &sensors,
+            terrain: None,
+            commands: &commands,
+            dt,
+            extras: &extras,
+        };
+        let (obs_fn, dim, _) = compile_obs_term(
+            &ctx,
+            FUNC_RAY_CASTER_HEIGHT_SCAN,
+            &serde_json::json!({"sensor": "terrain_scan", "offset": 0.75}),
+        )?;
+        assert_eq!(dim, 6);
+
+        let mut row = vec![0.0_f32; nq];
+        row[2] = 0.85;
+        row[3] = 1.0;
+        let q_base = Tensor::from_data(TensorData::new(row, [1, nq]), &d);
+        let q_leaf = q_base.clone().inner().autodiff().require_grad();
+        let v_zero = Tensor::zeros([1, nv], &d);
+        let act_zero = Tensor::zeros([1, actions.action_dim()], &d);
+        let ctrl_zero = Tensor::zeros([1, actions.num_actuators()], &d);
+        let make_state = |qpos: Tensor<2>| EnvState {
+            qpos,
+            qvel: v_zero.clone(),
+            warm: v_zero.clone(),
+            previous: act_zero.clone(),
+            prev_previous: act_zero.clone(),
+            friction: Tensor::ones([1], &d),
+            com: Tensor::zeros([1, 3], &d),
+            bias: Tensor::zeros([1, nj], &d),
+            terrain_tiles: vec![0],
+            steps: Tensor::zeros([1], &d),
+        };
+        // Simulated ray caster reading with an explicit 0.05 m sensor offset (pos_w.z = 0.90)
+        // and stair hits at z = [0.0, 0.0, 0.0, 0.16, 0.16, 0.16].
+        let mut hits = vec![0.0_f32; dim * 3];
+        for r in 3..dim {
+            hits[r * 3 + 2] = 0.16;
+        }
+        let mut readings = SensorReadings::default();
+        readings.ray_casters.insert(
+            "terrain_scan".into(),
+            RayCasterData {
+                pos_w: Tensor::from_data(TensorData::new(vec![0.0_f32, 0.0, 0.90], [1, 3]), &d),
+                quat_w: Tensor::from_data(
+                    TensorData::new(vec![1.0_f32, 0.0, 0.0, 0.0], [1, 4]),
+                    &d,
+                ),
+                ray_hits_w: Tensor::from_data(TensorData::new(hits, [1, dim, 3]), &d),
+                distances: Tensor::zeros([1, dim], &d),
+                normals_w: None,
+            },
+        );
+        let kin = Kinematics::new(&model, &d)?;
+        let prev_state = make_state(q_base);
+        let next_state = make_state(q_leaf.clone());
+        let view = EnvView::new(
+            &model,
+            &d,
+            Mode::Eval,
+            dt,
+            100,
+            &prev_state,
+            &next_state,
+            &act_zero,
+            &ctrl_zero,
+            &actions,
+            &commands,
+            Some(&readings),
+            None,
+            Key::seed(1),
+            &[],
+            None,
+            None,
+            &kin,
+        );
+        let scan = obs_fn(&view)?;
+        let vals = scan.clone().try_into_data()?.try_into_vec_as::<f32>()?;
+        // Forward preserves exact sensor offset pos_w.z (0.90) - hits_z - 0.75.
+        for (i, &v) in vals.iter().enumerate() {
+            let exp = if i < 3 { 0.15_f32 } else { -0.01_f32 };
+            assert!((v - exp).abs() < 1e-5, "ray {i}: expected {exp}, got {v}");
+        }
+        let g_q = q_leaf
+            .grad(&scan.sum().backward())
+            .ok_or_else(|| Error::Invalid("missing ray_caster_height_scan grad".into()))?
+            .try_into_data()?
+            .try_into_vec_as::<f32>()?;
+        // Sum over `dim` rays gives exact `dim` gradient on root_z, and 0 on x, y, yaw.
+        assert!(
+            (g_q[2] - dim as f32).abs() < 1e-5,
+            "root_z grad expected {dim}, got {}",
+            g_q[2]
+        );
+        assert!(
+            g_q[0].abs() < 1e-6 && g_q[1].abs() < 1e-6 && g_q[6].abs() < 1e-6,
+            "x/y/yaw grads must stay 0, got x={}, y={}, qz={}",
+            g_q[0],
+            g_q[1],
+            g_q[6]
+        );
+        Ok(())
+    }
 }

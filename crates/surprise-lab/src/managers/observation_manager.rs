@@ -24,6 +24,7 @@ use surprise_random::{Key, Keys};
 #[derive(Clone)]
 pub struct TerrainSampler {
     flat_z: Tensor<1>,
+    flat_z_raw: Tensor<1>,
     nrow: usize,
     ncol: usize,
     rx: f64,
@@ -70,8 +71,11 @@ impl TerrainSampler {
                 let inv_dx = ((*ncol - 1) as f64) / (2.0 * rx);
                 let inv_dy = ((*nrow - 1) as f64) / (2.0 * ry);
                 let len = world_z.len();
+                let flat_z = Tensor::from_data(TensorData::new(world_z, [len]), device);
+                let flat_z_raw = flat_z.clone().without_autodiff();
                 Ok(Self {
-                    flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
+                    flat_z,
+                    flat_z_raw,
                     nrow: *nrow,
                     ncol: *ncol,
                     rx,
@@ -140,8 +144,11 @@ impl TerrainSampler {
                     }
                 }
                 let len = world_z.len();
+                let flat_z = Tensor::from_data(TensorData::new(world_z, [len]), device);
+                let flat_z_raw = flat_z.clone().without_autodiff();
                 Ok(Self {
-                    flat_z: Tensor::from_data(TensorData::new(world_z, [len]), device),
+                    flat_z,
+                    flat_z_raw,
                     nrow,
                     ncol,
                     rx,
@@ -153,8 +160,7 @@ impl TerrainSampler {
         }
     }
 
-    /// Samples world surface Z at batched `(x, y)` coordinates of shape `[N, P]` on-device.
-    pub fn sample_xy(&self, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+    fn sample_xy_with_grid(&self, flat_z: &Tensor<1>, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
         let [n, p] = x.dims();
         let m = n * p;
         let max_c = (self.ncol.saturating_sub(1)) as f64 - 1e-4;
@@ -175,13 +181,42 @@ impl TerrainSampler {
         let v = fy - r.clone().float();
         let ncol_i = i64::try_from(self.ncol).unwrap_or(1);
         let idx00 = r * ncol_i + c;
-        let z00 = self.flat_z.clone().select(0, idx00.clone());
-        let z10 = self.flat_z.clone().select(0, idx00.clone() + 1);
-        let z01 = self.flat_z.clone().select(0, idx00.clone() + ncol_i);
-        let z11 = self.flat_z.clone().select(0, idx00 + (ncol_i + 1));
+        let z00 = flat_z.clone().select(0, idx00.clone());
+        let z10 = flat_z.clone().select(0, idx00.clone() + 1);
+        let z01 = flat_z.clone().select(0, idx00.clone() + ncol_i);
+        let z11 = flat_z.clone().select(0, idx00 + (ncol_i + 1));
         let hx0 = z00.clone() + u.clone() * (z10 - z00);
         let hx1 = z01.clone() + u * (z11 - z01);
         (hx0.clone() + v * (hx1 - hx0)).reshape([n, p])
+    }
+
+    /// Samples world surface Z at batched `(x, y)` coordinates of shape `[N, P]` on-device.
+    pub fn sample_xy(&self, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+        self.sample_xy_with_grid(&self.flat_z, x, y)
+    }
+
+    /// Non-differentiable fast path sampling world surface Z strictly outside Burn's autodiff
+    /// backend (zero autodiff dispatch/tape overhead). Always returns a non-autodiff tensor.
+    pub fn sample_xy_raw(&self, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+        self.sample_xy_with_grid(&self.flat_z_raw, x.without_autodiff(), y.without_autodiff())
+    }
+
+    /// Fast nearest-neighbor non-differentiable terrain height lookup strictly outside Burn's
+    /// autodiff backend (1 gather instead of 4-corner bilinear interpolation).
+    pub fn sample_xy_nearest_raw(&self, x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+        let [n, p] = x.dims();
+        let m = n * p;
+        let max_c = i64::try_from(self.ncol.saturating_sub(1)).unwrap_or(0);
+        let max_r = i64::try_from(self.nrow.saturating_sub(1)).unwrap_or(0);
+        let ncol_i = i64::try_from(self.ncol).unwrap_or(1);
+        let c = ((x.without_autodiff().reshape([m]) + self.rx) * self.inv_dx + 0.5)
+            .int()
+            .clamp(0, max_c);
+        let r = ((y.without_autodiff().reshape([m]) + self.ry) * self.inv_dy + 0.5)
+            .int()
+            .clamp(0, max_r);
+        let idx = r * ncol_i + c;
+        self.flat_z_raw.clone().select(0, idx).reshape([n, p])
     }
 
     /// Samples world surface Z directly underneath each robot root `[N, 1]`.
@@ -1423,8 +1458,8 @@ mod tests {
             .generate()?
             .ok_or_else(|| Error::Invalid("expected stairs terrain".into()))?;
         let sampler = TerrainSampler::from_generated(&terrain, &dev)?;
-        assert_eq!(sampler.ncol, 2201);
-        assert_eq!(sampler.nrow, 2201);
+        assert_eq!(sampler.ncol, 4201);
+        assert_eq!(sampler.nrow, 3401);
 
         let n = terrain.spawns.len();
         let xs: Vec<f32> = terrain.spawns.iter().map(|s| s[0] as f32).collect();
@@ -1440,10 +1475,10 @@ mod tests {
             );
         }
 
-        // Verify step tread interiors on row 4, col 2 (stairs_down, sh=0.16, top half-width=1.08, step_width=0.32).
-        let sp_down = terrain.spawns[4 * 5 + 2];
+        // Verify step tread interiors on row 7, col 4 (stairs_down, sh=0.18, top half-width=1.08, step_width=0.32).
+        let sp_down = terrain.spawns[7 * 10 + 4];
         let offsets = [0.0f64, 1.00, 1.24, 1.56, 3.50];
-        let expected = [7.0 * 0.16, 7.0 * 0.16, 6.0 * 0.16, 5.0 * 0.16, 0.0];
+        let expected = [7.0 * 0.18, 7.0 * 0.18, 6.0 * 0.18, 5.0 * 0.18, 0.0];
         let ox: Vec<f32> = offsets.iter().map(|d| (sp_down[0] + d) as f32).collect();
         let oy = vec![sp_down[1] as f32; offsets.len()];
         let got_steps = floats_2d(sampler.sample_xy(

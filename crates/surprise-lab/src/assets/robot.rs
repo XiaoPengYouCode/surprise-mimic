@@ -137,6 +137,9 @@ pub struct RobotSpec {
     pub ctrl_limit_scale_margin: Option<f64>,
     /// Upper-body / torso collision primitives that must not contact the floor.
     pub clearance_boxes: Vec<ClearanceBox>,
+    /// Non-foot lower-limb collision capsules (`leads_to_foot` links such as shins, knees,
+    /// linkage braces, thighs, and hips) used by 3D terrain clearance rewards.
+    pub limb_capsules: Vec<FootCapsule>,
     /// Link index used as the torso reference for root-relative observations.
     pub torso: usize,
     /// For each policy action `a in 0..num_actions`, the 0-based hinge/slide joint index
@@ -211,6 +214,50 @@ impl RobotSpec {
             velocity_step_delta: None,
             ctrl_limit_scale_margin: Some(4.0),
             clearance_boxes: Vec::new(),
+            limb_capsules: vec![
+                // Left leg (hip_roll=2, hip_yaw/thigh=3, knee/shin+linkage_brace=4)
+                FootCapsule {
+                    body: 2,
+                    radius: 0.06,
+                    points: [[0.02, 0.0, -0.08], [0.02, 0.0, 0.0]],
+                },
+                FootCapsule {
+                    body: 3,
+                    radius: 0.055,
+                    points: [[-0.06, 0.0, -0.17], [0.0, 0.0, -0.03]],
+                },
+                FootCapsule {
+                    body: 4,
+                    radius: 0.045,
+                    points: [[0.01, 0.0, -0.15], [0.01, 0.0, 0.0]],
+                },
+                FootCapsule {
+                    body: 4,
+                    radius: 0.03,
+                    points: [[0.01, 0.0, -0.28], [0.01, 0.0, -0.20]],
+                },
+                // Right leg (hip_roll=8, hip_yaw/thigh=9, knee/shin+linkage_brace=10)
+                FootCapsule {
+                    body: 8,
+                    radius: 0.06,
+                    points: [[0.02, 0.0, -0.08], [0.02, 0.0, 0.0]],
+                },
+                FootCapsule {
+                    body: 9,
+                    radius: 0.055,
+                    points: [[-0.06, 0.0, -0.17], [0.0, 0.0, -0.03]],
+                },
+                FootCapsule {
+                    body: 10,
+                    radius: 0.045,
+                    points: [[0.01, 0.0, -0.15], [0.01, 0.0, 0.0]],
+                },
+                FootCapsule {
+                    body: 10,
+                    radius: 0.03,
+                    points: [[0.01, 0.0, -0.28], [0.01, 0.0, -0.20]],
+                },
+            ],
             torso,
             actuated_joint_indices: (0..joints).collect(),
             actuator_slots: (0..joints).collect(),
@@ -402,6 +449,7 @@ impl RobotSpec {
             }
         }
         let mut clearance_boxes = Vec::new();
+        let mut limb_capsules = Vec::new();
         for g in &model.geoms {
             if g.body == 0 {
                 continue;
@@ -418,15 +466,56 @@ impl RobotSpec {
             if is_foot {
                 continue;
             }
+            let q = UnitQuaternion::new_normalize(Quaternion::new(
+                g.quat[0], g.quat[1], g.quat[2], g.quat[3],
+            ));
+            if leads_to_foot[link_idx] {
+                let center = Vector3::from(g.pos);
+                match g.kind {
+                    GeomType::Capsule | GeomType::Cylinder => {
+                        let half = q * Vector3::new(0.0, 0.0, g.size[1]);
+                        let p0 = center - half;
+                        let p1 = center + half;
+                        limb_capsules.push(FootCapsule {
+                            body: link_idx,
+                            radius: g.size[0],
+                            points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
+                        });
+                    }
+                    GeomType::Sphere => {
+                        limb_capsules.push(FootCapsule {
+                            body: link_idx,
+                            radius: g.size[0],
+                            points: [g.pos, g.pos],
+                        });
+                    }
+                    GeomType::Box => {
+                        let (axis_vec, radius) = if g.size[2] >= g.size[0] && g.size[2] >= g.size[1]
+                        {
+                            (Vector3::new(0.0, 0.0, g.size[2]), g.size[0].min(g.size[1]))
+                        } else if g.size[0] >= g.size[1] {
+                            (Vector3::new(g.size[0], 0.0, 0.0), g.size[1].min(g.size[2]))
+                        } else {
+                            (Vector3::new(0.0, g.size[1], 0.0), g.size[0].min(g.size[2]))
+                        };
+                        let half = q * axis_vec;
+                        let p0 = center - half;
+                        let p1 = center + half;
+                        limb_capsules.push(FootCapsule {
+                            body: link_idx,
+                            radius,
+                            points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
+                        });
+                    }
+                    _ => {}
+                }
+            }
             let is_upper = link_idx == 0
                 || link_idx == torso
                 || (!feet.is_empty() && !leads_to_foot[link_idx]);
             if !is_upper {
                 continue;
             }
-            let q = UnitQuaternion::new_normalize(Quaternion::new(
-                g.quat[0], g.quat[1], g.quat[2], g.quat[3],
-            ));
             match g.kind {
                 GeomType::Box => {
                     let ax = q * Vector3::new(g.size[0], 0.0, 0.0);
@@ -572,6 +661,7 @@ impl RobotSpec {
             velocity_step_delta: None,
             ctrl_limit_scale_margin: None,
             clearance_boxes,
+            limb_capsules,
             torso,
             actuated_joint_indices,
             actuator_slots,

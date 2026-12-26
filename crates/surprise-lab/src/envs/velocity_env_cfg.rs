@@ -20,8 +20,8 @@ use crate::envs::mdp::commands::{
 use crate::envs::mdp::rewards::{
     BaseHeightAboveSupportParams, BaseHeightTargetParams, FeetAirTimeParams, FootImpactVelParams,
     FootUnsafeEdgeParams, GaitPhaseClearanceParams, GaitPhaseContactParams, GaitStepOverParams,
-    IdlePenaltyParams, JumpApexHeightParams, TorsoClearanceParams, TrackVelParams,
-    UndesiredContactsParams,
+    IdlePenaltyParams, JumpApexHeightParams, TorsoClearanceParams, TrackCarrotParams,
+    TrackVelParams, UndesiredContactsParams,
 };
 use crate::envs::mdp::terminations::IllegalContactParams;
 use crate::managers::action_cfg::{ActionDelayCfg, ActionManagerCfg};
@@ -714,7 +714,7 @@ impl LocomotionVelocityEnvCfg {
         ));
         cfg.rewards.alive = Some(0.3);
         cfg.rewards.flat_orientation = Some(-1.0);
-        cfg.rewards.lin_vel_z = Some(-1.5);
+        cfg.rewards.lin_vel_z = Some(-0.5);
         cfg.rewards.ang_vel_xy = Some(-0.05);
         cfg.rewards.joint_posture = None;
         cfg.rewards.action_smoothness = Some(-1.5);
@@ -770,7 +770,7 @@ impl LocomotionVelocityEnvCfg {
                 -40.0,
                 GaitPhaseClearanceParams {
                     flat_height: 0.06,
-                    stair_height: 0.20,
+                    stair_height: 0.11,
                     terrain_probe_radius: 0.24,
                     lower_margin: 0.01,
                     upper_margin: 0.03,
@@ -780,19 +780,25 @@ impl LocomotionVelocityEnvCfg {
                     velocity_command_name: None,
                 },
             ),
-            mdp::rewards::gait_step_over("gait_step_over", -15.0, GaitStepOverParams::default()),
+            mdp::rewards::gait_step_over(
+                "gait_step_over",
+                -15.0,
+                GaitStepOverParams {
+                    edge_step_threshold: None,
+                    ..GaitStepOverParams::default()
+                },
+            ),
             mdp::rewards::foot_impact_vel("foot_impact_vel", -0.5, FootImpactVelParams::default()),
             mdp::rewards::feet_too_near("feet_too_near", -2.0, 0.18),
             mdp::rewards::feet_orientation_l2("feet_orientation", -0.3),
             mdp::rewards::stand_still("stand_still", -1.5, None),
             mdp::rewards::foot_unsafe_edge(
                 "foot_unsafe_edge",
-                -10.0,
-                FootUnsafeEdgeParams {
-                    sample_radius: 0.08,
-                    height_scale: 0.03,
-                },
+                -0.35,
+                FootUnsafeEdgeParams::default(),
             ),
+            mdp::rewards::track_heading("track_heading", -1.5, None),
+            mdp::rewards::track_carrot("track_carrot", -1.5, TrackCarrotParams::default()),
             mdp::rewards::joint_deviation_l1(
                 "joint_deviation_hip",
                 -1.0,

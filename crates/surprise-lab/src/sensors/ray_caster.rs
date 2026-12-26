@@ -976,8 +976,8 @@ mod tests {
             .ok_or_else(|| Error::Invalid("expected stairs terrain".into()))?;
         let rc = Arc::new(build_scene_render_context(Some(&terrain), &[], &[], &dev)?);
 
-        // Downward ray over row 4, col 2 (stairs_down top platform at z = 7 * 0.16 = 1.12).
-        let sp_down = terrain.spawns[4 * 5 + 2];
+        // Downward ray over row 7, col 4 (stairs_down top platform at z = 7 * 0.18 = 1.26).
+        let sp_down = terrain.spawns[7 * 10 + 4];
         let caster_down = RayCaster::new(
             RayCasterCfg {
                 body_name: None,
@@ -1013,7 +1013,7 @@ mod tests {
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();
-        let expected_d = 3.0 - (7.0 * 0.16) as f32;
+        let expected_d = 3.0 - (7.0 * 0.18) as f32;
         assert!(
             (d_down[0] - expected_d).abs() < 1e-4,
             "downward dist mismatch: got={}, exp={expected_d}",
@@ -1024,7 +1024,7 @@ mod tests {
             "expected +Z normal, got {n_down:?}"
         );
 
-        // Horizontal ray along -X aimed at the 90° vertical riser at x = sp_down[0] + 1.08, z = 6.5 * 0.16.
+        // Horizontal ray along -X aimed at the 90° vertical riser at x = sp_down[0] + 1.08, z = 6.5 * 0.18.
         // Grid size [0.02, 0.02] at resolution 0.01 gives 3x3 rays with center ray [4] at exact (0, 0).
         let caster_horiz = RayCaster::new(
             RayCasterCfg {
@@ -1053,7 +1053,7 @@ mod tests {
                 vec![
                     (sp_down[0] + 1.28) as f32,
                     sp_down[1] as f32,
-                    (6.5 * 0.16) as f32,
+                    (6.5 * 0.18) as f32,
                 ],
                 [1, 3],
             ),

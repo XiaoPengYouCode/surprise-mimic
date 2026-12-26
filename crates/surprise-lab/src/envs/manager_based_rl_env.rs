@@ -11,7 +11,7 @@
 use crate::assets::model::Model;
 use crate::envs::env_state::EnvState;
 use crate::envs::env_view::{
-    ClearanceTarget, EnvView, KinematicsLeaves, compile_clearance_targets,
+    ClearanceTarget, DetachedStepCache, EnvView, KinematicsLeaves, compile_clearance_targets,
 };
 use crate::envs::manager_based_rl_env_cfg::{
     EventMode, ManagerBasedRlEnvCfg, StartupRandomizationParams,
@@ -455,7 +455,17 @@ pub struct ManagerBasedRlEnvTape<T> {
     pub prev_was_reset: Option<Tensor<1, Bool>>,
     pub prev_fk: Option<surprise_engine::Kinematics>,
     pub reached_fk: Option<surprise_engine::Kinematics>,
+    pub detached_cache: DetachedStepCache,
     pub step_key: Key,
+}
+
+struct FinishStepResult {
+    out: StepOutput,
+    next_sensor_readings: SensorReadings,
+    done: Tensor<1, Bool>,
+    post_cmd_snap: Option<BTreeMap<String, CommandSnapshot>>,
+    reached_fk: Option<surprise_engine::Kinematics>,
+    detached_cache: DetachedStepCache,
 }
 
 /// Unified Isaac Lab-aligned manager-based vectorized RL environment implementing [`VecEnv`]
@@ -1084,7 +1094,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                 field: "commands",
                 reason: "no UniformVelocityCommand registered in CommandManager".into(),
             })?;
-        vel_cmd.set_commands(cmd)
+        vel_cmd.set_commands(cmd)?;
+        vel_cmd.sync_reference(&self.state.qpos, None)
     }
 
     /// Resets all worlds with an explicit `[num_envs, 3]` velocity command tensor and optional
@@ -1175,6 +1186,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         if startup.encoder_bias.is_some() || preserve_custom {
             state.bias = self.state.bias.clone();
         }
+        pool_commands.sync_post_reset(&state.qpos, None)?;
 
         let base_ctrl_snap = if let Some(bc) = &self.base_controller {
             let mut pool_bc = bc.clone_with_snapshot(&bc.snapshot())?;
@@ -1742,6 +1754,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         };
 
         self.apply_custom_reset_events(&mut fresh, None, reset_key.child(6))?;
+        self.commands.sync_post_reset(&fresh.qpos, None)?;
 
         if let Some(bc) = &mut self.base_controller {
             let _ = bc.reset_all(&fresh.qpos, &fresh.qvel, &self.commands, &self.device)?;
@@ -1931,6 +1944,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
                     )?;
                 }
             }
+            self.commands
+                .sync_post_reset(&self.state.qpos, Some(mask))?;
 
             if let Some(bc) = &mut self.base_controller {
                 let _ = bc.reset_masked(
@@ -2133,13 +2148,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         step_res: StepResult,
         step_key: Key,
         capture_post_cmd_snap: bool,
-    ) -> Result<(
-        StepOutput,
-        SensorReadings,
-        Tensor<1, Bool>,
-        Option<BTreeMap<String, CommandSnapshot>>,
-        Option<surprise_engine::Kinematics>,
-    )> {
+    ) -> Result<FinishStepResult> {
         let next_state = Self::advance_state(
             &self.state,
             actions,
@@ -2161,7 +2170,7 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
 
         let pre_fk_full = self.compute_state_fk(&next_state)?;
         let pre_fk_leaves = pre_fk_full.as_ref().map(fk_to_leaves);
-        let (reward, reward_terms, terminated, truncated, pre_fk) = {
+        let (reward, reward_terms, terminated, truncated, pre_fk, detached_cache) = {
             let mut pre_view = self.make_view(
                 &self.state,
                 &next_state,
@@ -2185,7 +2194,12 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             };
             let (term, trunc) = self.terminations.compute(&pre_view)?;
             let pre_fk = pre_view.take_kinematics_leaves();
-            (reward, reward_terms, term, trunc, pre_fk)
+            let detached_cache = if capture_post_cmd_snap {
+                pre_view.take_detached_cache()
+            } else {
+                DetachedStepCache::default()
+            };
+            (reward, reward_terms, term, trunc, pre_fk, detached_cache)
         };
         let done = terminated.clone().bool_or(truncated.clone());
 
@@ -2218,14 +2232,16 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
         self.action_state = next_action_state;
         self.sensor_state = next_sensor_state;
 
-        // Advance command generators (resampling, jump phase tick, motion frame advance) and
-        // optional residual base controller on the post-physics state.
-        self.commands.step(
+        // Advance command generators (resampling, heading/carrot integration, jump phase tick,
+        // motion frame advance) and optional residual base controller on the post-physics state.
+        self.commands.step_with_state(
             &done,
             self.mode,
             self.curriculum.command_vel_scale(),
             step_key.child(1),
             &self.device,
+            &self.state.qpos,
+            self.env_cfg.sim.control_dt,
         )?;
         let post_cmd_snap = capture_post_cmd_snap.then(|| self.commands.snapshot());
 
@@ -2351,8 +2367,8 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             }
         };
 
-        Ok((
-            StepOutput {
+        Ok(FinishStepResult {
+            out: StepOutput {
                 obs,
                 pre_reset_obs,
                 reward,
@@ -2363,8 +2379,9 @@ impl<B: PhysicsBackend> ManagerBasedRlEnv<B> {
             next_sensor_readings,
             done,
             post_cmd_snap,
-            pre_fk_full,
-        ))
+            reached_fk: pre_fk_full,
+            detached_cache,
+        })
     }
 }
 
@@ -2427,9 +2444,9 @@ impl<B: PhysicsBackend> VecEnv for ManagerBasedRlEnv<B> {
         let step_res = self
             .backend
             .forward_with_dr(&phys, &ctrl, &domain, dr.as_ref())?;
-        let (out, _, _, _, _) =
+        let finished =
             self.finish_step(actions, &ctrl, next_action_state, step_res, step_key, false)?;
-        Ok(out)
+        Ok(finished.out)
     }
 
     fn update_curriculum(
@@ -2508,9 +2525,9 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             self.backend
                 .step_with_dr(&phys, &ctrl, &domain, dr.as_ref())?;
         let reached = step_res.state.clone();
-        let (out, next_sensor_readings, done, post_cmd_opt, reached_fk) =
+        let finished =
             self.finish_step(actions, &ctrl, next_action_state, step_res, step_key, true)?;
-        let post_command_snap = post_cmd_opt.ok_or_else(|| {
+        let post_command_snap = finished.post_cmd_snap.ok_or_else(|| {
             Error::Invalid("missing post-step command snapshot in step_diff".into())
         })?;
         let tape = ManagerBasedRlEnvTape {
@@ -2520,7 +2537,7 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             prev_prev_sensor_state,
             prev_sensor_key,
             prev_sensor_readings,
-            next_sensor_readings,
+            next_sensor_readings: finished.next_sensor_readings,
             prev_command_snap,
             post_command_snap,
             base_ctrl,
@@ -2529,15 +2546,16 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             reached,
             physics_tape,
             dr,
-            done,
+            done: finished.done,
             prev_obs_key,
             prev_reset_obs_key,
             prev_was_reset,
             prev_fk,
-            reached_fk,
+            reached_fk: finished.reached_fk,
+            detached_cache: finished.detached_cache,
             step_key,
         };
-        Ok((out, tape))
+        Ok((finished.out, tape))
     }
 
     fn step_vjp(
@@ -2769,17 +2787,19 @@ impl<B: PhysicsBackend> DiffVecEnv for ManagerBasedRlEnv<B> {
             let fk_ref = fk_bundle.as_ref().map(|(_, leaves)| leaves);
 
             let mut objective: Option<Tensor<1>> = if fused_rew_vjp.is_none() {
-                let reward_view = self.make_view(
-                    &s,
-                    &next,
-                    &a,
-                    &ctrl_leaf,
-                    &prev_commands,
-                    Some(&next_sensors),
-                    tape.step_key.child(4),
-                    fk_ref,
-                    true,
-                );
+                let reward_view = self
+                    .make_view(
+                        &s,
+                        &next,
+                        &a,
+                        &ctrl_leaf,
+                        &prev_commands,
+                        Some(&next_sensors),
+                        tape.step_key.child(4),
+                        fk_ref,
+                        true,
+                    )
+                    .with_detached_cache(tape.detached_cache.clone());
                 let rew_out = self.rewards.compute(
                     &reward_view,
                     Some(self.curriculum.reward_multipliers()),
@@ -3530,6 +3550,7 @@ mod tests {
             velocity_step_delta: None,
             ctrl_limit_scale_margin: None,
             clearance_boxes: Vec::new(),
+            limb_capsules: Vec::new(),
             actuated_joint_indices: vec![0, 2, 3, 5, 7, 8],
             actuator_slots: vec![0, 1, 2, 3, 4, 5],
             num_actuators: 8,

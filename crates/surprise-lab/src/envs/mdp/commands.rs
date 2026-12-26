@@ -104,11 +104,62 @@ impl VelocityCommandParams {
     }
 }
 
-/// Body-frame 2D velocity command generator `[vx_cmd, vy_cmd, wz_cmd]` (`"lab::velocity_2d"`).
+const DEFAULT_CARROT_MAX_FWD_LEAD: f64 = 0.80;
+const DEFAULT_CARROT_MAX_LAT_DEV: f64 = 2.00;
+
+fn default_heading_xy(num_envs: usize, device: &Device) -> Tensor<2> {
+    Tensor::cat(
+        vec![
+            Tensor::ones([num_envs, 1], device),
+            Tensor::zeros([num_envs, 1], device),
+        ],
+        1,
+    )
+}
+
+fn world_heading_from_qpos(qpos: &Tensor<2>) -> Tensor<2> {
+    let q = unit_root(qpos).detach();
+    let qw = part(&q, 0, 1);
+    let qx = part(&q, 1, 1);
+    let qy = part(&q, 2, 1);
+    let qz = part(&q, 3, 1);
+    let fx = (qy.clone().square() + qz.clone().square())
+        .mul_scalar(-2.0)
+        .add_scalar(1.0);
+    let fy = (qw * qz + qx * qy).mul_scalar(2.0);
+    let norm = (fx.clone().square() + fy.clone().square() + 1e-12).sqrt();
+    Tensor::cat(vec![fx / norm.clone(), fy / norm], 1).inner()
+}
+
+fn rotate_heading_2d(heading: &Tensor<2>, dtheta: &Tensor<2>) -> Tensor<2> {
+    let hx = part(heading, 0, 1);
+    let hy = part(heading, 1, 1);
+    let c = dtheta.clone().cos();
+    let s = dtheta.clone().sin();
+    let nx = hx.clone() * c.clone() - hy.clone() * s.clone();
+    let ny = hx * s + hy * c;
+    let norm = (nx.clone().square() + ny.clone().square() + 1e-12).sqrt();
+    Tensor::cat(vec![nx / norm.clone(), ny / norm], 1)
+}
+
+#[derive(Clone)]
+struct VelocityCommandSnapshot {
+    commands: Tensor<2>,
+    ref_heading: Tensor<2>,
+    ref_xy: Tensor<2>,
+}
+
+/// Body-frame 2D velocity command generator `[vx_cmd, vy_cmd, wz_cmd]` (`"lab::velocity_2d"`),
+/// paired with integrated world-frame heading (`ref_heading`) and forward-clamped virtual carrot
+/// (`ref_xy`) references for long-horizon anti-drift tracking rewards.
 #[derive(Clone)]
 pub struct UniformVelocityCommand {
     cfg: VelocityCommandParams,
     commands: Tensor<2>,
+    /// Integrated world-frame target heading unit vector `[hx, hy]` (`[N, 2]`).
+    ref_heading: Tensor<2>,
+    /// Integrated world-frame virtual carrot position `[x, y]` (`[N, 2]`).
+    ref_xy: Tensor<2>,
 }
 
 impl UniformVelocityCommand {
@@ -118,6 +169,8 @@ impl UniformVelocityCommand {
         Ok(Self {
             cfg,
             commands: Tensor::zeros([1, 3], device),
+            ref_heading: default_heading_xy(1, device),
+            ref_xy: Tensor::zeros([1, 2], device),
         })
     }
 
@@ -125,6 +178,49 @@ impl UniformVelocityCommand {
     #[must_use]
     pub fn commands(&self) -> &Tensor<2> {
         &self.commands
+    }
+
+    /// Returns the integrated world-frame reference heading unit vector `[N, 2]` (`[hx, hy]`).
+    #[must_use]
+    pub fn ref_heading(&self) -> &Tensor<2> {
+        &self.ref_heading
+    }
+
+    /// Returns the integrated world-frame virtual carrot position `[N, 2]` (`[x, y]`).
+    #[must_use]
+    pub fn ref_xy(&self) -> &Tensor<2> {
+        &self.ref_xy
+    }
+
+    /// Re-anchors `ref_heading` and `ref_xy` to `qpos` (all worlds when `mask` is `None`).
+    pub fn sync_reference(
+        &mut self,
+        qpos: &Tensor<2>,
+        mask: Option<&Tensor<1, Bool>>,
+    ) -> Result<()> {
+        let [n, nq] = qpos.dims();
+        if nq < 7 {
+            return Ok(());
+        }
+        let cur_h = world_heading_from_qpos(qpos);
+        let cur_xy = part(qpos, 0, 2).inner();
+        match mask {
+            None => {
+                self.ref_heading = cur_h;
+                self.ref_xy = cur_xy;
+            }
+            Some(m) => {
+                if self.ref_heading.dims() != [n, 2] || self.ref_xy.dims() != [n, 2] {
+                    self.ref_heading = cur_h;
+                    self.ref_xy = cur_xy;
+                } else {
+                    let mask_2d = m.clone().unsqueeze_dim::<2>(1).expand([n, 2]);
+                    self.ref_heading = self.ref_heading.clone().mask_where(mask_2d.clone(), cur_h);
+                    self.ref_xy = self.ref_xy.clone().mask_where(mask_2d, cur_xy);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Overwrites the active velocity command tensor `[N, 3]`.
@@ -137,7 +233,14 @@ impl UniformVelocityCommand {
                 actual: format!("[{rows}, {cols}]"),
             });
         }
+        let dev = commands.device();
         self.commands = commands.inner();
+        if self.ref_heading.dims() != [rows, 2] {
+            self.ref_heading = default_heading_xy(rows, &dev);
+        }
+        if self.ref_xy.dims() != [rows, 2] {
+            self.ref_xy = Tensor::zeros([rows, 2], &dev);
+        }
         Ok(())
     }
 
@@ -221,6 +324,8 @@ impl CommandTerm for UniformVelocityCommand {
             }
             Mode::Eval => Tensor::zeros([num_envs, 3], device),
         };
+        self.ref_heading = default_heading_xy(num_envs, device);
+        self.ref_xy = Tensor::zeros([num_envs, 2], device);
         Ok(None)
     }
 
@@ -252,7 +357,20 @@ impl CommandTerm for UniformVelocityCommand {
         };
         let mask_2d = mask.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
         self.commands = self.commands.clone().mask_where(mask_2d, fresh);
+        let mask_xy = mask.clone().unsqueeze_dim::<2>(1).expand([n, 2]);
+        self.ref_heading = self
+            .ref_heading
+            .clone()
+            .mask_where(mask_xy.clone(), default_heading_xy(n, device));
+        self.ref_xy = self
+            .ref_xy
+            .clone()
+            .mask_where(mask_xy, Tensor::zeros([n, 2], device));
         Ok(None)
+    }
+
+    fn sync_post_reset(&mut self, qpos: &Tensor<2>, mask: Option<&Tensor<1, Bool>>) -> Result<()> {
+        self.sync_reference(qpos, mask)
     }
 
     fn step(
@@ -289,21 +407,97 @@ impl CommandTerm for UniformVelocityCommand {
         Ok(())
     }
 
+    fn step_with_state(
+        &mut self,
+        done: &Tensor<1, Bool>,
+        mode: Mode,
+        scale: f32,
+        key: Key,
+        device: &Device,
+        _peer_commands: &std::collections::BTreeMap<String, Tensor<2>>,
+        qpos: &Tensor<2>,
+        dt: f64,
+    ) -> Result<()> {
+        let [n, _] = self.commands.dims();
+        let [dn] = done.dims();
+        if dn != n {
+            return Err(Error::ShapeMismatch {
+                context: "UniformVelocityCommand::step_with_state done",
+                expected: format!("[{n}]"),
+                actual: format!("[{dn}]"),
+            });
+        }
+        if self.ref_heading.dims() != [n, 2] || self.ref_xy.dims() != [n, 2] {
+            self.sync_reference(qpos, None)?;
+        }
+
+        // Integrate world-frame heading and carrot position using the pre-resample command.
+        let vx_cmd = part(&self.commands, 0, 1);
+        let vy_cmd = part(&self.commands, 1, 1);
+        let wz_cmd = part(&self.commands, 2, 1);
+        let hx = part(&self.ref_heading, 0, 1);
+        let hy = part(&self.ref_heading, 1, 1);
+        let v_world_x = hx.clone() * vx_cmd.clone() - hy.clone() * vy_cmd.clone();
+        let v_world_y = hy * vx_cmd + hx * vy_cmd;
+        let next_heading = rotate_heading_2d(&self.ref_heading, &(wz_cmd * dt)).inner();
+        let raw_next_xy =
+            (self.ref_xy.clone() + Tensor::cat(vec![v_world_x, v_world_y], 1) * dt).inner();
+
+        // Clamp forward lead along `next_heading` so falling behind on steep stairs never
+        // lets the carrot run away, while preserving lateral drift off the intended straight line.
+        let cur_xy = part(qpos, 0, 2).inner();
+        let delta = raw_next_xy - cur_xy.clone();
+        let dx = part(&delta, 0, 1);
+        let dy = part(&delta, 1, 1);
+        let nhx = part(&next_heading, 0, 1);
+        let nhy = part(&next_heading, 1, 1);
+        let d_fwd = (dx.clone() * nhx.clone() + dy.clone() * nhy.clone())
+            .clamp(-DEFAULT_CARROT_MAX_FWD_LEAD, DEFAULT_CARROT_MAX_FWD_LEAD);
+        let d_lat = (dy * nhx.clone() - dx * nhy.clone())
+            .clamp(-DEFAULT_CARROT_MAX_LAT_DEV, DEFAULT_CARROT_MAX_LAT_DEV);
+        let clamped_x = d_fwd.clone() * nhx.clone() - d_lat.clone() * nhy.clone();
+        let clamped_y = d_fwd * nhy + d_lat * nhx;
+        self.ref_heading = next_heading;
+        self.ref_xy = (cur_xy + Tensor::cat(vec![clamped_x, clamped_y], 1)).inner();
+
+        if mode != Mode::Train || self.cfg.resample_prob <= 0.0 {
+            return Ok(());
+        }
+        let not_done = done.clone().bool_not();
+        let keys = Keys::root(key.child(81), device).split(n)?;
+        let trigger = keys
+            .child(0)?
+            .uniform(1)?
+            .squeeze_dim::<1>(1)
+            .lower_elem(f64::from(self.cfg.resample_prob))
+            .bool_and(not_done);
+        let fresh = self.sample_commands(&keys.child(1)?, scale, device)?;
+        let mask_cmd = trigger.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
+        self.commands = self.commands.clone().mask_where(mask_cmd, fresh);
+        // Re-anchor integrated heading and carrot to the current robot pose on command resample.
+        self.sync_reference(qpos, Some(&trigger))
+    }
+
     fn snapshot(&self) -> CommandSnapshot {
-        Box::new(self.commands.clone().inner())
+        Box::new(VelocityCommandSnapshot {
+            commands: self.commands.clone().inner(),
+            ref_heading: self.ref_heading.clone().inner(),
+            ref_xy: self.ref_xy.clone().inner(),
+        })
     }
 
     fn clone_with_snapshot(&self, snapshot: &CommandSnapshot) -> Result<Box<dyn CommandTerm>> {
-        let commands =
-            snapshot
-                .downcast_ref::<Tensor<2>>()
-                .ok_or_else(|| Error::InvalidConfig {
-                    field: "commands.snapshot",
-                    reason: "invalid UniformVelocityCommand snapshot type".into(),
-                })?;
+        let snap = snapshot
+            .downcast_ref::<VelocityCommandSnapshot>()
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "commands.snapshot",
+                reason: "invalid UniformVelocityCommand snapshot type".into(),
+            })?;
         Ok(Box::new(Self {
             cfg: self.cfg,
-            commands: commands.clone(),
+            commands: snap.commands.clone(),
+            ref_heading: snap.ref_heading.clone(),
+            ref_xy: snap.ref_xy.clone(),
         }))
     }
 
@@ -317,27 +511,35 @@ impl CommandTerm for UniformVelocityCommand {
         snapshot: &CommandSnapshot,
         _device: &Device,
     ) -> Result<bool> {
-        let snap_cmds =
-            snapshot
-                .downcast_ref::<Tensor<2>>()
-                .ok_or_else(|| Error::InvalidConfig {
-                    field: "commands.snapshot",
-                    reason: "invalid UniformVelocityCommand snapshot type".into(),
-                })?;
+        let snap = snapshot
+            .downcast_ref::<VelocityCommandSnapshot>()
+            .ok_or_else(|| Error::InvalidConfig {
+                field: "commands.snapshot",
+                reason: "invalid UniformVelocityCommand snapshot type".into(),
+            })?;
         let [n] = mask.dims();
-        if self.commands.dims() != [n, 3] || snap_cmds.dims() != [n, 3] {
+        if self.commands.dims() != [n, 3] || snap.commands.dims() != [n, 3] {
             return Err(Error::ShapeMismatch {
                 context: "UniformVelocityCommand::splice_from_snapshot",
                 expected: format!("[{n}, 3]"),
                 actual: format!(
                     "cur={:?}, snap={:?}",
                     self.commands.dims(),
-                    snap_cmds.dims()
+                    snap.commands.dims()
                 ),
             });
         }
-        let mask_2d = mask.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
-        self.commands = self.commands.clone().mask_where(mask_2d, snap_cmds.clone());
+        let mask_cmd = mask.clone().unsqueeze_dim::<2>(1).expand([n, 3]);
+        let mask_xy = mask.clone().unsqueeze_dim::<2>(1).expand([n, 2]);
+        self.commands = self
+            .commands
+            .clone()
+            .mask_where(mask_cmd, snap.commands.clone());
+        self.ref_heading = self
+            .ref_heading
+            .clone()
+            .mask_where(mask_xy.clone(), snap.ref_heading.clone());
+        self.ref_xy = self.ref_xy.clone().mask_where(mask_xy, snap.ref_xy.clone());
         Ok(true)
     }
 

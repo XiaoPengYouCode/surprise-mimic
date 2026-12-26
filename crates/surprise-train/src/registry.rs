@@ -480,8 +480,8 @@ fn default_runner_for_task(task_id: &str) -> RunnerCfg {
         }
     } else if task_id.eq_ignore_ascii_case(TASK_STAIRS_PERCEPTIVE) {
         RunnerCfg {
-            updates: 1000,
-            lr_schedule: LrScheduleCfg::from_scratch_for(1000),
+            updates: 5000,
+            lr_schedule: LrScheduleCfg::from_scratch_for(5000),
             obs_normalization: true,
             recurrent_hidden: Some(256),
             depth_latent_dim: Some(64),
@@ -520,6 +520,7 @@ fn is_extra_reward_func(func: &str) -> bool {
             | surprise_lab::envs::mdp::rewards::FUNC_ACTION_ACC_L2
             | surprise_lab::envs::mdp::rewards::FUNC_JOINT_VEL_L2
             | surprise_lab::envs::mdp::rewards::FUNC_UNDESIRED_CONTACTS
+            | surprise_lab::envs::mdp::rewards::FUNC_LIMB_TERRAIN_CLEARANCE
             | surprise_lab::envs::mdp::rewards::FUNC_TORQUE_L2
             | surprise_lab::envs::mdp::rewards::FUNC_JOINT_DEVIATION_L1
     )
