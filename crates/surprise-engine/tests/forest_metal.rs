@@ -4,17 +4,15 @@ mod common;
 
 use burn::tensor::{Tensor, TensorData};
 use common::{dot_f32_f64, gpu_step_directional_fd, values};
+use surprise_engine::layout::Layout;
 use surprise_engine::{Domain, ForestEngine, State};
-use surprise_layout::Layout;
 use surprise_model::EngineModel;
 
 #[test]
 fn forest_g1_step_and_vjp_match_mujoco_and_fd_on_metal() {
     let device = ForestEngine::default_device().unwrap();
-    let mut model: EngineModel = serde_json::from_str(include_str!(
-        "../../surprise-layout/tests/fixtures/g1_model.json"
-    ))
-    .unwrap();
+    let mut model: EngineModel =
+        serde_json::from_str(include_str!("fixtures/g1_model.json")).unwrap();
     model.substeps_per_control_step = 2;
     model.options.iterations = 20;
     model.options.ls_iterations = 12;

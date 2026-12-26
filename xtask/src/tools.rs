@@ -1,13 +1,7 @@
-//! CLI-only offline utilities (`cargo x export` and `cargo x codegen`).
+//! CLI-only offline utilities (`cargo x export`).
 
 use std::fs;
 use std::path::Path;
-use surprise_lab::runtime::{
-    DEFAULT_CONTROL_DT, default_com_body, load_engine_model, load_robot_profile,
-    normalize_control_substeps,
-};
-use surprise_layout::Layout;
-use surprise_tasks::workflow::RobotConfig;
 use surprise_tasks::{Error, Result};
 
 /// Exports one or all known robots into `output_dir` as `<id>.json` and `<id>.xml`.
@@ -44,34 +38,4 @@ pub fn export_robots(robot: &str, assets_root: &Path, output_dir: &Path) -> Resu
         ));
     }
     Ok(exported)
-}
-
-/// Generates a standalone compilable per-model Rust/CubeCL solver module (`*.rs`).
-pub fn codegen_solver(robot: RobotConfig<'_>, output: &Path) -> Result<String> {
-    let spec = robot.load_spec();
-    let mut model = load_engine_model(spec)?;
-    normalize_control_substeps(&mut model, DEFAULT_CONTROL_DT)?;
-    let profile = load_robot_profile(spec, &model)?;
-    let com_body = if let Some(p) = &profile {
-        p.robot.com_body.as_str()
-    } else {
-        default_com_body(&model)?
-    };
-    let layout = Layout::from_model(&model, com_body)?;
-    let src = surprise_codegen::emit_cubecl_solver_module(&model, &layout);
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output, &src)
-        .map_err(|source| Error::file("writing generated CubeCL solver", output, source))?;
-    Ok(format!(
-        "{} (nb={}, nv={}, nnz={}, bytes={})",
-        model.robot,
-        layout.topology.body_count(),
-        layout.nv,
-        layout.sparse_pattern().nnz(),
-        src.len()
-    ))
 }

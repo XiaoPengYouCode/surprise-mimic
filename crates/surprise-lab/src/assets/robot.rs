@@ -7,7 +7,7 @@
 use crate::Result;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::Deserialize;
-use surprise_layout::Layout;
+use surprise_engine::layout::Layout;
 use surprise_model::{
     ActuatorMode, Camera, CameraMode, CameraProjection, EngineModel, GeomType, JointType,
     RobotProfile,

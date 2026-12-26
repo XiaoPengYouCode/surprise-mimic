@@ -1,8 +1,9 @@
 //! Generic multi-robot differentiable physics & kinematics engine on CubeCL Metal.
 //!
-//! Accepts any [`EngineModel`] + [`Layout`] validated by `surprise-model` / `surprise-layout`
+//! Accepts any [`EngineModel`] + [`Layout`] validated by `surprise-model` / `crate::layout`
 //! and JIT-specializes CubeCL Metal kernels for its exact dimensions.
 
+use crate::layout::{Layout, model_hash};
 use burn::backend::Wgpu;
 use burn::tensor::{DType, Device, Int, Tensor};
 use burn_cubecl::{kernel::into_contiguous, tensor::CubeTensor};
@@ -12,7 +13,6 @@ use cubecl::client::Client;
 use cubecl::device::MetalDevice;
 use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
 use cubecl::server::Handle;
-use surprise_layout::{Layout, model_hash};
 use surprise_model::EngineModel;
 
 use crate::forest_solver::{PackedForestModel, launch_step, launch_vjp};
@@ -679,16 +679,15 @@ pub fn gather_goal_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Layout;
     use burn::tensor::TensorData;
-    use surprise_layout::Layout;
     use surprise_model::EngineModel;
 
     fn g1_engine() -> (Device, EngineModel, ForestEngine) {
         let device = ForestEngine::default_device().expect("Metal device");
-        let model: EngineModel = serde_json::from_str(include_str!(
-            "../../surprise-layout/tests/fixtures/g1_model.json"
-        ))
-        .expect("g1_model.json");
+        let model: EngineModel =
+            serde_json::from_str(include_str!("../tests/fixtures/g1_model.json"))
+                .expect("g1_model.json");
         let layout = Layout::from_model(&model, "torso_link").expect("layout");
         let engine = ForestEngine::from_model(&device, &model, &layout).expect("ForestEngine");
         (device, model, engine)

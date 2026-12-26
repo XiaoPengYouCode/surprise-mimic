@@ -1,9 +1,9 @@
 //! Generic rigid-body kinematics and its reverse pass on CubeCL Metal,
 //! parameterized via `#[comptime]` over any [`Layout`] up to 64 bodies.
 
+use crate::layout::Layout;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use surprise_layout::Layout;
 
 use crate::math::{Quat, Vec3};
 use crate::{Error, Result};

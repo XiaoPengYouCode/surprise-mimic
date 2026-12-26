@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use surprise_engine::ForestEngine;
-use surprise_layout::Layout;
+use surprise_engine::layout::Layout;
 use surprise_model::{BoxTerrainData, EngineModel, GeomType, HFieldData, RobotProfile};
 
 /// Default control period (50 Hz) used when normalizing model substeps outside a specific env.

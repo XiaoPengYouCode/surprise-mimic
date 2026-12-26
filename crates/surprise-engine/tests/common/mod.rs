@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
 use burn::tensor::{Device, Tensor, TensorData};
+use surprise_engine::layout::Layout;
 use surprise_engine::{Domain, ForestEngine, ForestTape, State};
-use surprise_layout::Layout;
 use surprise_model::EngineModel;
 
 pub fn values<const D: usize>(t: Tensor<D>) -> Vec<f32> {
@@ -165,7 +165,7 @@ pub fn gpu_step_directional_fd(
 pub mod mujoco_ref {
     use mujoco_rs::wrappers::mj_data::MjData;
     use mujoco_rs::wrappers::mj_model::MjModel;
-    use surprise_layout::Layout;
+    use surprise_engine::layout::Layout;
     use surprise_model::EngineModel;
 
     pub struct MjStepOut {

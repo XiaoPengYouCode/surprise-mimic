@@ -21,8 +21,8 @@ mod app {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
+    use surprise_engine::layout::Layout;
     use surprise_engine::{Domain, ForestEngine, State};
-    use surprise_layout::Layout;
     use surprise_model::onnx::{load_onnx_f32_initializers, take_onnx_tensor};
     use surprise_model::{EngineModel, JointType};
 

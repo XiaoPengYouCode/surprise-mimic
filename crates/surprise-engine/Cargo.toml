@@ -11,8 +11,7 @@ mujoco = ["surprise-model/mujoco", "dep:mujoco-rs"]
 [dependencies]
 burn = { workspace = true, features = ["std"] }
 mujoco-rs = { workspace = true, optional = true }
-surprise-codegen.workspace = true
-surprise-layout.workspace = true
+serde.workspace = true
 surprise-model.workspace = true
 thiserror.workspace = true
 
@@ -23,7 +22,6 @@ burn-dispatch.workspace = true
 cubecl = { workspace = true, features = ["std", "metal-native"] }
 
 [dev-dependencies]
-serde.workspace = true
 serde_json.workspace = true
 
 [package.metadata.surprise-engine]

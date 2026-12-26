@@ -3,7 +3,7 @@
 //!
 //! Launches 1 32-lane cooperative threadgroup per world (`CubeDim::new_1d(32)`),
 //! holding the tree-sparse mass matrix `M(q)` / Cholesky factor `L` (from
-//! `surprise-layout::SparsePattern`), Newton Hessian `H`, and DOF vectors in on-chip
+//! `crate::layout::SparsePattern`), Newton Hessian `H`, and DOF vectors in on-chip
 //! `Shared<[f32]>` memory (for `nv <= 48`, with seamless device fallback for 64+
 //! DOF forests). Supports single-tree and multi-tree forests with free, hinge,
 //! and slide joints, Plane/Sphere/Capsule/Box/Cylinder explicit pairs, pyramidal
@@ -20,13 +20,13 @@
     clippy::needless_range_loop
 )]
 
+use crate::layout::Layout;
+use crate::layout::deduce_feature_flags;
 use crate::math::{Quat, Vec3};
 use crate::model_init::{compute_body_invweight0, eval_kbimp};
 use crate::{Error, Result};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use surprise_codegen::deduce_feature_flags;
-use surprise_layout::Layout;
 use surprise_model::{EngineModel, EqualityType, GeomType, JointType, TendonType};
 
 /// Geom type numeric tags stored in `model_u32`.
@@ -373,7 +373,7 @@ impl PackedForestModel {
         let dof_parents = layout.dof_parents();
         u.extend(dof_parents.iter().map(|p| p.map_or(NONE_U32, |v| v as u32)));
 
-        // Pack exact tree-Cholesky sparsity pattern (`surprise-layout::SparsePattern`).
+        // Pack exact tree-Cholesky sparsity pattern (`crate::layout::SparsePattern`).
         let sparse = layout.sparse_pattern();
         let nnz = sparse.nnz();
         let u_sp_row_ptr = u.len();
@@ -1543,7 +1543,7 @@ fn cross_motion_store(work: &mut [f32], a_at: usize, b_at: usize, dst_at: usize)
 }
 
 /// Exact zero-fill-in leaves-first tree `L^T D L` factorization (`mj_factorM`)
-/// over CSR lower triangle (`surprise-layout::SparsePattern`) in on-chip `Shared<[f32]>`.
+/// over CSR lower triangle (`crate::layout::SparsePattern`) in on-chip `Shared<[f32]>`.
 ///
 /// Eliminating leaves-to-root (`i = nv-1..0`) has mathematically ZERO fill-in on
 /// arbitrary single-tree and multi-tree forests, and exploits the tree-prefix theorem:

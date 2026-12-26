@@ -5609,15 +5609,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "surprise-codegen"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "surprise-layout",
- "surprise-model",
-]
-
-[[package]]
 name = "surprise-engine"
 version = "0.1.0"
 dependencies = [
@@ -5628,8 +5619,6 @@ dependencies = [
  "mujoco-rs",
  "serde",
  "serde_json",
- "surprise-codegen",
- "surprise-layout",
  "surprise-model",
  "thiserror 2.0.21",
 ]
@@ -5655,17 +5644,6 @@ dependencies = [
  "serde_json",
  "surprise-engine",
  "surprise-kernel",
- "surprise-layout",
- "surprise-model",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "surprise-layout"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
  "surprise-model",
  "thiserror 2.0.21",
 ]
@@ -5712,7 +5690,6 @@ dependencies = [
  "surprise-engine",
  "surprise-kernel",
  "surprise-lab",
- "surprise-layout",
  "surprise-model",
  "surprise-rl",
  "tempfile",
@@ -7260,9 +7237,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "surprise-codegen",
  "surprise-lab",
- "surprise-layout",
  "surprise-model",
  "surprise-rl",
  "surprise-tasks",

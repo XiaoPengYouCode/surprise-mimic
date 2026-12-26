@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 use surprise_model::{EngineModel, GeomType, JointType};
 
-use crate::sparse::SparsePattern;
-use crate::topology::{Topology, TopologyError};
+use super::sparse::SparsePattern;
+use super::topology::{Topology, TopologyError};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum LayoutError {

@@ -1,8 +1,13 @@
 //! SurpriseEngine: multi-robot differentiable physics and kinematics engine on CubeCL Metal.
 
 mod error;
+pub mod layout;
 use burn::tensor::Tensor;
 pub use error::{Error, Result};
+pub use layout::{
+    BufferLayout, ContactPairLayout, Layout, LayoutError, ModelFeatureFlags, SparsePattern,
+    Topology, TopologyError, deduce_feature_flags, model_hash,
+};
 
 #[cfg(target_os = "macos")]
 mod forest;
@@ -117,7 +122,7 @@ impl ForestEngine {
     pub fn from_model(
         _: &burn::tensor::Device,
         _: &surprise_model::EngineModel,
-        _: &surprise_layout::Layout,
+        _: &crate::layout::Layout,
     ) -> Result<Self> {
         Err(Error::Unsupported)
     }

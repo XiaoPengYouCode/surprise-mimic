@@ -4,8 +4,8 @@ mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
 use common::{dot_f32_f64, gpu_step_directional_fd, values};
+use surprise_engine::layout::Layout;
 use surprise_engine::{Domain, ForestEngine, Kinematics, State};
-use surprise_layout::Layout;
 use surprise_model::EngineModel;
 
 fn bar<const D: usize>(tensor: &Tensor<D>, index: &mut u16, device: &Device) -> Tensor<D> {
@@ -43,10 +43,8 @@ fn kin_projection(k: &Kinematics, kb: &Kinematics) -> Vec<f32> {
 #[test]
 fn g1_kinematics_vjp_and_domain_offsets_match_mujoco_and_fd() {
     let device = ForestEngine::default_device().unwrap();
-    let mut model: EngineModel = serde_json::from_str(include_str!(
-        "../../surprise-layout/tests/fixtures/g1_model.json"
-    ))
-    .unwrap();
+    let mut model: EngineModel =
+        serde_json::from_str(include_str!("fixtures/g1_model.json")).unwrap();
     model.substeps_per_control_step = 2;
     model.options.iterations = 20;
     model.options.ls_iterations = 12;

@@ -2,7 +2,7 @@
 //! - [`compute_body_invweight0`]: MuJoCo `body_invweight0` (`trace(J M⁻¹ J^T) / 3` at `qpos0`).
 //! - [`eval_kbimp`]: MuJoCo `solref`/`solimp` constraint impedance `(k, b, imp)`.
 
-use surprise_layout::Layout;
+use crate::layout::Layout;
 use surprise_model::{EngineModel, JointType};
 
 #[inline]

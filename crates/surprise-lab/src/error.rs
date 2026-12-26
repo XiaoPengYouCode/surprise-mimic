@@ -88,7 +88,7 @@ pub enum Error {
     Model(#[from] surprise_model::Error),
 
     #[error(transparent)]
-    Layout(#[from] surprise_layout::LayoutError),
+    Layout(#[from] surprise_engine::layout::LayoutError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

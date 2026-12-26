@@ -82,7 +82,7 @@ pub enum Error {
     Model(#[from] surprise_model::Error),
 
     #[error("{0}")]
-    Layout(#[from] surprise_layout::LayoutError),
+    Layout(#[from] surprise_engine::layout::LayoutError),
 
     #[error("{0}")]
     Random(#[from] surprise_kernel::random::Error),

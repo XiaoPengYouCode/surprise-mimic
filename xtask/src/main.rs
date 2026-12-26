@@ -11,10 +11,9 @@ use std::{
 use surprise_tasks::registry::list_tasks;
 use surprise_tasks::workflow::{RobotConfig, Schedule, evaluate_task, record_task, train_task};
 
-const HELP: &str = "Usage: cargo x <tasks|export|codegen|train|evaluate|record>
+const HELP: &str = "Usage: cargo x <tasks|export|train|evaluate|record>
   tasks     List registered Surprise Lab RL tasks and manager presets
   export    Export known robot models (g1|rp1|rpo|dr02_std|dr02_pro|a3|pm01|beni|serialleg|all)
-  codegen   Emit a standalone per-model CubeCL solver module (.rs)
   train     Train or resume a policy on any registered task
   evaluate  Score a saved policy on a task's motion clips
   record    Record reference and policy poses for selected clips
@@ -26,9 +25,6 @@ fn usage(task: &str) -> Option<&'static str> {
         "tasks" => "Usage: cargo x tasks",
         "export" => {
             "Usage: cargo x export --robot ID|all [--assets DIR] [--output DIR]\n\nDefaults: assets assets/robots, output runs/models."
-        }
-        "codegen" => {
-            "Usage: cargo x codegen [--robot ID] [--model JSON] [--robot-config TOML] --output FILE.rs"
         }
         "evaluate" => {
             "Usage: cargo x evaluate --checkpoint FILE --output FILE [--data DIR] [--task ID] [--robot ID] [--model JSON] [--robot-config TOML] [--base-policy ONNX]
@@ -110,10 +106,6 @@ enum Task<'a> {
     Export {
         robot: &'a str,
         assets: &'a Path,
-        output: &'a Path,
-    },
-    Codegen {
-        robot: RobotConfig<'a>,
         output: &'a Path,
     },
     Train {
@@ -263,19 +255,19 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
         match (command, key) {
             (_, "--data") => data = Some(Path::new(value)),
             ("export", "--assets") => assets = Path::new(value),
-            ("export" | "codegen" | "train" | "evaluate" | "record", "--output") => {
+            ("export" | "train" | "evaluate" | "record", "--output") => {
                 output = Some(Path::new(value))
             }
-            ("export" | "codegen" | "train" | "evaluate" | "record", "--robot") => {
+            ("export" | "train" | "evaluate" | "record", "--robot") => {
                 robot.robot = Some(value.to_str().ok_or("--robot requires UTF-8 text")?);
             }
             ("train" | "evaluate" | "record", "--task") => {
                 robot.task = Some(value.to_str().ok_or("--task requires UTF-8 text")?);
             }
-            ("codegen" | "train" | "evaluate" | "record", "--model") => {
+            ("train" | "evaluate" | "record", "--model") => {
                 robot.model_json = Some(Path::new(value));
             }
-            ("codegen" | "train" | "evaluate" | "record", "--robot-config") => {
+            ("train" | "evaluate" | "record", "--robot-config") => {
                 robot.robot_config = Some(Path::new(value));
             }
             ("train" | "evaluate" | "record", "--base-policy") => {
@@ -327,10 +319,6 @@ fn parse(args: &[OsString]) -> ArgsResult<Task<'_>> {
             robot: robot.robot.unwrap_or("all"),
             assets,
             output: output.unwrap_or(Path::new("runs/models")),
-        }),
-        "codegen" => Ok(Task::Codegen {
-            robot,
-            output: output.ok_or("missing --output")?,
         }),
         "evaluate" => Ok(Task::Evaluate {
             data,
@@ -422,10 +410,6 @@ impl Task<'_> {
                 for line in exported {
                     println!("Exported {line} -> {}", output.display());
                 }
-            }
-            Self::Codegen { robot, output } => {
-                let summary = tools::codegen_solver(robot, output)?;
-                println!("Generated {summary} -> {}", output.display());
             }
             Self::Train {
                 data,

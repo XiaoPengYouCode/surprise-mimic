@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Commands
-- **CLI (always use `cargo x`)**: `cargo x <tasks|export|codegen|train|evaluate|record>`
+- **CLI (always use `cargo x`)**: `cargo x <tasks|export|train|evaluate|record>`
   - `.cargo/config.toml` aliases `cargo x` to `cargo run --release --package xtask --`. Always use `cargo x` instead of running `./target/release/xtask` directly so code and config edits are rebuilt.
   - **Do not repeat task defaults**: When running `cargo x <train|evaluate|record>` with `--task <ID>`, omit `--robot`, `--model`, `--robot-config`, `--data`, `--output`, and batch-size flags unless explicitly overriding the task's built-in defaults (e.g., use `cargo x train --task Surprise-Stairs-Perceptive-v0`).
   - Model export requires MuJoCo: `MUJOCO_DYNAMIC_LINK_DIR=/path/to/mujoco/lib cargo run --release --features mujoco -p xtask -- export --robot all --assets assets/robots --output runs/models`

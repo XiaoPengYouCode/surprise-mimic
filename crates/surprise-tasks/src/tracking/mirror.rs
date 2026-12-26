@@ -683,8 +683,8 @@ mod tests {
     use super::*;
     use crate::tracking::motion::MotionLibrary;
     use std::path::Path;
+    use surprise_engine::layout::Layout;
     use surprise_lab::assets::RobotSpec;
-    use surprise_layout::Layout;
     use surprise_model::{EngineModel, RobotProfile};
 
     #[test]

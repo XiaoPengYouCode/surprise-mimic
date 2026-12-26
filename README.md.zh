@@ -93,10 +93,8 @@ cargo x evaluate --robot g1 --model runs/models/g1.json \
 | [`surprise-tasks`](crates/surprise-tasks) | 所有具体 RL 任务（`LocomotionVelocityEnvCfg` 运动预设与动作跟踪 `TrackingEnvCfg`/`MotionCommand`/`mimic::*` MDP 项/`MotionLibrary`/ONNX 基础控制器）、统一任务注册表、评估与轨迹录制 |
 | [`surprise-rl`](crates/surprise-rl) | NablaPO Burn 策略与价值网络（`MimicDualStream`、`FeedForward`、`Recurrent`）、动作目标回归、Burnpack 权重与通用 `OnPolicyRunner` / `BpttRolloutCollector` |
 | [`surprise-lab`](crates/surprise-lab) | 统一管理器架构 RL 环境（`ManagerBasedRlEnv`）、9 个并行运行时管理器、`TermRegistry`、内置 `mdp::*` 项、运行时装配与程序化地形 |
-| [`surprise-engine`](crates/surprise-engine) | 多机器人可微 CubeCL Metal 物理求解器（`ForestEngine`）与通用运动学 |
+| [`surprise-engine`](crates/surprise-engine) | 多机器人可微 CubeCL Metal 物理求解器（`ForestEngine`）、铰接树拓扑/稀疏 Cholesky 布局与静态特性推导、通用运动学 |
 | [`surprise-model`](crates/surprise-model) | 通用 `EngineModel`、MuJoCo MJCF/URDF 导入、能力检查、ONNX 加载器与 TOML 机器人配置 |
-| [`surprise-layout`](crates/surprise-layout) | 铰接树拓扑、常量缓冲布局与稀疏 Cholesky 调度 |
-| [`surprise-codegen`](crates/surprise-codegen) | 按机型生成独立 CubeCL 求解器与常量/布局源码模块（`.rs`） |
 | [`surprise-kernel`](crates/surprise-kernel) | 自定义 GPU/CPU Kernel 基础设施，按顶层模块组织各类 kernel（当前含 `random`：确定性 JAX 兼容 Threefry 随机数与 Metal 采样 kernel） |
 
 执行 `cargo test --locked --workspace` 运行工作区测试。Rust 源码采用 Apache-2.0 许可。[许可证](LICENSE) · [第三方声明](NOTICE)

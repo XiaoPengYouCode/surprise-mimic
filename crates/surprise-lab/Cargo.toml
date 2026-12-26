@@ -17,7 +17,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 surprise-engine.workspace = true
 surprise-kernel.workspace = true
-surprise-layout.workspace = true
 surprise-model.workspace = true
 thiserror.workspace = true
 

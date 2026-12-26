@@ -1,10 +1,8 @@
 [workspace]
 members = [
-    "crates/surprise-codegen",
     "crates/surprise-engine",
     "crates/surprise-kernel",
     "crates/surprise-lab",
-    "crates/surprise-layout",
     "crates/surprise-model",
     "crates/surprise-rl",
     "crates/surprise-tasks",
@@ -29,11 +27,9 @@ mujoco-rs = "7.2.1"
 nalgebra = { version = "0.35", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-surprise-codegen = { path = "crates/surprise-codegen" }
 surprise-engine = { path = "crates/surprise-engine" }
 surprise-kernel = { path = "crates/surprise-kernel" }
 surprise-lab = { path = "crates/surprise-lab" }
-surprise-layout = { path = "crates/surprise-layout" }
 surprise-model = { path = "crates/surprise-model" }
 surprise-rl = { path = "crates/surprise-rl", default-features = false }
 surprise-tasks = { path = "crates/surprise-tasks", default-features = false }
