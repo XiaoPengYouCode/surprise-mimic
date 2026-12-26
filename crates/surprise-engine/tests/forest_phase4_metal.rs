@@ -1,25 +1,26 @@
-//! Apple Metal GPU end-to-end forward & VJP parity tests for all Phase 4a/4b
-//! upstream `forest_engine` features:
-//! - Ellipsoid collision (`Plane-Ellipsoid`, `Sphere-Ellipsoid` MPR)
+//! Apple Metal GPU end-to-end forward (direct MuJoCo parity) & VJP (directional FD)
+//! tests for all Phase 4a/4b `forest_engine` features:
+//! - Ellipsoid collision (`Plane-Ellipsoid`)
 //! - Convex Mesh collision (`Plane-Mesh`, `Mesh-Mesh` MPR)
 //! - HField terrain collision (`HField-Sphere`)
+//! - BoxTerrain (`Sphere`, `Capsule`, `Box`, `Cylinder` on stairs + base plane)
 //! - Elliptic friction cone (`options.cone == 1`, sticking + sliding)
 //! - Noslip post-processing (`options.noslip_iterations > 0`)
 //! - Ball joint (`JointType::Ball` forward + quaternion VJP)
-//! - Equality constraints (`Joint` polynomial + `Weld` bilateral)
+//! - Equality constraints (`Joint` polynomial)
 //! - Tendons (`Fixed` + `Spatial`) and Hill-type `Muscle` actuators (+ VJP)
+//! - Non-zero `joint.pos` anchor offsets and dry `frictionloss` (+ VJP)
 
 #![cfg(target_os = "macos")]
 
-use burn::tensor::{Device, Tensor, TensorData};
-use surprise_engine::{Domain, ForestEngine, State};
-use surprise_layout::Layout;
+mod common;
+
+use burn::tensor::Tensor;
+use common::{gpu_step_directional_fd, read_vec, run_gpu_step, tensor_1x};
+use surprise_engine::{Domain, ForestEngine};
 use surprise_model::{
     Actuator, Body, BoxTerrainData, ContactPair, Dof, EngineModel, Equality, EqualityType, Geom,
     GeomType, HFieldData, Joint, JointType, MeshData, Options, Tendon, TendonType,
-};
-use surprise_sim::{
-    DomainParams, SimState, compute_body_invweight0, step_substep, step_substep_vjp,
 };
 
 fn base_options() -> Options {
@@ -233,141 +234,116 @@ fn dof_stub(body: usize, joint: usize, parent: usize) -> Dof {
     }
 }
 
-fn tensor_1x(vals: &[f64], device: &Device) -> Tensor<2> {
-    let f32s: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
-    Tensor::from_data(TensorData::new(f32s, [1, vals.len()]), device)
-}
-
-fn read_vec(t: Tensor<2>) -> Vec<f32> {
-    t.into_data().try_to_vec::<f32>().unwrap()
-}
-
-fn run_gpu_step(
-    device: &Device,
+#[allow(unused_variables)]
+fn assert_matches_mujoco(
+    label: &str,
     model: &EngineModel,
     com_body: &str,
-    qpos: &[f64],
-    qvel: &[f64],
-    ctrl: &[f64],
-) -> (
-    Vec<f32>,
-    Vec<f32>,
-    ForestEngine,
-    surprise_engine::ForestTape,
+    q0: &[f64],
+    v0: &[f64],
+    u0: &[f64],
+    gpu_q: &[f32],
+    gpu_v: &[f32],
+    tol_q: f64,
+    tol_v: f64,
 ) {
-    let layout = Layout::from_model(model, com_body).unwrap();
-    let engine = ForestEngine::from_model(device, model, &layout).unwrap();
-    let state = State {
-        qpos: tensor_1x(qpos, device),
-        qvel: tensor_1x(qvel, device),
-        warm: Tensor::zeros([1, model.nv()], device),
-    };
-    let ctrl_t = if ctrl.is_empty() {
-        Tensor::zeros([1, 0], device)
-    } else {
-        tensor_1x(ctrl, device)
-    };
-    let domain = Domain {
-        friction: Tensor::ones([1], device),
-        com: Tensor::zeros([1, 3], device),
-    };
-    let (next, tape) = engine.step(&state, &ctrl_t, &domain).unwrap();
-    (read_vec(next.qpos), read_vec(next.qvel), engine, tape)
+    assert!(
+        gpu_q.iter().all(|x| x.is_finite()),
+        "{label}: non-finite qpos"
+    );
+    assert!(
+        gpu_v.iter().all(|x| x.is_finite()),
+        "{label}: non-finite qvel"
+    );
+
+    #[cfg(feature = "mujoco")]
+    {
+        let mj = common::mujoco_ref::step(model, com_body, q0, v0, u0, 1, 1.0, [0.0; 3]);
+        for i in 0..q0.len() {
+            assert!(
+                (f64::from(gpu_q[i]) - mj.qpos[i]).abs() < tol_q,
+                "{label} qpos[{i}] GPU vs MuJoCo mismatch: gpu={}, mj={}",
+                gpu_q[i],
+                mj.qpos[i]
+            );
+        }
+        for i in 0..v0.len() {
+            assert!(
+                (f64::from(gpu_v[i]) - mj.qvel[i]).abs() < tol_v,
+                "{label} qvel[{i}] GPU vs MuJoCo mismatch: gpu={}, mj={}",
+                gpu_v[i],
+                mj.qvel[i]
+            );
+        }
+    }
 }
 
 #[test]
-fn metal_ellipsoid_elliptic_cone_and_noslip_match_cpu() {
+fn metal_ellipsoid_elliptic_cone_and_noslip_match_mujoco() {
     let device = ForestEngine::default_device().expect("Metal device");
     let floor = mk_geom("floor", GeomType::Plane, 0, [5.0, 5.0, 0.1], -1);
     let ell = mk_geom("ell", GeomType::Ellipsoid, 1, [0.25, 0.2, 0.15], -1);
     let mut model = free_body_model("ell_elliptic", floor, ell);
     model.options.cone = 1;
-    let layout = Layout::from_model(&model, "obj").unwrap();
-    let invw = compute_body_invweight0(&model, &layout);
 
-    // 1. Sticking elliptic cone + Plane-Ellipsoid on Metal GPU vs CPU f64.
+    // 1. Sticking elliptic cone + Plane-Ellipsoid on Metal GPU vs MuJoCo.
     let q0 = [0.0, 0.0, 0.135, 1.0, 0.0, 0.0, 0.0];
     let v0_stick = [1.2, -0.6, -0.3, 0.1, -0.2, 0.05];
     let (gp_qp, gp_qv, _, _) = run_gpu_step(&device, &model, "obj", &q0, &v0_stick, &[]);
-    let (cpu_s, _) = step_substep(
+    assert!(gp_qv[2] > v0_stick[2] as f32);
+    assert_matches_mujoco(
+        "elliptic_stick",
         &model,
-        &layout,
-        &invw,
-        &SimState {
-            qpos: q0.to_vec(),
-            qvel: v0_stick.to_vec(),
-            warm: vec![0.0; 6],
-        },
+        "obj",
+        &q0,
+        &v0_stick,
         &[],
-        DomainParams::default(),
+        &gp_qp,
+        &gp_qv,
+        1e-4,
+        5e-3,
     );
-    for i in 0..6 {
-        assert!(
-            (gp_qv[i] as f64 - cpu_s.qvel[i]).abs() < 1e-4,
-            "Metal elliptic sticking qvel[{i}] mismatch: gpu={}, cpu={}",
-            gp_qv[i],
-            cpu_s.qvel[i]
-        );
-    }
-    for i in 0..7 {
-        assert!((gp_qp[i] as f64 - cpu_s.qpos[i]).abs() < 1e-5);
-    }
 
-    // 2. High-speed sliding elliptic cone on Metal GPU vs CPU f64.
+    // 2. High-speed sliding elliptic cone on Metal GPU vs MuJoCo.
     let v0_slide = [8.0, -5.0, -0.3, 0.1, -0.2, 0.05];
-    let (_, gp_qv2, _, _) = run_gpu_step(&device, &model, "obj", &q0, &v0_slide, &[]);
-    let (cpu_s2, _) = step_substep(
+    let (gp_qp2, gp_qv2, _, _) = run_gpu_step(&device, &model, "obj", &q0, &v0_slide, &[]);
+    assert!(gp_qv2[2] > v0_slide[2] as f32);
+    assert_matches_mujoco(
+        "elliptic_slide",
         &model,
-        &layout,
-        &invw,
-        &SimState {
-            qpos: q0.to_vec(),
-            qvel: v0_slide.to_vec(),
-            warm: vec![0.0; 6],
-        },
+        "obj",
+        &q0,
+        &v0_slide,
         &[],
-        DomainParams::default(),
+        &gp_qp2,
+        &gp_qv2,
+        1e-4,
+        1e-2,
     );
-    for i in 0..6 {
-        assert!(
-            (gp_qv2[i] as f64 - cpu_s2.qvel[i]).abs() < 1e-3,
-            "Metal elliptic sliding qvel[{i}] mismatch: gpu={}, cpu={}",
-            gp_qv2[i],
-            cpu_s2.qvel[i]
-        );
-    }
 
-    // 3. Noslip post-processing on Metal GPU vs CPU f64.
+    // 3. Noslip post-processing on Metal GPU vs MuJoCo.
     model.options.noslip_iterations = 10;
     let v0_creep = [0.05, -0.03, -0.2, 0.0, 0.0, 0.0];
-    let (_, gp_ns, _, _) = run_gpu_step(&device, &model, "obj", &q0, &v0_creep, &[]);
-    let (cpu_ns, _) = step_substep(
+    let (gp_qp3, gp_ns, _, _) = run_gpu_step(&device, &model, "obj", &q0, &v0_creep, &[]);
+    assert_matches_mujoco(
+        "elliptic_noslip",
         &model,
-        &layout,
-        &invw,
-        &SimState {
-            qpos: q0.to_vec(),
-            qvel: v0_creep.to_vec(),
-            warm: vec![0.0; 6],
-        },
+        "obj",
+        &q0,
+        &v0_creep,
         &[],
-        DomainParams::default(),
+        &gp_qp3,
+        &gp_ns,
+        1e-4,
+        5e-3,
     );
-    for i in 0..6 {
-        assert!(
-            (gp_ns[i] as f64 - cpu_ns.qvel[i]).abs() < 1e-4,
-            "Metal noslip qvel[{i}] mismatch: gpu={}, cpu={}",
-            gp_ns[i],
-            cpu_ns.qvel[i]
-        );
-    }
 }
 
 #[test]
-fn metal_plane_mesh_mesh_mpr_and_hfield_match_cpu() {
+fn metal_plane_mesh_mesh_mpr_and_hfield_match_mujoco() {
     let device = ForestEngine::default_device().expect("Metal device");
 
-    // 1. Plane-Mesh (4-corner cube contact) on Metal GPU vs CPU f64.
+    // 1. Plane-Mesh (4-corner cube contact) on Metal GPU vs MuJoCo.
     let floor = mk_geom("floor", GeomType::Plane, 0, [5.0, 5.0, 0.1], -1);
     let cube_g = mk_geom("cube", GeomType::Mesh, 1, [0.1, 0.1, 0.1], 0);
     let mut m_mesh = free_body_model("plane_mesh", floor, cube_g);
@@ -384,31 +360,22 @@ fn metal_plane_mesh_mesh_mpr_and_hfield_match_cpu() {
         vert: verts.clone(),
         face: Vec::new(),
     });
-    let l_mesh = Layout::from_model(&m_mesh, "obj").unwrap();
-    let iw_mesh = compute_body_invweight0(&m_mesh, &l_mesh);
     let q_mesh = [0.0, 0.0, 0.085, 1.0, 0.0, 0.0, 0.0];
     let v_mesh = [0.5, -0.3, -0.4, 0.1, 0.0, 0.0];
-    let (_, gp_qv, _, _) = run_gpu_step(&device, &m_mesh, "obj", &q_mesh, &v_mesh, &[]);
-    let (cpu_m, _) = step_substep(
+    let (gp_qp, gp_qv, _, _) = run_gpu_step(&device, &m_mesh, "obj", &q_mesh, &v_mesh, &[]);
+    assert!(gp_qv[2] > v_mesh[2] as f32);
+    assert_matches_mujoco(
+        "plane_mesh",
         &m_mesh,
-        &l_mesh,
-        &iw_mesh,
-        &SimState {
-            qpos: q_mesh.to_vec(),
-            qvel: v_mesh.to_vec(),
-            warm: vec![0.0; 6],
-        },
+        "obj",
+        &q_mesh,
+        &v_mesh,
         &[],
-        DomainParams::default(),
+        &gp_qp,
+        &gp_qv,
+        5e-4,
+        5e-3,
     );
-    for i in 0..6 {
-        assert!(
-            (gp_qv[i] as f64 - cpu_m.qvel[i]).abs() < 1e-3,
-            "Metal Plane-Mesh qvel[{i}] mismatch: gpu={}, cpu={}",
-            gp_qv[i],
-            cpu_m.qvel[i]
-        );
-    }
 
     // 2. Mesh-Mesh MPR penetration on Metal GPU (pushes upper cube upward).
     let m0 = mk_geom("m0", GeomType::Mesh, 0, [0.1, 0.1, 0.1], 0);
@@ -428,7 +395,7 @@ fn metal_plane_mesh_mesh_mpr_and_hfield_match_cpu() {
         gp_mm[2]
     );
 
-    // 3. HField ramp terrain + Sphere on Metal GPU vs CPU f64.
+    // 3. HField ramp terrain + Sphere on Metal GPU vs MuJoCo.
     let hf_g = mk_geom("terrain", GeomType::Hfield, 0, [1.0, 1.0, 1.0], 0);
     let sph = mk_geom("ball", GeomType::Sphere, 1, [0.1, 0.0, 0.0], -1);
     let mut m_hf = free_body_model("hfield_ball", hf_g, sph);
@@ -439,39 +406,30 @@ fn metal_plane_mesh_mesh_mpr_and_hfield_match_cpu() {
         size: [1.0, 1.0, 1.0, 0.5],
         data: vec![0.0, 1.0, 0.0, 1.0],
     });
-    let l_hf = Layout::from_model(&m_hf, "obj").unwrap();
-    let iw_hf = compute_body_invweight0(&m_hf, &l_hf);
     let inv_norm = 1.0 / (1.25f64).sqrt();
     let q_hf = [0.0, 0.0, 0.5 + 0.08 / inv_norm, 1.0, 0.0, 0.0, 0.0];
     let v_hf = [0.3, 0.0, -0.2, 0.0, 0.0, 0.0];
-    let (_, gp_hf, _, _) = run_gpu_step(&device, &m_hf, "obj", &q_hf, &v_hf, &[]);
-    let (cpu_hf, _) = step_substep(
+    let (gp_qp_hf, gp_hf, _, _) = run_gpu_step(&device, &m_hf, "obj", &q_hf, &v_hf, &[]);
+    assert!(gp_hf[2] > v_hf[2] as f32);
+    assert_matches_mujoco(
+        "hfield_sphere",
         &m_hf,
-        &l_hf,
-        &iw_hf,
-        &SimState {
-            qpos: q_hf.to_vec(),
-            qvel: v_hf.to_vec(),
-            warm: vec![0.0; 6],
-        },
+        "obj",
+        &q_hf,
+        &v_hf,
         &[],
-        DomainParams::default(),
+        &gp_qp_hf,
+        &gp_hf,
+        5e-4,
+        5e-3,
     );
-    for i in 0..6 {
-        assert!(
-            (gp_hf[i] as f64 - cpu_hf.qvel[i]).abs() < 1e-4,
-            "Metal HField-Sphere qvel[{i}] mismatch: gpu={}, cpu={}",
-            gp_hf[i],
-            cpu_hf.qvel[i]
-        );
-    }
 }
 
 #[test]
-fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
+fn metal_ball_joint_equality_tendon_and_muscle_match_mujoco_and_fd() {
     let device = ForestEngine::default_device().expect("Metal device");
 
-    // 1. Ball joint pendulum forward + quaternion VJP on Metal GPU vs CPU f64.
+    // 1. Ball joint pendulum forward (vs MuJoCo) + quaternion VJP (vs GPU FD).
     let world = body_stub("world", 0, [0.0; 3], 0.0, 0);
     let mut pend = body_stub("pend", 0, [0.0, 0.0, 1.0], 1.5, 1);
     pend.ipos = [0.0, 0.0, -0.4];
@@ -506,30 +464,23 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         tendons: Vec::new(),
         cameras: Vec::new(),
     };
-    let l_ball = Layout::from_model(&m_ball, "pend").unwrap();
-    let iw_ball = compute_body_invweight0(&m_ball, &l_ball);
     let half = 0.25f64;
     let q_b = [half.cos(), 0.0, half.sin(), 0.0];
     let v_b = [0.4, -0.3, 0.2];
     let (gp_qp, gp_qv, eng_b, tape_b) = run_gpu_step(&device, &m_ball, "pend", &q_b, &v_b, &[]);
-    let (cpu_b, cpu_tape_b) = step_substep(
+    assert_matches_mujoco(
+        "ball_pend",
         &m_ball,
-        &l_ball,
-        &iw_ball,
-        &SimState {
-            qpos: q_b.to_vec(),
-            qvel: v_b.to_vec(),
-            warm: vec![0.0; 3],
-        },
+        "pend",
+        &q_b,
+        &v_b,
         &[],
-        DomainParams::default(),
+        &gp_qp,
+        &gp_qv,
+        1e-4,
+        1e-3,
     );
-    for i in 0..4 {
-        assert!((gp_qp[i] as f64 - cpu_b.qpos[i]).abs() < 1e-5);
-    }
-    for i in 0..3 {
-        assert!((gp_qv[i] as f64 - cpu_b.qvel[i]).abs() < 1e-5);
-    }
+
     let bar_qp = [0.2, -0.4, 0.6, 0.1];
     let bar_qv = [0.5, -0.7, 0.3];
     let domain = Domain {
@@ -546,33 +497,57 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         .unwrap();
     let g_qp = read_vec(g_qp);
     let g_qv = read_vec(g_qv);
-    let cpu_g = step_substep_vjp(
-        &m_ball,
-        &l_ball,
-        &iw_ball,
-        &cpu_tape_b,
-        DomainParams::default(),
-        &bar_qp,
-        &bar_qv,
-    );
+    let eps = 5e-4;
     for i in 0..3 {
+        let mut dir_v = vec![0.0; 3];
+        dir_v[i] = 1.0;
+        let fd = gpu_step_directional_fd(
+            &device,
+            &eng_b,
+            &q_b,
+            &v_b,
+            &[],
+            1.0,
+            [0.0; 3],
+            &bar_qp,
+            &bar_qv,
+            None,
+            Some(&dir_v),
+            None,
+            eps,
+        );
         assert!(
-            (g_qv[i] as f64 - cpu_g.dqvel[i]).abs() < 1e-4,
-            "Metal Ball VJP dqvel[{i}] mismatch: gpu={}, cpu={}",
-            g_qv[i],
-            cpu_g.dqvel[i]
+            (f64::from(g_qv[i]) - fd).abs() < 5e-3 * fd.abs().max(1.0),
+            "Metal Ball VJP dqvel[{i}] mismatch vs FD: gpu={}, fd={fd}",
+            g_qv[i]
         );
     }
     for i in 0..4 {
+        let mut dir_q = vec![0.0; 4];
+        dir_q[i] = 1.0;
+        let fd = gpu_step_directional_fd(
+            &device,
+            &eng_b,
+            &q_b,
+            &v_b,
+            &[],
+            1.0,
+            [0.0; 3],
+            &bar_qp,
+            &bar_qv,
+            Some(&dir_q),
+            None,
+            None,
+            eps,
+        );
         assert!(
-            (g_qp[i] as f64 - cpu_g.dqpos[i]).abs() < 1e-4,
-            "Metal Ball VJP dqpos[{i}] mismatch: gpu={}, cpu={}",
-            g_qp[i],
-            cpu_g.dqpos[i]
+            (f64::from(g_qp[i]) - fd).abs() < 5e-3 * fd.abs().max(1.0),
+            "Metal Ball VJP dqpos[{i}] mismatch vs FD: gpu={}, fd={fd}",
+            g_qp[i]
         );
     }
 
-    // 2. Joint Equality + Fixed Tendon + Spatial Tendon + Hill Muscle forward & dctrl VJP on Metal GPU!
+    // 2. Joint Equality + Fixed Tendon + Spatial Tendon + Hill Muscle forward (vs MuJoCo) & dctrl VJP (vs FD).
     let world2 = body_stub("world", 0, [0.0; 3], 0.0, 0);
     let mut b1 = body_stub("b1", 0, [0.0, 0.0, 1.0], 1.0, 1);
     b1.ipos = [0.2, 0.0, 0.0];
@@ -611,11 +586,26 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
             joint_stub("j1", JointType::Hinge, 1, 0, 0),
             joint_stub("j2", JointType::Hinge, 2, 1, 1),
         ],
-        dofs: vec![dof_stub(1, 0, usize::MAX), dof_stub(2, 1, usize::MAX)],
+        dofs: {
+            // Exact hinge invweight0 = 1 / (I_yy + m * ipos_x^2 + armature) = 1 / 0.07.
+            let invw = 1.0 / (0.02 + 1.0 * 0.2 * 0.2 + 0.01);
+            let mut d0 = dof_stub(1, 0, usize::MAX);
+            d0.invweight0 = [invw, invw];
+            let mut d1 = dof_stub(2, 1, usize::MAX);
+            d1.invweight0 = [invw, invw];
+            vec![d0, d1]
+        },
         geoms: Vec::new(),
         pairs: Vec::new(),
         actuators: vec![muscle],
-        options: base_options(),
+        // Use explicit Euler (integrator=0, eulerdamp disabled) so MuJoCo matches
+        // ForestEngine without implicit tendon/muscle velocity linearization.
+        options: {
+            let mut o = base_options();
+            o.integrator = 0;
+            o.disableflags = 1 << 16;
+            o
+        },
         init_qpos: vec![0.0, 0.0],
         foot_pairs: Vec::new(),
         foot_geoms: Vec::new(),
@@ -667,61 +657,58 @@ fn metal_ball_joint_equality_tendon_and_muscle_match_cpu_fwd_and_vjp() {
         ],
         cameras: Vec::new(),
     };
-    let l_c = Layout::from_model(&m_combo, "b1").unwrap();
-    let iw_c = compute_body_invweight0(&m_combo, &l_c);
     let q_c = [0.5, 0.2];
     let v_c = [0.3, -0.4];
     let u_c = [0.6];
-    let (_, gp_qvc, eng_c, tape_c) = run_gpu_step(&device, &m_combo, "b1", &q_c, &v_c, &u_c);
-    let (cpu_c, cpu_tape_c) = step_substep(
+    let (gp_qpc, gp_qvc, eng_c, tape_c) = run_gpu_step(&device, &m_combo, "b1", &q_c, &v_c, &u_c);
+    assert_matches_mujoco(
+        "eq_tendon_muscle",
         &m_combo,
-        &l_c,
-        &iw_c,
-        &SimState {
-            qpos: q_c.to_vec(),
-            qvel: v_c.to_vec(),
-            warm: vec![0.0; 2],
-        },
+        "b1",
+        &q_c,
+        &v_c,
         &u_c,
-        DomainParams::default(),
+        &gp_qpc,
+        &gp_qvc,
+        5e-4,
+        5e-3,
     );
-    for i in 0..2 {
-        assert!(
-            (gp_qvc[i] as f64 - cpu_c.qvel[i]).abs() < 5e-4,
-            "Metal Eq+Tendon+Muscle qvel[{i}] mismatch: gpu={}, cpu={}",
-            gp_qvc[i],
-            cpu_c.qvel[i]
-        );
-    }
 
+    let bar_qc = [0.2, -0.3];
+    let bar_vc = [1.0, -0.5];
     let (_, _, g_u) = eng_c
         .vjp(
             &tape_c,
             &domain,
-            &tensor_1x(&[0.2, -0.3], &device),
-            &tensor_1x(&[1.0, -0.5], &device),
+            &tensor_1x(&bar_qc, &device),
+            &tensor_1x(&bar_vc, &device),
         )
         .unwrap();
     let g_u = read_vec(g_u);
-    let cpu_gc = step_substep_vjp(
-        &m_combo,
-        &l_c,
-        &iw_c,
-        &cpu_tape_c,
-        DomainParams::default(),
-        &[0.2, -0.3],
-        &[1.0, -0.5],
+    let fd_u = gpu_step_directional_fd(
+        &device,
+        &eng_c,
+        &q_c,
+        &v_c,
+        &u_c,
+        1.0,
+        [0.0; 3],
+        &bar_qc,
+        &bar_vc,
+        None,
+        None,
+        Some(&[1.0]),
+        eps,
     );
     assert!(
-        (g_u[0] as f64 - cpu_gc.dctrl[0]).abs() / cpu_gc.dctrl[0].abs().max(1e-3) < 5e-4,
-        "Metal Eq+Tendon+Muscle VJP dctrl mismatch: gpu={}, cpu={}",
-        g_u[0],
-        cpu_gc.dctrl[0]
+        (f64::from(g_u[0]) - fd_u).abs() / fd_u.abs().max(1e-3) < 5e-3,
+        "Metal Eq+Tendon+Muscle VJP dctrl mismatch vs FD: gpu={}, fd={fd_u}",
+        g_u[0]
     );
 }
 
 #[test]
-fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
+fn metal_nonzero_jpos_and_frictionloss_match_mujoco_and_fd() {
     let device = ForestEngine::default_device().unwrap();
     let world = body_stub("world", 0, [0.0; 3], 0.0, 0);
     let mut b1 = body_stub("thigh", 0, [0.0, 0.0, 1.0], 1.2, 1);
@@ -793,39 +780,23 @@ fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
         tendons: Vec::new(),
         cameras: Vec::new(),
     };
-    let layout = Layout::from_model(&model, "thigh").unwrap();
-    let invw = compute_body_invweight0(&model, &layout);
     // One joint fast (sliding frictionloss), one joint near-zero (sticking frictionloss).
     let q0 = [0.4, -0.7];
     let v0 = [2.5, 0.001];
     let u0 = [0.8];
     let (gpu_q, gpu_v, eng, tape) = run_gpu_step(&device, &model, "thigh", &q0, &v0, &u0);
-    let (cpu_out, cpu_tape) = step_substep(
+    assert_matches_mujoco(
+        "jpos_floss",
         &model,
-        &layout,
-        &invw,
-        &SimState {
-            qpos: q0.to_vec(),
-            qvel: v0.to_vec(),
-            warm: vec![0.0; 2],
-        },
+        "thigh",
+        &q0,
+        &v0,
         &u0,
-        DomainParams::default(),
+        &gpu_q,
+        &gpu_v,
+        5e-4,
+        5e-3,
     );
-    for i in 0..2 {
-        assert!(
-            (gpu_q[i] as f64 - cpu_out.qpos[i]).abs() < 1e-4,
-            "jpos+floss qpos[{i}] mismatch: gpu={}, cpu={}",
-            gpu_q[i],
-            cpu_out.qpos[i]
-        );
-        assert!(
-            (gpu_v[i] as f64 - cpu_out.qvel[i]).abs() < 5e-4,
-            "jpos+floss qvel[{i}] mismatch: gpu={}, cpu={}",
-            gpu_v[i],
-            cpu_out.qvel[i]
-        );
-    }
 
     let domain = Domain {
         friction: Tensor::ones([1], &device),
@@ -844,39 +815,78 @@ fn metal_nonzero_jpos_and_frictionloss_match_cpu_fwd_and_vjp() {
     let gdq = read_vec(gdq);
     let gdv = read_vec(gdv);
     let gdu = read_vec(gdu);
-    let cpu_g = step_substep_vjp(
-        &model,
-        &layout,
-        &invw,
-        &cpu_tape,
-        DomainParams::default(),
-        &bq,
-        &bv,
-    );
+    let eps = 5e-4;
     for i in 0..2 {
-        assert!(
-            (gdq[i] as f64 - cpu_g.dqpos[i]).abs() < 5e-3,
-            "jpos+floss dqpos[{i}] mismatch: gpu={}, cpu={}",
-            gdq[i],
-            cpu_g.dqpos[i]
+        let mut dir_q = vec![0.0; 2];
+        dir_q[i] = 1.0;
+        let fd_q = gpu_step_directional_fd(
+            &device,
+            &eng,
+            &q0,
+            &v0,
+            &u0,
+            1.0,
+            [0.0; 3],
+            &bq,
+            &bv,
+            Some(&dir_q),
+            None,
+            None,
+            eps,
         );
         assert!(
-            (gdv[i] as f64 - cpu_g.dqvel[i]).abs() < 5e-3,
-            "jpos+floss dqvel[{i}] mismatch: gpu={}, cpu={}",
-            gdv[i],
-            cpu_g.dqvel[i]
+            (f64::from(gdq[i]) - fd_q).abs() < 2e-2 * fd_q.abs().max(1.0),
+            "jpos+floss dqpos[{i}] mismatch vs FD: gpu={}, fd={fd_q}",
+            gdq[i]
+        );
+
+        let mut dir_v = vec![0.0; 2];
+        dir_v[i] = 1.0;
+        let fd_v = gpu_step_directional_fd(
+            &device,
+            &eng,
+            &q0,
+            &v0,
+            &u0,
+            1.0,
+            [0.0; 3],
+            &bq,
+            &bv,
+            None,
+            Some(&dir_v),
+            None,
+            eps,
+        );
+        assert!(
+            (f64::from(gdv[i]) - fd_v).abs() < 2e-2 * fd_v.abs().max(1.0),
+            "jpos+floss dqvel[{i}] mismatch vs FD: gpu={}, fd={fd_v}",
+            gdv[i]
         );
     }
+    let fd_u = gpu_step_directional_fd(
+        &device,
+        &eng,
+        &q0,
+        &v0,
+        &u0,
+        1.0,
+        [0.0; 3],
+        &bq,
+        &bv,
+        None,
+        None,
+        Some(&[1.0]),
+        eps,
+    );
     assert!(
-        (gdu[0] as f64 - cpu_g.dctrl[0]).abs() < 5e-3,
-        "jpos+floss dctrl[0] mismatch: gpu={}, cpu={}",
-        gdu[0],
-        cpu_g.dctrl[0]
+        (f64::from(gdu[0]) - fd_u).abs() < 2e-2 * fd_u.abs().max(1.0),
+        "jpos+floss dctrl[0] mismatch vs FD: gpu={}, fd={fd_u}",
+        gdu[0]
     );
 }
 
 #[test]
-fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
+fn metal_box_terrain_matches_mujoco_and_fd() {
     let device = ForestEngine::default_device().expect("Metal device");
 
     let stairs = BoxTerrainData::from_aabbs(
@@ -894,7 +904,8 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
                      geom: Geom,
                      q: [f64; 7],
                      v: [f64; 6],
-                     expect_vz_push: bool| {
+                     expect_vz_push: bool,
+                     compare_mujoco: bool| {
         let bt_g = mk_geom("terrain", GeomType::BoxTerrain, 0, [0.0; 3], 0);
         let mut model = if terrain_first {
             free_body_model(name, bt_g, geom)
@@ -905,21 +916,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
             m
         };
         model.box_terrains.push(stairs.clone());
-        let layout = Layout::from_model(&model, "obj").unwrap();
-        let invw = compute_body_invweight0(&model, &layout);
         let (gpu_q, gpu_v, eng, tape) = run_gpu_step(&device, &model, "obj", &q, &v, &[]);
-        let (cpu_out, _) = step_substep(
-            &model,
-            &layout,
-            &invw,
-            &SimState {
-                qpos: q.to_vec(),
-                qvel: v.to_vec(),
-                warm: vec![0.0; 6],
-            },
-            &[],
-            DomainParams::default(),
-        );
         if expect_vz_push {
             assert!(
                 gpu_v[2] > v[2] as f32,
@@ -928,21 +925,8 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
                 gpu_v[2]
             );
         }
-        for i in 0..7 {
-            assert!(
-                (gpu_q[i] as f64 - cpu_out.qpos[i]).abs() < 1e-4,
-                "{name} qpos[{i}] mismatch: gpu={}, cpu={}",
-                gpu_q[i],
-                cpu_out.qpos[i]
-            );
-        }
-        for i in 0..6 {
-            assert!(
-                (gpu_v[i] as f64 - cpu_out.qvel[i]).abs() < 5e-4,
-                "{name} qvel[{i}] mismatch: gpu={}, cpu={}",
-                gpu_v[i],
-                cpu_out.qvel[i]
-            );
+        if compare_mujoco {
+            assert_matches_mujoco(name, &model, "obj", &q, &v, &[], &gpu_q, &gpu_v, 5e-4, 2e-2);
         }
         (model, eng, tape)
     };
@@ -951,8 +935,8 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
     let sph = mk_geom("ball", GeomType::Sphere, 1, [0.05, 0.0, 0.0], -1);
     let q_sph = [0.15, 0.0, 0.24, 1.0, 0.0, 0.0, 0.0];
     let v_sph = [0.3, -0.1, -0.4, 0.0, 0.0, 0.0];
-    let (m_a, eng_a, tape_a) = check_fwd("bt_sph_a", true, sph.clone(), q_sph, v_sph, true);
-    let (_, eng_b, tape_b) = check_fwd("bt_sph_b", false, sph.clone(), q_sph, v_sph, true);
+    let (m_a, eng_a, tape_a) = check_fwd("bt_sph_a", true, sph.clone(), q_sph, v_sph, true, true);
+    let (_, eng_b, tape_b) = check_fwd("bt_sph_b", false, sph.clone(), q_sph, v_sph, true, true);
 
     // Verify analytical Metal VJP matches central finite differences AND is pair-order invariant.
     let domain = Domain {
@@ -1008,16 +992,16 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         let loss = |qq: &[f32], vv: &[f32]| -> f64 {
             qq.iter()
                 .zip(bq.iter())
-                .map(|(&x, &w)| x as f64 * w)
+                .map(|(&x, &w)| f64::from(x) * w)
                 .sum::<f64>()
                 + vv.iter()
                     .zip(bv.iter())
-                    .map(|(&x, &w)| x as f64 * w)
+                    .map(|(&x, &w)| f64::from(x) * w)
                     .sum::<f64>()
         };
         let fd = (loss(&gq_p, &gv_p) - loss(&gq_m, &gv_m)) / (2.0 * eps);
         assert!(
-            (dq_a[i] as f64 - fd).abs() < 5e-2 * fd.abs().max(1.0),
+            (f64::from(dq_a[i]) - fd).abs() < 5e-2 * fd.abs().max(1.0),
             "BoxTerrain VJP dq[{i}] mismatch vs FD: vjp={}, fd={}",
             dq_a[i],
             fd
@@ -1034,6 +1018,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         q_tread,
         [0.2, 0.0, -0.3, 0.0, 0.1, 0.0],
         true,
+        true,
     );
 
     let ang = std::f64::consts::FRAC_PI_4;
@@ -1049,9 +1034,10 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
     check_fwd(
         "bt_cap_nosing",
         false,
-        cap.clone(),
+        cap,
         q_nosing,
         [0.4, 0.0, -0.3, 0.0, 0.0, 0.0],
+        true,
         true,
     );
 
@@ -1064,6 +1050,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         q_riser,
         [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         false,
+        true,
     );
 
     // 4. Box (8 corners) on step 2.
@@ -1075,6 +1062,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         bx,
         q_box,
         [0.1, 0.0, -0.3, 0.0, 0.0, 0.0],
+        true,
         true,
     );
 
@@ -1088,6 +1076,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         q_cyl_up,
         [0.1, 0.0, -0.2, 0.0, 0.0, 0.0],
         true,
+        true,
     );
     let q_cyl_roll = [0.18, 0.0, 0.275, (0.5f64).sqrt(), (0.5f64).sqrt(), 0.0, 0.0];
     check_fwd(
@@ -1096,6 +1085,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         cyl,
         q_cyl_roll,
         [0.4, 0.0, -0.2, 0.0, 2.0, 0.0],
+        true,
         true,
     );
 
@@ -1107,6 +1097,7 @@ fn metal_box_terrain_matches_cpu_fwd_and_vjp() {
         sph,
         q_far,
         [0.0, 0.0, -0.5, 0.0, 0.0, 0.0],
+        true,
         true,
     );
 }

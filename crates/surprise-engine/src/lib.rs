@@ -12,6 +12,8 @@ mod forest_solver;
 mod generic_kinematics;
 #[cfg(target_os = "macos")]
 mod math;
+#[cfg(target_os = "macos")]
+mod model_init;
 mod ray;
 mod ray_burn;
 #[cfg(target_os = "macos")]

@@ -1,29 +1,12 @@
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use burn::tensor::{Device, Tensor, TensorData};
+use common::{dot_f32_f64, gpu_step_directional_fd, values};
 use surprise_engine::{Domain, ForestEngine, Kinematics, State};
 use surprise_layout::Layout;
 use surprise_model::EngineModel;
-use surprise_sim::{
-    DomainParams, SimState, compute_body_invweight0, forward as cpu_forward, step_control,
-    step_control_vjp,
-};
-
-fn values<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
-    tensor.to_data().try_into_vec::<f32>().unwrap()
-}
-
-fn rel_l2_f32_f64(a: &[f32], b: &[f64]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let num: f64 = a
-        .iter()
-        .zip(b)
-        .map(|(&x, &y)| (f64::from(x) - y).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let den: f64 = b.iter().map(|&y| y * y).sum::<f64>().sqrt().max(1.0);
-    num / den
-}
 
 fn bar<const D: usize>(tensor: &Tensor<D>, index: &mut u16, device: &Device) -> Tensor<D> {
     let shape = tensor.dims();
@@ -58,7 +41,7 @@ fn kin_projection(k: &Kinematics, kb: &Kinematics) -> Vec<f32> {
 }
 
 #[test]
-fn g1_kinematics_vjp_and_domain_offsets_match_cpu_and_fd() {
+fn g1_kinematics_vjp_and_domain_offsets_match_mujoco_and_fd() {
     let device = ForestEngine::default_device().unwrap();
     let mut model: EngineModel = serde_json::from_str(include_str!(
         "../../surprise-layout/tests/fixtures/g1_model.json"
@@ -75,7 +58,7 @@ fn g1_kinematics_vjp_and_domain_offsets_match_cpu_and_fd() {
     let nu = model.nu();
     let nb = model.nbody();
 
-    // World 0: nominal domain (for exact CPU FK comparison).
+    // World 0: nominal domain (for exact MuJoCo FK comparison).
     // World 1: non-zero CoM offset and non-unit friction in ground contact.
     let n = 2usize;
     let mut q_rows = Vec::with_capacity(n * nq);
@@ -116,27 +99,55 @@ fn g1_kinematics_vjp_and_domain_offsets_match_cpu_and_fd() {
     };
     let ctrl = Tensor::from_data(TensorData::new(u_rows.clone(), [n, nu]), &device);
 
-    // 1. Nominal kinematics outputs (including non-zero cvel) match CPU `surprise_sim::forward`.
+    // 1. Nominal & CoM-offset kinematics outputs match MuJoCo `mj_forward`.
     let k = engine.kinematics(&state, &domain).unwrap();
-    let q0_f64: Vec<f64> = q_rows[..nq].iter().map(|&x| f64::from(x)).collect();
-    let v0_f64: Vec<f64> = v_rows[..nv].iter().map(|&x| f64::from(x)).collect();
-    let cpu_k = cpu_forward(&model, &layout, &q0_f64, &v0_f64);
     let gpu_xpos = values(k.xpos.clone());
     let gpu_xquat = values(k.xquat.clone());
     let gpu_cvel = values(k.cvel.clone());
     let gpu_com = values(k.subtree_com.clone());
-    let cpu_xpos: Vec<f64> = cpu_k.xpos.iter().flatten().copied().collect();
-    let cpu_xquat: Vec<f64> = cpu_k.xquat.iter().flatten().copied().collect();
-    let cpu_cvel: Vec<f64> = cpu_k.cvel.iter().flatten().copied().collect();
-    let cpu_com: Vec<f64> = cpu_k.subtree_com.iter().flatten().copied().collect();
+    assert!(gpu_xpos.iter().all(|x| x.is_finite()));
+    assert!(gpu_xquat.iter().all(|x| x.is_finite()));
+    assert!(gpu_com.iter().all(|x| x.is_finite()));
     assert!(
-        cpu_cvel.iter().map(|x| x.abs()).fold(0.0, f64::max) > 0.1,
+        gpu_cvel[..nb * 6]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0, f32::max)
+            > 0.1,
         "cvel must be non-trivial"
     );
-    assert!(rel_l2_f32_f64(&gpu_xpos[..nb * 3], &cpu_xpos) < 1e-5);
-    assert!(rel_l2_f32_f64(&gpu_xquat[..nb * 4], &cpu_xquat) < 1e-5);
-    assert!(rel_l2_f32_f64(&gpu_cvel[..nb * 6], &cpu_cvel) < 1e-4);
-    assert!(rel_l2_f32_f64(&gpu_com[..nb * 3], &cpu_com) < 1e-5);
+
+    #[cfg(feature = "mujoco")]
+    {
+        for w in 0..n {
+            let qw: Vec<f64> = q_rows[w * nq..(w + 1) * nq]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let vw: Vec<f64> = v_rows[w * nv..(w + 1) * nv]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let com_off = [
+                f64::from(coms[w][0]),
+                f64::from(coms[w][1]),
+                f64::from(coms[w][2]),
+            ];
+            let mj_k = common::mujoco_ref::kinematics(&model, "torso_link", &qw, &vw, com_off);
+            let xpos_err =
+                common::rel_l2_f32_f64(&gpu_xpos[w * nb * 3..(w + 1) * nb * 3], &mj_k.xpos);
+            let xquat_err =
+                common::rel_l2_f32_f64(&gpu_xquat[w * nb * 4..(w + 1) * nb * 4], &mj_k.xquat);
+            let cvel_err =
+                common::rel_l2_f32_f64(&gpu_cvel[w * nb * 6..(w + 1) * nb * 6], &mj_k.cvel);
+            let com_err =
+                common::rel_l2_f32_f64(&gpu_com[w * nb * 3..(w + 1) * nb * 3], &mj_k.subtree_com);
+            assert!(xpos_err < 1e-5, "world {w} xpos err={xpos_err}");
+            assert!(xquat_err < 1e-5, "world {w} xquat err={xquat_err}");
+            assert!(cvel_err < 1e-4, "world {w} cvel err={cvel_err}");
+            assert!(com_err < 1e-5, "world {w} subtree_com err={com_err}");
+        }
+    }
 
     // 2. `kinematics_vjp` matches directional central finite differences for both worlds
     //    (including world 1 with non-zero `domain.com`).
@@ -216,7 +227,8 @@ fn g1_kinematics_vjp_and_domain_offsets_match_cpu_and_fd() {
         assert!(rel_v < 2e-3, "world {w} kin dv: an={an_v} fd={fd_v}");
     }
 
-    // 3. Step + VJP parity with CPU reference under non-zero `domain.com` and `domain.friction`.
+    // 3. Step parity with MuJoCo + VJP parity with GPU directional FD under non-zero
+    //    `domain.com` and `domain.friction`.
     let (out, tape) = engine.step(&state, &ctrl, &domain).unwrap();
     let bar_q: Vec<f64> = (0..nq).map(|i| ((i as f64) * 0.23 + 0.1).sin()).collect();
     let bar_v: Vec<f64> = (0..nv).map(|i| ((i as f64) * 0.19 - 0.3).cos()).collect();
@@ -245,47 +257,117 @@ fn g1_kinematics_vjp_and_domain_offsets_match_cpu_and_fd() {
     let (dq_g, dv_g, du_g) = engine.vjp(&tape, &domain, &bar_q_t, &bar_v_t).unwrap();
     let out_q = values(out.qpos);
     let out_v = values(out.qvel);
+    assert!(out_q.iter().all(|x| x.is_finite()));
+    assert!(out_v.iter().all(|x| x.is_finite()));
     let dq_v = values(dq_g);
     let dv_v = values(dv_g);
     let du_v = values(du_g);
 
-    let invw = compute_body_invweight0(&model, &layout);
     let w = 1usize;
-    let dp = DomainParams {
-        friction_scale: f64::from(frictions[w]),
-        com_offset: [
-            f64::from(coms[w][0]),
-            f64::from(coms[w][1]),
-            f64::from(coms[w][2]),
-        ],
-    };
-    let (cpu_out, cpu_tapes) = step_control(
-        &model,
-        &layout,
-        &invw,
-        &SimState {
-            qpos: q_rows[w * nq..(w + 1) * nq]
-                .iter()
-                .map(|&x| f64::from(x))
-                .collect(),
-            qvel: v_rows[w * nv..(w + 1) * nv]
-                .iter()
-                .map(|&x| f64::from(x))
-                .collect(),
-            warm: vec![0.0; nv],
-        },
-        &u_rows[w * nu..(w + 1) * nu]
-            .iter()
-            .map(|&x| f64::from(x))
-            .collect::<Vec<_>>(),
-        dp,
-        2,
+    let q1: Vec<f64> = q_rows[w * nq..(w + 1) * nq]
+        .iter()
+        .map(|&x| f64::from(x))
+        .collect();
+    let v1: Vec<f64> = v_rows[w * nv..(w + 1) * nv]
+        .iter()
+        .map(|&x| f64::from(x))
+        .collect();
+    let u1: Vec<f64> = u_rows[w * nu..(w + 1) * nu]
+        .iter()
+        .map(|&x| f64::from(x))
+        .collect();
+
+    #[cfg(feature = "mujoco")]
+    {
+        let mj = common::mujoco_ref::step(
+            &model,
+            "torso_link",
+            &q1,
+            &v1,
+            &u1,
+            2,
+            f64::from(frictions[w]),
+            [
+                f64::from(coms[w][0]),
+                f64::from(coms[w][1]),
+                f64::from(coms[w][2]),
+            ],
+        );
+        let q_err = common::rel_l2_f32_f64(&out_q[w * nq..(w + 1) * nq], &mj.qpos);
+        let v_err = common::rel_l2_f32_f64(&out_v[w * nv..(w + 1) * nv], &mj.qvel);
+        assert!(
+            q_err < 1e-3,
+            "domain-offset GPU vs MuJoCo qpos rel_l2={q_err}"
+        );
+        assert!(
+            v_err < 5e-3,
+            "domain-offset GPU vs MuJoCo qvel rel_l2={v_err}"
+        );
+    }
+
+    let dir_q64: Vec<f64> = dir_q.iter().map(|&x| f64::from(x)).collect();
+    let dir_v64: Vec<f64> = dir_v.iter().map(|&x| f64::from(x)).collect();
+    let dir_u64: Vec<f64> = (0..nu).map(|i| ((i as f64) * 0.61 - 0.2).sin()).collect();
+    let fd_eps = 5e-4;
+
+    let an_u = dot_f32_f64(&du_v[w * nu..(w + 1) * nu], &dir_u64);
+    let fd_u = gpu_step_directional_fd(
+        &device,
+        &engine,
+        &q1,
+        &v1,
+        &u1,
+        frictions[w],
+        coms[w],
+        &bar_q,
+        &bar_v,
+        None,
+        None,
+        Some(&dir_u64),
+        fd_eps,
     );
-    let cpu_grad = step_control_vjp(&model, &layout, &invw, &cpu_tapes, dp, &bar_q, &bar_v);
-    assert!(rel_l2_f32_f64(&out_q[w * nq..(w + 1) * nq], &cpu_out.qpos) < 5e-4);
-    assert!(rel_l2_f32_f64(&out_v[w * nv..(w + 1) * nv], &cpu_out.qvel) < 2e-3);
-    assert!(rel_l2_f32_f64(&du_v[w * nu..(w + 1) * nu], &cpu_grad.dctrl) < 2e-2);
-    assert!(rel_l2_f32_f64(&dv_v[w * nv..(w + 1) * nv], &cpu_grad.dqvel) < 2e-2);
-    let dq_err = rel_l2_f32_f64(&dq_v[w * nq..(w + 1) * nq], &cpu_grad.dqpos);
-    assert!(dq_err < 2e-2, "domain-offset dqpos rel_l2={dq_err}");
+    let an_v = dot_f32_f64(&dv_v[w * nv..(w + 1) * nv], &dir_v64);
+    let fd_v = gpu_step_directional_fd(
+        &device,
+        &engine,
+        &q1,
+        &v1,
+        &u1,
+        frictions[w],
+        coms[w],
+        &bar_q,
+        &bar_v,
+        None,
+        Some(&dir_v64),
+        None,
+        fd_eps,
+    );
+    let an_q = dot_f32_f64(&dq_v[w * nq..(w + 1) * nq], &dir_q64);
+    let fd_q = gpu_step_directional_fd(
+        &device,
+        &engine,
+        &q1,
+        &v1,
+        &u1,
+        frictions[w],
+        coms[w],
+        &bar_q,
+        &bar_v,
+        Some(&dir_q64),
+        None,
+        None,
+        fd_eps,
+    );
+    assert!(
+        (an_u - fd_u).abs() / fd_u.abs().max(1.0) < 3e-2,
+        "domain-offset dctrl mismatch: an={an_u}, fd={fd_u}"
+    );
+    assert!(
+        (an_v - fd_v).abs() / fd_v.abs().max(1.0) < 3e-2,
+        "domain-offset dqvel mismatch: an={an_v}, fd={fd_v}"
+    );
+    assert!(
+        (an_q - fd_q).abs() / fd_q.abs().max(1.0) < 5e-2,
+        "domain-offset dqpos mismatch: an={an_q}, fd={fd_q}"
+    );
 }

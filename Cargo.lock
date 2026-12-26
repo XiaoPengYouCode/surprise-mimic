@@ -5625,12 +5625,12 @@ dependencies = [
  "burn-cubecl",
  "burn-dispatch",
  "cubecl",
+ "mujoco-rs",
  "serde",
  "serde_json",
  "surprise-codegen",
  "surprise-layout",
  "surprise-model",
- "surprise-sim",
  "thiserror 2.0.21",
 ]
 
@@ -5711,18 +5711,6 @@ dependencies = [
  "burn-dispatch",
  "cubecl",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "surprise-sim"
-version = "0.1.0"
-dependencies = [
- "mujoco-rs",
- "nalgebra",
- "serde",
- "serde_json",
- "surprise-layout",
- "surprise-model",
 ]
 
 [[package]]

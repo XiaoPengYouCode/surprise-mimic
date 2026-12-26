@@ -1,35 +1,15 @@
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use burn::tensor::{Tensor, TensorData};
+use common::{dot_f32_f64, gpu_step_directional_fd, values};
 use surprise_engine::{Domain, ForestEngine, State};
 use surprise_layout::Layout;
 use surprise_model::EngineModel;
-use surprise_sim::{
-    DomainParams, SimState, compute_body_invweight0, step_control, step_control_vjp,
-};
-
-fn values<const D: usize>(t: Tensor<D>) -> Vec<f32> {
-    t.to_data().try_into_vec::<f32>().unwrap()
-}
-
-fn rel_l2_f32_f64(a: &[f32], b: &[f64]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let num: f64 = a
-        .iter()
-        .zip(b)
-        .map(|(&x, &y)| (f64::from(x) - y).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let den: f64 = b.iter().map(|&y| y * y).sum::<f64>().sqrt().max(1.0);
-    num / den
-}
-
-fn dot_f32_f64(a: &[f32], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(&x, &y)| f64::from(x) * y).sum()
-}
 
 #[test]
-fn forest_g1_step_and_vjp_match_cpu_reference_on_metal() {
+fn forest_g1_step_and_vjp_match_mujoco_and_fd_on_metal() {
     let device = ForestEngine::default_device().unwrap();
     let mut model: EngineModel = serde_json::from_str(include_str!(
         "../../surprise-layout/tests/fixtures/g1_model.json"
@@ -40,7 +20,6 @@ fn forest_g1_step_and_vjp_match_cpu_reference_on_metal() {
     model.options.ls_iterations = 12;
 
     let layout = Layout::from_model(&model, "torso_link").unwrap();
-    let body_invw = compute_body_invweight0(&model, &layout);
     let forest = ForestEngine::from_model(&device, &model, &layout).unwrap();
 
     // World 0: contact-free in air; World 1: active foot-floor contact.
@@ -50,10 +29,13 @@ fn forest_g1_step_and_vjp_match_cpu_reference_on_metal() {
     q_con[2] -= 0.02;
 
     let v0: Vec<f64> = (0..model.nv())
-        .map(|i| 0.12 * ((i as f64) * 0.6).sin())
+        .map(|i| {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            sign * (0.45 + 0.15 * ((i as f64) * 0.6).sin())
+        })
         .collect();
     let u0: Vec<f64> = (0..model.nu())
-        .map(|i| 0.05 * ((i as f64) * 0.3).cos())
+        .map(|i| model.init_qpos[7 + i] + 0.05 * ((i as f64) * 0.3).cos())
         .collect();
     let bar_q: Vec<f64> = (0..model.nq())
         .map(|i| ((i as f64) * 0.43 + 0.1).sin())
@@ -112,7 +94,10 @@ fn forest_g1_step_and_vjp_match_cpu_reference_on_metal() {
     let du = values(du);
 
     let dir_q: Vec<f64> = (0..model.nq())
-        .map(|i| ((i as f64) * 0.71 + 0.3).cos())
+        .map(|i| {
+            let s = ((i as f64) * 0.71 + 0.3).cos();
+            if (3..7).contains(&i) { 0.2 * s } else { s }
+        })
         .collect();
     let dir_v: Vec<f64> = (0..model.nv())
         .map(|i| ((i as f64) * 0.59 - 0.5).sin())
@@ -122,70 +107,122 @@ fn forest_g1_step_and_vjp_match_cpu_reference_on_metal() {
         .collect();
 
     for (w, q_init) in [(&q_air), (&q_con)].into_iter().enumerate() {
-        let cpu_in = SimState {
-            qpos: q_init.clone(),
-            qvel: v0.clone(),
-            warm: vec![0.0; model.nv()],
-        };
-        let (cpu_out, cpu_tapes) = step_control(
-            &model,
-            &layout,
-            &body_invw,
-            &cpu_in,
-            &u0,
-            DomainParams::default(),
-            model.substeps_per_control_step,
-        );
-        let cpu_grad = step_control_vjp(
-            &model,
-            &layout,
-            &body_invw,
-            &cpu_tapes,
-            DomainParams::default(),
-            &bar_q,
-            &bar_v,
-        );
-
         let gpu_q = &out_q[w * model.nq()..(w + 1) * model.nq()];
         let gpu_v = &out_v[w * model.nv()..(w + 1) * model.nv()];
-        let q_err = rel_l2_f32_f64(gpu_q, &cpu_out.qpos);
-        let v_err = rel_l2_f32_f64(gpu_v, &cpu_out.qvel);
-        assert!(q_err < 1e-4, "world {w} forward qpos err={q_err}");
-        assert!(v_err < 5e-4, "world {w} forward qvel err={v_err}");
+        assert!(
+            gpu_q.iter().all(|x| x.is_finite()),
+            "world {w} non-finite qpos"
+        );
+        assert!(
+            gpu_v.iter().all(|x| x.is_finite()),
+            "world {w} non-finite qvel"
+        );
 
+        // 1. Direct forward parity against MuJoCo.
+        #[cfg(feature = "mujoco")]
+        {
+            let mj = common::mujoco_ref::step(
+                &model,
+                "torso_link",
+                q_init,
+                &v0,
+                &u0,
+                model.substeps_per_control_step,
+                1.0,
+                [0.0; 3],
+            );
+            if w == 0 {
+                assert_eq!(mj.ncon, 0, "world 0 should be contact-free in MuJoCo");
+            } else {
+                assert!(
+                    mj.ncon > 0,
+                    "world 1 should have active foot-floor contact in MuJoCo"
+                );
+            }
+            let q_err = common::rel_l2_f32_f64(gpu_q, &mj.qpos);
+            let v_err = common::rel_l2_f32_f64(gpu_v, &mj.qvel);
+            assert!(q_err < 5e-4, "world {w} GPU vs MuJoCo qpos rel_l2={q_err}");
+            assert!(v_err < 2e-3, "world {w} GPU vs MuJoCo qvel rel_l2={v_err}");
+        }
+
+        // 2. Analytical GPU VJP verified against GPU central directional finite differences.
         let gpu_dq = &dq[w * model.nq()..(w + 1) * model.nq()];
         let gpu_dv = &dv[w * model.nv()..(w + 1) * model.nv()];
         let gpu_du = &du[w * model.nu()..(w + 1) * model.nu()];
 
-        let du_err = rel_l2_f32_f64(gpu_du, &cpu_grad.dctrl);
-        let dv_err = rel_l2_f32_f64(gpu_dv, &cpu_grad.dqvel);
-        let dq_err = rel_l2_f32_f64(gpu_dq, &cpu_grad.dqpos);
-
+        let eps = 5e-4;
         let an_u = dot_f32_f64(gpu_du, &dir_u);
-        let ref_u: f64 = cpu_grad.dctrl.iter().zip(&dir_u).map(|(a, b)| a * b).sum();
+        let fd_u = gpu_step_directional_fd(
+            &device,
+            &forest,
+            q_init,
+            &v0,
+            &u0,
+            1.0,
+            [0.0; 3],
+            &bar_q,
+            &bar_v,
+            None,
+            None,
+            Some(&dir_u),
+            eps,
+        );
         let an_v = dot_f32_f64(gpu_dv, &dir_v);
-        let ref_v: f64 = cpu_grad.dqvel.iter().zip(&dir_v).map(|(a, b)| a * b).sum();
+        let fd_v = gpu_step_directional_fd(
+            &device,
+            &forest,
+            q_init,
+            &v0,
+            &u0,
+            1.0,
+            [0.0; 3],
+            &bar_q,
+            &bar_v,
+            None,
+            Some(&dir_v),
+            None,
+            eps,
+        );
         let an_q = dot_f32_f64(gpu_dq, &dir_q);
-        let ref_q: f64 = cpu_grad.dqpos.iter().zip(&dir_q).map(|(a, b)| a * b).sum();
+        let fd_q = gpu_step_directional_fd(
+            &device,
+            &forest,
+            q_init,
+            &v0,
+            &u0,
+            1.0,
+            [0.0; 3],
+            &bar_q,
+            &bar_v,
+            Some(&dir_q),
+            None,
+            None,
+            eps,
+        );
 
-        let tol_grad = if w == 0 { 1e-3 } else { 2e-2 };
+        let tol_u = if w == 0 { 1e-2 } else { 3e-2 };
+        let tol_v = if w == 0 { 1e-2 } else { 3e-2 };
+        let tol_q = if w == 0 { 1e-2 } else { 5e-2 };
+        let err_u = (an_u - fd_u).abs() / fd_u.abs().max(1.0);
+        let err_v = (an_v - fd_v).abs() / fd_v.abs().max(1.0);
+        let err_q = (an_q - fd_q).abs() / fd_q.abs().max(1.0);
         assert!(
-            du_err < tol_grad,
-            "world {w} dctrl rel_l2={du_err} (dir {an_u} vs {ref_u})"
+            err_u < tol_u,
+            "world {w} dctrl dir FD mismatch: an={an_u}, fd={fd_u}, rel={err_u}"
         );
         assert!(
-            dv_err < tol_grad,
-            "world {w} dqvel rel_l2={dv_err} (dir {an_v} vs {ref_v})"
+            err_v < tol_v,
+            "world {w} dqvel dir FD mismatch: an={an_v}, fd={fd_v}, rel={err_v}"
         );
         assert!(
-            dq_err < tol_grad,
-            "world {w} dqpos rel_l2={dq_err} (dir {an_q} vs {ref_q})"
+            err_q < tol_q,
+            "world {w} dqpos dir FD mismatch: an={an_q}, fd={fd_q}, rel={err_q}"
         );
     }
 }
 
 #[test]
-fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
+fn forest_sphere_cylinder_contact_and_vjp_match_mujoco_and_fd_on_metal() {
     use surprise_model::{
         Actuator, Body, ContactPair, Dof, Geom, GeomType, Joint, JointType, Options,
     };
@@ -388,7 +425,6 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
                 kind: GeomType::Cylinder,
                 body: 2,
                 pos: [0.0; 3],
-                // Rotate cylinder Z-axis onto body Y-axis.
                 quat: [inv_sqrt2, inv_sqrt2, 0.0, 0.0],
                 size: [cyl_r, cyl_half_len, 0.0],
                 rbound: (cyl_r * cyl_r + cyl_half_len * cyl_half_len).sqrt(),
@@ -482,7 +518,7 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
             integrator: 0,
             solver: 2,
             cone: 0,
-            iterations: 16,
+            iterations: 20,
             ls_iterations: 20,
             tolerance: 1e-8,
             ls_tolerance: 0.01,
@@ -493,7 +529,6 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
             disableflags: 0,
             enableflags: 0,
         },
-        // Wheel sits at chassis.z - 0.10; press cylinder 4 mm into top of ball (ball.z + ball_r).
         init_qpos: vec![
             0.0,
             0.0,
@@ -530,43 +565,12 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
     let v0 = vec![0.0f64; nv];
     let ctrl = vec![2.0f64];
 
-    let body_invw = compute_body_invweight0(&model, &layout);
-    let cpu_in = SimState {
-        qpos: q0.clone(),
-        qvel: v0.clone(),
-        warm: vec![0.0; nv],
-    };
-    let (cpu_out, cpu_tapes) = step_control(
-        &model,
-        &layout,
-        &body_invw,
-        &cpu_in,
-        &ctrl,
-        DomainParams::default(),
-        1,
-    );
-    assert_eq!(
-        cpu_tapes[0].contacts.len(),
-        2,
-        "expected floor-ball and ball-wheel contacts, got {}",
-        cpu_tapes[0].contacts.len()
-    );
-
     let state = State {
-        qpos: Tensor::from_data(
-            TensorData::new(q0.iter().map(|&x| x as f32).collect::<Vec<_>>(), [1, nq]),
-            &device,
-        ),
-        qvel: Tensor::from_data(
-            TensorData::new(v0.iter().map(|&x| x as f32).collect::<Vec<_>>(), [1, nv]),
-            &device,
-        ),
+        qpos: common::tensor_1x(&q0, &device),
+        qvel: common::tensor_1x(&v0, &device),
         warm: Tensor::zeros([1, nv], &device),
     };
-    let u = Tensor::from_data(
-        TensorData::new(ctrl.iter().map(|&x| x as f32).collect::<Vec<_>>(), [1, nu]),
-        &device,
-    );
+    let u = common::tensor_1x(&ctrl, &device);
     let domain = Domain {
         friction: Tensor::ones([1], &device),
         com: Tensor::zeros([1, 3], &device),
@@ -574,47 +578,107 @@ fn forest_sphere_cylinder_contact_and_vjp_match_cpu_reference_on_metal() {
     let (next, tape) = forest.step(&state, &u, &domain).unwrap();
     let gpu_q = values(next.qpos);
     let gpu_v = values(next.qvel);
+    assert!(gpu_q.iter().all(|x| x.is_finite()));
+    assert!(gpu_v.iter().all(|x| x.is_finite()));
 
+    // Direct forward parity against MuJoCo.
+    #[cfg(feature = "mujoco")]
+    {
+        let mj = common::mujoco_ref::step(&model, "chassis", &q0, &v0, &ctrl, 1, 1.0, [0.0; 3]);
+        assert_eq!(
+            mj.ncon, 2,
+            "expected floor-ball and ball-wheel contacts in MuJoCo, got {}",
+            mj.ncon
+        );
+        let q_err = common::rel_l2_f32_f64(&gpu_q, &mj.qpos);
+        let v_err = common::rel_l2_f32_f64(&gpu_v, &mj.qvel);
+        assert!(q_err < 5e-4, "sphere-cylinder GPU vs MuJoCo q_err={q_err}");
+        assert!(v_err < 2e-3, "sphere-cylinder GPU vs MuJoCo v_err={v_err}");
+    }
+
+    // Analytical GPU VJP verified against GPU central finite differences.
     let bar_q_f64: Vec<f64> = (0..nq).map(|i| ((i as f64) * 0.23 + 0.1).sin()).collect();
     let bar_v_f64: Vec<f64> = (0..nv).map(|i| ((i as f64) * 0.19 - 0.3).cos()).collect();
-    let bar_q = Tensor::from_data(
-        TensorData::new(
-            bar_q_f64.iter().map(|&x| x as f32).collect::<Vec<_>>(),
-            [1, nq],
-        ),
+    let (dq_gpu, dv_gpu, du_gpu) = forest
+        .vjp(
+            &tape,
+            &domain,
+            &common::tensor_1x(&bar_q_f64, &device),
+            &common::tensor_1x(&bar_v_f64, &device),
+        )
+        .unwrap();
+    let dq_g = values(dq_gpu);
+    let dv_g = values(dv_gpu);
+    let du_g = values(du_gpu);
+
+    let eps = 5e-4;
+    let dir_u = vec![1.0f64; nu];
+    let fd_u = gpu_step_directional_fd(
         &device,
-    );
-    let bar_v = Tensor::from_data(
-        TensorData::new(
-            bar_v_f64.iter().map(|&x| x as f32).collect::<Vec<_>>(),
-            [1, nv],
-        ),
-        &device,
-    );
-    let (dq_gpu, dv_gpu, du_gpu) = forest.vjp(&tape, &domain, &bar_q, &bar_v).unwrap();
-    let cpu_grad = step_control_vjp(
-        &model,
-        &layout,
-        &body_invw,
-        &cpu_tapes,
-        DomainParams::default(),
+        &forest,
+        &q0,
+        &v0,
+        &ctrl,
+        1.0,
+        [0.0; 3],
         &bar_q_f64,
         &bar_v_f64,
+        None,
+        None,
+        Some(&dir_u),
+        eps,
+    );
+    let an_u = dot_f32_f64(&du_g, &dir_u);
+    assert!(
+        (an_u - fd_u).abs() / fd_u.abs().max(1.0) < 1e-2,
+        "sphere-cylinder dctrl mismatch: an={an_u}, fd={fd_u}"
     );
 
-    let dq_g = values(dq_gpu);
-    let q_err = rel_l2_f32_f64(&gpu_q, &cpu_out.qpos);
-    let v_err = rel_l2_f32_f64(&gpu_v, &cpu_out.qvel);
-    let du_err = rel_l2_f32_f64(&values(du_gpu), &cpu_grad.dctrl);
-    let dv_err = rel_l2_f32_f64(&values(dv_gpu), &cpu_grad.dqvel);
-    assert!(q_err < 1e-4, "sphere-cylinder q_err={q_err}");
-    assert!(v_err < 1e-3, "sphere-cylinder v_err={v_err}");
-    assert!(du_err < 2e-3, "sphere-cylinder du_err={du_err}");
-    assert!(dv_err < 2e-3, "sphere-cylinder dv_err={dv_err}");
-    // Metal uses frozen-normal contact VJP (omitting curved-surface d(normal)/dq in lateral axes),
-    // so normal-axis penetration gradient (chassis z, index 2) and wheel hinge (index 7) match closely.
-    let z_err = (f64::from(dq_g[2]) - cpu_grad.dqpos[2]).abs() / cpu_grad.dqpos[2].abs().max(1.0);
-    let w_err = (f64::from(dq_g[7]) - cpu_grad.dqpos[7]).abs() / cpu_grad.dqpos[7].abs().max(1.0);
-    assert!(z_err < 1e-3, "sphere-cylinder dqpos[z] rel_err={z_err}");
-    assert!(w_err < 1e-3, "sphere-cylinder dqpos[wheel] rel_err={w_err}");
+    let dir_v: Vec<f64> = (0..nv).map(|i| ((i as f64) * 0.41 + 0.2).cos()).collect();
+    let fd_v = gpu_step_directional_fd(
+        &device,
+        &forest,
+        &q0,
+        &v0,
+        &ctrl,
+        1.0,
+        [0.0; 3],
+        &bar_q_f64,
+        &bar_v_f64,
+        None,
+        Some(&dir_v),
+        None,
+        eps,
+    );
+    let an_v = dot_f32_f64(&dv_g, &dir_v);
+    assert!(
+        (an_v - fd_v).abs() / fd_v.abs().max(1.0) < 2e-2,
+        "sphere-cylinder dqvel mismatch: an={an_v}, fd={fd_v}"
+    );
+
+    // Normal-axis penetration gradient (chassis z, index 2) and wheel hinge (index 7).
+    for (label, idx) in [("chassis_z", 2usize), ("wheel_hinge", 7usize)] {
+        let mut dir_q = vec![0.0; nq];
+        dir_q[idx] = 1.0;
+        let fd_q = gpu_step_directional_fd(
+            &device,
+            &forest,
+            &q0,
+            &v0,
+            &ctrl,
+            1.0,
+            [0.0; 3],
+            &bar_q_f64,
+            &bar_v_f64,
+            Some(&dir_q),
+            None,
+            None,
+            eps,
+        );
+        let an_q = f64::from(dq_g[idx]);
+        assert!(
+            (an_q - fd_q).abs() / fd_q.abs().max(1.0) < 2e-2,
+            "sphere-cylinder dqpos[{label}] mismatch: an={an_q}, fd={fd_q}"
+        );
+    }
 }

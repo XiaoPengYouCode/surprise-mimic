@@ -20,15 +20,14 @@
     clippy::needless_range_loop
 )]
 
+use crate::math::{Quat, Vec3};
+use crate::model_init::{compute_body_invweight0, eval_kbimp};
+use crate::{Error, Result};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use surprise_codegen::deduce_feature_flags;
 use surprise_layout::Layout;
 use surprise_model::{EngineModel, EqualityType, GeomType, JointType, TendonType};
-use surprise_sim::{compute_body_invweight0, eval_kbimp};
-
-use crate::math::{Quat, Vec3};
-use crate::{Error, Result};
 
 /// Geom type numeric tags stored in `model_u32`.
 const GEOM_PLANE: u32 = 0;
@@ -6704,10 +6703,8 @@ fn run_forest_substep_newton(
     #[comptime] d: ForestDims,
 ) {
     let base = w * d.work_fwd_stride;
-    let v_off = mat_base + d.m_v_cur;
     let dr_off = w * 6;
     let jfric_scale = dr_params[dr_off + 4];
-    let dt = model_f[d.f_opts + 3];
 
     // Load compact handoff state (`M_sp`, `qacc_smooth`, `nrow`, `nec`) from `work` into Shared.
     // Note: `mat[m_wdir]` holds the warm-start `qacc_con` loaded by the caller, and `mat[m_qacc]`
@@ -7711,17 +7708,12 @@ fn run_forest_substep_newton(
             let mut r0 = -work[m_at];
             let mut r1 = -work[m_at + 1];
             let mut r2 = -work[m_at + 2];
-            let mut vt1 = 0.0f32;
-            let mut vt2 = 0.0f32;
             let mut k = 0usize;
             while k < d.nv {
                 let ak = mat[mat_base + d.m_qacc + k];
-                let vk = mat[v_off + k];
                 r0 += work[j0 + k] * ak;
                 r1 += work[j1 + k] * ak;
                 r2 += work[j2 + k] * ak;
-                vt1 += work[j1 + k] * vk;
-                vt2 += work[j2 + k] * vk;
                 k += 1;
             }
             let ev = eval_elliptic_gpu(
@@ -7737,8 +7729,10 @@ fn run_forest_substep_newton(
             work[ax_at] = ev.f0;
             work[ax_at + 1] = ev.f1;
             work[ax_at + 2] = ev.f2;
-            work[ax_at + 3] = -vt1 / dt;
-            work[ax_at + 4] = -vt2 / dt;
+            // MuJoCo `mj_solNoSlip` removes tangential regularization R while keeping
+            // the original tangential reference acceleration `aref = -B * v_t`.
+            work[ax_at + 3] = work[m_at + 1];
+            work[ax_at + 4] = work[m_at + 2];
             e += 32;
         }
         sync_cube();

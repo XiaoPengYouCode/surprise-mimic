@@ -8,7 +8,6 @@ members = [
     "crates/surprise-model",
     "crates/surprise-po",
     "crates/surprise-random",
-    "crates/surprise-sim",
     "crates/surprise-train",
     "xtask",
 ]
@@ -39,7 +38,6 @@ surprise-mimic = { path = "crates/surprise-mimic" }
 surprise-model = { path = "crates/surprise-model" }
 surprise-po = { path = "crates/surprise-po", default-features = false }
 surprise-random = { path = "crates/surprise-random" }
-surprise-sim = { path = "crates/surprise-sim" }
 surprise-train = { path = "crates/surprise-train", default-features = false }
 surprise-board-sdk = { git = "https://github.com/XiaoPengYouCode/surprise-board.git", branch = "main" }
 tempfile = "3"

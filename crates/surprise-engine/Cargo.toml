@@ -4,12 +4,16 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+mujoco = ["surprise-model/mujoco", "dep:mujoco-rs"]
+
 [dependencies]
 burn = { workspace = true, features = ["std"] }
+mujoco-rs = { workspace = true, optional = true }
 surprise-codegen.workspace = true
 surprise-layout.workspace = true
 surprise-model.workspace = true
-surprise-sim.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

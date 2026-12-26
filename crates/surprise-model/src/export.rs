@@ -681,6 +681,61 @@ impl EngineModel {
         }
         let _ = writeln!(out, "  </option>");
 
+        if !self.meshes.is_empty() || !self.hfields.is_empty() {
+            let _ = writeln!(out, "  <asset>");
+            for mesh in &self.meshes {
+                let verts: String = mesh
+                    .vert
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .map(|c| format!("{}", FmtG(c)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = write!(
+                    out,
+                    "    <mesh name=\"{}\" vertex=\"{verts}\"",
+                    xml_escape(&mesh.name)
+                );
+                if !mesh.face.is_empty() {
+                    let faces: String = mesh
+                        .face
+                        .iter()
+                        .flat_map(|f| f.iter().copied())
+                        .map(|idx| idx.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let _ = write!(out, " face=\"{faces}\"");
+                }
+                let _ = writeln!(out, "/>");
+            }
+            for hf in &self.hfields {
+                let _ = writeln!(
+                    out,
+                    "    <hfield name=\"{}\" nrow=\"{}\" ncol=\"{}\" size=\"{} {} {} {}\"/>",
+                    xml_escape(&hf.name),
+                    hf.nrow,
+                    hf.ncol,
+                    FmtG(hf.size[0]),
+                    FmtG(hf.size[1]),
+                    FmtG(hf.size[2]),
+                    FmtG(hf.size[3]),
+                );
+            }
+            let _ = writeln!(out, "  </asset>");
+        }
+
+        // Collect per-body spatial tendon sites so they can be emitted inside their parent body.
+        let mut body_sites: Vec<Vec<(String, [f64; 3])>> = vec![Vec::new(); self.bodies.len()];
+        for (ti, tendon) in self.tendons.iter().enumerate() {
+            if tendon.kind == TendonType::Spatial {
+                for (si, &(body_idx, pos)) in tendon.sites.iter().enumerate() {
+                    if body_idx < body_sites.len() {
+                        body_sites[body_idx].push((format!("__t{ti}_s{si}"), pos));
+                    }
+                }
+            }
+        }
+
         // Worldbody and recursive kinematic tree.
         let mut children = vec![Vec::new(); self.bodies.len()];
         for b in 1..self.bodies.len() {
@@ -688,70 +743,273 @@ impl EngineModel {
         }
         let _ = writeln!(out, "  <worldbody>");
         for geom in self.geoms.iter().filter(|g| g.body == 0) {
-            write_geom_xml(&mut out, geom, 4);
+            write_geom_xml(&mut out, self, geom, 4);
+        }
+        for (site_name, pos) in &body_sites[0] {
+            let _ = writeln!(
+                out,
+                "    <site name=\"{}\" pos=\"{} {} {}\"/>",
+                xml_escape(site_name),
+                FmtG(pos[0]),
+                FmtG(pos[1]),
+                FmtG(pos[2]),
+            );
         }
         for cam in self.cameras.iter().filter(|c| c.body == 0) {
             write_camera_xml(&mut out, self, cam, 4);
         }
         for &root in &children[0] {
-            write_body_xml(&mut out, self, &children, root, 4);
+            write_body_xml(&mut out, self, &children, &body_sites, root, 4);
         }
         let _ = writeln!(out, "  </worldbody>");
 
         if !self.pairs.is_empty() {
             let _ = writeln!(out, "  <contact>");
             for pair in &self.pairs {
-                let g1 = &self.geoms[pair.geom1].name;
-                let g2 = &self.geoms[pair.geom2].name;
-                let _ = writeln!(
-                    out,
-                    "    <pair name=\"{}\" geom1=\"{}\" geom2=\"{}\" condim=\"{}\" friction=\"{} {} {} {} {}\" solref=\"{} {}\" solimp=\"{} {} {} {} {}\" margin=\"{}\" gap=\"{}\"/>",
-                    xml_escape(&pair.name),
-                    xml_escape(g1),
-                    xml_escape(g2),
-                    pair.dim,
-                    FmtG(pair.friction[0]),
-                    FmtG(pair.friction[1]),
-                    FmtG(pair.friction[2]),
-                    FmtG(pair.friction[3]),
-                    FmtG(pair.friction[4]),
-                    FmtG(pair.solref[0]),
-                    FmtG(pair.solref[1]),
-                    FmtG(pair.solimp[0]),
-                    FmtG(pair.solimp[1]),
-                    FmtG(pair.solimp[2]),
-                    FmtG(pair.solimp[3]),
-                    FmtG(pair.solimp[4]),
-                    FmtG(pair.margin),
-                    FmtG(pair.gap),
-                );
+                let g1_names = expanded_geom_names(self, &self.geoms[pair.geom1]);
+                let g2_names = expanded_geom_names(self, &self.geoms[pair.geom2]);
+                let multi = g1_names.len() * g2_names.len() > 1;
+                let mut sub_idx = 0usize;
+                for g1 in &g1_names {
+                    for g2 in &g2_names {
+                        let pair_name = if multi {
+                            format!("{}_{}", pair.name, sub_idx)
+                        } else {
+                            pair.name.clone()
+                        };
+                        sub_idx += 1;
+                        let _ = writeln!(
+                            out,
+                            "    <pair name=\"{}\" geom1=\"{}\" geom2=\"{}\" condim=\"{}\" friction=\"{} {} {} {} {}\" solref=\"{} {}\" solimp=\"{} {} {} {} {}\" margin=\"{}\" gap=\"{}\"/>",
+                            xml_escape(&pair_name),
+                            xml_escape(g1),
+                            xml_escape(g2),
+                            pair.dim,
+                            FmtG(pair.friction[0]),
+                            FmtG(pair.friction[1]),
+                            FmtG(pair.friction[2]),
+                            FmtG(pair.friction[3]),
+                            FmtG(pair.friction[4]),
+                            FmtG(pair.solref[0]),
+                            FmtG(pair.solref[1]),
+                            FmtG(pair.solimp[0]),
+                            FmtG(pair.solimp[1]),
+                            FmtG(pair.solimp[2]),
+                            FmtG(pair.solimp[3]),
+                            FmtG(pair.solimp[4]),
+                            FmtG(pair.margin),
+                            FmtG(pair.gap),
+                        );
+                    }
+                }
             }
             let _ = writeln!(out, "  </contact>");
+        }
+
+        if !self.equalities.is_empty() {
+            let _ = writeln!(out, "  <equality>");
+            for eq in &self.equalities {
+                let active = if eq.active { "true" } else { "false" };
+                match eq.kind {
+                    EqualityType::Joint => {
+                        let j1 = &self.joints[eq.obj1].name;
+                        let _ = write!(
+                            out,
+                            "    <joint name=\"{}\" active=\"{active}\" joint1=\"{}\"",
+                            xml_escape(&eq.name),
+                            xml_escape(j1),
+                        );
+                        if eq.obj2 < self.joints.len() {
+                            let _ = write!(
+                                out,
+                                " joint2=\"{}\"",
+                                xml_escape(&self.joints[eq.obj2].name)
+                            );
+                        }
+                        let _ = writeln!(
+                            out,
+                            " polycoef=\"{} {} {} {} {}\" solref=\"{} {}\" solimp=\"{} {} {} {} {}\"/>",
+                            FmtG(eq.data[0]),
+                            FmtG(eq.data[1]),
+                            FmtG(eq.data[2]),
+                            FmtG(eq.data[3]),
+                            FmtG(eq.data[4]),
+                            FmtG(eq.solref[0]),
+                            FmtG(eq.solref[1]),
+                            FmtG(eq.solimp[0]),
+                            FmtG(eq.solimp[1]),
+                            FmtG(eq.solimp[2]),
+                            FmtG(eq.solimp[3]),
+                            FmtG(eq.solimp[4]),
+                        );
+                    }
+                    EqualityType::Connect => {
+                        let b1 = &self.bodies[eq.obj1].name;
+                        let b2 = &self.bodies[eq.obj2].name;
+                        let _ = writeln!(
+                            out,
+                            "    <connect name=\"{}\" active=\"{active}\" body1=\"{}\" body2=\"{}\" anchor=\"{} {} {}\" solref=\"{} {}\" solimp=\"{} {} {} {} {}\"/>",
+                            xml_escape(&eq.name),
+                            xml_escape(b1),
+                            xml_escape(b2),
+                            FmtG(eq.data[0]),
+                            FmtG(eq.data[1]),
+                            FmtG(eq.data[2]),
+                            FmtG(eq.solref[0]),
+                            FmtG(eq.solref[1]),
+                            FmtG(eq.solimp[0]),
+                            FmtG(eq.solimp[1]),
+                            FmtG(eq.solimp[2]),
+                            FmtG(eq.solimp[3]),
+                            FmtG(eq.solimp[4]),
+                        );
+                    }
+                    EqualityType::Weld => {
+                        let b1 = &self.bodies[eq.obj1].name;
+                        let b2 = &self.bodies[eq.obj2].name;
+                        let _ = writeln!(
+                            out,
+                            "    <weld name=\"{}\" active=\"{active}\" body1=\"{}\" body2=\"{}\" relpose=\"{} {} {} {} {} {} {}\" solref=\"{} {}\" solimp=\"{} {} {} {} {}\"/>",
+                            xml_escape(&eq.name),
+                            xml_escape(b1),
+                            xml_escape(b2),
+                            FmtG(eq.data[3]),
+                            FmtG(eq.data[4]),
+                            FmtG(eq.data[5]),
+                            FmtG(eq.data[6]),
+                            FmtG(eq.data[7]),
+                            FmtG(eq.data[8]),
+                            FmtG(eq.data[9]),
+                            FmtG(eq.solref[0]),
+                            FmtG(eq.solref[1]),
+                            FmtG(eq.solimp[0]),
+                            FmtG(eq.solimp[1]),
+                            FmtG(eq.solimp[2]),
+                            FmtG(eq.solimp[3]),
+                            FmtG(eq.solimp[4]),
+                        );
+                    }
+                }
+            }
+            let _ = writeln!(out, "  </equality>");
+        }
+
+        if !self.tendons.is_empty() {
+            let _ = writeln!(out, "  <tendon>");
+            for (ti, tendon) in self.tendons.iter().enumerate() {
+                let tag = match tendon.kind {
+                    TendonType::Fixed => "fixed",
+                    TendonType::Spatial => "spatial",
+                };
+                let _ = write!(
+                    out,
+                    "    <{tag} name=\"{}\" stiffness=\"{}\" damping=\"{}\" springlength=\"{}\"",
+                    xml_escape(&tendon.name),
+                    FmtG(tendon.stiffness),
+                    FmtG(tendon.damping),
+                    FmtG(tendon.lengthspring),
+                );
+                if tendon.limited {
+                    let _ = write!(
+                        out,
+                        " limited=\"true\" range=\"{} {}\" margin=\"{}\" solreflimit=\"{} {}\" solimplimit=\"{} {} {} {} {}\"",
+                        FmtG(tendon.range[0]),
+                        FmtG(tendon.range[1]),
+                        FmtG(tendon.margin),
+                        FmtG(tendon.solref_lim[0]),
+                        FmtG(tendon.solref_lim[1]),
+                        FmtG(tendon.solimp_lim[0]),
+                        FmtG(tendon.solimp_lim[1]),
+                        FmtG(tendon.solimp_lim[2]),
+                        FmtG(tendon.solimp_lim[3]),
+                        FmtG(tendon.solimp_lim[4]),
+                    );
+                }
+                let _ = writeln!(out, ">");
+                match tendon.kind {
+                    TendonType::Fixed => {
+                        for &(jidx, coef) in &tendon.joints {
+                            let _ = writeln!(
+                                out,
+                                "      <joint joint=\"{}\" coef=\"{}\"/>",
+                                xml_escape(&self.joints[jidx].name),
+                                FmtG(coef),
+                            );
+                        }
+                    }
+                    TendonType::Spatial => {
+                        for si in 0..tendon.sites.len() {
+                            let _ = writeln!(out, "      <site site=\"__t{ti}_s{si}\"/>");
+                        }
+                    }
+                }
+                let _ = writeln!(out, "    </{tag}>");
+            }
+            let _ = writeln!(out, "  </tendon>");
         }
 
         if !self.actuators.is_empty() {
             let _ = writeln!(out, "  <actuator>");
             for act in &self.actuators {
-                let joint = act
-                    .target
-                    .and_then(|j| self.joints.get(j))
-                    .map_or(act.target_name.as_str(), |j| j.name.as_str());
-                let gain = act.gainprm.first().copied().unwrap_or(1.0);
-                let bias0 = act.biasprm.first().copied().unwrap_or(0.0);
-                let bias1 = act.biasprm.get(1).copied().unwrap_or(0.0);
-                let bias2 = act.biasprm.get(2).copied().unwrap_or(0.0);
-                let biastype = if act.biastype == 1 { "affine" } else { "none" };
-                let _ = write!(
-                    out,
-                    "    <general name=\"{}\" joint=\"{}\" gaintype=\"fixed\" biastype=\"{biastype}\" gainprm=\"{}\" biasprm=\"{} {} {}\" gear=\"{}\"",
-                    xml_escape(&act.name),
-                    xml_escape(joint),
-                    FmtG(gain),
-                    FmtG(bias0),
-                    FmtG(bias1),
-                    FmtG(bias2),
-                    FmtG(act.gear[0]),
-                );
+                let (target_attr, target_name) = if act.trntype == 3 {
+                    let name = act
+                        .tendon_target
+                        .and_then(|t| self.tendons.get(t))
+                        .map_or(act.target_name.as_str(), |t| t.name.as_str());
+                    ("tendon", name)
+                } else {
+                    let name = act
+                        .target
+                        .and_then(|j| self.joints.get(j))
+                        .map_or(act.target_name.as_str(), |j| j.name.as_str());
+                    ("joint", name)
+                };
+                if act.gaintype == 2 && act.biastype == 2 {
+                    let fmt_prm = |vals: &[f64]| -> String {
+                        vals.iter()
+                            .map(|&v| format!("{}", FmtG(v)))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    let dyntype = if act.dyntype == 3 { "muscle" } else { "none" };
+                    let _ = write!(
+                        out,
+                        "    <general name=\"{}\" {target_attr}=\"{}\" dyntype=\"{dyntype}\" gaintype=\"muscle\" biastype=\"muscle\" gainprm=\"{}\" biasprm=\"{}\" gear=\"{}\"",
+                        xml_escape(&act.name),
+                        xml_escape(target_name),
+                        fmt_prm(&act.gainprm),
+                        fmt_prm(&act.biasprm),
+                        FmtG(act.gear[0]),
+                    );
+                    if !act.dynprm.is_empty() {
+                        let _ = write!(out, " dynprm=\"{}\"", fmt_prm(&act.dynprm));
+                    }
+                    if act.lengthrange[1] > act.lengthrange[0] {
+                        let _ = write!(
+                            out,
+                            " lengthrange=\"{} {}\"",
+                            FmtG(act.lengthrange[0]),
+                            FmtG(act.lengthrange[1]),
+                        );
+                    }
+                } else {
+                    let gain = act.gainprm.first().copied().unwrap_or(1.0);
+                    let bias0 = act.biasprm.first().copied().unwrap_or(0.0);
+                    let bias1 = act.biasprm.get(1).copied().unwrap_or(0.0);
+                    let bias2 = act.biasprm.get(2).copied().unwrap_or(0.0);
+                    let biastype = if act.biastype == 1 { "affine" } else { "none" };
+                    let _ = write!(
+                        out,
+                        "    <general name=\"{}\" {target_attr}=\"{}\" gaintype=\"fixed\" biastype=\"{biastype}\" gainprm=\"{}\" biasprm=\"{} {} {}\" gear=\"{}\"",
+                        xml_escape(&act.name),
+                        xml_escape(target_name),
+                        FmtG(gain),
+                        FmtG(bias0),
+                        FmtG(bias1),
+                        FmtG(bias2),
+                        FmtG(act.gear[0]),
+                    );
+                }
                 if act.ctrllimited {
                     let _ = write!(
                         out,
@@ -837,8 +1095,96 @@ fn geom_type_xml(kind: GeomType) -> &'static str {
     }
 }
 
-fn write_geom_xml(out: &mut String, geom: &Geom, indent: usize) {
+fn expanded_geom_names(model: &EngineModel, geom: &Geom) -> Vec<String> {
+    if geom.kind == GeomType::BoxTerrain
+        && geom.dataid >= 0
+        && let Some(bt) = model.box_terrains.get(geom.dataid as usize)
+    {
+        let mut names = Vec::with_capacity(bt.boxes.len() + 1);
+        names.push(format!("{}_base", geom.name));
+        for i in 0..bt.boxes.len() {
+            names.push(format!("{}_b{i}", geom.name));
+        }
+        return names;
+    }
+    vec![geom.name.clone()]
+}
+
+fn write_geom_xml(out: &mut String, model: &EngineModel, geom: &Geom, indent: usize) {
     let pad = " ".repeat(indent);
+    match geom.kind {
+        GeomType::Mesh if geom.dataid >= 0 => {
+            if let Some(mesh) = model.meshes.get(geom.dataid as usize) {
+                let _ = writeln!(
+                    out,
+                    "{pad}<geom name=\"{}\" type=\"mesh\" mesh=\"{}\" pos=\"{} {} {}\" quat=\"{} {} {} {}\" contype=\"0\" conaffinity=\"0\" group=\"{}\"/>",
+                    xml_escape(&geom.name),
+                    xml_escape(&mesh.name),
+                    FmtG(geom.pos[0]),
+                    FmtG(geom.pos[1]),
+                    FmtG(geom.pos[2]),
+                    FmtG(geom.quat[0]),
+                    FmtG(geom.quat[1]),
+                    FmtG(geom.quat[2]),
+                    FmtG(geom.quat[3]),
+                    geom.group,
+                );
+                return;
+            }
+        }
+        GeomType::Hfield if geom.dataid >= 0 => {
+            if let Some(hf) = model.hfields.get(geom.dataid as usize) {
+                let _ = writeln!(
+                    out,
+                    "{pad}<geom name=\"{}\" type=\"hfield\" hfield=\"{}\" pos=\"{} {} {}\" quat=\"{} {} {} {}\" contype=\"0\" conaffinity=\"0\" group=\"{}\"/>",
+                    xml_escape(&geom.name),
+                    xml_escape(&hf.name),
+                    FmtG(geom.pos[0]),
+                    FmtG(geom.pos[1]),
+                    FmtG(geom.pos[2]),
+                    FmtG(geom.quat[0]),
+                    FmtG(geom.quat[1]),
+                    FmtG(geom.quat[2]),
+                    FmtG(geom.quat[3]),
+                    geom.group,
+                );
+                return;
+            }
+        }
+        GeomType::BoxTerrain if geom.dataid >= 0 => {
+            if let Some(bt) = model.box_terrains.get(geom.dataid as usize) {
+                let _ = writeln!(
+                    out,
+                    "{pad}<geom name=\"{}_base\" type=\"plane\" pos=\"0 0 {}\" size=\"0 0 1\" contype=\"0\" conaffinity=\"0\" group=\"{}\"/>",
+                    xml_escape(&geom.name),
+                    FmtG(bt.base_z),
+                    geom.group,
+                );
+                for (i, b) in bt.boxes.iter().enumerate() {
+                    let cx = 0.5 * (b[0] + b[3]);
+                    let cy = 0.5 * (b[1] + b[4]);
+                    let cz = 0.5 * (b[2] + b[5]);
+                    let hx = (0.5 * (b[3] - b[0])).max(1e-6);
+                    let hy = (0.5 * (b[4] - b[1])).max(1e-6);
+                    let hz = (0.5 * (b[5] - b[2])).max(1e-6);
+                    let _ = writeln!(
+                        out,
+                        "{pad}<geom name=\"{}_b{i}\" type=\"box\" pos=\"{} {} {}\" size=\"{} {} {}\" contype=\"0\" conaffinity=\"0\" group=\"{}\"/>",
+                        xml_escape(&geom.name),
+                        FmtG(cx),
+                        FmtG(cy),
+                        FmtG(cz),
+                        FmtG(hx),
+                        FmtG(hy),
+                        FmtG(hz),
+                        geom.group,
+                    );
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
     let size = match geom.kind {
         GeomType::Sphere => format!("{}", FmtG(geom.size[0])),
         GeomType::Capsule | GeomType::Cylinder => {
@@ -954,6 +1300,7 @@ fn write_body_xml(
     out: &mut String,
     model: &EngineModel,
     children: &[Vec<usize>],
+    body_sites: &[Vec<(String, [f64; 3])>],
     b: usize,
     indent: usize,
 ) {
@@ -1011,14 +1358,29 @@ fn write_body_xml(
                     let frictionloss = dof.map_or(0.0, |d| d.frictionloss);
                     let _ = write!(
                         out,
-                        "{inner}<joint name=\"{}\" type=\"{kind}\" axis=\"{} {} {}\" armature=\"{}\" damping=\"{}\"",
+                        "{inner}<joint name=\"{}\" type=\"{kind}\" armature=\"{}\" damping=\"{}\"",
                         xml_escape(&joint.name),
-                        FmtG(joint.axis[0]),
-                        FmtG(joint.axis[1]),
-                        FmtG(joint.axis[2]),
                         FmtG(armature),
                         FmtG(damping),
                     );
+                    if joint.kind != JointType::Ball {
+                        let _ = write!(
+                            out,
+                            " axis=\"{} {} {}\"",
+                            FmtG(joint.axis[0]),
+                            FmtG(joint.axis[1]),
+                            FmtG(joint.axis[2]),
+                        );
+                    }
+                    if joint.pos != [0.0, 0.0, 0.0] {
+                        let _ = write!(
+                            out,
+                            " pos=\"{} {} {}\"",
+                            FmtG(joint.pos[0]),
+                            FmtG(joint.pos[1]),
+                            FmtG(joint.pos[2]),
+                        );
+                    }
                     if frictionloss > 0.0
                         && let Some(d) = dof
                     {
@@ -1064,13 +1426,23 @@ fn write_body_xml(
         }
     }
     for geom in model.geoms.iter().filter(|g| g.body == b) {
-        write_geom_xml(out, geom, indent + 2);
+        write_geom_xml(out, model, geom, indent + 2);
+    }
+    for (site_name, pos) in &body_sites[b] {
+        let _ = writeln!(
+            out,
+            "{inner}<site name=\"{}\" pos=\"{} {} {}\"/>",
+            xml_escape(site_name),
+            FmtG(pos[0]),
+            FmtG(pos[1]),
+            FmtG(pos[2]),
+        );
     }
     for cam in model.cameras.iter().filter(|c| c.body == b) {
         write_camera_xml(out, model, cam, indent + 2);
     }
     for &child in &children[b] {
-        write_body_xml(out, model, children, child, indent + 2);
+        write_body_xml(out, model, children, body_sites, child, indent + 2);
     }
     let _ = writeln!(out, "{pad}</body>");
 }
